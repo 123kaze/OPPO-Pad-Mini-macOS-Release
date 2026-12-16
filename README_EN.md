@@ -11,13 +11,15 @@
 
 <table>
   <tr>
-    <td align="center" width="69%">
-      <img src="assets/screenshots/01-hero-about-this-mac.png" alt="Landscape Productivity Mode (90° · 2520×1680 Retina)" width="100%" /><br/>
-      <b>Landscape Productivity Mode (90° · 2520×1680 · 144Hz OLED)</b>
+    <td align="center" width="57%">
+      <img src="assets/screenshots/hero-handheld-landscape.png" alt="Landscape Handheld Productivity Mode (2.99mm bezel, Snapdragon 8 Gen 5, native macOS 27.3 live capture)" width="100%" /><br/>
+      <b>Landscape Productivity Mode (90° · 2520×1680 · 144Hz OLED)</b><br/>
+      <sub>Lossless real-device PNG inlay · <a href="assets/screenshots/01-hero-about-this-mac.png">Raw capture</a></sub>
     </td>
-    <td align="center" width="31%">
-      <img src="assets/screenshots/01c-hero-portrait.png" alt="Portrait Handheld Mode (0° · 1680×2520 Retina)" width="100%" /><br/>
-      <b>Portrait Handheld Mode (0° · 1680×2520)</b>
+    <td align="center" width="43%">
+      <img src="assets/screenshots/hero-handheld-portrait.png" alt="Portrait Handheld Mode (Safari + Liquid Glass virtual keyboard live capture)" width="100%" /><br/>
+      <b>Portrait Handheld Mode (0° · 1680×2520 · No Peripherals)</b><br/>
+      <sub>Lossless real-device PNG inlay · <a href="assets/screenshots/08b-portrait-productivity-keyboard.png">Raw capture</a></sub>
     </td>
   </tr>
 </table>

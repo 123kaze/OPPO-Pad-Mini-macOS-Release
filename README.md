@@ -11,13 +11,15 @@
 
 <table>
   <tr>
-    <td align="center" width="69%">
-      <img src="assets/screenshots/01-hero-about-this-mac.png" alt="横屏生产力形态（90° · 2520×1680 Retina）" width="100%" /><br/>
-      <b>横屏生产力形态（90° · 2520×1680 · 144Hz OLED）</b>
+    <td align="center" width="57%">
+      <img src="assets/screenshots/hero-handheld-landscape.png" alt="横屏手握生产力形态（2.99mm 极窄边框 · 骁龙 8 Gen 5 · macOS 27.3 实机画面）" width="100%" /><br/>
+      <b>横屏生产力形态（90° · 2520×1680 · 144Hz OLED）</b><br/>
+      <sub>屏幕内为实机无损 PNG 直出 · <a href="assets/screenshots/01-hero-about-this-mac.png">查看原图</a></sub>
     </td>
-    <td align="center" width="31%">
-      <img src="assets/screenshots/01c-hero-portrait.png" alt="竖屏掌持形态（0° · 1680×2520 Retina）" width="100%" /><br/>
-      <b>竖屏掌持形态（0° · 1680×2520）</b>
+    <td align="center" width="43%">
+      <img src="assets/screenshots/hero-handheld-portrait.png" alt="竖屏单手掌持形态（Safari + Liquid Glass 虚拟键盘实机画面）" width="100%" /><br/>
+      <b>竖屏掌持形态（0° · 1680×2520 · 裸机无外设）</b><br/>
+      <sub>屏幕内为实机无损 PNG 直出 · <a href="assets/screenshots/08b-portrait-productivity-keyboard.png">查看原图</a></sub>
     </td>
   </tr>
 </table>

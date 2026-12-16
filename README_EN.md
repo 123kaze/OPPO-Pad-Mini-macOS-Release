@@ -273,6 +273,8 @@ bash scripts/boot_macos.sh
 > fastboot getvar product   # Must return canoe
 > fastboot boot releases/opd2515-macos-27.3-boot.img
 > ```
+>
+> **Default Account Credentials**: Both the initial macOS admin username and password in this image are **`macos`** (Username: `macos`, Password: `macos` — also used for initial SSH and `sudo`; we recommend changing the password in **System Settings → Users & Groups** after your first login).
 
 ### Option B: Untethered Lossless Dual-Boot (Leave Every Cable Behind)
 

@@ -44,6 +44,7 @@
 3. **可选：实时观测启动日志与验收健康态**：
    - 引导发出后，可运行 `python3 scripts/usb_console.py` 观察串口输出，待控制台就绪后发送只读命令 `sys snap`，核验 `smmu_err=0` 与桌面点亮。
 4. **引导安装随行 iPadOS 交互套件（首次体验推荐）**：
+   - 告知用户镜像初始账户名与密码均为 **`macos`**（用户名 `macos`，密码 `macos`，同时适用于首次 SSH/`sudo`，建议进入桌面后修改）。
    - 提示用户按 [docs/BOOT_GUIDE.md](docs/BOOT_GUIDE.md) 将 `releases/companion/OPDTouchControl.app.tar.zst`（液态玻璃控制中心 + 类 iPadOS 虚拟键盘 + 自动旋屏）与 `OPDUnlock-kit.tar.zst`（大按钮 PIN & 九宫格锁屏）部署到平板。
 
 ### 模式 B：脱离电脑线无损双系统部署（仅在用户明确要求时执行）

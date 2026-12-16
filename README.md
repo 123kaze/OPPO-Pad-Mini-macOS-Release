@@ -273,6 +273,8 @@ bash scripts/boot_macos.sh
 > fastboot getvar product   # 确认返回 canoe
 > fastboot boot releases/opd2515-macos-27.3-boot.img
 > ```
+>
+> **初始系统登录凭据**：镜像内预置的初始管理员账户名与密码均为 **`macos`**（用户名：`macos`，密码：`macos`；同样适用于首次 SSH 登录与 `sudo`，建议首次进入桌面后在「系统设置 → 用户与群组」中按需修改密码）。
 
 ### 方式二：脱离电脑线无损双系统（出门不带线，开机一键选 Android / macOS）
 

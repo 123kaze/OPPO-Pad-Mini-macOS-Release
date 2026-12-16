@@ -204,7 +204,7 @@
 |:-:|---|:-:|:-:|
 | 1 | 宿主机已安装 `zstd`、`fastboot`、`python3`（双系统还需 `adb`） | 必需 | 必需 |
 | 2 | 平板确认为 **OPPO Pad Mini (`OPD2515` / `OP6548L1`)** 且 **Bootloader 已解锁** | 必需 | 必需 |
-| 3 | 已部署支持 AArch64 EFI 启动的 **GBL / SuperFb（`product=canoe`）** 引导环境 | 必需 | 必需 |
+| 3 | 已部署支持 AArch64 EFI 启动的 **GBL Fastboot（仅支持 GBL，不支持 Android 原厂 Fastboot，`fastboot getvar product` 须返回 `canoe`）** | 必需 | 必需 |
 | 4 | LUN0 `p16 unixnu` 已准备好对应版本的 macOS 27.3 `VerifiedRoot` 系统分区与持久化 `Data` 卷 | 必需 | 必需 |
 | 5 | 原厂 Android 具备 Root（如 KernelSU / Magisk，用于只读备份与部署 `p17` / `BOOTENTRIES`） | 可选 | 必需 |
 | 6 | 已完成 LUN0 主/备 GPT 与 `efisp` 原始只读备份 | 建议 | 强制必需 |
@@ -223,11 +223,27 @@ bash scripts/check_prereqs.sh
 >   adb shell getprop ro.boot.flash.locked      # 0 表示已解锁
 >   adb shell su -c "ls -l /dev/block/by-name/unixnu /mnt/vendor/persist/efisp/BOOTENTRIES"
 >   ```
-> - **GBL Fastboot 态（关机按住「电源键 + 音量上键」进入）**：
+> - **GBL Fastboot 态（仅支持 GBL Fastboot，不支持 Android 原厂 Fastboot，详细进入步骤见下方）**：
 >   ```bash
 >   fastboot devices                            # 应列出设备序列号
->   fastboot getvar product                     # 必须返回 canoe（而非原厂 ABL！）
+>   fastboot getvar product                     # 必须返回 canoe（确认为 GBL Fastboot，而非原厂 Android ABL！）
 >   ```
+
+### 4. 如何进入 GBL Fastboot（详细分步指南）
+
+> **重要声明**：本项目**仅支持 GBL Fastboot**，**不支持** Android 原厂 Fastboot（请勿使用 `adb reboot bootloader`，也不要用「电源键 + 音量下键」进入原厂 ABL Fastboot）。
+
+1. **将平板关机或重启**：先将平板彻底关机（或在系统中点击重启；如画面无响应可长按电源键 10 秒强制断电）。
+2. **按住「音量上键」触发 Boot Menu**：
+   - 关机状态下，**先按住「音量上键（Vol+）」不放，再按「电源键」开机**（重启时则在屏幕黑屏/刚亮起瞬间按住「音量上键」不放）。
+   - 保持按住「音量上键」，直到屏幕出现黑底白字 **`Entering Boot Menu`** 提示后**立即松开所有按键**，静等约 3 秒（系统会等待松手并清空按键缓冲，防止误触菜单）。
+3. **在 Boot Menu 中选择 `Enter Fastboot`**：
+   - 屏幕显示 **`Boot Menu`** 后，按 **音量上 / 下键** 移动光标选中 **`Enter Fastboot`**，按 **电源键** 确认。
+   - 屏幕变为黑底白字 **`FASTBOOT MODE`**，即表示已成功进入 GBL Fastboot；此时用支持数据的 USB-C 数据线连接电脑。
+4. **电脑端核验确认为 GBL Fastboot**：
+   - 执行 `fastboot devices` 与 `fastboot getvar product`，确认返回 **`product: canoe`** 后再运行启动脚本。
+
+> 若平板当前已在运行本版 macOS：无需手动按实体键，直接点击桌面菜单栏 `OPDTouchControl.app` 底部的 **「GBL Fastboot」** 按钮（带二次确认），或在 USB-C 串口输入 `reboot gbl` / SSH 执行 `sysctl -w kern.opd2515_reboot_gbl=1`，约 7 秒自动直进 **`FASTBOOT MODE`**。
 
 ---
 
@@ -240,10 +256,10 @@ bash scripts/check_prereqs.sh
 git clone <YOUR_REPO_URL>
 cd OPPO-Pad-Mini-macOS-Release
 
-# 2. 先做纯只读前置条件体检（0 写盘）
+# 2. 按上方「如何进入 GBL Fastboot」4 步操作，待屏幕显示 FASTBOOT MODE 后用 USB-C 线连接电脑
+# 3. 先做纯只读前置条件体检（0 写盘，核验 product=canoe 与镜像 SHA-256）
 bash scripts/check_prereqs.sh
 
-# 3. 平板关机状态下按住「电源键 + 音量上键」进入 GBL Fastboot（product=canoe）
 # 4. 运行一键校验 + 解压 + 纯内存启动脚本（绝不写盘！）
 bash scripts/boot_macos.sh
 ```

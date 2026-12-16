@@ -23,9 +23,25 @@ bash scripts/check_prereqs.sh
 
 > 也可以直接把项目交给支持 `AGENTS.md` 的 AI 助手（Claude Code / Codex / Cursor / Antigravity / T3 Code），发送 `README.md` 中的一句话提示词让 AI 自动帮你体检并安全引导！
 
-> 💡 **重要区分：GBL Fastboot vs 原厂 ABL Fastboot**  
-> - **GBL Fastboot**（开机长按 **电源键 + 音量上键** 进入）：`fastboot getvar product` 返回 `canoe`，支持直接引导 AArch64 `UniXNU.efi` 镜像。  
-> - **原厂 ABL Fastboot**（`adb reboot bootloader`）：**不支持**直接 `fastboot boot` 本 EFI 镜像，请勿混淆！
+> **极其重要：我们仅支持 GBL Fastboot，不支持 Android 原厂 Fastboot！**
+> - **支持**：**GBL Fastboot**（`fastboot getvar product` 返回 `canoe`，支持直接引导 AArch64 `UniXNU.efi` 启动镜像）。
+> - **不支持**：**Android 原厂 ABL Fastboot**（通过 `adb reboot bootloader` 或「电源键 + 音量下键」进入），原厂 Fastboot 无法引导本镜像，请勿混淆！
+
+### 如何进入 GBL Fastboot（分步操作指南）
+
+1. **关机或重启平板**：将平板完全关机（或点击重启；死机时可长按电源键 10 秒强制断电）。
+2. **按住「音量上键」进入 Boot Menu**：
+   - 关机状态下，**先按住「音量上键（Vol+）」不放，再按「电源键」开机**（重启时则在屏幕黑屏/刚亮起时持续按住「音量上键」）。
+   - 待屏幕黑底白字出现 **`Entering Boot Menu`** 时**立即松开所有按键**，静等约 3 秒保护延时（避免按住的按键误触菜单）。
+3. **选中 `Enter Fastboot`**：
+   - 屏幕出现 **`Boot Menu`** 后，使用 **音量上 / 下键** 移动光标至 **`Enter Fastboot`**，按 **电源键** 确认。
+   - 屏幕切换为黑底白字 **`FASTBOOT MODE`**，此时用 USB-C 数据线连接电脑。
+4. **电脑端核验确认为 GBL Fastboot**：
+   ```bash
+   fastboot devices            # 应看到设备序列号
+   fastboot getvar product     # 必须返回 canoe（否则不是 GBL Fastboot！）
+   ```
+   > 若平板已在运行本版 macOS，可直接点桌面菜单栏 `OPDTouchControl.app` 底部「GBL Fastboot」按钮，或在串口执行 `reboot gbl`（约 7 秒免按键直进 `FASTBOOT MODE`）。
 
 ---
 

@@ -92,16 +92,22 @@ fi
 echo "[3/4] Checking GBL Fastboot device readiness..."
 DEVS=$(fastboot devices | awk 'NF >= 2 {print $0}')
 if [[ -z "$DEVS" ]]; then
-    echo "ERROR: No Fastboot device detected." >&2
-    echo "  Put your OPPO Pad Mini into GBL Fastboot (Power + Volume Up -> Fastboot) and retry." >&2
+    echo "ERROR: No GBL Fastboot device detected." >&2
+    echo "  How to enter GBL Fastboot (stock Android ABL Fastboot is NOT supported):" >&2
+    echo "    1. Power off your OPPO Pad Mini." >&2
+    echo "    2. Hold Volume Up (Vol+), then press Power until 'Entering Boot Menu' appears; release keys & wait 3s." >&2
+    echo "    3. In 'Boot Menu', use Volume keys to highlight 'Enter Fastboot' and press Power." >&2
+    echo "    4. When 'FASTBOOT MODE' appears, connect USB-C and re-run this script." >&2
     exit 1
 fi
 echo "  Detected: $DEVS"
 
 PROD=$(fastboot getvar product 2>&1 | awk -F': ' '/product:/ {print $2; exit}' | tr -d '\r')
 echo "  Fastboot product: ${PROD:-unknown}"
-if [[ "${PROD}" != "canoe" && "${PROD}" != *"opd2515"* ]]; then
-    echo "WARNING: Expected GBL Fastboot (product=canoe). Make sure you are in GBL Fastboot, not stock ABL Fastboot!" >&2
+if [[ "${PROD}" != "canoe" ]]; then
+    echo "ERROR: Expected GBL Fastboot (product=canoe), got '${PROD:-unknown}'!" >&2
+    echo "  Stock Android ABL Fastboot is NOT supported. Please enter GBL Fastboot via Boot Menu -> Enter Fastboot." >&2
+    exit 1
 fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then

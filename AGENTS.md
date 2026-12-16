@@ -12,9 +12,10 @@
 2. **绝不向非适配机型强行引导**：
    - 本镜像**仅实机验证适配 OPPO Pad Mini（`OPD2515` / `OP6548L1`，高通 SM8845P `canoe`，12 GB / 512 GB，BOE XN254 8.8" OLED）**。
    - 体检若发现 `ro.product.model`/`ro.product.device` 非 `OPD2515`/`OP6548L1`，或 `fastboot getvar product` 非 `canoe`，**必须立即中止操作**并向用户预警，禁止强行继续。
-3. **区分 GBL Fastboot 与原厂 ABL Fastboot**：
-   - 只有 **GBL Fastboot**（`fastboot getvar product` 返回 `canoe`）支持引导 `UniXNU.efi` 镜像。
-   - **严禁**使用 `adb reboot bootloader` 进入 GBL（它会进入不支持 EFI 的原厂 ABL Fastboot）。请引导用户在关机状态下按住 **电源键 + 音量上键** 进入 GBL Fastboot（若设备已在运行本版 macOS，可通过 USB-C 串口发 `reboot gbl` 0 按键进入）。
+3. **只支持 GBL Fastboot，严禁使用 Android 原厂 ABL Fastboot**：
+   - 本项目**仅支持 GBL Fastboot**（`fastboot getvar product` 必须返回 `canoe`），**不支持** Android 原厂 ABL Fastboot。
+   - **严禁**使用 `adb reboot bootloader` 或「电源键 + 音量下键」进入原厂 Fastboot。
+   - 请按完整 4 步指导用户进入 GBL Fastboot：① 先关机；② **先按住「音量上键（Vol+）」不放，再按「电源键」开机**，看到黑底白字 **`Entering Boot Menu`** 立即松开按键等待 3 秒；③ 在 **`Boot Menu`** 中用音量键选中 **`Enter Fastboot`** 按电源键确认；④ 看到 **`FASTBOOT MODE`** 后连接 USB-C 数据线（若已在运行本版 macOS，可直接串口发 `reboot gbl` 或点 `OPDTouchControl.app` 底部「GBL Fastboot」0 按键直进）。
 4. **改盘 / 部署脱线双系统前强制“只读体检 + 离线备份 + 用户二次确认”**：
    - 未经用户**明确文字批准**，绝不执行任何 `sgdisk` 分区调整、`mkfs.fat` 格式化或 `/mnt/vendor/persist/efisp/` 写入。
    - 任何写入前必须先完成 `backup-dualboot/` 全量只读备份（LUN0 主/备 GPT + `sde88` + `BOOTENTRIES.orig`）并核验 SHA-256。
@@ -33,7 +34,7 @@
    bash scripts/check_prereqs.sh
    ```
    - 若缺少 `zstd` 或 `fastboot`，引导用户安装（macOS: `brew install zstd android-platform-tools`；Ubuntu/Debian: `sudo apt install zstd android-tools-fastboot`）。
-   - 若尚未检测到 GBL Fastboot 设备，先执行 `bash scripts/boot_macos.sh --decompress-only` 预解压并校验 SHA-256，同时清晰指导用户：**关机状态下连接 USB-C 数据线，按住「电源键 + 音量上键」进入 GBL Fastboot**。
+   - 若尚未检测到 GBL Fastboot 设备，先执行 `bash scripts/boot_macos.sh --decompress-only` 预解压并校验 SHA-256，同时清晰指导用户分步进入 GBL Fastboot：**① 关机；② 先按住「音量上键（Vol+）」再按「电源键」开机，看到 `Entering Boot Menu` 立刻松手等 3 秒；③ 音量键选中 `Enter Fastboot` 按电源键确认；④ 屏幕显示 `FASTBOOT MODE` 后插上 USB-C 线**（严禁使用 `adb reboot bootloader` 进入原厂 Android Fastboot）。
 2. **确认就绪并纯内存启动**：
    - 用户确认进入 GBL Fastboot 后，再次运行 `bash scripts/check_prereqs.sh` 确认 `Fastboot product = canoe` 且 `FAIL: 0`。
    - 执行：

@@ -29,15 +29,16 @@
 
 ## 三、常见问答（FAQ）
 
-### Q1：执行 `fastboot boot` 时一直卡在 `< waiting for any device >` 怎么办？
-- 请确认平板处于 **GBL Fastboot**（关机状态下按住 **电源键 + 音量上键**），而不是普通开机状态或原厂 ABL Fastboot。
-- 更换一根支持数据的 USB-C 线（避免纯充电线），并先执行 `fastboot devices` 与 `fastboot getvar product`（应输出 `canoe`）。
+### Q1：执行 `fastboot boot` 时一直卡在 `< waiting for any device >` 或报不支持？
+- 本项目**仅支持 GBL Fastboot**，**不支持** Android 原厂 Fastboot（不要用 `adb reboot bootloader` 或「电源键 + 音量下键」）。
+- 正确进入 GBL Fastboot 步骤：① 先关机；② **先按住「音量上键（Vol+）」不放，再按「电源键」开机**，看到 **`Entering Boot Menu`** 立刻松手等待 3 秒；③ 在 **`Boot Menu`** 中用音量键选 **`Enter Fastboot`** 按电源键确认；④ 待屏幕显示 **`FASTBOOT MODE`** 后再连接电脑。
+- 更换一根支持数据的 USB-C 线（避免纯充电线），并先执行 `fastboot devices` 与 `fastboot getvar product`（必须输出 `canoe`）。
 
-### Q2：屏幕卡死或需要强制重启进入 Fastboot 怎么办？
+### Q2：屏幕卡死或需要强制重启进入 GBL Fastboot 怎么办？
 - **优先软重启（如果串口或 SSH 在线）**：
   - USB-C 串口输入 `reboot gbl`（约 7 秒 0 按键直进 GBL Fastboot），或输入 `reboot` 回到原厂 Android。
   - SSH 下可执行 `sysctl -w kern.opd2515_reboot_gbl=1`（直进 GBL）或 `=2`（回原厂 Android）。
-- **物理按键兜底**：长按 **电源键 10 秒**强制断电，再按住 **电源键 + 音量上键** 进入 GBL Fastboot。
+- **物理按键兜底**：长按 **电源键 10 秒**强制断电，然后按住 **音量上键（Vol+）不放 + 按电源键开机** → 看到 **`Entering Boot Menu`** 松手等 3 秒 → 选 **`Enter Fastboot`** 按电源键进入 **`FASTBOOT MODE`**。
 
 ### Q3：如何切换显示缩放倍率或强制恢复 144 Hz / 横竖屏？
 - 在原生 **系统设置 → 显示器** 中可直接选择 **`144 / 120 / 90 / 60 Hertz`** 与分辨率、`0°/90°/180°/270°` 旋转。

@@ -172,7 +172,9 @@ if [[ "$DETECTED_MODE" == "none" ]]; then
     warn "当前未检测到连接的 OPD2515 设备（Fastboot / ADB / macOS 串口均未在线）"
     info "请用支持数据的 USB-C 线连接平板："
     info "  - 检查 Android 分区与解锁状态：开机并开启 USB 调试（ADB）"
-    info "  - 准备启动 macOS：关机按住「电源键 + 音量上键」进入 GBL Fastboot 后重跑本脚本"
+    info "  - 进入 GBL Fastboot（仅支持 GBL，不支持原厂 Android Fastboot）："
+    info "    1) 关机后先按住「音量上键」再按「电源键」，看到 'Entering Boot Menu' 松手等 3 秒"
+    info "    2) 在 'Boot Menu' 中音量键选 'Enter Fastboot' 按电源键，待显示 'FASTBOOT MODE' 后重跑本脚本"
 fi
 
 echo ""

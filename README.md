@@ -12,13 +12,13 @@
 > **不是远程桌面，不是 VNC，不是模拟器，不是套壳。**  
 > 这是直接裸金属运行在高通 **骁龙 8 Gen 5（SM8845P / 8 核 Oryon）+ Adreno 829 Metal GPU + 306 GiB UFS 4.0** 上的**原生 ARM64e macOS 27.3（Golden Gate `26C5035r`）**——支持 **60/90/120/144Hz OLED 真高刷**、**原生 AirDrop 隔空投送**、**AV1 10-bit 600fps 硬件解码**、**全套类 iPadOS 液态玻璃触控/软键盘/自动旋屏/PIN 手势锁屏**，以及**脱离电脑线的无损 Android ↔ macOS 真双系统**！
 
-[🤖 AI 一句话自动引导](#-ai-agent-一句话自动引导启动) · [📱 适配机型与前置检查](#-实机适配机型与引导前置条件) · [🚀 零写盘尝鲜](docs/BOOT_GUIDE.md) · [💽 无损双系统教程](docs/DUALBOOT_GUIDE.md) · [⚠️ 风险说明](#️-风险说明与免责声明) · [📦 校验清单](releases/SHA256SUMS.txt)
+[AI 一句话自动引导](#ai-agent-一句话自动引导启动) · [适配机型与前置检查](#实机适配机型与引导前置条件) · [零写盘尝鲜](docs/BOOT_GUIDE.md) · [无损双系统教程](docs/DUALBOOT_GUIDE.md) · [风险说明](#风险说明与免责声明) · [校验清单](releases/SHA256SUMS.txt)
 
 </div>
 
 ---
 
-## 🤖 AI Agent 一句话自动引导启动
+## AI Agent 一句话自动引导启动
 
 本仓库已内置面向 AI 助手的安全操作规范 **[AGENTS.md](AGENTS.md)**（强制只读体检先行、严禁盲刷关键分区、严禁 `EF00` 误设、自动核验 SHA-256 与机型）。  
 克隆本仓库后，直接用 **Claude Code / Codex / Cursor / Antigravity / T3 Code** 打开本目录，复制下面**任意一句话**发给你的 AI 助手即可全自动带你完成体检与启动：
@@ -31,9 +31,9 @@
 
 ---
 
-## 🔥 核心亮点：告别蓝牙键鼠，裸机纯触控玩转满血 2K 144Hz 掌上 macOS！
+## 核心亮点：告别蓝牙键鼠，裸机纯触控玩转满血 2K 144Hz 掌上 macOS！
 
-1. **🫧 无需外接蓝牙键鼠——把 iPadOS 的灵魂交互焊进桌面级 macOS 27.3，纯手指搞定全部日常操作！**
+1. **无需外接蓝牙键鼠——把 iPadOS 的灵魂交互焊进桌面级 macOS 27.3，纯手指搞定全部日常操作！**
    - **裸机即满血移动生产力**：得益于全栈自研的类 iPadOS 触控生态，出门**根本不需要多背一套蓝牙键盘和鼠标**——单靠双手握持这台 8.8 寸小平板，网页浏览、多窗口办公、文件管理、AirDrop 传图、写代码敲终端、锁屏解锁与双系统切换全部指尖丝滑直达！
    - **原生 5 点电容直触 + 虚拟触控板双模秒切**：激活 macOS 27.3 原生触控体系（36pt 隐形热区、红黄绿交通灯放大、触控加宽菜单），并**解锁原生「系统设置 → 触控板」全部 11 项多指手势**，四指双击在「直触点按」与「精准触控板」之间毫秒级无缝热切！
    - **比 iPadOS 更懂生产力的 Liquid Glass 虚拟键盘**：零延迟 6 键无冲（6KRO）、停靠全宽 / 悬浮迷你双形态自由切换、Key Flicks 上划输入符号、顶部专属**日常 & 终端快捷键栏（`⌘C/V`、`^C/^D/^L/^R/Home/End`）**、任意按键长按变身 **2D 触控板精准移动光标**、密码框零权限自动弹出！
@@ -41,12 +41,12 @@
    - **8.8 寸大按钮 Liquid Glass PIN & 九宫格手势锁屏解锁**：原生覆盖冷开机与电源键锁屏，支持左/中/右单手偏置与手势隐私模式，解锁即自动解锁系统登录钥匙串！
    - **1:1 Apple 原厂级清透 Liquid Glass 控制中心（`OPDTouchControl.app`）**：无边框悬浮液态玻璃面板，一键掌控触控、软键盘、锁屏、旋屏、手势与双系统重启！
 
-2. **⚡ 2.5K 144Hz OLED 掌上视网膜神屏——丝滑到犯规**
+2. **2.5K 144Hz OLED 掌上视网膜神屏——丝滑到犯规**
    - 8.8 英寸 BOE XN254 OLED，`1680×2520 / 2520×1680` 点对点 `2.0× / 2.5×` 原生 Retina HiDPI。
    - **原生系统设置可选 `60 / 90 / 120 / 144 Hertz` 四档真硬件高刷动态热切**！
    - 原生 **DCI-P3 广色域（`OPPO Pad Mini 8.8 Retina`）+ True Tone + HBM 高亮模式 + 3nm DSI PHY v7.2 硬件 ULPS（息屏待机功耗低至 `539 mW`）**。
 
-3. **🚀 满血旗舰硬件全家桶——不是能开机，是能当主力机猛干活**
+3. **满血旗舰硬件全家桶——不是能开机，是能当主力机猛干活**
    - **CPU**：高通骁龙 8 Gen 5（SM8845P）8 核 Oryon 异构 SMP（最高 `3.80 GHz` 睿频 + **ARMv8 硬件加密 ISA `AES / PMULL / SHA1 / SHA256`** + PSCI C4 + TSENS 49 路温控）。
    - **GPU**：**Adreno 829** 原生 Metal 硬件加速桌面 + DCVS 动态调频 + IFPC 智能休眠。
    - **视频引擎**：**Iris 4 全格式电影级硬件编解码**——H.264 / HEVC / VP9 / **AV1 8-bit & 10-bit P010 零拷贝硬解飙至 `480–630 fps`** + H.264/HEVC 硬件编码 + **HDR10 PQ / HLG BT.2020** 色彩元数据透传！
@@ -54,12 +54,12 @@
    - **苹果生态打通**：WCN7750 2.4/5 GHz 38 信道（全 DFS + 802.11ax HE80/HE160 + WPA3-SAE/PMF）+ **真·原生 AirDrop 隔空投送（`awdl0`）** + 原生蓝牙（A2DP AAC + **HFP 16 kHz mSBC 通话麦**）+ 双 TFA9866 立体声扬声器 + WCD9378 内置麦克风！
    - **贴心硬件细节**：PMIC-GLINK 真实电池遥测 + **80% 充电上限滞回护电池** + 屏下光感 `tcs3720` 自动亮度 + 霍尔磁吸皮套合盖息屏/开盖唤醒 + PMK8550 硬件 RTC 跨重启精准时钟！
 
-4. **💽 脱离电脑线真·无损双系统**
+4. **脱离电脑线真·无损双系统**
    - 既支持 **`fastboot boot` 零写盘纯内存启动**（一条命令 10 秒尝鲜，重启秒回原厂 Android），也支持 **LUN0 独立 `512 MiB` 双内核 ESP 无损双系统**——出门不带一根线，开机按住「音量上键」即可在 **macOS 27.3** 与 **原厂 Android** 之间自由穿梭！
 
 ---
 
-## 📸 全量适配硬件与功能 · 100% 实机直出截图画廊
+## 全量适配硬件与功能 · 100% 实机直出截图画廊
 
 > 以下 **20+ 张实机截图全部采集自最新 `06ddc4a` 实机运行的 OPPO Pad Mini（BOE 2.5K 144Hz OLED 帧缓冲原生直出，无刘海、无裁剪、零 P 图）**，逐一印证每一项已适配的硬件与 iPadOS 级交互能力。
 
@@ -145,28 +145,28 @@
 
 ---
 
-## 📋 硬件与系统能力适配总览表
+## 硬件与系统能力适配总览表
 
 | 子系统 | 芯片 / 硬件规格 | 当前状态 | 实机实证亮点 |
 |---|---|:-:|---|
-| **CPU & 安全加密** | Qualcomm SM8845P（8 核 Oryon，最高 `3.80 GHz`） | ✅ 已完备 | 8 核 SMP、SCMI 调频、PSCI C4、**ARMv8 `AES/PMULL/SHA1/SHA256` 硬件指令**、TSENS 49 路温控 |
-| **内存** | 12 GB LPDDR5X | ✅ 已完备 | macOS 可用 **`10.31 GiB`**，完整识别 `LPDDR5X` |
-| **GPU 图形加速** | Qualcomm Adreno 829 (`gen80900`) | ✅ 已完备 | 原生 Metal 硬件加速桌面、`NativeAdrenoMetal`、DCVS 动态调频 + IFPC 节能休眠 |
-| **屏幕显示** | BOE XN254 8.8" `1680×2520` OLED | ✅ 已完备 | **`60/90/120/144 Hz` 动态热切**、DCI-P3 广色域、True Tone、HBM、`2.0×/2.5×` Retina HiDPI、四向零拷旋屏、**DSI PHY v7.2 ULPS 息屏 `539 mW`** |
-| **视频硬解 / 硬编** | Qualcomm Iris 4 (`vpu40_1v`) | ✅ 已完备 | **H.264 / HEVC / VP9 / AV1 8&10-bit P010 硬解（`480–630 fps`）** + H.264/HEVC 硬编 + **HDR10 PQ / HLG BT.2020** 透传 |
-| **触控与手势** | Goodix GT9966 32×48 互电容 HBP | ✅ 已完备 | **原生 macOS 27.3 5 点直触** + 解锁原生触控板设置 + **11 项全量多指手势** + 四指双击双模热切 |
-| **iPadOS 交互套件** | `OPDTouchControl.app` + `OPDUnlock` | ✅ 已完备 | **自动弹出 Liquid Glass 虚拟键盘**（停靠/悬浮/Key Flicks/2D 光标）+ **大按钮 PIN & 3×3 手势锁屏** + 清透控制中心 |
-| **Wi-Fi & AirDrop** | Qualcomm WCN7750 | ✅ 已完备 | 2.4/5 GHz 38 信道（含全 16 个 DFS）+ 802.11ax HE80/HE160 + WPA3-SAE/PMF + **真·原生 AirDrop (`awdl0`)** |
-| **蓝牙** | Qualcomm WCN7750 BT | ✅ 已完备 | 原生 `bluetoothd`、A2DP AAC 立体声 + **HFP 16 kHz mSBC 通话麦** + 跨重启自动回连 |
-| **扬声器与麦克风** | 双 TFA9866 功放 + WCD9378 | ✅ 已完备 | 原生立体声外放 + 内置麦克风 + 实体音量/电源键（含 `Power+Vol±` 硬件调光） |
-| **传感器中枢** | ADSP SSC（`icm456xx` / `tcs3720` / `bu52053nvx` / `ak09919`） | ✅ 已完备 | **四向自动旋屏** + 屏下光感自动亮度 + **霍尔磁吸皮套合盖息屏/唤醒** + 3 轴地磁 |
-| **电池与时钟** | PMIC-GLINK + PMK8550 RTC | ✅ 已完备 | 真实电量/功耗/温度遥测 + **80% 充电上限滞回护电池** + 跨冷启硬件实时时钟持久化 |
-| **存储与双系统** | 512 GB UFS 4.0（LUN0） | ✅ 已完备 | `QD=16` GIC 中断并发（**`73,648 IOPS` / `1,079 MB/s`**）+ 306 GiB 持久 Data 卷 + **脱离电脑线无损双系统** |
-| **后续路线图** | USB-C Host/DP、真深度休眠、快充、主动笔、摄像头 | 🚧 规划中 | 详见 [FAQ 与路线图](docs/FAQ_AND_RECOVERY.md) |
+| **CPU & 安全加密** | Qualcomm SM8845P（8 核 Oryon，最高 `3.80 GHz`） | 已完备 | 8 核 SMP、SCMI 调频、PSCI C4、**ARMv8 `AES/PMULL/SHA1/SHA256` 硬件指令**、TSENS 49 路温控 |
+| **内存** | 12 GB LPDDR5X | 已完备 | macOS 可用 **`10.31 GiB`**，完整识别 `LPDDR5X` |
+| **GPU 图形加速** | Qualcomm Adreno 829 (`gen80900`) | 已完备 | 原生 Metal 硬件加速桌面、`NativeAdrenoMetal`、DCVS 动态调频 + IFPC 节能休眠 |
+| **屏幕显示** | BOE XN254 8.8" `1680×2520` OLED | 已完备 | **`60/90/120/144 Hz` 动态热切**、DCI-P3 广色域、True Tone、HBM、`2.0×/2.5×` Retina HiDPI、四向零拷旋屏、**DSI PHY v7.2 ULPS 息屏 `539 mW`** |
+| **视频硬解 / 硬编** | Qualcomm Iris 4 (`vpu40_1v`) | 已完备 | **H.264 / HEVC / VP9 / AV1 8&10-bit P010 硬解（`480–630 fps`）** + H.264/HEVC 硬编 + **HDR10 PQ / HLG BT.2020** 透传 |
+| **触控与手势** | Goodix GT9966 32×48 互电容 HBP | 已完备 | **原生 macOS 27.3 5 点直触** + 解锁原生触控板设置 + **11 项全量多指手势** + 四指双击双模热切 |
+| **iPadOS 交互套件** | `OPDTouchControl.app` + `OPDUnlock` | 已完备 | **自动弹出 Liquid Glass 虚拟键盘**（停靠/悬浮/Key Flicks/2D 光标）+ **大按钮 PIN & 3×3 手势锁屏** + 清透控制中心 |
+| **Wi-Fi & AirDrop** | Qualcomm WCN7750 | 已完备 | 2.4/5 GHz 38 信道（含全 16 个 DFS）+ 802.11ax HE80/HE160 + WPA3-SAE/PMF + **真·原生 AirDrop (`awdl0`)** |
+| **蓝牙** | Qualcomm WCN7750 BT | 已完备 | 原生 `bluetoothd`、A2DP AAC 立体声 + **HFP 16 kHz mSBC 通话麦** + 跨重启自动回连 |
+| **扬声器与麦克风** | 双 TFA9866 功放 + WCD9378 | 已完备 | 原生立体声外放 + 内置麦克风 + 实体音量/电源键（含 `Power+Vol±` 硬件调光） |
+| **传感器中枢** | ADSP SSC（`icm456xx` / `tcs3720` / `bu52053nvx` / `ak09919`） | 已完备 | **四向自动旋屏** + 屏下光感自动亮度 + **霍尔磁吸皮套合盖息屏/唤醒** + 3 轴地磁 |
+| **电池与时钟** | PMIC-GLINK + PMK8550 RTC | 已完备 | 真实电量/功耗/温度遥测 + **80% 充电上限滞回护电池** + 跨冷启硬件实时时钟持久化 |
+| **存储与双系统** | 512 GB UFS 4.0（LUN0） | 已完备 | `QD=16` GIC 中断并发（**`73,648 IOPS` / `1,079 MB/s`**）+ 306 GiB 持久 Data 卷 + **脱离电脑线无损双系统** |
+| **后续路线图** | USB-C Host/DP、真深度休眠、快充、主动笔、摄像头 | 规划中 | 详见 [FAQ 与路线图](docs/FAQ_AND_RECOVERY.md) |
 
 ---
 
-## 📦 仓库发布物清单
+## 仓库发布物清单
 
 所有二进制发布件均附带完整 SHA-256 校验（见 [releases/SHA256SUMS.txt](releases/SHA256SUMS.txt)）：
 
@@ -186,7 +186,7 @@
 
 ---
 
-## 📱 实机适配机型与引导前置条件
+## 实机适配机型与引导前置条件
 
 ### 1. 实机已验证适配机型（请严格核对！）
 
@@ -202,12 +202,12 @@
 
 | 序号 | 前置条件 | 内存尝鲜 (`fastboot boot`) | 脱线双系统 (`unixnu_esp`) |
 |:-:|---|:-:|:-:|
-| 1 | 宿主机已安装 `zstd`、`fastboot`、`python3`（双系统还需 `adb`） | ✅ 必需 | ✅ 必需 |
-| 2 | 平板确认为 **OPPO Pad Mini (`OPD2515` / `OP6548L1`)** 且 **Bootloader 已解锁** | ✅ 必需 | ✅ 必需 |
-| 3 | 已部署支持 AArch64 EFI 启动的 **GBL / SuperFb（`product=canoe`）** 引导环境 | ✅ 必需 | ✅ 必需 |
-| 4 | LUN0 `p16 unixnu` 已准备好对应版本的 macOS 27.3 `VerifiedRoot` 系统分区与持久化 `Data` 卷 | ✅ 必需 | ✅ 必需 |
-| 5 | 原厂 Android 具备 Root（如 KernelSU / Magisk，用于只读备份与部署 `p17` / `BOOTENTRIES`） | ⚪ 可选 | ✅ 必需 |
-| 6 | 已完成 LUN0 主/备 GPT 与 `efisp` 原始只读备份 | ⚪ 建议 | ✅ 强制必需 |
+| 1 | 宿主机已安装 `zstd`、`fastboot`、`python3`（双系统还需 `adb`） | 必需 | 必需 |
+| 2 | 平板确认为 **OPPO Pad Mini (`OPD2515` / `OP6548L1`)** 且 **Bootloader 已解锁** | 必需 | 必需 |
+| 3 | 已部署支持 AArch64 EFI 启动的 **GBL / SuperFb（`product=canoe`）** 引导环境 | 必需 | 必需 |
+| 4 | LUN0 `p16 unixnu` 已准备好对应版本的 macOS 27.3 `VerifiedRoot` 系统分区与持久化 `Data` 卷 | 必需 | 必需 |
+| 5 | 原厂 Android 具备 Root（如 KernelSU / Magisk，用于只读备份与部署 `p17` / `BOOTENTRIES`） | 可选 | 必需 |
+| 6 | 已完成 LUN0 主/备 GPT 与 `efisp` 原始只读备份 | 建议 | 强制必需 |
 
 ### 3. 一键只读检查前置条件（0 写盘，强烈建议引导前先跑！）
 
@@ -231,7 +231,7 @@ bash scripts/check_prereqs.sh
 
 ---
 
-## 🚀 3 分钟手动快速上手
+## 3 分钟手动快速上手
 
 ### 方式一：零写盘内存尝鲜（推荐首次体验，重启秒回 Android）
 
@@ -259,11 +259,11 @@ bash scripts/boot_macos.sh
 ### 方式二：脱离电脑线无损双系统（出门不带线，开机一键选 Android / macOS）
 
 完整分步说明、GPT 分区类型 **`0700` 防踩坑必读红线**、双内核保底部署以及 **1 分钟无损回滚方案**，请务必通读：
-👉 **[docs/DUALBOOT_GUIDE.md · 脱离电脑线无损双系统完整教程](docs/DUALBOOT_GUIDE.md)**
+**[docs/DUALBOOT_GUIDE.md · 脱离电脑线无损双系统完整教程](docs/DUALBOOT_GUIDE.md)**
 
 ---
 
-## ⚠️ 风险说明与免责声明
+## 风险说明与免责声明
 
 在下载、引导或部署双系统之前，请务必完整阅读并充分评估以下风险，**确认接受并自行承担全部后果后再行操作**：
 

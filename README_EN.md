@@ -9,7 +9,23 @@
 **iPadOS-grade touch ergonomics, fused straight into full desktop native macOS 27.3**  
 **Running bare-metal on an 8.8-inch · 2.5K (1680×2520) · 144Hz OLED · 5.39mm flagship mini tablet.**
 
-![OPPO Pad Mini running native macOS 27.3 desktop and About This Mac](assets/screenshots/01-hero-about-this-mac.png)
+<table>
+  <tr>
+    <td align="center" width="69%">
+      <img src="assets/screenshots/01-hero-about-this-mac.png" alt="Landscape Productivity Mode (90° · 2520×1680 Retina)" width="100%" /><br/>
+      <b>Landscape Productivity Mode (90° · 2520×1680 · 144Hz OLED)</b>
+    </td>
+    <td align="center" width="31%">
+      <img src="assets/screenshots/01c-hero-portrait.png" alt="Portrait Handheld Mode (0° · 1680×2520 Retina)" width="100%" /><br/>
+      <b>Portrait Handheld Mode (0° · 1680×2520)</b>
+    </td>
+  </tr>
+</table>
+
+<p>
+  <img src="assets/screenshots/auto-rotate-demo.gif" alt="iPadOS-style 4-way IMU auto-rotation and Portrait Liquid Glass keyboard demo" width="680" /><br/>
+  <sub><b>Live 6-Axis IMU Auto-Rotation Demo</b> (Real device framebuffers: Landscape 90° ↔ Portrait 0° zero-copy hardware scanout + Portrait Liquid Glass virtual keyboard)</sub>
+</p>
 
 > **Not remote desktop. Not VNC. Not an emulator. Not a skin.**  
 > This is **native ARM64e macOS 27.3 (Golden Gate `26C5035r`)** running bare-metal on **Qualcomm Snapdragon 8 Gen 5 (SM8845P / 8-core Oryon) + Adreno 829 Metal GPU + 306 GiB UFS 4.0** — featuring **60/90/120/144Hz true OLED refresh switching**, **native AirDrop**, **AV1 10-bit 600fps hardware decoding**, **a complete iPadOS-inspired Liquid Glass touch / virtual keyboard / auto-rotation / PIN & pattern lockscreen suite**, and **untethered, lossless Android ↔ macOS dual-boot**.
@@ -88,12 +104,17 @@ Clone this repository, open it in **Claude Code / Codex / Cursor / Antigravity /
 
 ---
 
-### 3. iPadOS Soul on macOS: Liquid Glass Multi-Touch Virtual Keyboard (Docked & Floating)
+### 3. iPadOS Soul on macOS: Liquid Glass Multi-Touch Virtual Keyboard (Landscape Docked / Floating Mini / Portrait)
 
-| Docked Liquid Glass Virtual Keyboard + Safari / Terminal Multitasking | Floating Dark Mini Virtual Keyboard (Terminal Shortcut Bar `^C/^D/^L/^R/Home/End`) |
+| Landscape Docked Liquid Glass Keyboard + Safari / Terminal Multitasking | Floating Dark Mini Virtual Keyboard (Terminal Shortcut Bar `^C/^D/^L/^R/Home/End`) |
 | :---: | :---: |
 | ![Docked Virtual Keyboard](assets/screenshots/04-ipados-keyboard-docked.png) | ![Floating Mini Virtual Keyboard](assets/screenshots/05-ipados-keyboard-floating.png) |
 | 0ms direct touch, 6KRO, Key Flicks, and full daily editing shortcut bar | Drag freely anywhere on screen for effortless thumb typing in Terminal & browsers |
+
+| Portrait Handheld Mode · Safari + Full-Width Liquid Glass Keyboard | 4-Way IMU Auto-Rotation Live Demo (Landscape 90° ↔ Portrait 0°) |
+| :---: | :---: |
+| ![Portrait Virtual Keyboard](assets/screenshots/08b-portrait-productivity-keyboard.png) | ![Auto-Rotation Demo GIF](assets/screenshots/auto-rotate-demo.gif) |
+| Automatically adapts full-width touch keyboard in vertical portrait orientation | Zero-copy hardware scanout rotation keeping touch, volume keys & keyboard in sync |
 
 ---
 

@@ -26,7 +26,9 @@
 - 通过 ADSP SSC FastRPC + QMI `SNS_CLIENT_SVC` 订阅 6 轴 IMU（`icm456xx`），驱动 `0° / 90° / 180° / 270°` 四向防抖自动旋屏。
 - 彻底根治早期 `Mac17,11` 伪刘海与缩放限幅拒单问题，**四向全分辨率 100% 零拷贝硬件直出**，同时实时联动 Goodix 触控坐标矩阵与 SPMI 实体音量键方向（无论怎么拿，靠上/靠右的音量键永远是音量加！），切换时优雅弹出清透液态玻璃旋转 HUD。
 
+![自动旋屏动态演示](../assets/screenshots/auto-rotate-demo.gif)
 ![四向自动旋屏](../assets/screenshots/08-auto-rotate-portrait.png)
+![竖屏掌持形态](../assets/screenshots/08b-portrait-productivity-keyboard.png)
 
 ### 4. 8.8 寸大按钮 Liquid Glass PIN & 九宫格手势锁屏（`OPDUnlock`）
 - 专为小屏触控打造的原生 `AuthorizationPlugin` + 特权守护进程 `opd-unlockd`，PBKDF2-150k + AES-256-GCM 本地保险箱 + 防回拨退避机制。

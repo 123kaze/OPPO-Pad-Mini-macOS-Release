@@ -9,7 +9,23 @@
 **把 iPadOS 灵魂级触控交互，原汁原味注入满血桌面级原生 macOS 27.3**  
 **塞进一台 8.8 英寸 · 2.5K (1680×2520) · 144Hz OLED · 5.39mm 超薄旗舰小平板！**
 
-![OPPO Pad Mini 运行原生 macOS 27.3 桌面与关于本机实机截图](assets/screenshots/01-hero-about-this-mac.png)
+<table>
+  <tr>
+    <td align="center" width="69%">
+      <img src="assets/screenshots/01-hero-about-this-mac.png" alt="横屏生产力形态（90° · 2520×1680 Retina）" width="100%" /><br/>
+      <b>横屏生产力形态（90° · 2520×1680 · 144Hz OLED）</b>
+    </td>
+    <td align="center" width="31%">
+      <img src="assets/screenshots/01c-hero-portrait.png" alt="竖屏掌持形态（0° · 1680×2520 Retina）" width="100%" /><br/>
+      <b>竖屏掌持形态（0° · 1680×2520）</b>
+    </td>
+  </tr>
+</table>
+
+<p>
+  <img src="assets/screenshots/auto-rotate-demo.gif" alt="类 iPadOS 四向自动旋屏与竖屏虚拟键盘实机动态演示" width="680" /><br/>
+  <sub><b>ADSP 6 轴 IMU 四向自动旋屏动态演示</b>（实机帧缓冲直出：横屏 90° ↔ 竖屏 0° 零拷贝硬件直出 + 竖屏 Liquid Glass 虚拟键盘无缝适配）</sub>
+</p>
 
 > **不是远程桌面，不是 VNC，不是模拟器，不是套壳。**  
 > 这是直接裸金属运行在高通 **骁龙 8 Gen 5（SM8845P / 8 核 Oryon）+ Adreno 829 Metal GPU + 306 GiB UFS 4.0** 上的**原生 ARM64e macOS 27.3（Golden Gate `26C5035r`）**——支持 **60/90/120/144Hz OLED 真高刷**、**原生 AirDrop 隔空投送**、**AV1 10-bit 600fps 硬件解码**、**全套类 iPadOS 液态玻璃触控/软键盘/自动旋屏/PIN 手势锁屏**，以及**脱离电脑线的无损 Android ↔ macOS 真双系统**！
@@ -88,12 +104,17 @@
 
 ---
 
-### 3. iPadOS 灵魂注入：Liquid Glass 多点虚拟键盘（停靠全宽 & 悬浮迷你双形态）
+### 3. iPadOS 灵魂注入：Liquid Glass 多点虚拟键盘（横屏停靠 / 悬浮迷你 / 竖屏全宽三形态）
 
-| 停靠态 Liquid Glass 虚拟键盘 + Safari / Terminal 多窗口移动生产力 | 悬浮迷你深色 Liquid Glass 虚拟键盘（专属终端快捷键栏 `^C/^D/^L/^R/Home/End`） |
+| 横屏停靠态 Liquid Glass 虚拟键盘 + Safari / Terminal 多窗口办公 | 悬浮迷你深色虚拟键盘（专属终端快捷键栏 `^C/^D/^L/^R/Home/End`） |
 | :---: | :---: |
 | ![停靠态虚拟键盘](assets/screenshots/04-ipados-keyboard-docked.png) | ![悬浮迷你虚拟键盘](assets/screenshots/05-ipados-keyboard-floating.png) |
 | 0ms 零延迟直触、6KRO 无冲、Key Flicks 划键、顶部全套日常编辑快捷键 | 像 iPadOS 一样任意拖拽悬浮在屏幕角落，单手拇指敲命令行写代码毫无压力 |
+
+| 竖屏单手掌持形态 · Safari + 全宽 Liquid Glass 虚拟键盘 | 四向自动旋屏动态演示（横屏 90° ↔ 竖屏 0° 实机帧缓冲） |
+| :---: | :---: |
+| ![竖屏虚拟键盘](assets/screenshots/08b-portrait-productivity-keyboard.png) | ![自动旋屏动态演示](assets/screenshots/auto-rotate-demo.gif) |
+| 竖屏模式下自动重排全宽软键盘，双手握持即可像 iPad mini 一样舒适打字浏览 | ADSP 6 轴 IMU 触发零拷贝硬件旋屏，触控坐标、音量键与虚拟键盘全链路同步 |
 
 ---
 

@@ -1,0 +1,55 @@
+# 🛡️ 安全红线、已知限制、路线图与紧急恢复手册
+
+---
+
+## 一、绝对不可触碰的安全红线
+
+1. **绝不盲刷底层引导分区**：严禁对 `boot_a`、`abl_*`、`xbl_*`、`efisp`（`sde88`）、`persist` 执行 `fastboot flash` / `erase` / `format`。日常测试一律使用 `fastboot boot`（纯内存临时启动）。
+2. **双系统 `unixnu_esp` 严禁设为 `EF00`**：在 LUN0（`sda`）上新建的 `p17 unixnu_esp` 必须为 **`0700` Microsoft Basic Data**，绝不可使用 `EF00`，否则会劫持 LUN4 原厂 `efisp`。
+3. **保留原厂救砖通道**：永远保持 `/mnt/vendor/persist/efisp/ABL_normal.efi` 与按键进 GBL Fastboot 完整可用。
+
+---
+
+## 二、已知限制与后续进化路线图
+
+虽然这台 8.8 寸掌上 macOS 已经具备极高的日常移动生产力可用度，但以下硬件能力仍在持续打磨推进中（按优先级排序）：
+
+| 模块 | 当前状态 | 说明与规划 |
+|---|---|---|
+| **USB-C Host (xHCI) & DisplayPort 外接屏** | 🚧 待接入 | 当前 Type-C 工作在 Device 模式（提供复合串口 + `en1` 高速直连网卡）；后续将加入 xHCI Host + UCSI + DP Alt-Mode，实现扩展坞、外接键鼠 U 盘与 4K 外接双屏 |
+| **真深度休眠（`CL5/SS3` `< 800 mW`）与 DDR 动态调频** | 🚧 调优中 | 当前 DSI ULPS 息屏短时最低 `539 mW`、断充持续真息屏基线约 `2028 mW`；后续将解锁 PSCI `CL5/SS3` 与安全 DDR 降频进一步拉长合盖待机续航 |
+| **PD/PPS / SuperVOOC 快充协议** | 🚧 调研中 | 目前支持稳定慢充与 **80% 充电上限滞回护电池**；后续将在严格温控护栏下接入标准 USB-PD/PPS 快充 |
+| **主动手写笔与磁吸无线笔充** | 🚧 硬件已探明 | Goodix GT9966 硬件已确认支持 16× 亚像素主动笔（`stylus_feature=0x0003`）与 `mt5806` 无线笔充，macOS 原生 `Usage 0x20 Stylus` 管线已探明，待实体笔抓包闭环 |
+| **前后摄像头（13MP + 8MP）与闪光灯** | 🚧 待开始 | 计划后续先接入前置 8MP 视频会议与后置手电筒 |
+| **原生 AirPods 深度弹窗 / 企业级 802.1X Wi-Fi** | 🚧 持续完善 | 通用蓝牙耳机（A2DP AAC + HFP 16 kHz mSBC 通话麦）已完备；WPA2/WPA3-Personal 与 Tier-1「所有人」AirDrop 已完备 |
+
+> 注：经实机设备树与拆机核验，OPPO Pad Mini 硬件本体**不配备**振动马达、蜂窝基带、TF 卡槽、指纹传感器或 NFC，因此不在适配范围内。
+
+---
+
+## 三、常见问答（FAQ）
+
+### Q1：执行 `fastboot boot` 时一直卡在 `< waiting for any device >` 怎么办？
+- 请确认平板处于 **GBL Fastboot**（关机状态下按住 **电源键 + 音量上键**），而不是普通开机状态或原厂 ABL Fastboot。
+- 更换一根支持数据的 USB-C 线（避免纯充电线），并先执行 `fastboot devices` 与 `fastboot getvar product`（应输出 `canoe`）。
+
+### Q2：屏幕卡死或需要强制重启进入 Fastboot 怎么办？
+- **优先软重启（如果串口或 SSH 在线）**：
+  - USB-C 串口输入 `reboot gbl`（约 7 秒 0 按键直进 GBL Fastboot），或输入 `reboot` 回到原厂 Android。
+  - SSH 下可执行 `sysctl -w kern.opd2515_reboot_gbl=1`（直进 GBL）或 `=2`（回原厂 Android）。
+- **物理按键兜底**：长按 **电源键 10 秒**强制断电，再按住 **电源键 + 音量上键** 进入 GBL Fastboot。
+
+### Q3：如何切换显示缩放倍率或强制恢复 144 Hz / 横竖屏？
+- 在原生 **系统设置 → 显示器** 中可直接选择 **`144 / 120 / 90 / 60 Hertz`** 与分辨率、`0°/90°/180°/270°` 旋转。
+- 也可在菜单栏点击 `OPDTouchControl.app` 一键切换自动旋转、方向锁定与手动旋转。
+
+### Q4：如果 `OPDUnlock` 触控锁屏遇到异常无法解锁怎么办？
+- 在锁屏界面底部始终保留 **「使用系统密码」** 按钮，可一键退回 macOS 原生密码输入。
+- 若需彻底恢复系统默认登录机制，通过 USB-C `en1` 或 Wi-Fi SSH 登录平板后执行：
+  ```bash
+  sudo bash /path/to/restore_authdb.sh
+  ```
+  1 秒内即可恢复 macOS 原生 `authorizationdb`。
+
+### Q5：如何确认系统所有硬件均处于零错误健康态？
+- 通过 USB-C 串口运行 `sys snap`，检查末尾 **`smmu_err=0`**、`cb3_fsr=0x400`、`cb0_fsr=0x0` 即代表全系统 SMMU 与显示/存储/GPU 零异常运行。

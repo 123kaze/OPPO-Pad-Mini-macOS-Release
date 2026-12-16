@@ -1,0 +1,10 @@
+# Decompressed local working images (re-generated from releases/*.zst)
+releases/*.img
+releases/*.raw
+esp-stage/
+*.log
+
+# OS / editor artifacts
+.DS_Store
+__pycache__/
+*.pyc

@@ -32,6 +32,8 @@
 - 专为小屏触控打造的原生 `AuthorizationPlugin` + 特权守护进程 `opd-unlockd`，PBKDF2-150k + AES-256-GCM 本地保险箱 + 防回拨退避机制。
 - 覆盖冷开机与电源键锁屏全路径，解锁后自动放行系统 Login Keychain（钥匙串零重复弹窗），支持 4 位 PIN / 3×3 九宫格手势、偏左/居中/偏右单手优化布局与隐藏连线隐私模式。
 
+![自定义Liquid Glass PIN锁屏](../assets/screenshots/14a-lockscreen-pin.png)
+![自定义Liquid Glass 九宫格手势锁屏](../assets/screenshots/14b-lockscreen-pattern.png)
 ![触控锁屏设置](../assets/screenshots/14-lockscreen-pin-gesture-settings.png)
 
 ---

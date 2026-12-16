@@ -18,6 +18,19 @@
 
 ---
 
+## 🤖 AI Agent 一句话自动引导启动
+
+本仓库已内置面向 AI 助手的安全操作规范 **[AGENTS.md](AGENTS.md)**（强制只读体检先行、严禁盲刷关键分区、严禁 `EF00` 误设、自动核验 SHA-256 与机型）。  
+克隆本仓库后，直接用 **Claude Code / Codex / Cursor / Antigravity / T3 Code** 打开本目录，复制下面**任意一句话**发给你的 AI 助手即可全自动带你完成体检与启动：
+
+- **① 零写盘纯内存尝鲜启动（推荐首次使用）**：
+  > 请严格阅读并遵守本仓库的 `AGENTS.md`，先运行 `scripts/check_prereqs.sh` 只读检查我的电脑环境和 OPPO Pad Mini (`OPD2515`) 前置条件，缺什么明确告诉我如何补齐；全部检查通过后用 `scripts/boot_macos.sh` 帮我纯内存零写盘引导启动原生 macOS 27.3，并告诉我怎么看启动日志和安装随行触控套件。
+
+- **② 检查前置条件并部署脱离电脑线无损双系统**：
+  > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/DUALBOOT_GUIDE.md`，先执行只读前置条件体检和离线分区/efisp 完整备份，核对无误并向我展示精确变更清单与 1 分钟回滚方案、经我明确确认后，再协助我部署脱离电脑线的 `0700` FAT32 双系统引导。
+
+---
+
 ## 🔥 核心亮点：告别蓝牙键鼠，裸机纯触控玩转满血 2K 144Hz 掌上 macOS！
 
 1. **🫧 无需外接蓝牙键鼠——把 iPadOS 的灵魂交互焊进桌面级 macOS 27.3，纯手指搞定全部日常操作！**
@@ -48,23 +61,28 @@
 
 ## 📸 全量适配硬件与功能 · 100% 实机直出截图画廊
 
-> 以下 **18 张截图全部采集自最新 `06ddc4a` 实机运行的 OPPO Pad Mini（BOE 2.5K 144Hz OLED 帧缓冲原生直出，无刘海、无裁剪、零 P 图）**，逐一印证每一项已适配的硬件与 iPadOS 级交互能力。
+> 以下 **20+ 张实机截图全部采集自最新 `06ddc4a` 实机运行的 OPPO Pad Mini（BOE 2.5K 144Hz OLED 帧缓冲原生直出，无刘海、无裁剪、零 P 图）**，逐一印证每一项已适配的硬件与 iPadOS 级交互能力。
 
 ### 1. 原生系统身份与旗舰算力基座（Snapdragon 8 Gen 5 · 8 核 Oryon · 10.31 GB LPDDR5X）
 
-| 原生「关于本机」与桌面总览 | 系统信息 · 完整 OPPO Pad Mini 硬件身份 |
+| 原生「关于本机」与桌面总览 | 系统设置 · 通用 → 关于（`OPPO Pad Mini 8.8-inch, 2026` & `PROLED XDR`） |
 | :---: | :---: |
-| ![关于本机](assets/screenshots/01-hero-about-this-mac.png) | ![系统信息](assets/screenshots/03-system-info-hardware.png) |
-| **OPPO Pad Mini · Qualcomm Snapdragon 8 Gen 5 · 10.31 GB · macOS Golden Gate 27.3** | 精准识别 `OPD2515_16.0.8.310(CN01)` 固件版本与 `DarwinBoot-OPD2515` 引导器 |
+| ![关于本机](assets/screenshots/01-hero-about-this-mac.png) | ![通用关于](assets/screenshots/01b-general-about-proled-xdr.png) |
+| **OPPO Pad Mini · Qualcomm Snapdragon 8 Gen 5 · 10.31 GB · macOS Golden Gate 27.3** | 完整识别 `OPPO Pad Mini (8.8-inch, 2026)` 与 `Built-in PROLED XDR Display (2520 × 1680)` |
+
+| 系统信息 · 完整 OPPO Pad Mini 硬件身份 | 全硬件实机验证终端（Adreno 829 / ARMv8 Crypto / Iris 4 / UFS 4.0 / `smmu_err=0`） |
+| :---: | :---: |
+| ![系统信息](assets/screenshots/03-system-info-hardware.png) | ![实时硬件遥测面板](assets/screenshots/13-hardware-telemetry-dashboard.png) |
+| 精准识别 `OPD2515_16.0.8.310(CN01)` 固件版本与 `DarwinBoot-OPD2515` 引导器 | 实时核验 8 核 Oryon 硬件加密 ISA、Adreno 829 Metal、144Hz 档位、Iris 4 与 `smmu_err=0` |
 
 ---
 
-### 2. BOE 8.8 英寸 2.5K 144Hz OLED 视网膜屏 + Adreno 829 Metal + 全硬件实时遥测
+### 2. BOE 8.8 英寸 2.5K 144Hz OLED 视网膜屏 + macOS 27.3 原生控制中心全联动
 
-| 系统设置 · 原生 `144 / 120 / 90 / 60 Hertz` 四档高刷 + Retina HiDPI | 全硬件实机验证终端（Adreno 829 / ARMv8 Crypto / Iris 4 / UFS 4.0 / `smmu_err=0`） |
+| 系统设置 · 原生 `144 / 120 / 90 / 60 Hertz` 四档高刷 + Retina HiDPI | macOS 27.3 原生控制中心全硬件联动 |
 | :---: | :---: |
-| ![144Hz OLED 显示器设置](assets/screenshots/02-display-144hz-oled-hidpi.png) | ![实时硬件遥测面板](assets/screenshots/13-hardware-telemetry-dashboard.png) |
-| **`OPPO Pad Mini 8.8 Retina` · `2520×1680` · True Tone · 原生 144Hz 菜单可选** | 实时核验 8 核 Oryon 硬件加密 ISA、Adreno 829 Metal、144Hz 档位、Iris 4 与 `smmu_err=0` |
+| ![144Hz OLED 显示器设置](assets/screenshots/02-display-144hz-oled-hidpi.png) | ![macOS原生控制中心](assets/screenshots/09-macos-control-center-live.png) |
+| **`OPPO Pad Mini 8.8 Retina` · `2520×1680` · True Tone · 原生 144Hz 菜单可选** | Wi-Fi + 蓝牙 + AirDrop「所有人」+ BOE OLED 硬件亮度滑块 + 双扬声器音量全联动 |
 
 ---
 
@@ -86,17 +104,17 @@
 
 ---
 
-### 5. 四向全自动旋屏 + 8.8 寸大按钮 PIN/九宫格锁屏 + 桌面一键切换双系统
+### 5. 8.8 寸自定义 Liquid Glass 触控锁屏（PIN + 九宫格手势）+ 四向自动旋屏 + 桌面双系统切换
 
-| 类 iPadOS 四向自动旋屏（6 轴 IMU + 动态音量键 + 液态玻璃旋转 HUD） | 8.8 寸大按钮 Liquid Glass PIN & 九宫格手势锁屏配置（支持单手偏置） |
+| 自定义 Liquid Glass 大按钮 PIN 锁屏界面（横屏双栏 + 单手偏置） | 自定义 Liquid Glass 3×3 九宫格手势锁屏界面（一键切换 PIN / 手势 / 密码） |
 | :---: | :---: |
-| ![四向自动旋屏与HUD](assets/screenshots/08-auto-rotate-portrait.png) | ![PIN与手势锁屏设置](assets/screenshots/14-lockscreen-pin-gesture-settings.png) |
-| 实拍「`已旋转至 竖屏 (0°) · 自动旋转开启 · 触控与音量已对齐`」清透 HUD 与四向面板 | 支持 4 位 PIN / 3×3 九宫格手势、偏左/居中/偏右单手布局与隐藏连线隐私模式 |
+| ![自定义Liquid Glass PIN锁屏](assets/screenshots/14a-lockscreen-pin.png) | ![自定义Liquid Glass 九宫格手势锁屏](assets/screenshots/14b-lockscreen-pattern.png) |
+| 原生覆盖冷开机与电源键锁屏，大按钮直触输入即自动解锁系统登录钥匙串 | 专属 3×3 液态玻璃九宫格手势锁屏，支持偏左/居中/偏右单手布局与隐私模式 |
 
-| `OPDTouchControl` 底部双系统一键切换胶囊 | macOS 27.3 原生控制中心全硬件联动 |
+| 类 iPadOS 四向自动旋屏（6 轴 IMU + 动态音量键 + 液态玻璃旋转 HUD） | `OPDTouchControl` 底部双系统一键切换胶囊（+ 触控锁屏快捷配置） |
 | :---: | :---: |
-| ![双系统一键切换入口](assets/screenshots/07b-opd-dualboot-controls.png) | ![macOS原生控制中心](assets/screenshots/09-macos-control-center-live.png) |
-| 桌面直接点「**重启 / 切系统**」或「**GBL Fastboot**」（带二次确认，安全切回 Android） | Wi-Fi + 蓝牙 + AirDrop「所有人」+ BOE OLED 硬件亮度滑块 + 双扬声器音量全联动 |
+| ![四向自动旋屏与HUD](assets/screenshots/08-auto-rotate-portrait.png) | ![双系统一键切换入口](assets/screenshots/07b-opd-dualboot-controls.png) |
+| 实拍「`已旋转至 竖屏 (0°) · 自动旋转开启 · 触控与音量已对齐`」清透 HUD 与四向面板 | 桌面直接点「**重启 / 切系统**」或「**GBL Fastboot**」（带二次确认，安全切回 Android） |
 
 ---
 
@@ -210,19 +228,6 @@ bash scripts/check_prereqs.sh
 >   fastboot devices                            # 应列出设备序列号
 >   fastboot getvar product                     # 必须返回 canoe（而非原厂 ABL！）
 >   ```
-
----
-
-## 🤖 AI Agent 一句话自动引导启动
-
-本仓库已内置面向 AI 助手的安全操作规范 **[AGENTS.md](AGENTS.md)**（强制只读体检先行、严禁盲刷关键分区、严禁 `EF00` 误设、自动核验 SHA-256 与机型）。  
-克隆本仓库后，直接用 **Claude Code / Codex / Cursor / Antigravity / T3 Code** 打开本目录，复制下面**任意一句话**发给你的 AI 助手即可全自动带你完成体检与启动：
-
-- **① 零写盘纯内存尝鲜启动（推荐首次使用）**：
-  > 请严格阅读并遵守本仓库的 `AGENTS.md`，先运行 `scripts/check_prereqs.sh` 只读检查我的电脑环境和 OPPO Pad Mini (`OPD2515`) 前置条件，缺什么明确告诉我如何补齐；全部检查通过后用 `scripts/boot_macos.sh` 帮我纯内存零写盘引导启动原生 macOS 27.3，并告诉我怎么看启动日志和安装随行触控套件。
-
-- **② 检查前置条件并部署脱离电脑线无损双系统**：
-  > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/DUALBOOT_GUIDE.md`，先执行只读前置条件体检和离线分区/efisp 完整备份，核对无误并向我展示精确变更清单与 1 分钟回滚方案、经我明确确认后，再协助我部署脱离电脑线的 `0700` FAT32 双系统引导。
 
 ---
 

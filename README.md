@@ -2,6 +2,8 @@
 
 <div align="center">
 
+**简体中文** | [English](README_EN.md)
+
 ### **「Apple 十年不肯造的终极形态，我们亲手把它变成了现实。」**
 
 **把 iPadOS 灵魂级触控交互，原汁原味注入满血桌面级原生 macOS 27.3**  

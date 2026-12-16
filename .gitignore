@@ -2,6 +2,13 @@
 releases/*.img
 releases/*.raw
 esp-stage/
+vendor-fw-out/
+.shngroot-cache/
+shngroot-*.img
+shngroot-*.img.partial
+shngroot-*.json
+backup-gpt-orig/
+backup-dualboot/
 *.log
 
 # OS / editor artifacts

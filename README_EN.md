@@ -32,7 +32,7 @@
 > **Not remote desktop. Not VNC. Not an emulator. Not a skin.**  
 > This is **native ARM64e macOS 27.3 (Golden Gate `26C5035r`)** running bare-metal on **Qualcomm Snapdragon 8 Gen 5 (SM8845P / 8-core Oryon) + Adreno 829 Metal GPU + 306 GiB UFS 4.0** — featuring **60/90/120/144Hz true OLED refresh switching**, **native AirDrop**, **AV1 10-bit 600fps hardware decoding**, **a complete iPadOS-inspired Liquid Glass touch / virtual keyboard / auto-rotation / PIN & pattern lockscreen suite**, and **untethered, lossless Android ↔ macOS dual-boot**.
 
-[AI One-Sentence Boot](#ai-agent-one-sentence-auto-boot) · [Device & Prerequisites](#verified-device-and-boot-prerequisites) · [Zero-Write Quick Boot](docs/BOOT_GUIDE.md) · [Untethered Dual-Boot](docs/DUALBOOT_GUIDE.md) · [Risk Warning](#risk-warning-and-disclaimer) · [SHA-256 Checksums](releases/SHA256SUMS.txt)
+[AI One-Sentence Boot](#ai-agent-one-sentence-auto-boot) · [First-Time Setup (0→1)](docs/FIRST_TIME_INSTALL.md) · [Device & Prerequisites](#verified-device-and-boot-prerequisites) · [Daily Boot](docs/BOOT_GUIDE.md) · [Untethered Dual-Boot](docs/DUALBOOT_GUIDE.md) · [Risk Warning](#risk-warning-and-disclaimer) · [SHA-256 Checksums](releases/SHA256SUMS.txt)
 
 </div>
 
@@ -43,10 +43,13 @@
 This repository ships with a dedicated safety-first runbook for AI coding agents in **[AGENTS.md](AGENTS.md)** (strict read-only preflight checks first, hard bans on flashing critical partitions or misconfiguring `EF00`, automatic SHA-256 and model verification).  
 Clone this repository, open it in **Claude Code / Codex / Cursor / Antigravity / T3 Code**, and paste **either one-sentence prompt** below to let your AI assistant handle preflight checks and booting automatically:
 
-- **1. Zero-Write RAM-Only Quick Try (Recommended First Step)**:
-  > Please strictly follow `AGENTS.md` in this repo: first run `scripts/check_prereqs.sh` to perform a read-only check of my host environment and OPPO Pad Mini (`OPD2515`) prerequisites and tell me clearly if anything is missing; once all checks pass, use `scripts/boot_macos.sh` to RAM-boot native macOS 27.3 with zero disk writes, then guide me on checking serial logs and installing the companion touch apps.
+- **1. Brand-New OPD2515 First-Time Install (0→1: Build 16.4 GiB macOS Root Image + Extract Device Firmware + First `--init-data` Boot)**:
+  > Please strictly follow `AGENTS.md` and `docs/FIRST_TIME_INSTALL.md`: first run `scripts/check_prereqs.sh` to audit what my OPPO Pad Mini (`OPD2515`) still needs (GBL, `p16 unixnu` partition, `16.4 GiB SHNGROOT v2` OS image, local vendor firmware, or first-time `SHNGDATA` initialization); guide me step by step using `scripts/build_shngroot.py` and `scripts/extract_vendor_fw.sh` (always backing up and asking for my explicit confirmation before any disk write), then run the one-time `--init-data` boot and help me deploy the firmware and companion touch apps.
 
-- **2. Check Prerequisites & Deploy Untethered Lossless Dual-Boot**:
+- **2. Daily Zero-Write RAM-Only Boot (Once Setup Is Complete)**:
+  > Please strictly follow `AGENTS.md` in this repo: first run `scripts/check_prereqs.sh` to verify my host environment, `p16 unixnu`/`SHNGROOT` readiness, and GBL Fastboot (`product=canoe`); once all checks pass, use `scripts/boot_macos.sh` to RAM-boot native macOS 27.3 with zero disk writes.
+
+- **3. Deploy Untethered Lossless Dual-Boot**:
   > Please strictly follow `AGENTS.md` and `docs/DUALBOOT_GUIDE.md`: first run the read-only prerequisite check and full offline backup of the GPT and `efisp`, show me the exact partition plan and 1-minute rollback procedure for my explicit approval, and only after I confirm help me deploy the untethered `0700` FAT32 dual-boot setup.
 
 ---
@@ -203,11 +206,13 @@ All release binaries are covered by SHA-256 verification ([releases/SHA256SUMS.t
 | [`releases/efi/unixnu.toml.template`](releases/efi/unixnu.toml.template) | 1.5 KiB | Dual-kernel fallback menu template (`Stable` + `Next / Canary`) |
 | [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 418 KiB | 1:1 translucent Liquid Glass Control Center + iPadOS-style virtual keyboard + auto-rotate + dual-boot switch app |
 | [`releases/companion/OPDUnlock-kit.tar.zst`](releases/companion/OPDUnlock-kit.tar.zst) | 202 KiB | 8.8" large-button Liquid Glass PIN & 3×3 Pattern lockscreen plugin + daemon + 1-second recovery script |
-| [`scripts/check_prereqs.sh`](scripts/check_prereqs.sh) | — | **100% read-only prerequisite checker** (host tools, SHA-256, `OPD2515` model, unlock state, GBL `canoe`, partitions) |
-| [`scripts/boot_macos.sh`](scripts/boot_macos.sh) | — | One-command SHA-256 verify + decompress + GBL Fastboot readiness check + RAM-only `fastboot boot` |
+| [`scripts/check_prereqs.sh`](scripts/check_prereqs.sh) | — | **100% read-only prerequisite checker** (host tools, SHA-256, `OPD2515` model, unlock state, GBL `canoe`, `p16 unixnu` size/`SHNGROOT`/`SHNGDATA` status) |
+| [`scripts/build_shngroot.py`](scripts/build_shngroot.py) | — | **Zero-dependency `16.395 GiB SHNGROOT v2` macOS 27.3 root image builder & pin verifier** (streams directly from Apple's official `26C5035r` IPSW and verifies all 6 `kernel.macho.vroot` SHA-256 pins) |
+| [`scripts/extract_vendor_fw.sh`](scripts/extract_vendor_fw.sh) | — | **Read-only local firmware extractor** (pulls `vpu40_1v.mbn` from your own stock Android and packs your unit's `sensors_registry.bin` via [`pack_sensors_registry.py`](scripts/pack_sensors_registry.py)) |
+| [`scripts/boot_macos.sh`](scripts/boot_macos.sh) | — | One-command SHA-256 verify + decompress + GBL Fastboot readiness check + RAM-only `fastboot boot` (includes `--init-data` first-boot initializer powered by [`patch_bootimg_args.py`](scripts/patch_bootimg_args.py)) |
 | [`scripts/extract_esp_kit.py`](scripts/extract_esp_kit.py) | — | Zero-dependency Python extractor for unpacking `UniXNU.efi` & FAT32 payloads for untethered dual-boot |
 | [`scripts/usb_console.py`](scripts/usb_console.py) | — | USB-C CDC-ACM serial log viewer and runtime debug helper |
-| [`AGENTS.md`](AGENTS.md) | — | Safety-first runbook for AI assistants powering the one-sentence auto-boot workflow |
+| [`AGENTS.md`](AGENTS.md) | — | Safety-first runbook for AI assistants powering automated preflight checks, 0→1 setup, and safe booting |
 
 ---
 
@@ -223,16 +228,21 @@ All release binaries are covered by SHA-256 verification ([releases/SHA256SUMS.t
 | **Display Panel** | BOE XN254 8.8" `1680×2520 @ 60–144 Hz` OLED | 144Hz DCS switching, DCI-P3, and DSI PHY v7.2 ULPS are verified on this panel |
 | **Baseline Firmware** | `OPD2515_16.0.8.310(CN01)` | Keep stock Gunyah EL2 intact |
 
+> **IMPORTANT: The `184 MiB` boot image alone cannot boot macOS!**  
+> `opd2515-macos-27.3-boot.img` (`184 MiB`) contains the EFI loaders, XNU kernel, OPD2515 hardware drivers, Turnip Metal plugin, and a blank `306 GiB` sparse Data seed — it does **not** bundle Apple's copyrighted `16.395 GiB` macOS 27.3 OS volume.  
+> **For a brand-new OPPO Pad Mini, first complete the 7-step reproducible setup in [docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md)** (unlock + Root → deploy GBL → create `328 GiB` `p16 unixnu` → build & verify the `16.395 GiB SHNGROOT v2` image from Apple's official `26C5035r` IPSW with `scripts/build_shngroot.py` → extract your own `vpu40_1v.mbn` + `sensors_registry.bin` with `scripts/extract_vendor_fw.sh` → boot ONCE with `bash scripts/boot_macos.sh --init-data` to initialize `306 GiB SHNGDATA`).
+
 ### 2. Prerequisites Checklist
 
-| # | Prerequisite | RAM-Only Try (`fastboot boot`) | Untethered Dual-Boot (`unixnu_esp`) |
-|:-:|---|:-:|:-:|
-| 1 | Host PC has `zstd`, `fastboot`, `python3` (`adb` also required for dual-boot) | Required | Required |
-| 2 | Tablet confirmed as **OPPO Pad Mini (`OPD2515` / `OP6548L1`)** with **Unlocked Bootloader** | Required | Required |
-| 3 | **GBL Fastboot** deployed (**ONLY GBL Fastboot is supported; stock Android ABL Fastboot is NOT supported**; `fastboot getvar product` must return `canoe`) | Required | Required |
-| 4 | LUN0 `p16 unixnu` prepared with matching macOS 27.3 `VerifiedRoot` system image & persistent `Data` volume | Required | Required |
-| 5 | Root access on stock Android (KernelSU / Magisk) for read-only backup & `p17` / `BOOTENTRIES` setup | Optional | Required |
-| 6 | Complete offline read-only backup of LUN0 primary/backup GPT and `efisp` | Recommended | Mandatory |
+| # | Prerequisite | First-Time Setup (0→1) | Daily RAM Boot (`fastboot boot`) | Untethered Dual-Boot (`unixnu_esp`) |
+|:-:|---|:-:|:-:|:-:|
+| 1 | Host PC has `zstd`, `fastboot`, `python3` (`adb` also needed for setup/dual-boot; `blacktop/tap/ipsw` on macOS for IPSW AEA) | Required | Required | Required |
+| 2 | Confirmed **OPPO Pad Mini (`OPD2515` 512 GB)** with **Unlocked Bootloader** & Root (KernelSU/Magisk) | Required | Unlocked only | Required |
+| 3 | **GBL Fastboot** deployed (**ONLY GBL Fastboot is supported; stock Android ABL Fastboot is NOT supported**; `fastboot getvar product` must return `canoe`) | Required | Required | Required |
+| 4 | LUN0 `p16 unixnu` (`>= 327.01 GiB`, `328 GiB` recommended) flashed with the `16.395 GiB` macOS 27.3 (`26C5035r`) `SHNGROOT v2` root image built via `scripts/build_shngroot.py` | Required | Required | Required |
+| 5 | `306 GiB` `SHNGDATA` initialized once via `bash scripts/boot_macos.sh --init-data` | Required (once) | Done | Done |
+| 6 | Local `vpu40_1v.mbn` + `sensors_registry.bin` extracted via `scripts/extract_vendor_fw.sh` and copied to `/Users/macos/Library/Firmware/` | Required (VPU/IMU) | Done | Done |
+| 7 | Complete offline read-only backup of LUN0 primary/backup GPT and `efisp` | Mandatory | Recommended | Mandatory |
 
 ### 3. One-Command Read-Only Prerequisite Check (Zero Writes)
 
@@ -272,9 +282,14 @@ bash scripts/check_prereqs.sh
 
 ---
 
-## 3-Minute Manual Quick Start
+## Quick Start Workflow
 
-### Option A: Zero-Write RAM-Only Try (Recommended First Step)
+### Stage 0: Brand-New OPPO Pad Mini Setup (One-Time Prerequisite)
+
+If your tablet does not yet have GBL, the `328 GiB` `p16 unixnu` partition, and the `16.395 GiB` macOS 27.3 `SHNGROOT v2` root image, follow the complete 7-step reproducible guide first:  
+**[docs/FIRST_TIME_INSTALL.md · Complete 0→1 Reproducible Installation Guide](docs/FIRST_TIME_INSTALL.md)**
+
+### Stage 1: Daily Zero-Write RAM-Only Boot (After Stage 0)
 
 ```bash
 # 1. Clone this public release repository
@@ -285,21 +300,16 @@ cd OPPO-Pad-Mini-macOS-Release
 # 3. Run the 100% read-only prerequisite check (verifies product=canoe & SHA-256)
 bash scripts/check_prereqs.sh
 
-# 4. Verify, decompress, and RAM-boot macOS 27.3 (zero writes to UFS!)
+# 4a. [FIRST BOOT ONLY on a fresh install] Initialize the 306 GiB persistent SHNGDATA volume:
+bash scripts/boot_macos.sh --init-data
+
+# 4b. [ALL NORMAL DAILY BOOTS] Verify, decompress, and RAM-boot macOS 27.3 (preserves all data):
 bash scripts/boot_macos.sh
 ```
 
-> Or decompress and boot manually:
-> ```bash
-> zstd -d releases/opd2515-macos-27.3-boot.img.zst -o releases/opd2515-macos-27.3-boot.img
-> fastboot devices
-> fastboot getvar product   # Must return canoe
-> fastboot boot releases/opd2515-macos-27.3-boot.img
-> ```
->
 > **Default Account Credentials**: Both the initial macOS admin username and password in this image are **`macos`** (Username: `macos`, Password: `macos` — also used for initial SSH and `sudo`; we recommend changing the password in **System Settings → Users & Groups** after your first login).
 
-### Option B: Untethered Lossless Dual-Boot (Leave Every Cable Behind)
+### Stage 2: Untethered Lossless Dual-Boot (Leave Every Cable Behind)
 
 For exact partition boundaries, the critical **`0700` GPT type rule** (never `EF00`), dual-kernel fallback layout, and the **1-minute lossless rollback procedure**, see:  
 **[docs/DUALBOOT_GUIDE.md · Complete Untethered Dual-Boot Guide](docs/DUALBOOT_GUIDE.md)**

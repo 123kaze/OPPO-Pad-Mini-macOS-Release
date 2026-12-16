@@ -4,6 +4,8 @@
 
 ---
 
+> **首次全新装机提醒**：本页假定你的平板已完成 `p16 unixnu` 分区（`328 GiB`）与 **`16.395 GiB` `SHNGROOT v2` macOS 27.3 根镜像**写入。如果这是一台全新的 OPPO Pad Mini，单靠 `184 MiB` `boot.img` 无法开机，请先完成 **[docs/FIRST_TIME_INSTALL.md](FIRST_TIME_INSTALL.md)**！
+
 ## 一、软硬件前置条件
 
 | 项目 | 要求说明 |
@@ -69,7 +71,10 @@ sudo apt update && sudo apt install -y zstd android-tools-fastboot python3
 # 仅解压并核验校验和（不连接设备）
 bash scripts/boot_macos.sh --decompress-only
 
-# 设备进入 GBL Fastboot 后，直接执行纯内存启动
+# 【仅全新装机第一次启动】初始化 306 GiB 持久化 SHNGDATA Data 卷（切勿日常重复使用！）
+bash scripts/boot_macos.sh --init-data
+
+# 【日常每次启动】设备进入 GBL Fastboot 后，直接执行纯内存启动（保留全部 Data 数据）
 bash scripts/boot_macos.sh
 ```
 

@@ -3,8 +3,10 @@
 #
 # Safety guarantees:
 #   - Verifies SHA-256 of both compressed (.zst) and decompressed (.img) images.
-#   - Probes `fastboot devices` & `fastboot getvar product` before sending anything.
+#   - Probes `fastboot devices` & `fastboot getvar product == canoe` before sending anything.
 #   - Strictly runs `fastboot boot` (RAM-only). NEVER flashes/erases any partition!
+#   - Optional `--init-data` creates a temporary patched copy with `data-reset=1` for
+#     FIRST-TIME initialization of a blank 306 GiB SHNGDATA persistent volume on p16 unixnu.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -14,6 +16,8 @@ SUMS_FILE="${REPO_DIR}/releases/SHA256SUMS.txt"
 
 DECOMPRESS_ONLY=0
 DRY_RUN=0
+INIT_DATA=0
+ASSUME_YES=0
 
 usage() {
     cat <<'EOF'
@@ -22,6 +26,10 @@ Usage: bash scripts/boot_macos.sh [options]
 Options:
   --decompress-only   Only decompress & verify SHA-256 (do not invoke fastboot)
   --dry-run           Verify image & fastboot readiness without booting
+  --init-data         FIRST-TIME ONLY: append `data-reset=1` in a temporary boot image copy
+                      to initialize (or wipe & recreate) the 306 GiB SHNGDATA persistent
+                      Data volume on p16 unixnu. Never use on normal daily boots!
+  --yes               Skip interactive confirmation for --init-data
   -h, --help          Show this help
 EOF
 }
@@ -30,6 +38,8 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --decompress-only) DECOMPRESS_ONLY=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
+        --init-data) INIT_DATA=1; shift ;;
+        --yes) ASSUME_YES=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "ERROR: unknown option: $1" >&2; usage; exit 2 ;;
     esac
@@ -79,6 +89,38 @@ if [[ -n "$EXPECTED_RAW" && "$ACTUAL_RAW" != "$EXPECTED_RAW" ]]; then
 fi
 echo "  OK: $ACTUAL_RAW ($(wc -c < "$RAW_IMG" | tr -d ' ') bytes)"
 
+BOOT_IMG="$RAW_IMG"
+TMP_DIR=""
+cleanup() {
+    if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+        rm -rf "$TMP_DIR"
+    fi
+}
+trap cleanup EXIT
+
+if [[ "$INIT_DATA" -eq 1 ]]; then
+    echo ""
+    echo "========================================================================"
+    echo "  WARNING: --init-data (data-reset=1) MODE"
+    echo "  This initializes the 306 GiB SHNGDATA persistent APFS Data volume on"
+    echo "  p16 unixnu (offset 20 GiB..326 GiB). If macOS Data already exists on"
+    echo "  this tablet, ALL macOS user files/apps inside SHNGDATA will be WIPED."
+    echo "  (Android userdata and the 16.4 GiB SHNGROOT OS image are untouched.)"
+    echo "========================================================================"
+    if [[ "$DRY_RUN" -eq 0 && "$ASSUME_YES" -eq 0 ]]; then
+        printf "Type 'INIT-DATA' to continue: "
+        read -r CONFIRM
+        if [[ "$CONFIRM" != "INIT-DATA" ]]; then
+            echo "Aborted."
+            exit 1
+        fi
+    fi
+    TMP_DIR="$(mktemp -d)"
+    BOOT_IMG="${TMP_DIR}/opd2515-macos-27.3-boot-initdata.img"
+    echo "Preparing temporary boot image with data-reset=1..."
+    python3 "${REPO_DIR}/scripts/patch_bootimg_args.py" "$RAW_IMG" "$BOOT_IMG" --add-arg "data-reset=1"
+fi
+
 if [[ "$DECOMPRESS_ONLY" -eq 1 ]]; then
     echo "Done (--decompress-only)."
     exit 0
@@ -112,12 +154,14 @@ fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[4/4] Dry-run OK. Command that would run:"
-    echo "  fastboot boot \"$RAW_IMG\""
+    echo "  fastboot boot \"$BOOT_IMG\""
     exit 0
 fi
 
-echo "[4/4] Booting macOS 27.3 in RAM (zero writes to UFS/partitions)..."
-fastboot boot "$RAW_IMG"
-echo ""
-echo "Boot image sent! Enjoy native macOS 27.3 on your 8.8\" 2K 144Hz OPPO Pad Mini."
-echo "Tip: Connect USB-C serial log anytime via: python3 scripts/usb_console.py"
+if [[ "$INIT_DATA" -eq 1 ]]; then
+    echo "[4/4] Booting macOS 27.3 with data-reset=1 (first-time SHNGDATA init)..."
+    echo "  After macOS reaches desktop, reboot once and use normal 'bash scripts/boot_macos.sh' from now on."
+else
+    echo "[4/4] Booting macOS 27.3 in RAM (zero writes to boot_a/efisp/GPT)..."
+fi
+fastboot boot "$BOOT_IMG"

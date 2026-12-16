@@ -25,9 +25,20 @@
 
 ---
 
-## 二、标准引导执行流程（按用户意图二选一）
+## 二、标准引导执行流程（按用户当前阶段选择）
 
-### 模式 A：零写盘纯内存快速体验（默认首选，零风险）
+### 模式 0：全新 OPPO Pad Mini 从零装机（0→1，首次必备）
+
+> 务必明确告知用户：单靠 `184 MiB` `boot.img` 无法开机，必须先准备好 GBL、`328 GiB p16 unixnu` 与 `16.395 GiB SHNGROOT v2` 根盘！
+
+1. 先运行 `bash scripts/check_prereqs.sh` 只读判定设备缺少哪些环节（GBL、`p16 unixnu` 分区及容量、`SHNGROOT` 根盘、还是 `SHNGDATA` 首次初始化）。
+2. 严格按 [docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md) 逐项补齐：
+   - **构建并校验 `16.395 GiB` 根盘（纯宿主机操作，0 写盘）**：运行 `python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img`，必须看到 6 项 `kernel.macho.vroot` SHA-256 全部通过；
+   - **缩小 `userdata` / 建 `p16` / 写入 `SHNGROOT`**：任何涉及改写 GPT 或写入 `unixnu` 分区的操作，必须先完成 `backup-gpt-orig/` 主备 GPT 备份并向用户展示精确 LBA 与命令，**征得用户明确书面同意后**再执行；
+   - **提取本机外置固件（纯只读）**：在原厂 Android Root ADB 下运行 `bash scripts/extract_vendor_fw.sh` 生成 `vendor-fw-out/{vpu40_1v.mbn,sensors_registry.bin}`；
+   - **首次初始化 `306 GiB SHNGDATA`**：设备进入 GBL Fastboot 后，确认用户知晓将初始化 `p16` 中段 Data 卷，再执行**仅此一次** `bash scripts/boot_macos.sh --init-data`；进入桌面后部署外置固件到 `/Users/macos/Library/Firmware/` 以及 `OPDTouchControl.app` / `OPDUnlock`。
+
+### 模式 A：已完成装机后的日常零写盘纯内存启动（零风险）
 
 1. **只读前置条件体检**：
    ```bash

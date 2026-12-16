@@ -1,0 +1,242 @@
+# 从零安装与 100% 可复现前置教程（全新 OPD2515 -> 原生 macOS 27.3）
+
+> **先读清最重要的一点**：本仓库发布的 `opd2515-macos-27.3-boot.img`（`184 MiB`，压缩后 `44.7 MiB`）**只是引导器（`UniXNU.efi` + `DarwinBoot.efi`）+ XNU 内核与全部 OPD2515 驱动 + Turnip Metal 插件 + 空白 `306 GiB` Data 稀疏种子**，**不包含** Apple 版权所有的 **`16.395 GiB` macOS 27.3 操作系统本体**。
+>
+> 如果你刚拿到一台干净的 OPPO Pad Mini，直接执行 `fastboot boot` 无法进入桌面。请严格按本文 **7 步流程**完成一次前置准备（全程使用本仓库提供的自动化脚本与哈希强校验），之后即可稳定复现与展示图 100% 一致的满血原生 macOS 27.3 体验。
+
+---
+
+## 全流程总览（只需做一次）
+
+```text
+[1] 解锁 Bootloader + 获取 Root (KernelSU)
+      ↓
+[2] 部署 GBL / SuperFb (gbl_root_canoe) -> 确认 fastboot getvar product == canoe
+      ↓
+[3] 备份 LUN0 GPT -> 缩小 Android userdata (p15) -> 划出 328 GiB p16 unixnu
+      ↓
+[4] 运行 scripts/build_shngroot.py 从 Apple 官方 26C5035r IPSW 构建并校验 16.395 GiB SHNGROOT v2
+      -> 写入 /dev/block/by-name/unixnu 前端并校验回读
+      ↓
+[5] 运行 scripts/extract_vendor_fw.sh 从本机原厂 Android 提取 vpu40_1v.mbn + sensors_registry.bin
+      ↓
+[6] 进入 GBL Fastboot，首次执行一次 `bash scripts/boot_macos.sh --init-data` 初始化 306 GiB SHNGDATA
+      ↓
+[7] 拷贝外置固件与 OPDTouchControl / OPDUnlock 至 macOS Data 卷 -> 日常使用 `bash scripts/boot_macos.sh`
+      （或继续按 docs/DUALBOOT_GUIDE.md 部署脱离电脑线双系统）
+```
+
+---
+
+## 机型与存储容量硬要求
+
+| 项目 | 要求 |
+|---|---|
+| **机型** | **OPPO Pad Mini（`OPD2515` / `OP6548L1`，骁龙 8 Gen 5 `SM8845P`）** |
+| **存储容量（重要）** | 本发布包内置的持久化 `scratch-data.img` 种子为 **`306 GiB`**，要求 `p16 unixnu` 分区容量 **`>= 327.01 GiB`**（推荐 **`328.00 GiB`**，以便后续再从尾部切 `512 MiB` 做脱线双系统 `p17 unixnu_esp`），因此直接开箱适配 **512 GB 版本**（Android `userdata` 保留 `129.59 GiB`）。<br>注：256 GB 机型无法直接容纳 `306 GiB` 种子，需另行基于 UniXNU `seed-data-grow.py` 生成较小容量的 `scratch-data.img` 并替换进镜像。 |
+| **参考基线固件** | `OPD2515_16.0.8.310(CN01)` |
+| **宿主机环境** | **第 4 步构建 `SHNGROOT v2` 必须使用 macOS 宿主机（Apple Silicon 或 Intel）**——实测 Apple 官方 `26C5035r` IPSW 中的 `OS` (`141-22233-021.dmg.aea`) 与 `SystemOS` (`141-22145-021.dmg.aea`) 均为 Apple AEA 加密镜像，解密需要 macOS 原生 `/usr/bin/aea` 与 `blacktop/tap/ipsw`。日常启动（`boot_macos.sh`）支持 macOS / Linux。宿主机需预留至少 **40 GiB** 临时磁盘空间（构建并写入完成后可删除缓存）。 |
+
+---
+
+## 第 1 步：解锁 Bootloader 并获取 Root（KernelSU）
+
+1. 在原厂 ColorOS 下完成 Bootloader 解锁（验证 `adb shell getprop ro.boot.flash.locked` 返回 `0`）。
+2. 为当前槽位部署 **KernelSU / Magisk** 获取 Root 权限，并确保 `adb shell su -c id` 返回 `uid=0(root)`。
+3. **强烈建议先备份重要个人数据**至电脑或云端再继续第 2、3 步。
+
+---
+
+## 第 2 步：部署 GBL / SuperFb 引导环境（`gbl_root_canoe`）
+
+> **我们仅支持 GBL Fastboot（`product=canoe`），不支持 Android 原厂 ABL Fastboot！**
+
+OPPO Pad Mini 原厂 ABL 无法直接引导 AArch64 `UniXNU.efi`，必须先为本机部署支持骁龙 8 Gen 5 (`canoe`) 平台的 **GBL / SuperFb**（参考开源项目 [superturtlee/gbl_root_canoe](https://github.com/superturtlee/gbl_root_canoe) 及其 Wiki）：
+
+1. 确认当前槽位 `abl` 包含 GBL 支持，按 `gbl_root_canoe` 指南将 `BDS.efi` 部署至 `efisp`，并将原厂引导项 `ABL_normal.efi` 与 `BOOTENTRIES` 部署至 `/mnt/vendor/persist/efisp/`（保留 `Normal Boot:ABL_normal.efi` 确保正常开机默认进 Android）。
+2. **验证 GBL Fastboot 是否就绪**：
+   - 将平板完全关机；
+   - **先按住「音量上键（Vol+）」不放，再按「电源键」开机**，待屏幕黑底白字出现 **`Entering Boot Menu`** 立即松手并等待约 3 秒；
+   - 在 **`Boot Menu`** 中用音量键选择 **`Enter Fastboot`**，按电源键确认，屏幕显示 **`FASTBOOT MODE`**；
+   - 插上 USB-C 线并在电脑执行：
+     ```bash
+     fastboot devices
+     fastboot getvar product    # 必须返回 canoe！
+     ```
+   只有返回 `canoe` 才说明 GBL 部署成功。验证完成后选重启回原厂 Android 继续第 3 步。
+
+---
+
+## 第 3 步：备份 GPT、无损缩小 `userdata` 并划出 `p16 unixnu`（`328.00 GiB`）
+
+本步骤会在 UFS LUN0（`/dev/block/sda`，4096 B 逻辑扇区）末端划出独立的 macOS 分区 `p16 unixnu`。在 512 GB OPD2515 上，参考实机验证布局如下：
+
+| 分区 | 名称 | 参考 LBA 范围（4096 B 扇区） | 容量 | 说明 |
+|---|---|---|---:|---|
+| `p1..p14` | 原厂系统分区 | 原样不动 | 原样 | 0 字节改动 |
+| `p15` | `userdata`（Android） | `4,379,372 .. 38,350,591` | `129.59 GiB` | 无损收缩 F2FS 后保留原厂 Android 数据 |
+| **`p16`（新建）** | **`unixnu`（macOS）** | **`38,350,592 .. 124,333,823`** | **`328.00 GiB`** | 前 `20 GiB` 存只读 `SHNGROOT v2`，中 `306 GiB` 存持久化 `SHNGDATA`，尾 `1 GiB` 保护带 + `1 GiB` 余量（供后续切 `512 MiB` `p17 unixnu_esp`） |
+
+### 3.1 改盘前强制全量备份原始 GPT（在 Root Android ADB 下执行）
+
+```bash
+mkdir -p backup-gpt-orig
+adb shell su -c '
+  dd if=/dev/block/sda of=/data/local/tmp/sda-gpt-primary.orig bs=4096 count=6
+  LAST_LBA=$(($(blockdev --getsize64 /dev/block/sda) / 4096))
+  dd if=/dev/block/sda of=/data/local/tmp/sda-gpt-backup.orig bs=4096 skip=$((LAST_LBA - 5)) count=5
+  blockdev --getsize64 /dev/block/sda
+  blockdev --getsize64 /dev/block/by-name/userdata
+'
+adb pull /data/local/tmp/sda-gpt-primary.orig backup-gpt-orig/
+adb pull /data/local/tmp/sda-gpt-backup.orig  backup-gpt-orig/
+shasum -a 256 backup-gpt-orig/* > backup-gpt-orig/SHA256SUMS.txt
+```
+
+### 3.2 缩小 `userdata` 并创建 `p16 unixnu`（两种方案二选一）
+
+- **方案 A（推荐：保留原厂 Android 数据，在线无损收缩 F2FS）**：
+  1. 确保 Android `/data` 已用空间远小于目标大小（例如 `< 80 GiB`，目标保留约 `129.59 GiB`）。
+  2. 参考上游 [UniXNU `scripts/dual_sys/`](https://github.com/UniXNU/UniXNU/tree/main/scripts/dual_sys)（`f2fs-shrink.c` + `gpt.py`）：
+     - 先用 `aarch64-linux-gnu-gcc -static -O2 f2fs-shrink.c -o f2fs-shrink` 编译静态 ARM64 工具；
+     - 用 `f2fs-shrink probe /dev/block/by-name/userdata` 核实 F2FS 参数（4 KiB 块、512 块/段、1 段/节）；
+     - 调用 `F2FS_IOC_RESIZE_FS`（`f2fs-shrink shrink`）先将 F2FS 文件系统无损收缩到 `new_userdata_bytes` 以内（**必须先缩文件系统，确认返回成功后再改 GPT！**）；
+     - 使用 `gpt.py` 按 `1 MiB` 对齐更新 LUN0 主/备 GPT：将 `p15 userdata` 末 LBA 收缩，并在紧随其后的空间新建 `p16` 命名为 **`unixnu`**（容量 **`328.00 GiB`**）；
+     - `sync` 后重启进入原厂 Android，验证 ColorOS 正常进入且 `/dev/block/by-name/unixnu` 已出现、`blockdev --getsize64 /dev/block/by-name/unixnu` >= `351,124,025,344` 字节。
+- **方案 B（全新空机无数据需保留）**：
+  - 若设备刚解锁、无任何 Android 资料，可在带 Root 的 Recovery 或安全环境下先用 `sgdisk` 删除并重建 `p15 userdata`（保持原起始 LBA、类型 GUID 与属性不变，容量改为 `129.59 GiB`）及 `p16 unixnu`（容量 `328.00 GiB`），随后在 Recovery 中格式化 `userdata` 再进 Android。
+
+> **安全提醒**：执行完第 3 步后，**请先重启一次进入原厂 Android**，确认 ColorOS 与 `p16 unixnu` 分区均识别正常，再进行第 4 步。
+
+---
+
+## 第 4 步：从 Apple 官方 IPSW 构建并写入 `16.395 GiB` `SHNGROOT v2` 根镜像
+
+本仓库提供了零第三方依赖的一键构建校验脚本 `scripts/build_shngroot.py`：
+- 直接对接 Apple 官方 CDN 的 **`UniversalMac_27.3_26C5035r_Restore.ipsw`**（支持 HTTP Range 并发分段提取，**无需手动下载整个完整 IPSW**；如你已有本地 IPSW 文件，也可通过 `--ipsw /path/to/file.ipsw` 指定）；
+- 自动提取 `OS`（`13.50 GiB`）、`Cryptex1,SystemOS`（`2.72 GiB`）、`Cryptex1,AppOS`（`52 MiB`），同时生成每个 4 KiB 块的 SHA-256 校验表（`OS.vroot` / `SystemOS.vroot` / `App.vroot`）；
+- **强制逐项比对 SHA-256**：与 `releases/opd2515-macos-27.3-boot.img` 内置的 `kernel.macho.vroot` 6 项哈希（3 个镜像 + 3 个 `.vroot` 表）**100% 匹配才算通过**，从根本上杜绝版本不对或镜像损坏。
+
+### 4.1 安装依赖（仅 macOS 解密 AEA 需要 `ipsw` CLI）
+
+```bash
+# macOS (Homebrew)
+brew install zstd android-platform-tools blacktop/tap/ipsw
+```
+
+### 4.2 构建并自动校验 `shngroot-opd2515-26C5035r.img`（约 `16.395 GiB`）
+
+```bash
+# （可选）先 5 秒快速检查宿主机工具与 Apple 官方 IPSW 清单
+python3 scripts/build_shngroot.py --check-only
+
+# 正式构建 16.395 GiB SHNGROOT v2 镜像（自动校验全部 6 项 SHA-256）
+python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img
+```
+
+构建成功后，你会看到 `ALL 6 ENTRIES MATCH OPD2515 kernel.macho.vroot PINS 100%!` 并生成：
+- `shngroot-opd2515-26C5035r.img`（约 `16.395 GiB`）
+- `shngroot-opd2515-26C5035r.json`（含 `manifest_sha256` 与 6 项偏移/哈希报告）
+
+### 4.3 将 `SHNGROOT v2` 写入平板 `/dev/block/by-name/unixnu` 并校验回读
+
+**方案一（推荐：通过 GBL Fastboot 直接高速刷入 `unixnu` 分区，或通过 Root ADB 管道写入）**
+
+> 注意：**仅写入新建的 `unixnu` 分区**，严禁刷写 `boot_a` / `userdata` / `efisp`！
+
+**方式 A — 原厂 Android（Root ADB）流式写入（无需占平板 Android 剩余空间，USB 3.x 约 1–3 分钟）：**
+```bash
+# 1. 再次确认目标设备确实是 unixnu 且容量 >= 327.01 GiB
+adb shell su -c 'ls -l /dev/block/by-name/unixnu && blockdev --getsize64 /dev/block/by-name/unixnu'
+
+# 2. 流式写入 unixnu 分区起始位置（offset 0，仅覆盖前 16.4 GiB）
+adb exec-in "su -c 'dd of=/dev/block/by-name/unixnu bs=4194304 conv=fsync'" < ./shngroot-opd2515-26C5035r.img
+
+# 3. 回读前 4096 字节 manifest，与 shngroot-opd2515-26C5035r.json 中的 manifest_sha256 比对
+adb exec-out "su -c 'dd if=/dev/block/by-name/unixnu bs=4096 count=1 2>/dev/null'" | shasum -a 256
+```
+
+（若某些旧版 `adb` 不支持 `exec-in`，可先 `adb push ./shngroot-opd2515-26C5035r.img /data/local/tmp/`，再 `adb shell su -c 'dd if=/data/local/tmp/shngroot-opd2515-26C5035r.img of=/dev/block/by-name/unixnu bs=4194304 conv=fsync && rm -f /data/local/tmp/shngroot-opd2515-26C5035r.img'`。）
+
+---
+
+## 第 5 步：从本机原厂 Android 提取运行期外置固件（仅读，零版权风险）
+
+为了保证 Iris 4 视频硬解与 ADSP 重力传感器/自动旋转 100% 正常工作（并保留你这台平板原厂的 IMU 校准参数），在原厂 Android（Root ADB）下运行一条只读命令：
+
+```bash
+bash scripts/extract_vendor_fw.sh
+```
+
+脚本会在本地生成 `vendor-fw-out/` 目录（不入仓），包含两份属于你本机设备的文件：
+- `vendor-fw-out/vpu40_1v.mbn`（约 `2.48 MiB`）— Iris 4 硬件视频解码固件
+- `vendor-fw-out/sensors_registry.bin`（约 `620 KiB`）— ADSP 传感器注册表与本机 IMU 校准包
+
+---
+
+## 第 6 步：运行只读体检并执行「首次初始化引导」（`--init-data`）
+
+### 6.1 在原厂 Android（Root ADB）下运行全量只读体检
+
+```bash
+bash scripts/check_prereqs.sh
+```
+
+此时你应该看到：
+- `[PASS]` 机型 `OPD2515`、Bootloader 已解锁、GBL `BOOTENTRIES` 就绪；
+- `[PASS]` `unixnu` 容量充足（`>= 327.01 GiB`）、前端 `SHNGROOT` 魔数命中；
+- `[WARN]` `unixnu` 中段 `SHNGDATA` 尚未初始化（全新机器的正常提示）。
+
+### 6.2 首次进入 GBL Fastboot 并初始化 `306 GiB` 持久化 Data 卷（仅需执行一次！）
+
+> **非常关键**：日常启动镜像默认不带 `data-reset=1` 以防误清数据；**全新机器第一次启动必须用 `--init-data` 引导一次**，否则 macOS 会停留在易失内存盘模式（不保存文件，且写满 ~1.1 GiB 内存盘后易耗尽内核内存）。
+
+1. 按第 2 步的方法进入 **GBL Fastboot**（`fastboot getvar product` 返回 `canoe`）。
+2. 执行首次初始化启动命令：
+   ```bash
+   bash scripts/boot_macos.sh --init-data
+   ```
+   按提示输入 `INIT-DATA` 确认。脚本会生成一份临时带 `data-reset=1` 的内存启动镜像并执行 `fastboot boot`（绝不改动仓库原始镜像）。
+3. 约 20–30 秒后，平板自动亮屏进入 **原生 macOS 27.3 桌面**（初始账户与密码均为 **`macos`**），同时 `p16 unixnu` 中段 `306 GiB` `SHNGDATA` 持久化 APFS Data 卷已完成初始化并落盘！
+
+> **从第二次启动开始，绝对不要再加 `--init-data`！** 以后每次联机启动只需执行普通的 `bash scripts/boot_macos.sh`（你的所有 macOS 文件、App 和设置都会跨重启永久保留）。
+
+---
+
+## 第 7 步：部署外置固件与类 iPadOS 随行交互套件
+
+进入 macOS 27.3 桌面后，通过 USB-C 单线复合网卡 `en1`（IPv6 Link-Local）或连上 Wi-Fi 后的 SSH 登录平板（用户名 `macos`，密码 `macos`）：
+
+### 7.1 拷贝第 5 步提取的两份外置固件（开启视频硬解 + 自动旋屏）
+
+```bash
+# 将 <TABLET_IP> 替换为平板 Wi-Fi IP（或 USB-C en1 IPv6 地址，加 -6）
+ssh macos@<TABLET_IP> "mkdir -p /Users/macos/Library/Firmware"
+scp vendor-fw-out/vpu40_1v.mbn vendor-fw-out/sensors_registry.bin \
+    macos@<TABLET_IP>:/Users/macos/Library/Firmware/
+```
+
+### 7.2 安装 `OPDTouchControl.app` 与 `OPDUnlock`（类 iPadOS 交互全家桶）
+
+```bash
+# 1. 解压并拷贝 OPDTouchControl.app 到平板 /Applications/
+mkdir -p /tmp/opd-companion
+zstd -d releases/companion/OPDTouchControl.app.tar.zst -c | tar -xf - -C /tmp/opd-companion
+scp -r /tmp/opd-companion/OPDTouchControl.app macos@<TABLET_IP>:/Applications/
+
+# 2. 解压并拷贝 OPDUnlock 套件（自定义 PIN / 九宫格手势锁屏）
+mkdir -p /tmp/opd-unlock
+zstd -d releases/companion/OPDUnlock-kit.tar.zst -c | tar -xf - -C /tmp/opd-unlock
+scp -r /tmp/opd-unlock macos@<TABLET_IP>:/tmp/opd-unlock
+```
+
+之后正常重启一次（使用普通 `bash scripts/boot_macos.sh`，不带 `--init-data`），即可同时获得：
+- Adreno 829 GPU + 2.5K 144Hz OLED + Goodix 触控 + WCN7750 Wi-Fi/蓝牙/AirDrop + 双扬声器/双麦；
+- Iris 4 视频硬解（`vpu40_1v.mbn`）+ ADSP 自动旋屏（`sensors_registry.bin`）；
+- `306 GiB` 持久化 APFS `Data` 卷 + `OPDTouchControl` 液态玻璃控制中心 / 类 iPadOS 虚拟键盘 + `OPDUnlock` PIN/手势锁屏！
+
+---
+
+## 下一步：拔掉电脑线，升级为无损双系统
+
+确认上述全部功能运行稳定后，如需彻底脱离电脑线、开机直接选 Android 或 macOS，请继续阅读 **[docs/DUALBOOT_GUIDE.md](DUALBOOT_GUIDE.md)**（耗时约 5 分钟，仅从 `p16` 尾部收缩 `512 MiB` 建 `p17 unixnu_esp`，不动任何已有数据）。

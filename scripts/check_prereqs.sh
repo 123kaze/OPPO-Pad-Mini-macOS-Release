@@ -143,8 +143,31 @@ if [[ "$DETECTED_MODE" == "none" ]] && command -v adb >/dev/null 2>&1; then
             P16=$(adb shell su -c "ls -l /dev/block/by-name/unixnu 2>/dev/null" 2>/dev/null | tr -d '\r' || true)
             if [[ -n "$P16" ]]; then
                 ok "检测到 macOS 系统分区 unixnu: ${P16}"
+                P16_BYTES=$(adb shell su -c "blockdev --getsize64 /dev/block/by-name/unixnu 2>/dev/null" 2>/dev/null | tr -d '\r' || true)
+                if [[ "$P16_BYTES" =~ ^[0-9]+$ ]]; then
+                    P16_GIB=$(python3 -c "print(f'{int(${P16_BYTES}) / (1024**3):.2f}')" 2>/dev/null || echo "?")
+                    # 20 GiB front root guard + 306.01 GiB SHNGDATA + 1 GiB tail guard = 351,124,025,344 B (~327.01 GiB)
+                    if [[ "$P16_BYTES" -ge 351124025344 ]]; then
+                        ok "unixnu 容量充足: ${P16_GIB} GiB（满足 20 GiB 根区 + 306 GiB 持久化 Data + 1 GiB 尾部护栏）"
+                    else
+                        fail "unixnu 容量仅 ${P16_GIB} GiB（默认 306 GiB 持久化种子要求 >= 327.01 GiB / 建议 328 GiB，需 512 GB 机型；详见 docs/FIRST_TIME_INSTALL.md）"
+                    fi
+                fi
+                ROOT_MAGIC=$(adb shell su -c "dd if=/dev/block/by-name/unixnu bs=8 count=1 2>/dev/null | tr -cd 'A-Za-z0-9'" 2>/dev/null | tr -d '\r' || true)
+                if [[ "$ROOT_MAGIC" == "SHNGROOT" ]]; then
+                    ok "unixnu 前端已写入 SHNGROOT v2 macOS 27.3 根系统镜像"
+                else
+                    fail "unixnu 前端未检测到 SHNGROOT 镜像（当前魔数: '${ROOT_MAGIC:-empty}'）！请先按 docs/FIRST_TIME_INSTALL.md 第 4 步用 scripts/build_shngroot.py 构建并写入 16.4 GiB macOS 根镜像"
+                fi
+                # Offset 20 GiB = 5,242,880 * 4096 B blocks
+                DATA_MAGIC=$(adb shell su -c "dd if=/dev/block/by-name/unixnu bs=4096 skip=5242880 count=1 2>/dev/null | head -c 8 | tr -cd 'A-Za-z0-9'" 2>/dev/null | tr -d '\r' || true)
+                if [[ "$DATA_MAGIC" == "SHNGDATA" ]]; then
+                    ok "unixnu 中段 306 GiB 持久化 Data 卷 (SHNGDATA) 已初始化，日常可直接运行 bash scripts/boot_macos.sh"
+                else
+                    warn "unixnu 中段 SHNGDATA 尚未初始化（首次全新装机正常现象）：首次进入 GBL Fastboot 时请运行一次 bash scripts/boot_macos.sh --init-data"
+                fi
             else
-                warn "未检测到 /dev/block/by-name/unixnu 分区（需先准备好 macOS VerifiedRoot + 持久化 Data 分区）"
+                fail "未检测到 /dev/block/by-name/unixnu 分区！单靠 184 MiB boot.img 无法启动 macOS，请先按 docs/FIRST_TIME_INSTALL.md 完成分区与 16.4 GiB SHNGROOT 写入"
             fi
 
             P17=$(adb shell su -c "ls -l /dev/block/by-name/unixnu_esp 2>/dev/null" 2>/dev/null | tr -d '\r' || true)

@@ -29,6 +29,10 @@
 
 ## 三、常见问答（FAQ）
 
+### Q0：单靠仓库里的 `184 MiB` `opd2515-macos-27.3-boot.img` 就能直接启动 macOS 吗？
+- **不能！** `184 MiB` 镜像只包含 `UniXNU.efi`、`DarwinBoot.efi`、XNU 内核、OPD2515 硬件驱动、Turnip GPU 插件与 `19 MiB` 空白 `306 GiB` Data 稀疏种子，**不含** Apple 版权所有的 `16.395 GiB` macOS 27.3 操作系统本体。
+- 新机器必须先按 **[docs/FIRST_TIME_INSTALL.md](FIRST_TIME_INSTALL.md)** 用本仓库的 `scripts/build_shngroot.py` 从 Apple 官方 `26C5035r` IPSW 构建并校验 `16.395 GiB SHNGROOT v2` 写入 `p16 unixnu`，再用 `scripts/extract_vendor_fw.sh` 提取本机 `vpu40_1v.mbn` + `sensors_registry.bin`，并首次用 `bash scripts/boot_macos.sh --init-data` 初始化 `306 GiB SHNGDATA` 持久层。
+
 ### Q1：执行 `fastboot boot` 时一直卡在 `< waiting for any device >` 或报不支持？
 - 本项目**仅支持 GBL Fastboot**，**不支持** Android 原厂 Fastboot（不要用 `adb reboot bootloader` 或「电源键 + 音量下键」）。
 - 正确进入 GBL Fastboot 步骤：① 先关机；② **先按住「音量上键（Vol+）」不放，再按「电源键」开机**，看到 **`Entering Boot Menu`** 立刻松手等待 3 秒；③ 在 **`Boot Menu`** 中用音量键选 **`Enter Fastboot`** 按电源键确认；④ 待屏幕显示 **`FASTBOOT MODE`** 后再连接电脑。

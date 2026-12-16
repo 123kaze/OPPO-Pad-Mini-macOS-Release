@@ -32,7 +32,7 @@
 > **不是远程桌面，不是 VNC，不是模拟器，不是套壳。**  
 > 这是直接裸金属运行在高通 **骁龙 8 Gen 5（SM8845P / 8 核 Oryon）+ Adreno 829 Metal GPU + 306 GiB UFS 4.0** 上的**原生 ARM64e macOS 27.3（Golden Gate `26C5035r`）**——支持 **60/90/120/144Hz OLED 真高刷**、**原生 AirDrop 隔空投送**、**AV1 10-bit 600fps 硬件解码**、**全套类 iPadOS 液态玻璃触控/软键盘/自动旋屏/PIN 手势锁屏**，以及**脱离电脑线的无损 Android ↔ macOS 真双系统**！
 
-[AI 一句话自动引导](#ai-agent-一句话自动引导启动) · [适配机型与前置检查](#实机适配机型与引导前置条件) · [零写盘尝鲜](docs/BOOT_GUIDE.md) · [无损双系统教程](docs/DUALBOOT_GUIDE.md) · [风险说明](#风险说明与免责声明) · [校验清单](releases/SHA256SUMS.txt)
+[AI 一句话自动引导](#ai-agent-一句话自动引导启动) · [从零装机教程 (0→1)](docs/FIRST_TIME_INSTALL.md) · [适配机型与前置检查](#实机适配机型与引导前置条件) · [日常启动](docs/BOOT_GUIDE.md) · [无损双系统](docs/DUALBOOT_GUIDE.md) · [风险说明](#风险说明与免责声明) · [校验清单](releases/SHA256SUMS.txt)
 
 </div>
 
@@ -43,10 +43,13 @@
 本仓库已内置面向 AI 助手的安全操作规范 **[AGENTS.md](AGENTS.md)**（强制只读体检先行、严禁盲刷关键分区、严禁 `EF00` 误设、自动核验 SHA-256 与机型）。  
 克隆本仓库后，直接用 **Claude Code / Codex / Cursor / Antigravity / T3 Code** 打开本目录，复制下面**任意一句话**发给你的 AI 助手即可全自动带你完成体检与启动：
 
-- **① 零写盘纯内存尝鲜启动（推荐首次使用）**：
-  > 请严格阅读并遵守本仓库的 `AGENTS.md`，先运行 `scripts/check_prereqs.sh` 只读检查我的电脑环境和 OPPO Pad Mini (`OPD2515`) 前置条件，缺什么明确告诉我如何补齐；全部检查通过后用 `scripts/boot_macos.sh` 帮我纯内存零写盘引导启动原生 macOS 27.3，并告诉我怎么看启动日志和安装随行触控套件。
+- **① 全新 OPPO Pad Mini 从零装机（0→1，构建 16.4 GiB macOS 根盘 + 提取本机固件 + 首次 `--init-data` 引导）**：
+  > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/FIRST_TIME_INSTALL.md`，先运行 `scripts/check_prereqs.sh` 只读体检我这台 OPPO Pad Mini (`OPD2515`) 还缺少哪些前置条件（GBL、`p16 unixnu` 分区、`16.4 GiB SHNGROOT v2` 根镜像、本机固件或首次 `SHNGDATA` 初始化）；用 `scripts/build_shngroot.py` 和 `scripts/extract_vendor_fw.sh` 带我一步步补齐（涉及分区/写盘的步骤必须先备份并征得我明确确认），全部就绪后帮我完成首次 `--init-data` 引导并部署外置固件与随行触控套件。
 
-- **② 检查前置条件并部署脱离电脑线无损双系统**：
+- **② 已完成装机后的日常零写盘纯内存启动**：
+  > 请严格阅读并遵守本仓库的 `AGENTS.md`，先运行 `scripts/check_prereqs.sh` 只读检查我的电脑环境和 OPPO Pad Mini (`OPD2515`) 状态，确认 `p16 unixnu`、`SHNGROOT` 与 `GBL (canoe)` 全部就绪后，用 `scripts/boot_macos.sh` 帮我纯内存零写盘引导启动原生 macOS 27.3。
+
+- **③ 部署脱离电脑线无损双系统**：
   > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/DUALBOOT_GUIDE.md`，先执行只读前置条件体检和离线分区/efisp 完整备份，核对无误并向我展示精确变更清单与 1 分钟回滚方案、经我明确确认后，再协助我部署脱离电脑线的 `0700` FAT32 双系统引导。
 
 ---
@@ -203,11 +206,13 @@
 | [`releases/efi/unixnu.toml.template`](releases/efi/unixnu.toml.template) | 1.5 KiB | 双内核保底菜单模板（`Stable` + `Next / Canary`） |
 | [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 418 KiB | 1:1 原厂清透 Liquid Glass 触控控制中心 + 类 iPadOS 虚拟键盘 + 旋屏 + 双系统切换 App |
 | [`releases/companion/OPDUnlock-kit.tar.zst`](releases/companion/OPDUnlock-kit.tar.zst) | 202 KiB | 8.8 寸大按钮 Liquid Glass PIN & 3×3 手势锁屏解锁插件 + 守护进程 + 1 秒紧急恢复脚本 |
-| [`scripts/check_prereqs.sh`](scripts/check_prereqs.sh) | — | **100% 只读前置条件一键体检脚本**（核验宿主机工具、SHA-256、机型 `OPD2515`、解锁状态、GBL `canoe` 与分区就绪度） |
-| [`scripts/boot_macos.sh`](scripts/boot_macos.sh) | — | 一键校验 SHA-256 + 解压 + 检测 GBL Fastboot 就绪 + 纯内存 `fastboot boot` 脚本 |
+| [`scripts/check_prereqs.sh`](scripts/check_prereqs.sh) | — | **100% 只读前置条件一键体检脚本**（核验宿主机工具、SHA-256、机型 `OPD2515`、解锁状态、GBL `canoe`、`p16 unixnu` 容量/`SHNGROOT`/`SHNGDATA` 就绪度） |
+| [`scripts/build_shngroot.py`](scripts/build_shngroot.py) | — | **零依赖 `16.395 GiB SHNGROOT v2` 根系统镜像一键构建与哈希强校验脚本**（直接对接 Apple 官方 `26C5035r` IPSW，自动校验 6 项 `kernel.macho.vroot` 签名哈希） |
+| [`scripts/extract_vendor_fw.sh`](scripts/extract_vendor_fw.sh) | — | **只读本机外置固件一键提取脚本**（从你自己的原厂 Android 提取 `vpu40_1v.mbn` 视频硬解固件并调用 [`pack_sensors_registry.py`](scripts/pack_sensors_registry.py) 打包含原厂校准的 `sensors_registry.bin`） |
+| [`scripts/boot_macos.sh`](scripts/boot_macos.sh) | — | 一键校验 SHA-256 + 解压 + 检测 GBL Fastboot 就绪 + 纯内存 `fastboot boot` 脚本（支持首次建盘专用 `--init-data`，由 [`patch_bootimg_args.py`](scripts/patch_bootimg_args.py) 安全生成临时 `data-reset=1` 镜像） |
 | [`scripts/extract_esp_kit.py`](scripts/extract_esp_kit.py) | — | 零依赖 Python 提取脚本：从启动镜像一键拆出脱线双系统 `UniXNU.efi` 与 FAT32 Payloads |
 | [`scripts/usb_console.py`](scripts/usb_console.py) | — | USB-C CDC-ACM 串口日志监控与热调试工具 |
-| [`AGENTS.md`](AGENTS.md) | — | AI Agent 专属安全操作规范（配合下方「一句话提示词」实现全自动只读体检与安全引导） |
+| [`AGENTS.md`](AGENTS.md) | — | AI Agent 专属安全操作规范（配合上方「一句话提示词」实现全自动只读体检、从零装机与安全引导） |
 
 ---
 
@@ -223,16 +228,21 @@
 | **屏幕面板** | BOE XN254 8.8" `1680×2520 @ 60–144 Hz` OLED | 144Hz 切频、DCI-P3 与 DSI PHY v7.2 ULPS 针对该面板实测签收 |
 | **实机基线固件** | `OPD2515_16.0.8.310(CN01)` | 建议相近原厂固件版本，保留原厂 Gunyah EL2 |
 
+> **重要须知：单靠 `184 MiB` 启动镜像无法直接开机！**  
+> 本仓库发布的 `opd2515-macos-27.3-boot.img`（`184 MiB`）仅包含引导器、XNU 内核、硬件驱动、Turnip GPU 插件与空白 `306 GiB` Data 稀疏种子，**不含 Apple 版权所有的 `16.395 GiB` macOS 27.3 操作系统本体**。  
+> **首次在全新 OPPO Pad Mini 上安装，必须先按 [docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md) 完成 0→1 前置准备**（解锁 Root → 部署 GBL → 划出 `328 GiB` `p16 unixnu` → 用 `scripts/build_shngroot.py` 从 Apple 官方 `26C5035r` IPSW 构建并写入 `16.395 GiB SHNGROOT v2` → 用 `scripts/extract_vendor_fw.sh` 提取本机视频/传感器固件 → 首次运行一次 `bash scripts/boot_macos.sh --init-data` 初始化 `306 GiB SHNGDATA`）。
+
 ### 2. 引导前置条件清单
 
-| 序号 | 前置条件 | 内存尝鲜 (`fastboot boot`) | 脱线双系统 (`unixnu_esp`) |
-|:-:|---|:-:|:-:|
-| 1 | 宿主机已安装 `zstd`、`fastboot`、`python3`（双系统还需 `adb`） | 必需 | 必需 |
-| 2 | 平板确认为 **OPPO Pad Mini (`OPD2515` / `OP6548L1`)** 且 **Bootloader 已解锁** | 必需 | 必需 |
-| 3 | 已部署支持 AArch64 EFI 启动的 **GBL Fastboot（仅支持 GBL，不支持 Android 原厂 Fastboot，`fastboot getvar product` 须返回 `canoe`）** | 必需 | 必需 |
-| 4 | LUN0 `p16 unixnu` 已准备好对应版本的 macOS 27.3 `VerifiedRoot` 系统分区与持久化 `Data` 卷 | 必需 | 必需 |
-| 5 | 原厂 Android 具备 Root（如 KernelSU / Magisk，用于只读备份与部署 `p17` / `BOOTENTRIES`） | 可选 | 必需 |
-| 6 | 已完成 LUN0 主/备 GPT 与 `efisp` 原始只读备份 | 建议 | 强制必需 |
+| 序号 | 前置条件 | 首次从零装机 (0→1) | 日常内存启动 (`fastboot boot`) | 脱线双系统 (`unixnu_esp`) |
+|:-:|---|:-:|:-:|:-:|
+| 1 | 宿主机已安装 `zstd`、`fastboot`、`python3`（装机与双系统还需 `adb`，macOS 装机另需 `blacktop/tap/ipsw`） | 必需 | 必需 | 必需 |
+| 2 | 平板确认为 **OPPO Pad Mini (`OPD2515` 512 GB)**、**Bootloader 已解锁**且具备 Root（KernelSU/Magisk） | 必需 | 仅需已解锁 | 必需 |
+| 3 | 已部署支持 AArch64 EFI 启动的 **GBL Fastboot（仅支持 GBL，不支持 Android 原厂 Fastboot，`fastboot getvar product` 须返回 `canoe`）** | 必需 | 必需 | 必需 |
+| 4 | LUN0 `p16 unixnu`（`>= 327.01 GiB`，推荐 `328 GiB`）已通过 `scripts/build_shngroot.py` 写入 `16.395 GiB` macOS 27.3 (`26C5035r`) `SHNGROOT v2` 根系统盘 | 必需 | 必需 | 必需 |
+| 5 | `p16` 中段 `306 GiB` `SHNGDATA` 已执行过一次 `bash scripts/boot_macos.sh --init-data` 完成持久化初始化 | 必需（仅首次） | 已完成 | 已完成 |
+| 6 | 已用 `scripts/extract_vendor_fw.sh` 从本机 Android 提取 `vpu40_1v.mbn` + `sensors_registry.bin` 并拷入 macOS `/Users/macos/Library/Firmware/` | 必需（硬解/旋屏） | 已完成 | 已完成 |
+| 7 | 已完成 LUN0 主/备 GPT 与 `efisp` 原始只读备份 | 强制必需 | 建议 | 强制必需 |
 
 ### 3. 一键只读检查前置条件（0 写盘，强烈建议引导前先跑！）
 
@@ -272,9 +282,14 @@ bash scripts/check_prereqs.sh
 
 ---
 
-## 3 分钟手动快速上手
+## 快速上手路径
 
-### 方式一：零写盘内存尝鲜（推荐首次体验，重启秒回 Android）
+### 阶段 0：全新 OPPO Pad Mini 从零安装（首次必读，只需做一次）
+
+如果你的平板是刚解锁的新机（还没有 `p16 unixnu` 分区和 `16.4 GiB` macOS 系统盘），请先按完整 7 步教程操作（仓库已内置自动化构建与哈希校验脚本）：
+**[docs/FIRST_TIME_INSTALL.md · 从零安装与 100% 可复现前置教程（0→1）](docs/FIRST_TIME_INSTALL.md)**
+
+### 阶段 1：日常零写盘内存启动（已完成阶段 0 后）
 
 ```bash
 # 1. 克隆本公开仓库
@@ -285,21 +300,16 @@ cd OPPO-Pad-Mini-macOS-Release
 # 3. 先做纯只读前置条件体检（0 写盘，核验 product=canoe 与镜像 SHA-256）
 bash scripts/check_prereqs.sh
 
-# 4. 运行一键校验 + 解压 + 纯内存启动脚本（绝不写盘！）
+# 4a. 【仅全新装机第一次启动】初始化 306 GiB 持久化 SHNGDATA Data 卷（切勿日常重复执行）：
+bash scripts/boot_macos.sh --init-data
+
+# 4b. 【日常每次启动】运行一键校验 + 解压 + 纯内存启动脚本（绝不写盘、保留全部数据！）：
 bash scripts/boot_macos.sh
 ```
 
-> 也可以手动解压并启动：
-> ```bash
-> zstd -d releases/opd2515-macos-27.3-boot.img.zst -o releases/opd2515-macos-27.3-boot.img
-> fastboot devices
-> fastboot getvar product   # 确认返回 canoe
-> fastboot boot releases/opd2515-macos-27.3-boot.img
-> ```
->
 > **初始系统登录凭据**：镜像内预置的初始管理员账户名与密码均为 **`macos`**（用户名：`macos`，密码：`macos`；同样适用于首次 SSH 登录与 `sudo`，建议首次进入桌面后在「系统设置 → 用户与群组」中按需修改密码）。
 
-### 方式二：脱离电脑线无损双系统（出门不带线，开机一键选 Android / macOS）
+### 阶段 2：脱离电脑线无损双系统（出门不带线，开机一键选 Android / macOS）
 
 完整分步说明、GPT 分区类型 **`0700` 防踩坑必读红线**、双内核保底部署以及 **1 分钟无损回滚方案**，请务必通读：
 **[docs/DUALBOOT_GUIDE.md · 脱离电脑线无损双系统完整教程](docs/DUALBOOT_GUIDE.md)**

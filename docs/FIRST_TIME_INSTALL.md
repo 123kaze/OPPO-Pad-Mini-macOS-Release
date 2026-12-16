@@ -40,7 +40,7 @@
 |---|---|
 | **机型** | **OPPO Pad Mini（`OPD2515` / `OP6548L1`，骁龙 8 Gen 5 `SM8845P`）** |
 | **存储容量（重要）** | 本发布包内置的持久化 `scratch-data.img` 种子为 **`306 GiB`**，要求 `p16 unixnu` 分区容量 **`>= 327.01 GiB`**（推荐 **`328.00 GiB`**，以便后续再从尾部切 `512 MiB` 做脱线双系统 `p17 unixnu_esp`），因此直接开箱适配 **512 GB 版本**（Android `userdata` 保留 `129.59 GiB`）。<br>注：256 GB 机型无法直接容纳 `306 GiB` 种子，需另行基于 UniXNU `seed-data-grow.py` 生成较小容量的 `scratch-data.img` 并替换进镜像。 |
-| **参考基线固件** | `OPD2515_16.0.8.310(CN01)` |
+| **参考基线固件** | `OPD2515_16.0.8.310(CN01)`（**无需强制严格锁死同一小版本**——只要同属 ColorOS 16 且 `abl` 仍支持 GBL `product=canoe` 通常可直接兼容；仅当跨大版本 OTA 导致 GBL 失效、保留内存/SMMU 报错或 Wi-Fi/蓝牙/音频/视频固件不兼容时，再对齐回 `.310` 基线；另建议保持在 `_a` 槽位以与蓝牙固件分区 `bluetooth_a` 一致） |
 | **宿主机环境** | **第 4 步构建 `SHNGROOT v2` 必须使用 macOS 宿主机（Apple Silicon 或 Intel）**——实测 Apple 官方 `26C5035r` IPSW 中的 `OS` (`141-22233-021.dmg.aea`) 与 `SystemOS` (`141-22145-021.dmg.aea`) 均为 Apple AEA 加密镜像，解密需要 macOS 原生 `/usr/bin/aea` 与 `blacktop/tap/ipsw`。日常启动（`boot_macos.sh`）支持 macOS / Linux。宿主机需预留至少 **40 GiB** 临时磁盘空间（构建并写入完成后可删除缓存）。 |
 
 ---

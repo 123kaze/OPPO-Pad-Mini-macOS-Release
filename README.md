@@ -253,7 +253,7 @@ bash scripts/check_prereqs.sh
 
 ```bash
 # 1. 克隆本公开仓库
-git clone <YOUR_REPO_URL>
+git clone https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release.git
 cd OPPO-Pad-Mini-macOS-Release
 
 # 2. 按上方「如何进入 GBL Fastboot」4 步操作，待屏幕显示 FASTBOOT MODE 后用 USB-C 线连接电脑

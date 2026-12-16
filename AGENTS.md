@@ -1,0 +1,61 @@
+# AGENTS.md — AI Agent 自动引导 OPPO Pad Mini (OPD2515) 启动原生 macOS 操作规范
+
+> 本文件面向在本公开仓库中协助用户检查环境、引导启动或配置脱线双系统的所有 AI 编程助手（Claude Code / Codex / Cursor / Antigravity / T3 Code 等）。执行任何命令前，**必须**严格遵守以下安全红线与标准流程。
+
+---
+
+## 一、不可违背的安全红线（Hard Safety Redlines）
+
+1. **绝不盲刷底层分区**：
+   - **严禁**对 `boot_a`、`boot_b`、`abl_*`、`xbl_*`、`efisp`（`sde88`）、`persist`、`userdata` 执行 `fastboot flash`、`fastboot erase` 或 `fastboot format`。
+   - 联机体验启动**只允许**使用纯内存临时启动：`fastboot boot releases/opd2515-macos-27.3-boot.img`（推荐通过 `bash scripts/boot_macos.sh` 执行）。
+2. **绝不向非适配机型强行引导**：
+   - 本镜像**仅实机验证适配 OPPO Pad Mini（`OPD2515` / `OP6548L1`，高通 SM8845P `canoe`，12 GB / 512 GB，BOE XN254 8.8" OLED）**。
+   - 体检若发现 `ro.product.model`/`ro.product.device` 非 `OPD2515`/`OP6548L1`，或 `fastboot getvar product` 非 `canoe`，**必须立即中止操作**并向用户预警，禁止强行继续。
+3. **区分 GBL Fastboot 与原厂 ABL Fastboot**：
+   - 只有 **GBL Fastboot**（`fastboot getvar product` 返回 `canoe`）支持引导 `UniXNU.efi` 镜像。
+   - **严禁**使用 `adb reboot bootloader` 进入 GBL（它会进入不支持 EFI 的原厂 ABL Fastboot）。请引导用户在关机状态下按住 **电源键 + 音量上键** 进入 GBL Fastboot（若设备已在运行本版 macOS，可通过 USB-C 串口发 `reboot gbl` 0 按键进入）。
+4. **改盘 / 部署脱线双系统前强制“只读体检 + 离线备份 + 用户二次确认”**：
+   - 未经用户**明确文字批准**，绝不执行任何 `sgdisk` 分区调整、`mkfs.fat` 格式化或 `/mnt/vendor/persist/efisp/` 写入。
+   - 任何写入前必须先完成 `backup-dualboot/` 全量只读备份（LUN0 主/备 GPT + `sde88` + `BOOTENTRIES.orig`）并核验 SHA-256。
+   - 新建 `p17 unixnu_esp` 时，GPT 分区类型**必须为 `0700`（Microsoft Basic Data），严禁设为 `EF00`**（避免抢占 LUN4 原厂 `efisp`）。
+5. **禁止 Fastboot 死等**：
+   - 调用 `fastboot boot` 前，必须先运行 `bash scripts/check_prereqs.sh` 或短超时检查 `fastboot devices` + `fastboot getvar product`，设备未就绪时立即提示用户按键进入 GBL Fastboot，绝不卡死在 `< waiting for any device >`。
+
+---
+
+## 二、标准引导执行流程（按用户意图二选一）
+
+### 模式 A：零写盘纯内存快速体验（默认首选，零风险）
+
+1. **只读前置条件体检**：
+   ```bash
+   bash scripts/check_prereqs.sh
+   ```
+   - 若缺少 `zstd` 或 `fastboot`，引导用户安装（macOS: `brew install zstd android-platform-tools`；Ubuntu/Debian: `sudo apt install zstd android-tools-fastboot`）。
+   - 若尚未检测到 GBL Fastboot 设备，先执行 `bash scripts/boot_macos.sh --decompress-only` 预解压并校验 SHA-256，同时清晰指导用户：**关机状态下连接 USB-C 数据线，按住「电源键 + 音量上键」进入 GBL Fastboot**。
+2. **确认就绪并纯内存启动**：
+   - 用户确认进入 GBL Fastboot 后，再次运行 `bash scripts/check_prereqs.sh` 确认 `Fastboot product = canoe` 且 `FAIL: 0`。
+   - 执行：
+     ```bash
+     bash scripts/boot_macos.sh
+     ```
+3. **可选：实时观测启动日志与验收健康态**：
+   - 引导发出后，可运行 `python3 scripts/usb_console.py` 观察串口输出，待控制台就绪后发送只读命令 `sys snap`，核验 `smmu_err=0` 与桌面点亮。
+4. **引导安装随行 iPadOS 交互套件（首次体验推荐）**：
+   - 提示用户按 [docs/BOOT_GUIDE.md](docs/BOOT_GUIDE.md) 将 `releases/companion/OPDTouchControl.app.tar.zst`（液态玻璃控制中心 + 类 iPadOS 虚拟键盘 + 自动旋屏）与 `OPDUnlock-kit.tar.zst`（大按钮 PIN & 九宫格锁屏）部署到平板。
+
+### 模式 B：脱离电脑线无损双系统部署（仅在用户明确要求时执行）
+
+1. 完整通读 [docs/DUALBOOT_GUIDE.md](docs/DUALBOOT_GUIDE.md) 与 [docs/FAQ_AND_RECOVERY.md](docs/FAQ_AND_RECOVERY.md)。
+2. 运行 `bash scripts/check_prereqs.sh` 核验当前设备为 `OPD2515`、已解锁、具备 Root 且 `p16 unixnu` 已就绪。
+3. 执行只读备份（导出 `sda-gpt-primary.bin`、`sda-gpt-backup.bin`、`efisp-sde88.bin`、`BOOTENTRIES.orig` 并校验 SHA-256），同时运行 `python3 scripts/extract_esp_kit.py releases/opd2515-macos-27.3-boot.img --out esp-stage` 在本地准备好双内核 ESP 文件树。
+4. **向用户展示精确分区规划与 1 分钟回滚方案，获得用户明确同意后**，再按 `docs/DUALBOOT_GUIDE.md` 创建 `0700` FAT32 `p17 unixnu_esp`、拷贝 `/EFI/`、追加 `/mnt/vendor/persist/efisp/BOOTENTRIES` 并验证重启。
+
+---
+
+## 三、异常排障与安全退路
+
+- **镜像校验失败**：严禁启动受损镜像，提示重新 `git pull` 或检查网络下载完整性。
+- **进入桌面后锁屏异常**：通过 USB-C `en1` IPv6 SSH 或 Wi-Fi SSH 运行 `OPDUnlock` 包内的 `sudo bash restore_authdb.sh` 1 秒恢复原生登录界面。
+- **卡死或黑屏无响应**：优先串口输入 `reboot gbl`（或 SSH 执行 `sysctl -w kern.opd2515_reboot_gbl=1`）；若均无响应，请用户长按 **电源键 10 秒** 强制重启即可回到原厂 Android 或重新进入 GBL Fastboot。

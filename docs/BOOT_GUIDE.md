@@ -8,10 +8,20 @@
 
 | 项目 | 要求说明 |
 |---|---|
-| **设备型号** | **OPPO Pad Mini（`OPD2515` / `OP6548L1`，高通 SM8845P / 12 GB RAM / 512 GB UFS 4.0）** |
+| **设备型号（唯一实机验证）** | **OPPO Pad Mini（`OPD2515` / `OP6548L1` / `ivy`，高通 SM8845P / 12 GB LPDDR5X / 512 GB UFS 4.0 / BOE XN254 8.8" OLED / 基线固件 `OPD2515_16.0.8.310(CN01)`）** |
 | **Bootloader & GBL** | 已解锁 Bootloader，且已部署支持 AArch64 EFI 启动的 **GBL / SuperFb（`product=canoe`）** 环境 |
 | **macOS 磁盘镜像分区** | LUN0 `p16 unixnu` 已写入对应版本的只读 `VerifiedRoot` 系统镜像（`macOS 27.3 26C5035r`）与持久化 `SHNGDATA` APFS `Data` 卷 |
 | **宿主机工具** | macOS / Linux 宿主机安装 `fastboot`（Android Platform-Tools）、`zstd`、`python3`（可选，用于串口调试） |
+
+### 快速只读自检（0 写盘，强烈建议先跑）
+
+在执行任何引导命令前，先运行仓库自带的只读体检脚本自动核验工具链、镜像校验、机型与设备状态：
+
+```bash
+bash scripts/check_prereqs.sh
+```
+
+> 也可以直接把项目交给支持 `AGENTS.md` 的 AI 助手（Claude Code / Codex / Cursor / Antigravity / T3 Code），发送 `README.md` 中的一句话提示词让 AI 自动帮你体检并安全引导！
 
 > 💡 **重要区分：GBL Fastboot vs 原厂 ABL Fastboot**  
 > - **GBL Fastboot**（开机长按 **电源键 + 音量上键** 进入）：`fastboot getvar product` 返回 `canoe`，支持直接引导 AArch64 `UniXNU.efi` 镜像。  

@@ -12,19 +12,16 @@
 > **不是远程桌面，不是 VNC，不是模拟器，不是套壳。**  
 > 这是直接裸金属运行在高通 **骁龙 8 Gen 5（SM8845P / 8 核 Oryon）+ Adreno 829 Metal GPU + 306 GiB UFS 4.0** 上的**原生 ARM64e macOS 27.3（Golden Gate `26C5035r`）**——支持 **60/90/120/144Hz OLED 真高刷**、**原生 AirDrop 隔空投送**、**AV1 10-bit 600fps 硬件解码**、**全套类 iPadOS 液态玻璃触控/软键盘/自动旋屏/PIN 手势锁屏**，以及**脱离电脑线的无损 Android ↔ macOS 真双系统**！
 
-[🚀 3 分钟零写盘尝鲜](docs/BOOT_GUIDE.md) · [💽 脱离电脑线无损双系统教程](docs/DUALBOOT_GUIDE.md) · [✨ iPadOS 交互与硬件深度解析](docs/FEATURES_SHOWCASE.md) · [🛡️ 安全红线与救砖手册](docs/FAQ_AND_RECOVERY.md) · [📦 校验清单](releases/SHA256SUMS.txt)
+[🤖 AI 一句话自动引导](#-ai-agent-一句话自动引导启动) · [📱 适配机型与前置检查](#-实机适配机型与引导前置条件) · [🚀 零写盘尝鲜](docs/BOOT_GUIDE.md) · [💽 无损双系统教程](docs/DUALBOOT_GUIDE.md) · [⚠️ 风险说明](#️-风险说明与免责声明) · [📦 校验清单](releases/SHA256SUMS.txt)
 
 </div>
 
 ---
 
-## 🔥 为什么说这是「掌上移动生产力」的维度打击？
+## 🔥 核心亮点：告别蓝牙键鼠，裸机纯触控玩转满血 2K 144Hz 掌上 macOS！
 
-多年以来，极客和开发者一直在问同一个问题：**为什么不能有一台揣进大衣口袋的 8.8 寸小平板，既拥有 iPadOS 指尖起舞的优雅触控，又跑着完整无阉割的桌面级 macOS？**
-
-现在，**它真的来了**——而且一出手就是降维打击的顶配体验：
-
-1. **🫧 把 iPadOS 的灵魂交互，彻底焊进桌面级 macOS 27.3**
+1. **🫧 无需外接蓝牙键鼠——把 iPadOS 的灵魂交互焊进桌面级 macOS 27.3，纯手指搞定全部日常操作！**
+   - **裸机即满血移动生产力**：得益于全栈自研的类 iPadOS 触控生态，出门**根本不需要多背一套蓝牙键盘和鼠标**——单靠双手握持这台 8.8 寸小平板，网页浏览、多窗口办公、文件管理、AirDrop 传图、写代码敲终端、锁屏解锁与双系统切换全部指尖丝滑直达！
    - **原生 5 点电容直触 + 虚拟触控板双模秒切**：激活 macOS 27.3 原生触控体系（36pt 隐形热区、红黄绿交通灯放大、触控加宽菜单），并**解锁原生「系统设置 → 触控板」全部 11 项多指手势**，四指双击在「直触点按」与「精准触控板」之间毫秒级无缝热切！
    - **比 iPadOS 更懂生产力的 Liquid Glass 虚拟键盘**：零延迟 6 键无冲（6KRO）、停靠全宽 / 悬浮迷你双形态自由切换、Key Flicks 上划输入符号、顶部专属**日常 & 终端快捷键栏（`⌘C/V`、`^C/^D/^L/^R/Home/End`）**、任意按键长按变身 **2D 触控板精准移动光标**、密码框零权限自动弹出！
    - **四向全自动硬件旋屏（`0° / 90° / 180° / 270°`）**：ADSP SSC 6 轴 IMU 驱动，四向 100% 零拷贝硬件直出，**触控坐标 + 实体音量键方向随握持角度自动对齐**，附带清透液态玻璃旋转提示 HUD！
@@ -163,25 +160,86 @@
 | [`releases/efi/unixnu.toml.template`](releases/efi/unixnu.toml.template) | 1.5 KiB | 双内核保底菜单模板（`Stable` + `Next / Canary`） |
 | [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 418 KiB | 1:1 原厂清透 Liquid Glass 触控控制中心 + 类 iPadOS 虚拟键盘 + 旋屏 + 双系统切换 App |
 | [`releases/companion/OPDUnlock-kit.tar.zst`](releases/companion/OPDUnlock-kit.tar.zst) | 202 KiB | 8.8 寸大按钮 Liquid Glass PIN & 3×3 手势锁屏解锁插件 + 守护进程 + 1 秒紧急恢复脚本 |
+| [`scripts/check_prereqs.sh`](scripts/check_prereqs.sh) | — | **100% 只读前置条件一键体检脚本**（核验宿主机工具、SHA-256、机型 `OPD2515`、解锁状态、GBL `canoe` 与分区就绪度） |
 | [`scripts/boot_macos.sh`](scripts/boot_macos.sh) | — | 一键校验 SHA-256 + 解压 + 检测 GBL Fastboot 就绪 + 纯内存 `fastboot boot` 脚本 |
 | [`scripts/extract_esp_kit.py`](scripts/extract_esp_kit.py) | — | 零依赖 Python 提取脚本：从启动镜像一键拆出脱线双系统 `UniXNU.efi` 与 FAT32 Payloads |
 | [`scripts/usb_console.py`](scripts/usb_console.py) | — | USB-C CDC-ACM 串口日志监控与热调试工具 |
+| [`AGENTS.md`](AGENTS.md) | — | AI Agent 专属安全操作规范（配合下方「一句话提示词」实现全自动只读体检与安全引导） |
 
 ---
 
-## 🚀 3 分钟快速上手
+## 📱 实机适配机型与引导前置条件
+
+### 1. 实机已验证适配机型（请严格核对！）
+
+| 核验维度 | 实机已验证真值 | 兼容性说明 |
+|---|---|---|
+| **设备名称 / 型号** | **OPPO Pad Mini（`OPD2515` / 内部代号 `OP6548L1` / `ivy`）** | **唯一完成全栈实机验证机型**，严禁在其他品牌或非 SM8845P 平板上盲目引导 |
+| **处理器平台** | 高通骁龙 8 Gen 5（`SM8845P` / `alor` / `canoe`，8 核 Oryon） | 依赖实机 `canoe` 设备树与 SMMU 上下文布局 |
+| **内存与存储规格** | **12 GB LPDDR5X + 512 GB UFS 4.0** | 其他存储/内存版本（如 256 GB / 16 GB）的 DDR 窗口或 LUN0 分区偏移可能存在差异，操作前请先只读核对 |
+| **屏幕面板** | BOE XN254 8.8" `1680×2520 @ 60–144 Hz` OLED | 144Hz 切频、DCI-P3 与 DSI PHY v7.2 ULPS 针对该面板实测签收 |
+| **实机基线固件** | `OPD2515_16.0.8.310(CN01)` | 建议相近原厂固件版本，保留原厂 Gunyah EL2 |
+
+### 2. 引导前置条件清单
+
+| 序号 | 前置条件 | 内存尝鲜 (`fastboot boot`) | 脱线双系统 (`unixnu_esp`) |
+|:-:|---|:-:|:-:|
+| 1 | 宿主机已安装 `zstd`、`fastboot`、`python3`（双系统还需 `adb`） | ✅ 必需 | ✅ 必需 |
+| 2 | 平板确认为 **OPPO Pad Mini (`OPD2515` / `OP6548L1`)** 且 **Bootloader 已解锁** | ✅ 必需 | ✅ 必需 |
+| 3 | 已部署支持 AArch64 EFI 启动的 **GBL / SuperFb（`product=canoe`）** 引导环境 | ✅ 必需 | ✅ 必需 |
+| 4 | LUN0 `p16 unixnu` 已准备好对应版本的 macOS 27.3 `VerifiedRoot` 系统分区与持久化 `Data` 卷 | ✅ 必需 | ✅ 必需 |
+| 5 | 原厂 Android 具备 Root（如 KernelSU / Magisk，用于只读备份与部署 `p17` / `BOOTENTRIES`） | ⚪ 可选 | ✅ 必需 |
+| 6 | 已完成 LUN0 主/备 GPT 与 `efisp` 原始只读备份 | ⚪ 建议 | ✅ 强制必需 |
+
+### 3. 一键只读检查前置条件（0 写盘，强烈建议引导前先跑！）
+
+```bash
+# 纯只读自动检测：宿主机工具 + 镜像 SHA-256 + 机型 OPD2515 + 解锁状态 + GBL(canoe) + 分区就绪度
+bash scripts/check_prereqs.sh
+```
+
+> 也可以手动分项快速核验：
+> - **Android 开机态（USB 调试已开）**：
+>   ```bash
+>   adb shell getprop ro.product.model          # 应含 OPD2515
+>   adb shell getprop ro.boot.flash.locked      # 0 表示已解锁
+>   adb shell su -c "ls -l /dev/block/by-name/unixnu /mnt/vendor/persist/efisp/BOOTENTRIES"
+>   ```
+> - **GBL Fastboot 态（关机按住「电源键 + 音量上键」进入）**：
+>   ```bash
+>   fastboot devices                            # 应列出设备序列号
+>   fastboot getvar product                     # 必须返回 canoe（而非原厂 ABL！）
+>   ```
+
+---
+
+## 🤖 AI Agent 一句话自动引导启动
+
+本仓库已内置面向 AI 助手的安全操作规范 **[AGENTS.md](AGENTS.md)**（强制只读体检先行、严禁盲刷关键分区、严禁 `EF00` 误设、自动核验 SHA-256 与机型）。  
+克隆本仓库后，直接用 **Claude Code / Codex / Cursor / Antigravity / T3 Code** 打开本目录，复制下面**任意一句话**发给你的 AI 助手即可全自动带你完成体检与启动：
+
+- **① 零写盘纯内存尝鲜启动（推荐首次使用）**：
+  > 请严格阅读并遵守本仓库的 `AGENTS.md`，先运行 `scripts/check_prereqs.sh` 只读检查我的电脑环境和 OPPO Pad Mini (`OPD2515`) 前置条件，缺什么明确告诉我如何补齐；全部检查通过后用 `scripts/boot_macos.sh` 帮我纯内存零写盘引导启动原生 macOS 27.3，并告诉我怎么看启动日志和安装随行触控套件。
+
+- **② 检查前置条件并部署脱离电脑线无损双系统**：
+  > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/DUALBOOT_GUIDE.md`，先执行只读前置条件体检和离线分区/efisp 完整备份，核对无误并向我展示精确变更清单与 1 分钟回滚方案、经我明确确认后，再协助我部署脱离电脑线的 `0700` FAT32 双系统引导。
+
+---
+
+## 🚀 3 分钟手动快速上手
 
 ### 方式一：零写盘内存尝鲜（推荐首次体验，重启秒回 Android）
-
-> 前置要求：OPPO Pad Mini（`OPD2515`）已解锁 Bootloader、已部署 GBL/SuperFb 引导环境，且已按 [引导教程](docs/BOOT_GUIDE.md) 准备好 macOS `VerifiedRoot` 系统分区与持久化 `Data` 分区。
 
 ```bash
 # 1. 克隆本公开仓库
 git clone <YOUR_REPO_URL>
 cd OPPO-Pad-Mini-macOS-Release
 
-# 2. 平板关机状态下按住「电源键 + 音量上键」进入 GBL Fastboot（product=canoe）
-# 3. 运行一键校验 + 解压 + 纯内存启动脚本（绝不写盘！）
+# 2. 先做纯只读前置条件体检（0 写盘）
+bash scripts/check_prereqs.sh
+
+# 3. 平板关机状态下按住「电源键 + 音量上键」进入 GBL Fastboot（product=canoe）
+# 4. 运行一键校验 + 解压 + 纯内存启动脚本（绝不写盘！）
 bash scripts/boot_macos.sh
 ```
 
@@ -189,6 +247,7 @@ bash scripts/boot_macos.sh
 > ```bash
 > zstd -d releases/opd2515-macos-27.3-boot.img.zst -o releases/opd2515-macos-27.3-boot.img
 > fastboot devices
+> fastboot getvar product   # 确认返回 canoe
 > fastboot boot releases/opd2515-macos-27.3-boot.img
 > ```
 
@@ -199,8 +258,18 @@ bash scripts/boot_macos.sh
 
 ---
 
-## ⚠️ 免责声明与安全红线
+## ⚠️ 风险说明与免责声明
 
-- **严禁盲刷关键分区**：Bring-up 及日常尝鲜仅使用 `fastboot boot` 内存启动；**绝不要**对 `boot_a`、`abl_*`、`xbl_*`、`efisp`（`sde88`）、`persist` 执行 `fastboot flash` 或 `erase`。
-- **改盘前必先全量只读备份**：部署脱线双系统前，请务必按 [双系统教程](docs/DUALBOOT_GUIDE.md) 备份 LUN0/LUN4 GPT 扇区与 `efisp` 原始镜像，确保随时 1 分钟无损回滚。
-- 本项目为社区硬件移植研究与个人极客分享，与 Apple Inc.、OPPO 及 Qualcomm 无任何官方关联；刷机与双系统分区存在固有风险，请确认已做好数据备份后自行承担操作责任。
+在下载、引导或部署双系统之前，请务必完整阅读并充分评估以下风险，**确认接受并自行承担全部后果后再行操作**：
+
+1. **解锁 Bootloader 与官方保修 / 安全特性风险**：
+   - 解锁 Bootloader 会清除设备数据，可能导致官方保修失效、TEE / Play Integrity / Widevine L1 高清版权认证降级，以及部分银行/政企应用触发环境检测。
+2. **机型不匹配与误操作变砖风险**：
+   - 本镜像**仅实机验证适配 OPPO Pad Mini（`OPD2515` 12GB/512GB）**，切勿在其他机型或未核验硬件规格的设备上强行启动或写入分区。
+   - **严禁**对 `boot_a`、`abl_*`、`xbl_*`、`efisp`（`sde88`）、`persist` 执行 `fastboot flash`、`erase` 或 `format`；部署双系统时若误将 `p17 unixnu_esp` 设为 `EF00`（而非 `0700`），将导致原厂引导配置错乱，必须严格遵守文档操作。
+3. **数据丢失风险（务必先备份）**：
+   - 任何涉及调整 LUN0 GPT 分区表的脱线双系统部署，均存在因断电、命令输错或扇区边界误判引发 Android `userdata` 或 macOS `Data` 卷数据丢失的风险；操作前**必须**把重要个人数据及原始 GPT/`efisp` 备份到外部电脑。
+4. **研究型移植系统稳定性与硬件边界提醒**：
+   - 本项目属于社区底层的硬件移植与前沿探索，不提供任何商业级稳定性承诺；尽管已实机通过长时间压测与 `smmu_err=0` 验收，仍可能在极端场景下出现偶发重启、应用兼容差异或耗电偏高（真深度休眠、快充协议与 USB-C Host 仍在持续演进中，长时间高负载请注意机身散热与电量，切勿将其用于关键任务或唯一主力数据盘）。
+5. **知识产权与免责声明**：
+   - 本仓库为独立技术研究与个人极客分享，与 **Apple Inc.**、**OPPO** 及 **Qualcomm** 均无任何官方关联、授权或背书。所有脚本、文档与引导件均按“现状（AS IS）”提供，不对任何直接或间接的设备损坏、数据丢失或收益损失承担责任。

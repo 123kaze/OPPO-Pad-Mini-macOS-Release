@@ -32,7 +32,7 @@
 > **Not remote desktop. Not VNC. Not an emulator. Not a skin.**  
 > This is **native ARM64e macOS 27.3 (Golden Gate `26C5035r`)** running bare-metal on **Qualcomm Snapdragon 8 Gen 5 (SM8845P / 8-core Oryon) + Adreno 829 Metal GPU + 306 GiB UFS 4.0** — featuring **60/90/120/144Hz true OLED refresh switching**, **native AirDrop**, **AV1 10-bit 600fps hardware decoding**, **a complete iPadOS-inspired Liquid Glass touch / virtual keyboard / auto-rotation / PIN & pattern lockscreen suite**, and **untethered, lossless Android ↔ macOS dual-boot**.
 
-[AI One-Sentence Boot](#ai-agent-one-sentence-auto-boot) · [Downgrade, Unlock & Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [First-Time Setup (0→1)](docs/FIRST_TIME_INSTALL.md) · [Daily Boot](docs/BOOT_GUIDE.md) · [Untethered Dual-Boot](docs/DUALBOOT_GUIDE.md) · [Risk Warning](#risk-warning-and-disclaimer) · [SHA-256 Checksums](releases/SHA256SUMS.txt)
+[AI One-Sentence Boot](#ai-agent-one-sentence-auto-boot) · [Downgrade, Unlock & Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [First-Time Setup (0→1)](docs/FIRST_TIME_INSTALL.md) · [Safe Upgrade (v0.1.0→v0.2.0)](docs/UPGRADE_GUIDE.md) · [Daily Boot](docs/BOOT_GUIDE.md) · [Untethered Dual-Boot](docs/DUALBOOT_GUIDE.md) · [Risk Warning](#risk-warning-and-disclaimer) · [SHA-256 Checksums](releases/SHA256SUMS.txt)
 
 </div>
 
@@ -51,6 +51,9 @@ Clone this repository, open it in **Claude Code / Codex / Cursor / Antigravity /
 
 - **3. Deploy Untethered Lossless Dual-Boot**:
   > Please strictly follow `AGENTS.md` and `docs/DUALBOOT_GUIDE.md`: first run the read-only prerequisite check and full offline backup of the GPT and `efisp`, show me the exact partition plan and 1-minute rollback procedure for my explicit approval, and only after I confirm help me deploy the untethered `0700` FAT32 dual-boot setup.
+
+- **4. Safely Upgrade from `v0.1.0` to `v0.2.0` (Keeps `SHNGROOT` & All `306 GiB` Data)**:
+  > Please strictly follow `AGENTS.md` and `docs/UPGRADE_GUIDE.md`, and NEVER pass `--init-data`. First verify and decompress the `v0.2.0` image and run a zero-write RAM-only canary boot; if I already have `p17 unixnu_esp` dual-boot, back up `unixnu_esp` first and use `scripts/prepare_esp_upgrade.py` to stage into the `next` slot (updating only that slot's `unixnu.toml` `args` while keeping `stable` untouched), asking for my explicit confirmation before writing or promoting; finally atomically update `OPDTouchControl.app` and `opd-hw-check` and run `--doctor` to verify.
 
 ---
 
@@ -179,18 +182,18 @@ Clone this repository, open it in **Claude Code / Codex / Cursor / Antigravity /
 |---|---|:-:|---|
 | **CPU & Crypto** | Qualcomm SM8845P (8-core Oryon, up to `3.80 GHz`) | Complete | 8-core SMP, SCMI DVFS, PSCI C4, **ARMv8 `AES/PMULL/SHA1/SHA256` ISA**, 49-ch TSENS thermal |
 | **Memory** | 12 GB LPDDR5X | Complete | **`10.31 GiB`** usable in macOS, recognized as `LPDDR5X` |
-| **GPU** | Qualcomm Adreno 829 (`gen80900`) | Complete | Native Metal desktop acceleration, `NativeAdrenoMetal`, DCVS + IFPC idle collapse |
+| **GPU** | Qualcomm Adreno 829 (`gen80900`) | Complete | Native Metal desktop acceleration, `NativeAdrenoMetal` (IO coherency `cc=7`, zero-`dladdr` cache, 231-entry `primelist` shared shader cache), locked **120 Hz** (`glass_blur 118.3 fps`), DCVS + IFPC |
 | **Display** | BOE XN254 8.8" `1680×2520` OLED | Complete | **`60/90/120/144 Hz` live switching**, DCI-P3, True Tone, HBM, `2.0×/2.5×` Retina HiDPI, 4-way zero-copy rotation, **DSI PHY v7.2 ULPS `539 mW`** |
 | **Video Engine** | Qualcomm Iris 4 (`vpu40_1v`) | Complete | **H.264 / HEVC / VP9 / AV1 8&10-bit P010 HW decode (`480–630 fps`)** + H.264/HEVC HW encode + **HDR10 PQ / HLG BT.2020** passthrough |
-| **Touch & Gestures** | Goodix GT9966 32×48 Mutual-Cap HBP | Complete | **Native macOS 27.3 5-point touch** + unlocked Trackpad Settings + **all 11 multi-touch gestures** + 4-finger mode hot-switch |
-| **iPadOS UX Suite** | `OPDTouchControl.app` + `OPDUnlock` | Complete | **Auto-popup Liquid Glass virtual keyboard** (docked/floating/Key Flicks/2D cursor) + **PIN & 3×3 Pattern lockscreen** + Liquid Glass Control Center |
+| **Touch & Gestures** | Goodix GT9966 32×48 Mutual-Cap HBP | Complete | **10 MHz SPI `122 Hz` polling** + watershed/ellipse palm & edge rejection + **native macOS 27.3 5-point touch** + unlocked Trackpad Settings (11 gestures) + 4-finger mode hot-switch |
+| **iPadOS UX Suite** | `OPDTouchControl.app` v3.0 + `OPDUnlock` + `opd-hw-check` | Complete | **iPadOS 27-grade virtual keyboard** (QuickType / Split / 82 variants / 28 flicks / 36-key desktop shortcut deck) + **6 native ControlWidgets** + **13-subsystem Hardware Monitor window** + **PIN & 3×3 Pattern lockscreen** |
 | **Wi-Fi & AirDrop** | Qualcomm WCN7750 | Complete | 2.4/5 GHz 38 channels (all 16 DFS) + 802.11ax HE80/HE160 + WPA3-SAE/PMF + **native AirDrop (`awdl0`)** |
 | **Bluetooth** | Qualcomm WCN7750 BT | Complete | Native `bluetoothd`, A2DP AAC + **HFP 16 kHz mSBC call mic** + auto-reconnect across reboots |
 | **Audio & Buttons** | Dual TFA9866 + WCD9378 + SPMI Keys | Complete | Native stereo speakers + built-in mic + physical power/dynamic volume keys (`Power+Vol±` hardware dimming) |
 | **Sensor Hub** | ADSP SSC (`icm456xx` / `tcs3720` / `bu52053nvx` / `ak09919`) | Complete | **4-way auto-rotation** + under-display ALS auto-brightness + **Hall magnetic cover sleep/wake** + magnetometer |
-| **Battery & RTC** | PMIC-GLINK + PMK8550 RTC | Complete | Real battery/power/temp telemetry + **80% hysteresis charge limit** + persistent hardware RTC across cold reboots |
+| **Battery, Fast Charge & RTC** | PMIC-GLINK + Dual `SC8547D` / `WAS4783` + PMK8550 RTC | Complete | **SuperVOOC v5 fast charging** (`opd-fastchg=61` default, up to 67W monotonic curve + fail-closed host guard) + **80% hysteresis charge limit** + persistent hardware RTC |
 | **Storage & Dual-Boot** | 512 GB UFS 4.0 (LUN0) | Complete | `QD=16` GIC IRQ concurrency (**`73,648 IOPS` / `1,079 MB/s`**) + 306 GiB persistent Data + **untethered lossless dual-boot** |
-| **Roadmap** | USB-C Host/DP, deep sleep, fast charge, active stylus, cameras | Planned | See [FAQ & Roadmap](docs/FAQ_AND_RECOVERY.md) |
+| **Roadmap** | USB-C Host/DP, deep sleep, USB-PD/PPS, active stylus, cameras | Planned | See [FAQ & Roadmap](docs/FAQ_AND_RECOVERY.md) |
 
 ---
 
@@ -200,17 +203,19 @@ All release binaries are covered by SHA-256 verification ([releases/SHA256SUMS.t
 
 | Path | Size | Description |
 |---|---:|---|
-| [`releases/opd2515-macos-27.3-boot.img.zst`](releases/opd2515-macos-27.3-boot.img.zst) | ~44.7 MiB | **Full Header v0 RAMDisk boot image** (`184 MiB` decompressed) for zero-write `fastboot boot`; also embeds the full kernel/payload kit for untethered dual-boot |
+| [`releases/opd2515-macos-27.3-boot.img.zst`](releases/opd2515-macos-27.3-boot.img.zst) | ~44.8 MiB | **Full Header v0 RAMDisk boot image (v0.2.0)** (`184 MiB` decompressed) for zero-write `fastboot boot`; also embeds the full kernel/payload kit for untethered dual-boot |
 | [`releases/efi/UniXNU.efi`](releases/efi/UniXNU.efi) | 109 KiB | Untethered pure-UFS dual-boot EFI loader (with RAMDisk-first priority patch) |
 | [`releases/efi/DarwinBoot.efi`](releases/efi/DarwinBoot.efi) | 49 KiB | DarwinBoot AArch64 EFI driver |
 | [`releases/efi/unixnu.toml.template`](releases/efi/unixnu.toml.template) | 1.5 KiB | Dual-kernel fallback menu template (`Stable` + `Next / Canary`) |
-| [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 418 KiB | 1:1 translucent Liquid Glass Control Center + iPadOS-style virtual keyboard + auto-rotate + dual-boot switch app |
-| [`releases/companion/OPDUnlock-kit.tar.zst`](releases/companion/OPDUnlock-kit.tar.zst) | 202 KiB | 8.8" large-button Liquid Glass PIN & 3×3 Pattern lockscreen plugin + daemon + 1-second recovery script |
+| [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 661 KiB | **v3.0** translucent Liquid Glass Control Center + 6 native ControlWidgets + standalone Hardware Monitor window + iPadOS 27 virtual keyboard (QuickType/split/36-key deck) + auto-rotate + dual-boot switch app |
+| [`releases/companion/opd-hw-check.tar.zst`](releases/companion/opd-hw-check.tar.zst) | 7.3 KiB | New zero-dependency hardware health CLI (`opd-hw-check --doctor` / `--json`, checks 13 subsystems, 49 TSENS & `smmu_err`) |
+| [`releases/companion/OPDUnlock-kit.tar.zst`](releases/companion/OPDUnlock-kit.tar.zst) | 202 KiB | 8.8" large-button Liquid Glass PIN & 3×3 Pattern lockscreen plugin + daemon + 1-second recovery script (unchanged from v0.1.0) |
 | [`scripts/check_prereqs.sh`](scripts/check_prereqs.sh) | — | **100% read-only prerequisite checker** (host tools, SHA-256, `OPD2515` model, unlock state, GBL `canoe`, `p16 unixnu` size/`SHNGROOT`/`SHNGDATA` status) |
 | [`scripts/build_shngroot.py`](scripts/build_shngroot.py) | — | **Zero-dependency `16.395 GiB SHNGROOT v2` macOS 27.3 root image builder & pin verifier** (streams directly from Apple's official `26C5035r` IPSW and verifies all 6 `kernel.macho.vroot` SHA-256 pins) |
 | [`scripts/extract_vendor_fw.sh`](scripts/extract_vendor_fw.sh) | — | **Read-only local firmware extractor** (pulls `vpu40_1v.mbn` from your own stock Android and packs your unit's `sensors_registry.bin` via [`pack_sensors_registry.py`](scripts/pack_sensors_registry.py)) |
 | [`scripts/boot_macos.sh`](scripts/boot_macos.sh) | — | One-command SHA-256 verify + decompress + GBL Fastboot readiness check + RAM-only `fastboot boot` (includes `--init-data` first-boot initializer powered by [`patch_bootimg_args.py`](scripts/patch_bootimg_args.py)) |
 | [`scripts/extract_esp_kit.py`](scripts/extract_esp_kit.py) | — | Zero-dependency Python extractor for unpacking `UniXNU.efi` & FAT32 payloads for untethered dual-boot |
+| [`scripts/prepare_esp_upgrade.py`](scripts/prepare_esp_upgrade.py) | — | **Host-only dual-slot ESP upgrade staging script** (0 device writes: stages `kernel-next/stable` 5-file bundles, generates `SHA256SUMS`, and patches only the targeted `unixnu.toml` slot `args`) |
 | [`scripts/usb_console.py`](scripts/usb_console.py) | — | USB-C CDC-ACM serial log viewer and runtime debug helper |
 | [`AGENTS.md`](AGENTS.md) | — | Safety-first runbook for AI assistants powering automated preflight checks, 0→1 setup, and safe booting |
 

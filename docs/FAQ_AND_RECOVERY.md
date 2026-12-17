@@ -18,7 +18,7 @@
 |---|---|---|
 | **USB-C Host (xHCI) & DisplayPort 外接屏** | 🚧 待接入 | 当前 Type-C 工作在 Device 模式（提供复合串口 + `en1` 高速直连网卡）；后续将加入 xHCI Host + UCSI + DP Alt-Mode，实现扩展坞、外接键鼠 U 盘与 4K 外接双屏 |
 | **真深度休眠（`CL5/SS3` `< 800 mW`）与 DDR 动态调频** | 🚧 调优中 | 当前 DSI ULPS 息屏短时最低 `539 mW`、断充持续真息屏基线约 `2028 mW`；后续将解锁 PSCI `CL5/SS3` 与安全 DDR 降频进一步拉长合盖待机续航 |
-| **PD/PPS / SuperVOOC 快充协议** | 🚧 调研中 | 目前支持稳定慢充与 **80% 充电上限滞回护电池**；后续将在严格温控护栏下接入标准 USB-PD/PPS 快充 |
+| **SuperVOOC v5 / PD-PPS 快充协议** | ✅ SuperVOOC 已完备 / 🚧 PD 规划中 | `v0.2.0` 已打通原厂 **SuperVOOC v5 67W 快充**（`WAS4783` + 双并联 `SC8547D`，默认 `opd-fastchg=61`，带主机 fail-closed 护栏与原厂单调降流曲线，并与 **80% 充电上限滞回护电池** 联动）；第三方标准 USB-PD/PPS 快充仍在后续规划中 |
 | **主动手写笔与磁吸无线笔充** | 🚧 硬件已探明 | Goodix GT9966 硬件已确认支持 16× 亚像素主动笔（`stylus_feature=0x0003`）与 `mt5806` 无线笔充，macOS 原生 `Usage 0x20 Stylus` 管线已探明，待实体笔抓包闭环 |
 | **前后摄像头（13MP + 8MP）与闪光灯** | 🚧 待开始 | 计划后续先接入前置 8MP 视频会议与后置手电筒 |
 | **原生 AirPods 深度弹窗 / 企业级 802.1X Wi-Fi** | 🚧 持续完善 | 通用蓝牙耳机（A2DP AAC + HFP 16 kHz mSBC 通话麦）已完备；WPA2/WPA3-Personal 与 Tier-1「所有人」AirDrop 已完备 |

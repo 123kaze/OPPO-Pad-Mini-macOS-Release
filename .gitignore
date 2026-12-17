@@ -2,6 +2,7 @@
 releases/*.img
 releases/*.raw
 esp-stage/
+esp-backup/
 vendor-fw-out/
 .shngroot-cache/
 shngroot-*.img

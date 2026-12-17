@@ -63,7 +63,7 @@ sudo apt update && sudo apt install -y zstd android-tools-fastboot python3
 
 ## 三、第 2 步：校验并解压启动镜像
 
-本仓库将 `184 MiB` 完整启动镜像以 `zstd -19` 无损压缩至 `44.7 MiB`（`releases/opd2515-macos-27.3-boot.img.zst`）。
+本仓库将 `184 MiB` 完整启动镜像以 `zstd -19` 无损压缩至 `44.8 MiB`（`releases/opd2515-macos-27.3-boot.img.zst`）。
 
 ### 推荐：直接使用一键脚本（自动完成 SHA-256 校验 + 解压 + Fastboot 探活 + 内存启动）
 
@@ -125,6 +125,16 @@ mkdir -p /tmp/opdunlock && zstd -d releases/companion/OPDUnlock-kit.tar.zst -c |
 ```
 
 安装完成后，可在 `OPDTouchControl` → **触控解锁** 面板中设置 4 位 PIN 码、3×3 九宫格手势、单手偏置（偏左/居中/偏右）及隐私隐藏连线模式。如遇任何锁屏异常，可随时通过 SSH 运行包内附带的 `sudo bash restore_authdb.sh` 在 1 秒内无损恢复系统原生登录界面。
+
+### 3. 安装 `opd-hw-check`（新增零依赖硬件体检 CLI）
+
+```bash
+zstd -dc releases/companion/opd-hw-check.tar.zst | tar -xf - -C /tmp/
+# 拷贝至平板 ~/bin/opd-hw-check 并 chmod +x
+~/bin/opd-hw-check --doctor
+```
+
+> 已有 `v0.1.0` 环境的用户请直接查阅 **[从 v0.1.0 安全升级至 v0.2.0 完整指南](UPGRADE_GUIDE.md)**（无需重建根盘或清空数据）。
 
 ---
 

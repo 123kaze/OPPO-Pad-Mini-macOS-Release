@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Host-side dual-slot ESP upgrade staging helper for OPPO Pad Mini (OPD2515).
+
+Strictly read-only with respect to any physical device: NEVER runs adb, fastboot,
+or dd, and NEVER touches block devices or GPT.
+
+What it does:
+  1. Extracts the 5 kernel payload files (`kernel.macho`, `.adt`, `.vroot`,
+     `.trustcache`, `.gpuaddon`) from an uncompressed `opd2515-macos-27.3-boot.img`
+     (Android Boot Image Header v0), renaming them to `kernel-<slot>.macho*`.
+  2. Extracts the exact `args = "..."` kernel command line embedded in the new
+     boot image's `unixnu.toml` and writes `kernel-args.txt`.
+  3. Generates `Payloads/SHA256SUMS.txt` so you can verify integrity on the tablet
+     immediately after copying to `/EFI/UniXNU/Payloads/`.
+  4. If `--existing-toml` is provided, writes an updated `unixnu.toml` that modifies
+     ONLY the targeted slot entry (`macos-next` by default; `macos-stable` requires
+     `--promote-stable`), leaving the other slot and all other entries untouched,
+     and prints a token-level diff of kernel boot-args.
+
+Examples:
+  # Stage v0.2.0 into the `next` canary slot (leaves `stable` untouched):
+  python3 scripts/prepare_esp_upgrade.py releases/opd2515-macos-27.3-boot.img \\
+      --slot next --existing-toml esp-backup/unixnu.toml.orig --out esp-stage/next
+
+  # After verifying `next` boots cleanly, promote to `stable`:
+  python3 scripts/prepare_esp_upgrade.py releases/opd2515-macos-27.3-boot.img \\
+      --slot stable --promote-stable --existing-toml esp-backup/unixnu.toml.next \\
+      --out esp-stage/stable
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import plistlib
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+PAYLOAD_FILES = (
+    "kernel.macho",
+    "kernel.macho.adt",
+    "kernel.macho.vroot",
+    "kernel.macho.trustcache",
+    "kernel.macho.gpuaddon",
+)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def align_up(val: int, page: int) -> int:
+    return ((val + page - 1) // page) * page
+
+
+def extract_ramdisk_bytes(boot_img: Path) -> bytes:
+    with boot_img.open("rb") as f:
+        hdr = f.read(4096)
+    if len(hdr) < 4096 or hdr[:8] != b"ANDROID!":
+        raise ValueError(f"{boot_img} is not a valid Android boot image (missing ANDROID! magic)")
+    kernel_size, _, ramdisk_size, _, _, _, _, page_size, hdr_ver = struct.unpack_from("<9I", hdr, 8)
+    if hdr_ver != 0 or page_size not in (2048, 4096):
+        raise ValueError(f"Unsupported Android boot header version={hdr_ver}, page_size={page_size}")
+    r_off = page_size + align_up(kernel_size, page_size)
+    total = boot_img.stat().st_size
+    if r_off + ramdisk_size > total:
+        raise ValueError(f"Boot image truncated: need {r_off + ramdisk_size} bytes, got {total}")
+    with boot_img.open("rb") as f:
+        f.seek(r_off)
+        return f.read(ramdisk_size)
+
+
+def extract_from_fat32(ramdisk_path: Path, dst_dir: Path) -> str:
+    """Copy PAYLOAD_FILES into dst_dir and return unixnu.toml text."""
+    if shutil.which("mcopy") and shutil.which("mtype"):
+        for name in PAYLOAD_FILES:
+            subprocess.run(
+                ["mcopy", "-o", "-i", str(ramdisk_path), f"::/EFI/UniXNU/Payloads/{name}", str(dst_dir / name)],
+                check=True,
+            )
+        toml_text = subprocess.check_output(
+            ["mtype", "-i", str(ramdisk_path), "::/EFI/UniXNU/unixnu.toml"],
+            text=True,
+        )
+        return toml_text
+
+    if shutil.which("hdiutil"):
+        raw = subprocess.check_output(
+            ["hdiutil", "attach", "-readonly", "-nobrowse", "-plist", str(ramdisk_path)]
+        )
+        info = plistlib.loads(raw)
+        mount_point = None
+        for ent in info.get("system-entities", []):
+            if ent.get("mount-point"):
+                mount_point = Path(ent["mount-point"])
+                break
+        if mount_point is None:
+            raise RuntimeError("hdiutil attached ramdisk image without a mount-point")
+        try:
+            for name in PAYLOAD_FILES:
+                shutil.copy2(mount_point / "EFI" / "UniXNU" / "Payloads" / name, dst_dir / name)
+            return (mount_point / "EFI" / "UniXNU" / "unixnu.toml").read_text(encoding="utf-8")
+        finally:
+            subprocess.run(["hdiutil", "detach", "-quiet", str(mount_point)], check=False)
+
+    raise RuntimeError(
+        "Neither `mtools` (mcopy/mtype) nor macOS `hdiutil` was found. "
+        "Install mtools (`brew install mtools` or `apt install mtools`) and retry."
+    )
+
+
+def parse_xnu_args(toml_text: str) -> str:
+    in_entry = False
+    is_xnu = False
+    for line in toml_text.splitlines():
+        s = line.strip()
+        if s == "[[entry]]":
+            in_entry = True
+            is_xnu = False
+            continue
+        if s.startswith("["):
+            in_entry = False
+            continue
+        if in_entry and re.match(r'^type\s*=\s*"xnu"\s*$', s):
+            is_xnu = True
+        elif in_entry and is_xnu:
+            m = re.match(r'^args\s*=\s*"(.*)"\s*$', s)
+            if m:
+                return m.group(1)
+    raise ValueError("Could not find `args = \"...\"` for a `type = \"xnu\"` entry in unixnu.toml")
+
+
+def patch_slot_toml(existing_text: str, entry_id: str, new_args: str) -> tuple[str, str | None]:
+    """Replace only the `args = "..."` line inside `[[entry]]` with `id = "<entry_id>"`."""
+    lines = existing_text.splitlines(keepends=True)
+    in_entry = False
+    matched_entry = False
+    replaced = False
+    old_args: str | None = None
+    out: list[str] = []
+
+    for line in lines:
+        s = line.strip()
+        if s == "[[entry]]":
+            in_entry = True
+            matched_entry = False
+            out.append(line)
+            continue
+        if s.startswith("["):
+            in_entry = False
+            matched_entry = False
+            out.append(line)
+            continue
+        if in_entry and re.match(rf'^id\s*=\s*"{re.escape(entry_id)}"\s*$', s):
+            matched_entry = True
+            out.append(line)
+            continue
+        if in_entry and matched_entry and not replaced:
+            m = re.match(r'^(\s*args\s*=\s*)"(.*)"(\s*)$', line.rstrip("\r\n"))
+            if m:
+                old_args = m.group(2)
+                eol = "\r\n" if line.endswith("\r\n") else "\n"
+                out.append(f'{m.group(1)}"{new_args}"{m.group(3)}{eol}')
+                replaced = True
+                continue
+        out.append(line)
+
+    if not replaced:
+        raise ValueError(
+            f'Could not find `[[entry]]` with `id = "{entry_id}"` and an `args = "..."` line in the provided unixnu.toml'
+        )
+    return "".join(out), old_args
+
+
+def format_args_diff(old_args: str, new_args: str) -> str:
+    old_toks = old_args.split()
+    new_toks = new_args.split()
+    removed = [t for t in old_toks if t not in new_toks]
+    added = [t for t in new_toks if t not in old_toks]
+    if not removed and not added:
+        return "  (identical — no boot-arg changes)"
+    parts = []
+    if removed:
+        parts.append("  removed: " + " ".join(removed))
+    if added:
+        parts.append("  added:   " + " ".join(added))
+    return "\n".join(parts)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Stage dual-slot kernel payloads and patched unixnu.toml for OPD2515 ESP upgrade (host-side only)."
+    )
+    ap.add_argument("boot_img", type=Path, help="Path to uncompressed opd2515-macos-27.3-boot.img")
+    ap.add_argument(
+        "--slot",
+        choices=("next", "stable"),
+        default="next",
+        help="Target slot prefix (default: next; stable requires --promote-stable)",
+    )
+    ap.add_argument(
+        "--promote-stable",
+        action="store_true",
+        help="Explicitly allow staging files for the `stable` fallback slot",
+    )
+    ap.add_argument(
+        "--existing-toml",
+        type=Path,
+        default=None,
+        help="Path to current unixnu.toml pulled from p17 unixnu_esp; writes patched copy to <out>/unixnu.toml",
+    )
+    ap.add_argument("--out", type=Path, required=True, help="Local host output directory (never a block device)")
+    args = ap.parse_args()
+
+    if args.slot == "stable" and not args.promote_stable:
+        print("ERROR: refusing to stage `stable` slot without --promote-stable.", file=sys.stderr)
+        print("  Recommended: stage and verify `--slot next` first, then re-run with `--slot stable --promote-stable`.", file=sys.stderr)
+        return 2
+
+    if not args.boot_img.is_file():
+        print(f"ERROR: boot image not found: {args.boot_img}", file=sys.stderr)
+        print("  Tip: run `bash scripts/boot_macos.sh --decompress-only` first.", file=sys.stderr)
+        return 1
+
+    payloads_out = args.out / "Payloads"
+    payloads_out.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="opd2515-esp-stage-") as td:
+        td_path = Path(td)
+        ramdisk_path = td_path / "payload-ramdisk.fat32.img"
+        print(f"[1/3] Extracting FAT32 payload ramdisk from {args.boot_img}...")
+        ramdisk_path.write_bytes(extract_ramdisk_bytes(args.boot_img))
+
+        raw_dir = td_path / "raw"
+        raw_dir.mkdir()
+        print("[2/3] Reading kernel payload bundle and embedded unixnu.toml...")
+        embedded_toml = extract_from_fat32(ramdisk_path, raw_dir)
+        new_args = parse_xnu_args(embedded_toml)
+
+        sum_lines = [f"# OPD2515 ESP slot `{args.slot}` payload SHA-256 (source: {args.boot_img.name})"]
+        total_bytes = 0
+        for name in PAYLOAD_FILES:
+            suffix = name[len("kernel.macho"):]
+            dst_name = f"kernel-{args.slot}.macho{suffix}"
+            src = raw_dir / name
+            dst = payloads_out / dst_name
+            shutil.copy2(src, dst)
+            sz = dst.stat().st_size
+            digest = sha256_file(dst)
+            total_bytes += sz
+            sum_lines.append(f"{digest}  {dst_name}")
+            print(f"  {dst_name:32s} {sz:11,d} B  sha256={digest[:16]}...")
+
+        sums_path = payloads_out / f"SHA256SUMS-{args.slot}.txt"
+        sums_path.write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
+        (args.out / "kernel-args.txt").write_text(new_args + "\n", encoding="utf-8")
+        print(f"  Total staged ({args.slot}): {total_bytes / 1048576.0:.2f} MiB -> {payloads_out}")
+        print(f"  Checksums written to: {sums_path}")
+
+    print("[3/3] Preparing unixnu.toml...")
+    repo_root = Path(__file__).resolve().parent.parent
+    tmpl_path = repo_root / "releases" / "efi" / "unixnu.toml.template"
+    if args.existing_toml is not None:
+        if not args.existing_toml.is_file():
+            print(f"ERROR: --existing-toml not found: {args.existing_toml}", file=sys.stderr)
+            return 1
+        existing_text = args.existing_toml.read_text(encoding="utf-8")
+        entry_id = f"macos-{args.slot}"
+        patched_text, old_args = patch_slot_toml(existing_text, entry_id, new_args)
+        out_toml = args.out / "unixnu.toml"
+        out_toml.write_text(patched_text, encoding="utf-8")
+        print(f"  Updated ONLY `id = \"{entry_id}\"` -> {out_toml}")
+        if old_args is not None:
+            print(f"  Boot-args diff for `{entry_id}`:")
+            print(format_args_diff(old_args, new_args))
+    elif tmpl_path.is_file():
+        tmpl = tmpl_path.read_text(encoding="utf-8")
+        out_toml = args.out / "unixnu.toml.template-filled"
+        out_toml.write_text(tmpl.replace("@KERNEL_ARGS@", new_args), encoding="utf-8")
+        print(f"  No --existing-toml supplied; wrote reference template (both slots set to new args) -> {out_toml}")
+        print("  For safe dual-slot upgrades, prefer passing `--existing-toml` pulled from your tablet's unixnu_esp.")
+
+    print("DONE. Follow docs/UPGRADE_GUIDE.md to copy these staged files into /EFI/UniXNU/ safely.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

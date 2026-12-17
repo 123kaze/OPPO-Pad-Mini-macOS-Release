@@ -66,6 +66,14 @@
 3. 执行只读备份（导出 `sda-gpt-primary.bin`、`sda-gpt-backup.bin`、`efisp-sde88.bin`、`BOOTENTRIES.orig` 并校验 SHA-256），同时运行 `python3 scripts/extract_esp_kit.py releases/opd2515-macos-27.3-boot.img --out esp-stage` 在本地准备好双内核 ESP 文件树。
 4. **向用户展示精确分区规划与 1 分钟回滚方案，获得用户明确同意后**，再按 `docs/DUALBOOT_GUIDE.md` 创建 `0700` FAT32 `p17 unixnu_esp`、拷贝 `/EFI/`、追加 `/mnt/vendor/persist/efisp/BOOTENTRIES` 并验证重启。
 
+### 模式 C：从旧版（如 `v0.1.0`）安全升级至新版（如 `v0.2.0`）
+
+1. **严禁使用 `--init-data`**：`v0.2.0` 的 `kernel.macho.vroot`、`scratch-data.img`、`UniXNU.efi`、`DarwinBoot.efi` 与 `OPDUnlock` 均与 `v0.1.0` 一致，**绝不能**在升级时执行 `boot_macos.sh --init-data`（会清空 `306 GiB SHNGDATA`）。
+2. 完整通读 [docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)，先执行 `bash scripts/boot_macos.sh --decompress-only` 与 `bash scripts/check_prereqs.sh`。
+3. 强制先走 **零写盘 RAM 试跑**（`bash scripts/boot_macos.sh`）；若用户已部署 `p17 unixnu_esp` 脱线双系统，先整分区备份 `unixnu_esp`（512 MiB）与 `unixnu.toml`，再用 `scripts/prepare_esp_upgrade.py --slot next --existing-toml ...` 仅更新 `next` 槽位与对应 `unixnu.toml` `args`（保持 `stable` 不动，且**写入前须征得用户明确确认**）。
+4. 实机验证 `next` 启动无误后，再征得用户确认升格至 `stable`（`--slot stable --promote-stable`）。
+5. 进入桌面后原子更新 `OPDTouchControl.app`（`v3.0`，沿用同一 `Developer ID` 签名保留 TCC 授权）与 `opd-hw-check`，运行 `opd-hw-check --doctor` 确认 `HEALTHY`。
+
 ---
 
 ## 三、异常排障与安全退路

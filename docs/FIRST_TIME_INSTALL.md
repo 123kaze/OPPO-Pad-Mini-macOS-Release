@@ -1,6 +1,6 @@
 # 从零安装与 100% 可复现前置教程（全新 OPD2515 -> 原生 macOS 27.3）
 
-> **先读清最重要的一点**：本仓库发布的 `opd2515-macos-27.3-boot.img`（`184 MiB`，压缩后 `44.7 MiB`）**只是引导器（`UniXNU.efi` + `DarwinBoot.efi`）+ XNU 内核与全部 OPD2515 驱动 + Turnip Metal 插件 + 空白 `306 GiB` Data 稀疏种子**，**不包含** Apple 版权所有的 **`16.395 GiB` macOS 27.3 操作系统本体**。
+> **先读清最重要的一点**：本仓库发布的 `opd2515-macos-27.3-boot.img`（`184 MiB`，压缩后 `44.8 MiB`）**只是引导器（`UniXNU.efi` + `DarwinBoot.efi`）+ XNU 内核与全部 OPD2515 驱动 + Turnip Metal 插件 + 空白 `306 GiB` Data 稀疏种子**，**不包含** Apple 版权所有的 **`16.395 GiB` macOS 27.3 操作系统本体**。
 >
 > 如果你刚拿到一台干净的 OPPO Pad Mini，直接执行 `fastboot boot` 无法进入桌面。请严格按本文 **7 步流程**完成一次前置准备（全程使用本仓库提供的自动化脚本与哈希强校验），之后即可稳定复现与展示图 100% 一致的满血原生 macOS 27.3 体验。
 

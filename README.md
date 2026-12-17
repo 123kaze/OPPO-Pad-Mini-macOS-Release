@@ -32,7 +32,7 @@
 > **不是远程桌面，不是 VNC，不是模拟器，不是套壳。**  
 > 这是直接裸金属运行在高通 **骁龙 8 Gen 5（SM8845P / 8 核 Oryon）+ Adreno 829 Metal GPU + 306 GiB UFS 4.0** 上的**原生 ARM64e macOS 27.3（Golden Gate `26C5035r`）**——支持 **60/90/120/144Hz OLED 真高刷**、**原生 AirDrop 隔空投送**、**AV1 10-bit 600fps 硬件解码**、**全套类 iPadOS 液态玻璃触控/软键盘/自动旋屏/PIN 手势锁屏**，以及**脱离电脑线的无损 Android ↔ macOS 真双系统**！
 
-[AI 一句话自动引导](#ai-agent-一句话自动引导启动) · [降级解锁与 Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [从零装机教程 (0→1)](docs/FIRST_TIME_INSTALL.md) · [安全升级指南 (v0.1.0→v0.2.0)](docs/UPGRADE_GUIDE.md) · [日常启动](docs/BOOT_GUIDE.md) · [无损双系统](docs/DUALBOOT_GUIDE.md) · [风险说明](#风险说明与免责声明) · [校验清单](releases/SHA256SUMS.txt)
+[AI 一句话自动引导](#ai-agent-一句话自动引导启动) · [降级解锁与 Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [从零装机教程 (0→1)](docs/FIRST_TIME_INSTALL.md) · [安全升级指南 (→v0.2.1)](docs/UPGRADE_GUIDE.md) · [日常启动](docs/BOOT_GUIDE.md) · [无损双系统](docs/DUALBOOT_GUIDE.md) · [风险说明](#风险说明与免责声明) · [校验清单](releases/SHA256SUMS.txt)
 
 </div>
 
@@ -52,8 +52,8 @@
 - **③ 部署脱离电脑线无损双系统**：
   > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/DUALBOOT_GUIDE.md`，先执行只读前置条件体检和离线分区/efisp 完整备份，核对无误并向我展示精确变更清单与 1 分钟回滚方案、经我明确确认后，再协助我部署脱离电脑线的 `0700` FAT32 双系统引导。
 
-- **④ 从 `v0.1.0` 无损升级至 `v0.2.0`（保留 `SHNGROOT` 与全部 `306 GiB` 数据）**：
-  > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/UPGRADE_GUIDE.md`，绝不要使用 `--init-data`。先校验并解压 `v0.2.0` 镜像，带我完成纯内存 RAM 试跑；若我已部署 `p17 unixnu_esp` 脱线双系统，先完整备份 `unixnu_esp` 并用 `scripts/prepare_esp_upgrade.py` 优先写入 `next` 槽位（同步更新该槽位 `unixnu.toml` `args`，保持 `stable` 不动），经我明确确认后再写入与升格，最后帮我原子更新 `OPDTouchControl.app` 与 `opd-hw-check` 并运行 `--doctor` 验收。
+- **④ 从 `v0.1.0` / `v0.2.0` 无损升级至 `v0.2.1`（保留 `SHNGROOT` 与全部 `306 GiB` 数据）**：
+  > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/UPGRADE_GUIDE.md`，绝不要使用 `--init-data`。先校验并解压 `v0.2.1` 镜像，带我完成纯内存 RAM 试跑；若我已部署 `p17 unixnu_esp` 脱线双系统，先完整备份 `unixnu_esp` 并用 `scripts/prepare_esp_upgrade.py` 优先写入 `next` 槽位（保持 `stable` 不动），经我明确确认后再写入与升格；最后按需更新随行套件（`v0.2.0` 用户无需重装 `OPDTouchControl.app` 与 `opd-hw-check`，有 OPPO Pencil 3 可选装 `OPDPenBridge-kit.tar.zst`；`v0.1.0` 用户同时更新 `OPDTouchControl.app` 与 `opd-hw-check`）并完成验收。
 
 ---
 
@@ -203,13 +203,14 @@
 
 | 路径 | 体积 | 说明 |
 |---|---:|---|
-| [`releases/opd2515-macos-27.3-boot.img.zst`](releases/opd2515-macos-27.3-boot.img.zst) | ~44.8 MiB | **完整 Header v0 RAMDisk 启动镜像（v0.2.0）**（解压后 `184 MiB`），一条 `fastboot boot` 零写盘即刻体验；同时内含脱线双系统所需的完整内核与 Payloads |
+| [`releases/opd2515-macos-27.3-boot.img.zst`](releases/opd2515-macos-27.3-boot.img.zst) | ~44.8 MiB | **完整 Header v0 RAMDisk 启动镜像（v0.2.1）**（解压后 `184 MiB`），一条 `fastboot boot` 零写盘即刻体验；同时内含脱线双系统所需的完整内核与 Payloads |
 | [`releases/efi/UniXNU.efi`](releases/efi/UniXNU.efi) | 109 KiB | 脱离电脑线纯 UFS 双系统引导器（带联机 RAMDisk 优先防回归补丁） |
 | [`releases/efi/DarwinBoot.efi`](releases/efi/DarwinBoot.efi) | 49 KiB | DarwinBoot AArch64 EFI 驱动 |
 | [`releases/efi/unixnu.toml.template`](releases/efi/unixnu.toml.template) | 1.5 KiB | 双内核保底菜单模板（`Stable` + `Next / Canary`） |
 | [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 661 KiB | **v3.0** 清透 Liquid Glass 控制中心 + 6 枚原生 ControlWidget + 独立硬件监控主窗口 + iPadOS 27 虚拟键盘（QuickType/分裂/36 键组合键）+ 旋屏 + 双系统切换 App |
 | [`releases/companion/opd-hw-check.tar.zst`](releases/companion/opd-hw-check.tar.zst) | 7.3 KiB | 新增零依赖硬件体检终端 CLI（`opd-hw-check --doctor` / `--json`，核验 13 子系统、49 路 TSENS 与 `smmu_err`） |
 | [`releases/companion/OPDUnlock-kit.tar.zst`](releases/companion/OPDUnlock-kit.tar.zst) | 202 KiB | 8.8 寸大按钮 Liquid Glass PIN & 3×3 手势锁屏解锁插件 + 守护进程 + 1 秒紧急恢复脚本（与 v0.1.0 一致） |
+| [`releases/companion/OPDPenBridge-kit.tar.zst`](releases/companion/OPDPenBridge-kit.tar.zst) | 30.7 KiB | **新增（v0.2.1）** OPPO Pencil 3 随行伴侣包（已签名 `OPDPenBridge.app` + LaunchAgent plist）：液态玻璃灵动岛 HUD、BLE 电量/磁吸态与双击侧键桥接 |
 | [`scripts/check_prereqs.sh`](scripts/check_prereqs.sh) | — | **100% 只读前置条件一键体检脚本**（核验宿主机工具、SHA-256、机型 `OPD2515`、解锁状态、GBL `canoe`、`p16 unixnu` 容量/`SHNGROOT`/`SHNGDATA` 就绪度） |
 | [`scripts/build_shngroot.py`](scripts/build_shngroot.py) | — | **零依赖 `16.395 GiB SHNGROOT v2` 根系统镜像一键构建与哈希强校验脚本**（直接对接 Apple 官方 `26C5035r` IPSW，自动校验 6 项 `kernel.macho.vroot` 签名哈希） |
 | [`scripts/extract_vendor_fw.sh`](scripts/extract_vendor_fw.sh) | — | **只读本机外置固件一键提取脚本**（从你自己的原厂 Android 提取 `vpu40_1v.mbn` 视频硬解固件并调用 [`pack_sensors_registry.py`](scripts/pack_sensors_registry.py) 打包含原厂校准的 `sensors_registry.bin`） |

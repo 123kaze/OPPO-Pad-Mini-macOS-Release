@@ -126,7 +126,7 @@ mkdir -p /tmp/opdunlock && zstd -d releases/companion/OPDUnlock-kit.tar.zst -c |
 
 安装完成后，可在 `OPDTouchControl` → **触控解锁** 面板中设置 4 位 PIN 码、3×3 九宫格手势、单手偏置（偏左/居中/偏右）及隐私隐藏连线模式。如遇任何锁屏异常，可随时通过 SSH 运行包内附带的 `sudo bash restore_authdb.sh` 在 1 秒内无损恢复系统原生登录界面。
 
-### 3. 安装 `opd-hw-check`（新增零依赖硬件体检 CLI）
+### 3. 安装 `opd-hw-check`（零依赖硬件体检 CLI）
 
 ```bash
 zstd -dc releases/companion/opd-hw-check.tar.zst | tar -xf - -C /tmp/
@@ -134,7 +134,7 @@ zstd -dc releases/companion/opd-hw-check.tar.zst | tar -xf - -C /tmp/
 ~/bin/opd-hw-check --doctor
 ```
 
-> 已有 `v0.1.0` 环境的用户请直接查阅 **[从 v0.1.0 安全升级至 v0.2.0 完整指南](UPGRADE_GUIDE.md)**（无需重建根盘或清空数据）。
+> 已有 `v0.1.0` / `v0.2.0` 环境的用户请直接查阅 **[安全升级至 v0.2.1 完整指南](UPGRADE_GUIDE.md)**（无需重建根盘或清空数据）。
 
 ---
 

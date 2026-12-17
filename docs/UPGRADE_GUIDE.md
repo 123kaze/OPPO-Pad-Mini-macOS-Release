@@ -1,24 +1,27 @@
-# 从 v0.1.0 安全升级至 v0.2.0 完整指南
+# 从 v0.1.0 / v0.2.0 安全升级至 v0.2.1 完整指南
 
 > **好消息：这是一次 100% 无损平滑升级！**  
-> 本次 `v0.2.0` 的 `kernel.macho.vroot`（`51a95d311f3d`）与 `scratch-data.img`（`adc71c25f5f3`）以及 `UniXNU.efi` / `DarwinBoot.efi` 与 `v0.1.0` **逐字节一致**。你**不需要**重建 `16.395 GiB` macOS 根盘，**不需要**清空 `306 GiB` 个人数据卷，也**不需要**重提外置固件或改写 `BOOTENTRIES` / GPT / `sde88`。
+> 本次 `v0.2.1` 的 `kernel.macho.vroot`（`51a95d311f3d`）与 `scratch-data.img`（`adc71c25f5f3`）以及 `UniXNU.efi` / `DarwinBoot.efi` 与 `v0.1.0` / `v0.2.0` **逐字节一致**。你**不需要**重建 `16.395 GiB` macOS 根盘，**不需要**清空 `306 GiB` 个人数据卷，也**不需要**重提外置固件或改写 `BOOTENTRIES` / GPT / `sde88`。  
+> 如果你当前已是 **`v0.2.0`**，`kernel.macho.gpuaddon`、`kernel.macho.trustcache`、`unixnu.toml` `args`、`OPDTouchControl.app`（`v3.0`）与 `opd-hw-check` 也**全部无需重复改动**，只需更新内核镜像即可（使用 `OPPO Pencil 3` 的用户再选装 `OPDPenBridge-kit.tar.zst`）。
 
 ---
 
-## 一、升级兼容性对照表（`v0.1.0` → `v0.2.0`）
+## 一、升级兼容性对照表（`v0.1.0` / `v0.2.0` → `v0.2.1`）
 
-| 组件 | 是否需要更新 | 说明 |
-|---|:-:|---|
-| `16.395 GiB SHNGROOT v2` 系统根盘 | **无需改动** | `kernel.macho.vroot` SHA-256 与 `v0.1.0` 完全一致 |
-| `306 GiB SHNGDATA` 持久化数据卷 | **无需改动** | **严禁**在升级时运行 `boot_macos.sh --init-data`（会清空 macOS 数据卷！） |
-| 本机外置固件（`vpu40_1v.mbn` / `sensors_registry.bin`） | **无需改动** | `/Users/macos/Library/Firmware/` 原样保留即可 |
-| `UniXNU.efi` / `DarwinBoot.efi` / `BOOTENTRIES` / `sde88` / GPT | **无需改动** | 引导器与引导菜单 0 字节变化，无需碰任何底层分区 |
-| `OPDUnlock-kit.tar.zst`（锁屏插件） | **无需改动** | 与 `v0.1.0` 逐字节一致 |
-| **启动镜像 / ESP 内核套件** | **必须更新** | 更新 `kernel.macho`、`.adt`、`.trustcache`、`.gpuaddon`（含 `NativeAdrenoMetal` + 231 条 `primelist`）及 `unixnu.toml` `args`（移除 `diag=1`，新增 `opd-fastchg=61`） |
-| **`OPDTouchControl.app`（`v3.0`）** | **强烈建议更新** | 含重构液态玻璃控制中心、6 枚原生 ControlWidget、硬件监控主窗口、iPadOS 27 键盘/QuickType/分裂键盘/36 键桌面组合键及 `imuOrient` 闪退修复；沿用同一 `Developer ID Application` 签名（`NCZGHKR266`），保留辅助功能 TCC 授权 |
-| **`opd-hw-check`（新增 CLI）** | **建议安装** | 零依赖终端体检工具（`opd-hw-check --doctor` / `--json`） |
+| 组件 | 从 `v0.2.0` 升级 | 从 `v0.1.0` 跨版升级 | 说明 |
+|---|:-:|:-:|---|
+| `16.395 GiB SHNGROOT v2` 系统根盘 | **无需改动** | **无需改动** | `kernel.macho.vroot` SHA-256 与前版完全一致 |
+| `306 GiB SHNGDATA` 持久化数据卷 | **无需改动** | **无需改动** | **严禁**在升级时运行 `boot_macos.sh --init-data`（会清空 macOS 数据卷！） |
+| 本机外置固件（`vpu40_1v.mbn` / `sensors_registry.bin`） | **无需改动** | **无需改动** | `/Users/macos/Library/Firmware/` 原样保留即可 |
+| `UniXNU.efi` / `DarwinBoot.efi` / `BOOTENTRIES` / `sde88` / GPT | **无需改动** | **无需改动** | 引导器与引导菜单 0 字节变化，无需碰任何底层分区 |
+| `OPDUnlock-kit.tar.zst`（锁屏插件） | **无需改动** | **无需改动** | 与 `v0.1.0` / `v0.2.0` 逐字节一致 |
+| **启动镜像 / ESP 内核套件** | **必须更新** | **必须更新** | `v0.2.1` 更新 `kernel.macho`（SHA-256 `4e179469…`，含 16 KiB VA 对齐、`OPPO Pencil 3` + `MT5806` 无线笔充、BLE `0x2001` 修复与触控板/多指注入）；`v0.1.0` 跨版用户还会一并更新 `.gpuaddon`、`.trustcache` 与 `unixnu.toml` `args` |
+| `unixnu.toml` 启动参数 `args` | **无需改动** | **必须更新** | `v0.2.0 → v0.2.1` 逐字节一致；`v0.1.0 → v0.2.1` 移除 `diag=1` 并新增 `opd-fastchg=61` |
+| `OPDTouchControl.app`（`v3.0`） | **无需改动** | **强烈建议更新** | 与 `v0.2.0` 逐字节一致（`Developer ID` 签名 `NCZGHKR266` 保留 TCC 授权） |
+| `opd-hw-check`（CLI） | **无需改动** | **建议安装** | 与 `v0.2.0` 逐字节一致（`opd-hw-check --doctor` / `--json`） |
+| **`OPDPenBridge-kit.tar.zst`（新增）** | **可选安装** | **可选安装** | 仅 `OPPO Pencil 3` 用户需要：含已签名 `OPDPenBridge.app` + LaunchAgent（液态玻璃灵动岛 HUD、BLE 电量/磁吸态与双击侧键） |
 
-> **关键提醒（脱线双系统用户必看）**：升级 `p17 unixnu_esp` 时，**不要只拷贝 `kernel.macho*` 而忽略 `unixnu.toml`**！`v0.2.0` 的内核启动参数移除了 `diag=1`（消除 120 Hz 日常掉帧开销）并新增了 `opd-fastchg=61`（默认启用 SuperVOOC v5 原厂快充）。请使用本仓库提供的 `scripts/prepare_esp_upgrade.py` 自动生成并仅更新目标槽位的 `args`。
+> **关键提醒（脱线双系统用户必看）**：从 **`v0.1.0`** 跨版升级 `p17 unixnu_esp` 时，**不要只拷贝 `kernel.macho*` 而忽略 `unixnu.toml`**！请统一使用本仓库的 `scripts/prepare_esp_upgrade.py` 自动拆包并仅更新目标槽位的 `args`（从 `v0.2.0` 升级时脚本会显示 `args` 无差异，安全跳过变更）。
 
 ---
 
@@ -32,7 +35,7 @@ git pull --ff-only origin main
 bash scripts/boot_macos.sh --decompress-only
 ```
 
-核对解压后 `releases/opd2515-macos-27.3-boot.img` 的 SHA-256 与 `releases/SHA256SUMS.txt` 一致（`84d0cad429dc2f679928041eb66876c2697f70a2372d279e026a606eec7d4b5e`）。
+核对解压后 `releases/opd2515-macos-27.3-boot.img` 的 SHA-256 与 `releases/SHA256SUMS.txt` 一致（`ad84107c664d7ca946ac81d72b383d01f4ebc6658422abe1483559c47c742f14`）。
 
 ---
 
@@ -44,7 +47,7 @@ bash scripts/boot_macos.sh --decompress-only
    bash scripts/check_prereqs.sh
    bash scripts/boot_macos.sh
    ```
-3. 进入桌面后，继续执行下方 **[第五节：更新随行套件](#五更新随行套件opdtouchcontrolapp--opd-hw-check)** 即可完成全部升级！
+3. 进入桌面后，继续执行下方 **[第五节：更新随行套件](#五更新随行套件opdtouchcontrolapp--opd-hw-check--可选-opdpenbridge)** 即可完成全部升级！
 
 ---
 
@@ -57,7 +60,7 @@ bash scripts/boot_macos.sh --decompress-only
 
 ### B.1 零写盘 RAM 试跑（强烈建议，30 秒验证兼容性）
 
-得益于 `UniXNU.efi` 的 RAMDisk 优先补丁，直接从 GBL Fastboot 执行 `bash scripts/boot_macos.sh` 即可在不修改 `p17 unixnu_esp` 的前提下试跑 `v0.2.0`：
+得益于 `UniXNU.efi` 的 RAMDisk 优先补丁，直接从 GBL Fastboot 执行 `bash scripts/boot_macos.sh` 即可在不修改 `p17 unixnu_esp` 的前提下试跑 `v0.2.1`：
 
 ```bash
 bash scripts/boot_macos.sh
@@ -78,15 +81,15 @@ adb shell su -c '
 
 # 2. 整分区备份（512 MiB）并导出当前 unixnu.toml
 adb shell su -c '
-  dd if=/dev/block/by-name/unixnu_esp of=/data/local/tmp/unixnu_esp-v0.1.0.img bs=4M conv=fsync
+  dd if=/dev/block/by-name/unixnu_esp of=/data/local/tmp/unixnu_esp-backup.img bs=4M conv=fsync
   mkdir -p /data/local/tmp/esp_mnt
   mount -t vfat -o ro /dev/block/by-name/unixnu_esp /data/local/tmp/esp_mnt
   cp /data/local/tmp/esp_mnt/EFI/UniXNU/unixnu.toml /data/local/tmp/unixnu.toml.orig
   umount /data/local/tmp/esp_mnt
 '
-adb pull /data/local/tmp/unixnu_esp-v0.1.0.img esp-backup/
+adb pull /data/local/tmp/unixnu_esp-backup.img esp-backup/
 adb pull /data/local/tmp/unixnu.toml.orig esp-backup/
-shasum -a 256 esp-backup/unixnu_esp-v0.1.0.img esp-backup/unixnu.toml.orig > esp-backup/SHA256SUMS.txt
+shasum -a 256 esp-backup/unixnu_esp-backup.img esp-backup/unixnu.toml.orig > esp-backup/SHA256SUMS.txt
 ```
 
 ### B.3 在宿主机准备 `next` 试飞槽位（保持 `stable` 原封不动）
@@ -101,7 +104,7 @@ python3 scripts/prepare_esp_upgrade.py releases/opd2515-macos-27.3-boot.img \
 脚本会：
 - 从新镜像解出 5 个内核组件并重命名为 `kernel-next.macho{,.adt,.vroot,.trustcache,.gpuaddon}`；
 - 生成 `esp-stage/next/Payloads/SHA256SUMS-next.txt`；
-- 生成 `esp-stage/next/unixnu.toml`，**仅修改 `id = "macos-next"` 的 `args`**，并在终端打印启动参数 diff（预期 `removed: diag=1`、`added: opd-fastchg=61`），`macos-stable` 保持 100% 不变。
+- 生成 `esp-stage/next/unixnu.toml`，**仅修改 `id = "macos-next"` 的 `args`**，并在终端打印启动参数 diff（从 `v0.2.0` 升级时无 diff；从 `v0.1.0` 升级时预期 `removed: diag=1`、`added: opd-fastchg=61`），`macos-stable` 保持 100% 不变。
 
 ### B.4 写入 `next` 槽位并校验 SHA-256
 
@@ -138,9 +141,9 @@ adb shell su -c '
 
 1. 拔掉 USB-C 线，重启平板并在开机时按住 **音量上键（Vol+）** → 在 SuperFb 菜单选择 **`macOS 27.3`**。
 2. 在 UniXNU 3 秒菜单内用音量键选中 **`OPPO Pad Mini (OPD2515) - macOS 27.3 (Next / Canary)`** 按电源键启动。
-3. 进入桌面后，先完成下方 **[第五节](#五更新随行套件opdtouchcontrolapp--opd-hw-check)** 与 **[第六节：升级后验收](#六升级后验收清单)**。
+3. 进入桌面后，先完成下方 **[第五节](#五更新随行套件opdtouchcontrolapp--opd-hw-check--可选-opdpenbridge)** 与 **[第六节：升级后验收](#六升级后验收清单)**。
 
-### B.6 确认无误后，将 `v0.2.0` 升格至默认 `stable` 槽位
+### B.6 确认无误后，将 `v0.2.1` 升格至默认 `stable` 槽位
 
 确认 `next` 槽位日常使用稳定后，重启回原厂 Android（Root ADB），执行：
 
@@ -185,13 +188,15 @@ adb shell su -c '
 '
 ```
 
-至此，`stable` 与 `next` 双槽位均已同步至 `v0.2.0`，平时直接按电源键即可脱线启动最新版 macOS！
+至此，`stable` 与 `next` 双槽位均已同步至 `v0.2.1`，平时直接按电源键即可脱线启动最新版 macOS！
 
 ---
 
-## 五、更新随行套件（`OPDTouchControl.app` + `opd-hw-check`）
+## 五、更新随行套件（`OPDTouchControl.app` + `opd-hw-check` + 可选 `OPDPenBridge`）
 
-进入 `v0.2.0` macOS 桌面后，通过 Wi-Fi SSH 或 USB-C `en1` IPv6 SSH 在宿主机执行：
+> 若你从 **`v0.2.0`** 升级：`OPDTouchControl.app`（`v3.0`）与 `opd-hw-check` 与 `v0.2.1` 逐字节一致，可直接跳至下方 **「可选：安装 `OPDPenBridge`」**（无 OPPO Pencil 3 可直接跳到第六节）。
+
+进入 `v0.2.1` macOS 桌面后，通过 Wi-Fi SSH 或 USB-C `en1` IPv6 SSH 在宿主机执行：
 
 ```bash
 TABLET="macos@<TABLET_IP>"   # 或 USB-C IPv6：macos@fe80::...%enX
@@ -226,6 +231,31 @@ ssh "$TABLET" '
 
 > 提示：你也可以在菜单栏点击 `OPDTouchControl` 图标 → 打开 **硬件监控 / 设置** 独立窗口，或在系统控制中心编辑界面添加 6 枚原生控制磁贴（触控模式 / 虚拟键盘 / 方向锁定 / 自动旋转 / 自动亮度 / 80% 护电池）。
 
+### 可选：安装 `OPDPenBridge`（OPPO Pencil 3 伴侣 HUD）
+
+```bash
+TABLET="macos@<TABLET_IP>"   # 或 USB-C IPv6：macos@fe80::...%enX
+rm -rf /tmp/opd-pen && mkdir -p /tmp/opd-pen
+zstd -dc releases/companion/OPDPenBridge-kit.tar.zst | tar -xf - -C /tmp/opd-pen
+scp -r /tmp/opd-pen/OPDPenBridge.app "$TABLET:/tmp/OPDPenBridge.app.new"
+scp /tmp/opd-pen/org.unixnu.opd-pen-bridge.plist "$TABLET:/tmp/org.unixnu.opd-pen-bridge.plist"
+
+ssh "$TABLET" '
+  set -e
+  launchctl bootout "gui/$(id -u)/org.unixnu.opd-pen-bridge" 2>/dev/null || true
+  pkill -f OPDPenBridge 2>/dev/null || true
+  sleep 0.3
+  rm -rf /Applications/OPDPenBridge.app
+  mv /tmp/OPDPenBridge.app.new /Applications/OPDPenBridge.app
+  mkdir -p "$HOME/Library/LaunchAgents"
+  mv -f /tmp/org.unixnu.opd-pen-bridge.plist "$HOME/Library/LaunchAgents/"
+  launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/org.unixnu.opd-pen-bridge.plist"
+  echo "PEN_BRIDGE_OK"
+'
+```
+
+> 可选（防止首次连接手写笔时 macOS 弹出「键盘设置助理」）：在平板终端执行 `sudo defaults write /Library/Preferences/com.apple.keyboardtype.plist keyboardtype -dict-add "1408-210-0" -int 40`。
+
 ---
 
 ## 六、升级后验收清单
@@ -241,6 +271,11 @@ sysctl kern.opd2515.fb_perf
 
 # 3. 核验内核启动参数（应包含 opd-fastchg=61 且不含 diag=1）
 sysctl -n kern.bootargs | tr ' ' '\n' | grep -E '^(diag=|opd-fastchg=|opd-stage7=)'
+
+# 4. 核验 v0.2.1 无线笔充驱动就绪（预期 id=0x5806 fw=0x20006 err=0）
+sysctl kern.opd2515_penchg_status
+
+# 5. （可选）核验 Electron 35+ / Chromium 应用（VS Code / Chrome / WorkBuddy）渲染进程正常启动
 ```
 
 （可选）若已连接 USB-C 串口，也可运行 `python3 scripts/usb_console.py` 输入 `sys health` 核验 `fault_mask=0x0 smmu_err=0`。
@@ -262,12 +297,12 @@ sudo "/Applications/Shader Cache.app/Contents/MacOS/ShaderCacheWorker" --run
 ## 八、快速无损回滚方案
 
 - **仅写入了 `next` 槽位（`stable` 未动）**：开机按住音量上键 → `macOS 27.3` → 直接等待 3 秒或选中 **`macOS 27.3 (Stable)`** 即可秒回 `v0.1.0`。
-- **已升格 `stable` 后想回退 `v0.1.0`**：回到原厂 Android（Root ADB），恢复 B.2 中备份的 `esp-backup/unixnu_esp-v0.1.0.img`：
+- **已升格 `stable` 后想回退 `v0.1.0`**：回到原厂 Android（Root ADB），恢复 B.2 中备份的 `esp-backup/unixnu_esp-backup.img`：
   ```bash
-  adb push esp-backup/unixnu_esp-v0.1.0.img /data/local/tmp/
+  adb push esp-backup/unixnu_esp-backup.img /data/local/tmp/
   adb shell su -c '
     set -e
-    dd if=/data/local/tmp/unixnu_esp-v0.1.0.img of=/dev/block/by-name/unixnu_esp bs=4M conv=fsync
+    dd if=/data/local/tmp/unixnu_esp-backup.img of=/dev/block/by-name/unixnu_esp bs=4M conv=fsync
     blockdev --flushbufs /dev/block/by-name/unixnu_esp
     echo "ROLLBACK_OK"
   '

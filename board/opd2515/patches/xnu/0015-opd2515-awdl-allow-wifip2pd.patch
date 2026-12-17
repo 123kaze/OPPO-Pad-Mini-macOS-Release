@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OPD2515 Bringup <opd2515@local>
+Date: Tue, 15 Dec 2026 08:35:00 -0800
+Subject: [PATCH] opd2515: allow /usr/libexec/wifip2pd when boot-arg awdl=1 is set
+
+Avoids overflowing XNU's 1024-byte BOOT_LINE_LENGTH with an explicit
+deny-exec=... override while keeping mobileactivationd and cryptexd denied.
+---
+ bsd/kern/kern_exec.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7582,6 +7582,7 @@
+  * the stand-in the exec fails with EPERM as before.
+  */
+ static TUNABLE_STR(native_deny_exec, 256, "deny-exec", "/usr/libexec/mobileactivationd,/usr/libexec/cryptexd,/usr/libexec/wifip2pd");
++static TUNABLE(uint32_t, opd2515_awdl_enabled, "awdl", 0);
+ static bool
+ native_exec_denied(struct vnode *vp)
+ {
+@@ -7592,6 +7593,10 @@ native_exec_denied(struct vnode *vp)
+ 	int len = MAXPATHLEN;
+ 	bool denied = false;
+ 	if (vn_getpath(vp, path, &len) == 0) {
++		if (opd2515_awdl_enabled == 1 && strcmp(path, "/usr/libexec/wifip2pd") == 0) {
++			zfree(ZV_NAMEI, path);
++			return false;
++		}
+ 		for (const char *n = native_deny_exec; *n;) {
+ 			size_t l = 0;
+ 			while (n[l] && n[l] != ',') {
+--
+2.39.0

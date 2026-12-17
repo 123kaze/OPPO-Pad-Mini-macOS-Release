@@ -1,0 +1,160 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index 0d76d14..82d66cf 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -685,6 +685,72 @@ FindOutsideTable (CONST UINT8 *Tree, UINTN TreeSize, UINTN *TableOffset, UINTN *
+   return FALSE;
+ }
+ 
++STATIC
++BOOLEAN
++FindEfiMapTable (CONST UINT8 *Tree, UINTN TreeSize, UINTN *TableOffset, UINTN *Capacity)
++{
++  STATIC CONST CHAR8  Name[32] = "opd2515-efi-map";
++  UINTN               Offset;
++  UINT32              Length;
++
++  for (Offset = 0; Offset + 36 <= TreeSize; Offset += 4) {
++    if (CompareMem (Tree + Offset, Name, sizeof (Name)) != 0) { continue; }
++    Length = ReadUnaligned32 ((CONST UINT32 *)(Tree + Offset + 32)) & 0x7fffffff;
++    if ((Length < 24) || ((Length % 24) != 0) || (Length > TreeSize - Offset - 36) ||
++        !IsZeroBuffer (Tree + Offset + 36, Length)) { return FALSE; }
++    *TableOffset = Offset + 36;
++    *Capacity = Length / 24;
++    return TRUE;
++  }
++  return FALSE;
++}
++
++STATIC
++VOID
++FillEfiMapTable (CONST VOID *Map, UINTN MapSize, UINTN Stride, UINT8 *Table, UINTN Capacity)
++{
++  UINTN   Count;
++  UINTN   Offset;
++  UINTN   I;
++  UINTN   J;
++
++  Count = 0;
++  ZeroMem (Table, Capacity * 24);
++  for (Offset = 0; Offset + Stride <= MapSize; Offset += Stride) {
++    CONST EFI_MEMORY_DESCRIPTOR  *Desc = (CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Offset);
++    UINT64                       Start = Desc->PhysicalStart;
++    UINT64                       Size;
++    UINT32                       Type = Desc->Type;
++    UINT32                       Attr = (UINT32)((Desc->Attribute & EFI_MEMORY_RUNTIME) ? 1U : 0U);
++
++    if ((Desc->NumberOfPages == 0) || (Desc->NumberOfPages > (MAX_UINT64 - Start) / EFI_PAGE_SIZE)) { continue; }
++    Size = Desc->NumberOfPages * EFI_PAGE_SIZE;
++    if ((Start + Size <= 0x80000000ULL) || (Size < SIZE_64KB)) { continue; }
++    // Insert sorted by Start, merging contiguous same-Type entries.
++    for (I = 0; I < Count; I++) {
++      UINT64  EB = ReadUnaligned64 ((CONST UINT64 *)(Table + I * 24));
++      UINT64  ES = ReadUnaligned64 ((CONST UINT64 *)(Table + I * 24 + 8));
++      UINT32  ET = ReadUnaligned32 ((CONST UINT32 *)(Table + I * 24 + 16));
++      if ((ET == Type) && (EB + ES == Start)) {
++        WriteUnaligned64 ((UINT64 *)(Table + I * 24 + 8), ES + Size);
++        Start = 0;
++        break;
++      }
++      if (Start < EB) { break; }
++    }
++    if (Start == 0) { continue; }
++    if (Count >= Capacity) { continue; }
++    for (J = Count; J > I; J--) {
++      CopyMem (Table + J * 24, Table + (J - 1) * 24, 24);
++    }
++    WriteUnaligned64 ((UINT64 *)(Table + I * 24), Start);
++    WriteUnaligned64 ((UINT64 *)(Table + I * 24 + 8), Size);
++    WriteUnaligned32 ((UINT32 *)(Table + I * 24 + 16), Type);
++    WriteUnaligned32 ((UINT32 *)(Table + I * 24 + 20), Attr);
++    Count++;
++  }
++}
++
+ // Fill the device tree's table from a memory map and report the usable bytes as the memory size. FALSE when the
+ // head is no longer whole, which the head allocation rules out.
+ STATIC
+@@ -993,6 +1059,8 @@ Boot (
+   UINTN                           OutsideCapacity;
+   UINTN                           OutsideCount;
+   UINT64                          OutsideBytes;
++  UINTN                           EfiMapOffset;
++  UINTN                           EfiMapCapacity;
+   DARWIN_LOADER_INPUT             Inputs[DARWIN_INPUT_COUNT];
+   BOOLEAN                         ReleaseOutsidePayload;
+   BOOLEAN                         OutsideBootServices;
+@@ -1026,6 +1094,7 @@ Boot (
+       CommandLine[Index] = (CHAR8)Request->BootArgs[Index];
+     }
+   }
++  mDarwinReclaimHighBootServices = DarwinBootArgDisabled (CommandLine, "reclaim-bs=1");
+   Root = NULL;
+   Image = NULL;
+   Tree = NULL;
+@@ -1069,7 +1138,10 @@ Boot (
+   InputsOffset = MAX_UINTN;
+   OutsideOffset = MAX_UINTN;
+   OutsideCapacity = 0;
++  EfiMapOffset = MAX_UINTN;
++  EfiMapCapacity = 0;
+   if (!FindOutsideTable (Tree, TreeSize, &OutsideOffset, &OutsideCapacity)) { OutsideOffset = MAX_UINTN; }
++  if (!FindEfiMapTable (Tree, TreeSize, &EfiMapOffset, &EfiMapCapacity)) { EfiMapOffset = MAX_UINTN; }
+   if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
+@@ -1264,7 +1336,7 @@ Boot (
+                           !DarwinBootArgDisabled (CommandLine, "payload-disk-outside=0");
+   OutsideBootServices = (OutsideOffset != MAX_UINTN) &&
+                         !DarwinBootArgDisabled (CommandLine, "outside-bs=0");
+-  if (OutsideBootServices && (Inputs[DARWIN_INPUT_PAYLOAD_DISK].Size == 0)) {
++  if (OutsideBootServices && (Inputs[DARWIN_INPUT_PAYLOAD_DISK].Size == 0) && !mDarwinReclaimHighBootServices) {
+     Print (L"DARWINBOOT: payload disk not located; disabling outside-bs for safety\n");
+     OutsideBootServices = FALSE;
+   }
+@@ -1410,6 +1482,9 @@ Boot (
+                          (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes);
+       }
+     }
++    if (EfiMapOffset != MAX_UINTN) {
++      FillEfiMapTable (Map, MapSize, Stride, (UINT8 *)(UINTN)(TreeAddress + EfiMapOffset), EfiMapCapacity);
++    }
+     if ((Excluded != NULL) &&
+         !DescribeWindow (Map, MapSize, Stride, Address, WindowSize, HeadSize, Excluded, ExcludedCapacity, Args, &ExcludedCount)) {
+       if (Attempt == 0) { Status = EFI_LOAD_ERROR; goto Fail; }
+diff --git a/DarwinBootPkg/Driver/MemoryWindow.h b/DarwinBootPkg/Driver/MemoryWindow.h
+index ba3b70a..d0a6617 100644
+--- a/DarwinBootPkg/Driver/MemoryWindow.h
++++ b/DarwinBootPkg/Driver/MemoryWindow.h
+@@ -29,6 +29,11 @@ DarwinMemoryUsable (UINT32 Type)
+   return (Type == EfiConventionalMemory) || (Type == EfiLoaderCode) || (Type == EfiLoaderData);
+ }
+ 
++// Opt-in via boot-arg reclaim-bs=1: also treat non-runtime EfiBootServicesCode/Data above 4 GiB
++// as usable inside the high-DDR window after ExitBootServices (reclaims GBL fastboot download
++// buffer & DXE heap above 0xAA0000000 while keeping Reserved/Runtime/ACPI strictly excluded).
++STATIC BOOLEAN  mDarwinReclaimHighBootServices = FALSE;
++
+ typedef struct {
+   UINT64  Base;
+   UINT64  Size;
+@@ -90,7 +95,18 @@ STATIC
+ BOOLEAN
+ DarwinDescriptorRange (CONST EFI_MEMORY_DESCRIPTOR *Descriptor, BOOLEAN FreeOnly, UINT64 *Start, UINT64 *End)
+ {
+-  if ((FreeOnly ? (Descriptor->Type != EfiConventionalMemory) : !DarwinMemoryUsable (Descriptor->Type)) ||
++  BOOLEAN  Usable;
++
++  if (FreeOnly) {
++    Usable = (Descriptor->Type == EfiConventionalMemory);
++  } else {
++    Usable = DarwinMemoryUsable (Descriptor->Type) ||
++             (mDarwinReclaimHighBootServices &&
++              (Descriptor->PhysicalStart >= 0x100000000ULL) &&
++              ((Descriptor->Attribute & EFI_MEMORY_RUNTIME) == 0) &&
++              ((Descriptor->Type == EfiBootServicesCode) || (Descriptor->Type == EfiBootServicesData)));
++  }
++  if (!Usable ||
+       (Descriptor->NumberOfPages == 0) ||
+       (Descriptor->NumberOfPages > (MAX_UINT64 - Descriptor->PhysicalStart) / EFI_PAGE_SIZE)) {
+     return FALSE;

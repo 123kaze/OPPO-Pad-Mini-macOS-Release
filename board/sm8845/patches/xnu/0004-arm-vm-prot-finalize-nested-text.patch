@@ -1,0 +1,33 @@
+# Tighten __PRELINK_TEXT around a nested kernel __TEXT in arm_vm_prot_finalize().
+# XnuPrelink places com.apple.kernel __TEXT inside the fileset __PRELINK_TEXT;
+# __TEXT is mapped RNX with contiguous hints in arm_vm_prot_init(), so re-mapping
+# it without ARM64_GRANULE_ALLOW_HINT triggers the arm_vm_init.c:1376 assertion.
+# Reference: mzakamin-hub/UniXNU-iceland (xnu-macos 2c48cad, deviation D4).
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -2046,7 +2046,23 @@ arm_vm_prot_finalize(boot_args * args __unused)
+ 	}
+ 
+ 	/* tighten permissions on kext read only data and code */
+-	arm_vm_page_granular_RNX(segPRELINKTEXTB, segSizePRELINKTEXT, ARM64_GRANULE_ALLOW_BLOCK);
++	if ((segTEXTB >= segPRELINKTEXTB) && ((segTEXTB + segSizeTEXT) <= (segPRELINKTEXTB + segSizePRELINKTEXT))) {
++		/*
++		 * A prelinked fileset may place the kernel's __TEXT inside the collection's
++		 * __PRELINK_TEXT (XnuPrelink carves it from a hole between retained kexts).
++		 * __TEXT has been RNX with contiguous hints since arm_vm_init(); mapping it
++		 * again here without ARM64_GRANULE_ALLOW_HINT, or folding its live L3 table
++		 * back into an L2 block, would change the hint bit and the mapping size of
++		 * active translations without break-before-make. Tighten the kext text on
++		 * either side of it and leave __TEXT as it is.
++		 */
++		arm_vm_page_granular_RNX(segPRELINKTEXTB, segTEXTB - segPRELINKTEXTB, ARM64_GRANULE_ALLOW_BLOCK);
++		arm_vm_page_granular_RNX(segTEXTB + segSizeTEXT,
++		    (segPRELINKTEXTB + segSizePRELINKTEXT) - (segTEXTB + segSizeTEXT), ARM64_GRANULE_ALLOW_BLOCK);
++	} else {
++		assert(((segTEXTB + segSizeTEXT) <= segPRELINKTEXTB) || (segTEXTB >= (segPRELINKTEXTB + segSizePRELINKTEXT)));
++		arm_vm_page_granular_RNX(segPRELINKTEXTB, segSizePRELINKTEXT, ARM64_GRANULE_ALLOW_BLOCK);
++	}
+ 	arm_vm_page_granular_RNX(segPLKDATACONSTB, segSizePLKDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
+ 
+ 	cpu_stack_alloc(&BootCpuData);

@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// OPPO Pad Mini (OPD2515 / SM8845P): Public C hooks for Fast Charging driver
+// (Phase C0-S1 read-only probe + Phase C1 Fixed PD + future S2 SuperVOOC 67W / PPS 55W).
+#ifndef OPD2515_FASTCHG_H
+#define OPD2515_FASTCHG_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Register reset hook and initialize static state (strictly zero boot-time MMIO/I2C writes).
+void opd2515_fastchg_init(void);
+
+// Handle `s6 chg ...` subcommands. Returns 1 if handled, 0 otherwise.
+int opd2515_fastchg_handle_s6_cmd(const char *arg);
+
+// Synchronous emergency restore called on reboot/shutdown/panic.
+void opd2515_fastchg_emergency_restore(void);
+
+// Bridge hooks exposed by Opd2515Battery.cpp (SOCCP PMIC_RTR_SOCCP_APPS).
+int  opd2515_battery_soccp_get_ro(uint32_t prop);
+int  opd2515_battery_soccp_set(uint32_t prop, int32_t val);
+int  opd2515_battery_req_pdo_ro(void);
+int  opd2515_battery_get_soccp_last(uint32_t prop, int32_t *outVal, int32_t *outRes);
+int  opd2515_battery_get_pdo_cache(uint32_t outPdos[7], uint32_t *outCount,
+                                   uint32_t *outVmax, uint32_t *outImax);
+void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t vbusMv, uint32_t ibusMa);
+uint32_t opd2515_battery_get_chg_limit_paused(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // OPD2515_FASTCHG_H

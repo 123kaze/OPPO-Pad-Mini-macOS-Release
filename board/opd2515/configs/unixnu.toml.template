@@ -1,0 +1,57 @@
+# OPPO Pad Mini (OPD2515) Untethered Dual-Boot UniXNU Menu Template (Phase B4.2)
+# Installed on LUN0 p17 `unixnu_esp` (512 MiB FAT32, GPT type 0700 Microsoft Basic Data) at:
+#   \EFI\UniXNU\unixnu.toml
+#
+# Dual-slot layout under \EFI\UniXNU\Payloads\ (~310.7 MiB / 512 MiB):
+#   - kernel-stable.macho (+ .adt, .vroot, .trustcache, .gpuaddon) : 145.81 MiB (verified fallback)
+#   - kernel-next.macho   (+ .adt, .vroot, .trustcache, .gpuaddon) : 145.81 MiB (canary / next)
+#   - scratch-data.img                                              :  18.99 MiB (required by PersistOverlay.h)
+#
+# NOTE: Replace @KERNEL_ARGS@ via scripts/deploy_esp_kernel.sh (auto-extracted from payload.json).
+
+version = 1
+
+[boot]
+timeout = 3
+default = "macos-stable"
+
+[kits]
+autoload = false
+
+[[driver]]
+path = "Drivers/DarwinBoot.efi"
+connect = false
+
+[[entry]]
+id = "macos-stable"
+title = "OPPO Pad Mini (OPD2515) - macOS 27.3 (Stable)"
+type = "xnu"
+path = "Payloads/kernel-stable.macho"
+initrd = "Payloads/scratch-data.img"
+args = "@KERNEL_ARGS@"
+
+[[entry]]
+id = "macos-next"
+title = "OPPO Pad Mini (OPD2515) - macOS 27.3 (Next / Canary)"
+type = "xnu"
+path = "Payloads/kernel-next.macho"
+initrd = "Payloads/scratch-data.img"
+args = "@KERNEL_ARGS@"
+
+[[entry]]
+id = "reset"
+title = "Restart to Android (ABL_normal)"
+type = "action"
+action = "reset"
+
+[[entry]]
+id = "shutdown"
+title = "Power off"
+type = "action"
+action = "shutdown"
+
+[[entry]]
+id = "tools"
+title = "UEFI Tools"
+type = "action"
+action = "tools"

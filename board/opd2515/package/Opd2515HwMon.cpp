@@ -1,0 +1,711 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// OPPO Pad Mini (OPD2515 / SM8845P): Unified Kernel Telemetry & Pluggable
+// Hardware Subsystem Registry (`hw.opd2515.*` sysctl + `sys health` console).
+//
+// Strictly read-only, non-blocking, and zero-observer-effect:
+//   - Never performs blocking I2C/SPI/QMI/GLINK waits inside sysctl callbacks.
+//   - Never wakes sleeping GPU (IFPC) or Bluetooth (IBS) hardware.
+//   - Throttles TSENS-v2 MMIO reads to >= 500 ms (unless forceTsens != 0).
+//   - Keeps all large structs in static BSS (never on kernel stack, Gate A <= 512 B).
+
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <kern/clock.h>
+#include <stdint.h>
+#include <string.h>
+
+extern "C" {
+#include <sys/errno.h>
+#include <sys/sysctl.h>
+#include <sys/systm.h>
+}
+
+#include "Opd2515HwMon.h"
+#include "Opd2515PowerProto.h"
+#include "Opd2515Rproc.h"
+#include "Opd2515Sensors.h"
+#include "Opd2515Wifi.h"
+#include "Opd2515WifiAwdlBridge.h"
+
+extern "C" {
+void     sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
+
+uint32_t opd2515_thermal_get_tsens_flat(int16_t out[49], uint32_t maxAgeMs);
+void     opd2515_thermal_get_cpu_state(uint32_t *outPerfMhz, uint32_t *outPrimeMhz,
+                                       uint8_t *outGovOn, uint8_t *outPressure,
+                                       uint32_t *outDdrKbps);
+uint32_t opd2515_psci_idle_get_mode(void);
+void     opd2515_psci_idle_get_stats(uint64_t *wfi_cnt, uint64_t *c4_cnt, uint64_t *cl5_cnt, uint64_t *ss3_cnt,
+                                     uint64_t *wfi_ns, uint64_t *c4_ns, uint64_t *cl5_ns, uint64_t *ss3_ns,
+                                     uint64_t *fails, uint64_t *ui_skips, int32_t *last_err, uint32_t *osi);
+
+void     opd2515_gpu_get_telemetry(Opd2515GpuTelemetry *out);
+void     opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
+uint32_t opd2515_dpu_get_fps(void);
+uint32_t opd2515_fb_perf_get_snapshot(uint16_t *outFpsX10, uint16_t *outDistinctFpsX10,
+                                      uint32_t *outP50Us, uint32_t *outP99Us,
+                                      uint32_t *outIn2p95Us, uint32_t *outScanOvl);
+uint32_t opd2515_fb_perf_get_mode(void);
+void     opd2515_fb_perf_set_mode(uint32_t mode);
+extern volatile uint32_t opd2515_touch_rotation;
+
+void     opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out);
+void     opd2515_battery_get_charge_limit(uint8_t *outOn, uint8_t *outPct, uint8_t *outPaused);
+void     opd2515_battery_set_charge_limit(int enable, uint32_t limitPct);
+
+int      opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3], int8_t *outOrient,
+                                       uint8_t *outAlsOn, int32_t *outAlsLux,
+                                       uint8_t *outHallOn, uint8_t *outHallClosed);
+int      opd2515_sensors_set_als_enable(int enable);
+int      opd2515_sensors_set_hall_enable(int enable);
+
+uint32_t opd2515_wifi_get_cb_fsr(void);
+uint32_t opd2515_apps_smmu_read_cb_fsr(uint32_t bank);
+void     opd2515_wifi_get_err_stats(uint64_t *outTxDrop, uint64_t *outRxErr);
+
+void     opd2515_bt_get_hwmon(uint8_t *outUp, uint8_t *outOpen, uint8_t *outFailed,
+                              uint8_t *outIbsOn, uint32_t *outIbsSleepPct,
+                              uint32_t *outHostCmds, uint32_t *outChipEvts,
+                              uint32_t *outDrops, uint32_t *outScoTx, uint32_t *outScoRx);
+
+void     opd2515_video_get_hwmon(uint8_t *outReady, uint8_t *outPowered, uint8_t *outSuspended,
+                                 uint32_t *outDecSessions, uint32_t *outEncSessions,
+                                 uint64_t *outFramesOut, uint64_t *outErrors, uint32_t *outCbFsr);
+
+void     opd2515_audio_get_hwmon(uint32_t *outClients, uint32_t *outRunning,
+                                 uint8_t *outSpkActive, uint8_t *outMicActive,
+                                 uint32_t *outRate, uint64_t *outBadSel);
+
+void     opd2515_touch_get_hwmon(uint8_t *outReady, uint32_t *outMode,
+                                 uint32_t *outFrames, uint32_t *outSpiErr,
+                                 uint32_t *outSpiKhz, uint32_t *outPalmRejects);
+
+extern volatile uint64_t opd2515_ufs_iokit_reads;
+extern volatile uint64_t opd2515_ufs_iokit_bytes;
+extern volatile uint32_t opd2515_ufs_iokit_read_errors;
+void     sm8845_ufs_store_stats(uint64_t *writes, uint64_t *blocks, uint64_t *syncs);
+
+void     opd2515_rtc_get_hwmon(uint8_t *outValid, uint64_t *outWallSec,
+                               uint32_t *outReadOk, uint32_t *outReadMiss);
+
+void     opd2515_fastchg_get_hwmon(uint32_t *outArmed, uint8_t *outActive,
+                                   uint8_t *outMasterOn, uint8_t *outSlaveOn,
+                                   int32_t *outVbusMv, int32_t *outIbusMa);
+}
+
+namespace {
+
+static IOLock                 *gHwMonLock = nullptr;
+static bool                    gHwMonInited = false;
+static bool                    gSysctlRegistered = false;
+static Opd2515HwMonRegistry    gRegistry = {};
+
+// Static BSS scratch buffers (serialized by gHwMonLock) to stay well under Gate A 512 B stack limit.
+static Opd2515CoreTelemetryV1  gCoreBuf = {};
+static Opd2515SubsysSnapshotV1 gSnapBuf = {};
+static Opd2515WifiStatus       gWifiStBuf = {};
+static opd_awdl_status         gAwdlStBuf = {};
+static Opd2515CoreTelemetryV1  gHealthCore = {};
+
+static struct sysctl_oid_list  gOpd2515Children = SLIST_HEAD_INITIALIZER(gOpd2515Children);
+static struct sysctl_oid       gOidNode = {};
+static struct sysctl_oid       gOidTelemetry = {};
+static struct sysctl_oid       gOidSubsystems = {};
+static struct sysctl_oid       gOidAlsEnable = {};
+static struct sysctl_oid       gOidChargeLimit = {};
+static struct sysctl_oid       gOidHallEnable = {};
+static struct sysctl_oid       gOidFbPerf = {};
+
+static uint64_t hwmonNowMs() {
+    uint64_t abstime = mach_absolute_time();
+    uint64_t ns = 0u;
+    absolutetime_to_nanoseconds(abstime, &ns);
+    return ns / 1000000ULL;
+}
+
+static void addKvU32(Opd2515SubsysEntryV1 *e, const char *k, uint32_t v, const char *u) {
+    char buf[20];
+    snprintf(buf, sizeof(buf), "%u", v);
+    opd_subsys_add_kv(e, k, buf, u);
+}
+
+static void addKvI32(Opd2515SubsysEntryV1 *e, const char *k, int32_t v, const char *u) {
+    char buf[20];
+    snprintf(buf, sizeof(buf), "%d", v);
+    opd_subsys_add_kv(e, k, buf, u);
+}
+
+static void addKvU64(Opd2515SubsysEntryV1 *e, const char *k, uint64_t v, const char *u) {
+    char buf[20];
+    snprintf(buf, sizeof(buf), "%llu", (unsigned long long)v);
+    opd_subsys_add_kv(e, k, buf, u);
+}
+
+static void addKvDeci(Opd2515SubsysEntryV1 *e, const char *k, int32_t deci, const char *u) {
+    char buf[20];
+    int32_t a = (deci < 0) ? -deci : deci;
+    snprintf(buf, sizeof(buf), "%s%d.%d", (deci < 0) ? "-" : "", a / 10, a % 10);
+    opd_subsys_add_kv(e, k, buf, u);
+}
+
+// ----------------------------------------------------------------------------
+// Built-in 13 Subsystem Read-Only Samplers (all noinline, tiny stack frames)
+// ----------------------------------------------------------------------------
+
+__attribute__((noinline))
+static void sampleCompute(void *, Opd2515SubsysEntryV1 *e) {
+    uint32_t perf = 0, prime = 0, ddr = 0;
+    uint8_t gov = 0, press = 0;
+    opd2515_thermal_get_cpu_state(&perf, &prime, &gov, &press, &ddr);
+    uint32_t idleMode = opd2515_psci_idle_get_mode();
+    e->health = (press >= 3u) ? OPD_SUBSYS_HEALTH_WARN : OPD_SUBSYS_HEALTH_OK;
+    snprintf(e->summary, sizeof(e->summary), "P %u / X %u MHz · gov=%u p=%u", perf, prime, gov, press);
+    addKvU32(e, "perf", perf, "MHz");
+    addKvU32(e, "prime", prime, "MHz");
+    addKvU32(e, "ddr", ddr / 1000u, "MB/s");
+    addKvU32(e, "gov", gov, "");
+    addKvU32(e, "pressure", press, "");
+    addKvU32(e, "idle_mode", idleMode, "");
+}
+
+__attribute__((noinline))
+static void sampleGpu(void *, Opd2515SubsysEntryV1 *e) {
+    Opd2515GpuTelemetry gt = {};
+    opd2515_gpu_get_telemetry(&gt);
+    e->smmuFsr = gt.up ? gt.cb0Fsr : OPD_SMMU_FSR_UNAVAILABLE;
+    if (!gt.up) e->health = OPD_SUBSYS_HEALTH_OFF;
+    else if (!gt.gxOn && gt.ifpcOn) e->health = OPD_SUBSYS_HEALTH_SLEEP;
+    else e->health = OPD_SUBSYS_HEALTH_OK;
+    snprintf(e->summary, sizeof(e->summary), "%s %u MHz · busy %u%% · IFPC %u%%",
+             gt.up ? (gt.gxOn ? "GX ON" : "IFPC") : "OFF", gt.gpuMhz, gt.busyPct, gt.ifpcPct);
+    addKvU32(e, "freq", gt.gpuMhz, "MHz");
+    addKvU32(e, "busy", gt.busyPct, "%");
+    addKvU32(e, "opp", gt.oppIdx, "");
+    addKvU32(e, "ifpc", gt.ifpcPct, "%");
+    addKvU32(e, "dcvs", gt.dcvsOn, "");
+    addKvU32(e, "gx", gt.gxOn, "");
+}
+
+__attribute__((noinline))
+static void sampleDisplay(void *, Opd2515SubsysEntryV1 *e) {
+    Opd2515DpuTelemetry dt = {};
+    opd2515_dpu_get_telemetry(&dt);
+    uint32_t hz = opd2515_dpu_get_fps();
+    uint32_t rot = (__atomic_load_n(&opd2515_touch_rotation, __ATOMIC_ACQUIRE) & 3u) * 90u;
+    e->smmuFsr = dt.directLive ? dt.cb3Fsr : OPD_SMMU_FSR_UNAVAILABLE;
+    e->health = dt.directLive ? (dt.faults ? OPD_SUBSYS_HEALTH_WARN : OPD_SUBSYS_HEALTH_OK) : OPD_SUBSYS_HEALTH_OFF;
+    snprintf(e->summary, sizeof(e->summary), "BOE 1680x2520 @ %uHz · BL %u%% · %u°", hz, dt.blPct, rot);
+    addKvU32(e, "refresh", hz, "Hz");
+    addKvU32(e, "backlight", dt.blPct, "%");
+    addKvU32(e, "rotation", rot, "deg");
+    addKvU32(e, "intf", dt.intfFrame, "");
+    addKvU32(e, "flips", dt.flips, "");
+    addKvU32(e, "faults", dt.faults, "");
+}
+
+__attribute__((noinline))
+static void sampleBattery(void *, Opd2515SubsysEntryV1 *e) {
+    Opd2515BatteryTelemetry bt = {};
+    opd2515_battery_get_telemetry(&bt);
+    uint8_t limOn = 0, limPct = 80, limPaused = 0;
+    opd2515_battery_get_charge_limit(&limOn, &limPct, &limPaused);
+    e->health = bt.valid ? (bt.socPct <= 10u ? OPD_SUBSYS_HEALTH_WARN : OPD_SUBSYS_HEALTH_OK) : OPD_SUBSYS_HEALTH_OFF;
+    snprintf(e->summary, sizeof(e->summary), "%u%% · %d mW · %d mV · %s",
+             bt.socPct, bt.powerMw, bt.vbatMv,
+             limPaused ? "限充暂停" : (bt.usbOnline ? (bt.dischg ? "USB 放电" : "充电中") : "电池供电"));
+    addKvU32(e, "soc", bt.socPct, "%");
+    addKvI32(e, "power", bt.powerMw, "mW");
+    addKvI32(e, "vbat", bt.vbatMv, "mV");
+    addKvI32(e, "ibat", bt.ibatMa, "mA");
+    addKvDeci(e, "temp", bt.batCentiC / 10, "C");
+    addKvU32(e, "limit", limOn ? limPct : 0u, "%");
+}
+
+__attribute__((noinline))
+static void sampleWifi(void *, Opd2515SubsysEntryV1 *e) {
+    memset(&gWifiStBuf, 0, sizeof(gWifiStBuf));
+    memset(&gAwdlStBuf, 0, sizeof(gAwdlStBuf));
+    opd2515_wifi_get_status(&gWifiStBuf);
+    opd2515_wifi_awdl_status_get(&gAwdlStBuf);
+    uint64_t txDrop = 0, rxErr = 0;
+    opd2515_wifi_get_err_stats(&txDrop, &rxErr);
+    e->smmuFsr = opd2515_wifi_get_cb_fsr();
+    const bool linked = (gWifiStBuf.state == OPD_STA_UP);
+    if (!gWifiStBuf.inMission) e->health = OPD_SUBSYS_HEALTH_OFF;
+    else if (linked) e->health = OPD_SUBSYS_HEALTH_OK;
+    else e->health = OPD_SUBSYS_HEALTH_WARN;
+    if (linked) {
+        snprintf(e->summary, sizeof(e->summary), "已连接 %u MHz · %d dBm · BW%u · AWDL %u",
+                 gWifiStBuf.freqMhz, gWifiStBuf.rssiDbm, gWifiStBuf.bwMhz, gAwdlStBuf.peer_count);
+    } else {
+        snprintf(e->summary, sizeof(e->summary), "%s · APs %d · AWDL %u",
+                 gWifiStBuf.inMission ? "未连接" : "OFF", opd2515_wifi_bss_count(), gAwdlStBuf.peer_count);
+    }
+    addKvU32(e, "freq", gWifiStBuf.freqMhz, "MHz");
+    addKvI32(e, "rssi", gWifiStBuf.rssiDbm, "dBm");
+    addKvU32(e, "bw", gWifiStBuf.bwMhz, "MHz");
+    addKvU64(e, "tx_drop", txDrop, "");
+    addKvU64(e, "rx_err", rxErr, "");
+    addKvU32(e, "awdl_peers", gAwdlStBuf.peer_count, "");
+}
+
+__attribute__((noinline))
+static void sampleBluetooth(void *, Opd2515SubsysEntryV1 *e) {
+    uint8_t up = 0, open = 0, fail = 0, ibsOn = 0;
+    uint32_t ibsPct = 0, cmds = 0, evts = 0, drops = 0, scoTx = 0, scoRx = 0;
+    opd2515_bt_get_hwmon(&up, &open, &fail, &ibsOn, &ibsPct, &cmds, &evts, &drops, &scoTx, &scoRx);
+    if (fail) e->health = OPD_SUBSYS_HEALTH_FAULT;
+    else if (!up) e->health = OPD_SUBSYS_HEALTH_OFF;
+    else if (ibsOn && !open) e->health = OPD_SUBSYS_HEALTH_SLEEP;
+    else e->health = OPD_SUBSYS_HEALTH_OK;
+    snprintf(e->summary, sizeof(e->summary), "%s · open=%u · IBS %u%% · drop=%u",
+             up ? "WCN7750 UP" : "OFF", open, ibsPct, drops);
+    addKvU32(e, "ibs_sleep", ibsPct, "%");
+    addKvU32(e, "cmds", cmds, "");
+    addKvU32(e, "evts", evts, "");
+    addKvU32(e, "drop", drops, "");
+    addKvU32(e, "sco_tx", scoTx, "");
+    addKvU32(e, "sco_rx", scoRx, "");
+}
+
+__attribute__((noinline))
+static void sampleVideo(void *, Opd2515SubsysEntryV1 *e) {
+    uint8_t ready = 0, powered = 0, susp = 0;
+    uint32_t dec = 0, enc = 0, fsr = OPD_SMMU_FSR_UNAVAILABLE;
+    uint64_t fOut = 0, errs = 0;
+    opd2515_video_get_hwmon(&ready, &powered, &susp, &dec, &enc, &fOut, &errs, &fsr);
+    e->smmuFsr = fsr;
+    const char *st = "空闲";
+    if (!ready) { e->health = OPD_SUBSYS_HEALTH_OFF; st = "未就绪"; }
+    else if (dec > 0u && enc > 0u) { e->health = OPD_SUBSYS_HEALTH_OK; st = "编解活跃"; }
+    else if (dec > 0u) { e->health = OPD_SUBSYS_HEALTH_OK; st = "硬解中"; }
+    else if (enc > 0u) { e->health = OPD_SUBSYS_HEALTH_OK; st = "硬编中"; }
+    else if (susp || !powered) { e->health = OPD_SUBSYS_HEALTH_SLEEP; st = "休眠空闲"; }
+    else { e->health = OPD_SUBSYS_HEALTH_OK; st = "就绪空闲"; }
+    snprintf(e->summary, sizeof(e->summary), "%s · dec=%u enc=%u · frames=%llu",
+             st, dec, enc, (unsigned long long)fOut);
+    opd_subsys_add_kv(e, "state", st, "");
+    addKvU32(e, "dec", dec, "");
+    addKvU32(e, "enc", enc, "");
+    addKvU64(e, "frames", fOut, "");
+    addKvU64(e, "errors", errs, "");
+}
+
+__attribute__((noinline))
+static void sampleAudio(void *, Opd2515SubsysEntryV1 *e) {
+    uint32_t clients = 0, running = 0, rate = 48000;
+    uint8_t spk = 0, mic = 0;
+    uint64_t bad = 0;
+    opd2515_audio_get_hwmon(&clients, &running, &spk, &mic, &rate, &bad);
+    e->smmuFsr = opd2515_adsp_get_cb7_fsr();
+    e->health = (clients > 0u || spk || mic) ? OPD_SUBSYS_HEALTH_OK : OPD_SUBSYS_HEALTH_SLEEP;
+    snprintf(e->summary, sizeof(e->summary), "扬声器=%s · 麦克风=%s · %u Hz",
+             spk ? "活跃" : "空闲", mic ? "活跃" : "空闲", rate);
+    addKvU32(e, "spk", spk, "");
+    addKvU32(e, "mic", mic, "");
+    addKvU32(e, "clients", clients, "");
+    addKvU32(e, "running", running, "");
+    addKvU32(e, "rate", rate, "Hz");
+    addKvU64(e, "bad", bad, "");
+}
+
+__attribute__((noinline))
+static void sampleTouch(void *, Opd2515SubsysEntryV1 *e) {
+    uint8_t ready = 0;
+    uint32_t mode = 1, frames = 0, spiErr = 0, khz = 0, palm = 0;
+    opd2515_touch_get_hwmon(&ready, &mode, &frames, &spiErr, &khz, &palm);
+    e->smmuFsr = opd2515_apps_smmu_read_cb_fsr(79u);
+    const char *ms = (mode == 4u) ? "触控板" : ((mode == 2u) ? "鼠标" : "直触");
+    e->health = !ready ? OPD_SUBSYS_HEALTH_OFF : (spiErr ? OPD_SUBSYS_HEALTH_WARN : OPD_SUBSYS_HEALTH_OK);
+    snprintf(e->summary, sizeof(e->summary), "%s · %u kHz · err=%u · palm=%u", ms, khz, spiErr, palm);
+    opd_subsys_add_kv(e, "mode", ms, "");
+    addKvU32(e, "spi", khz, "kHz");
+    addKvU32(e, "frames", frames, "");
+    addKvU32(e, "spi_err", spiErr, "");
+    addKvU32(e, "palm", palm, "");
+}
+
+__attribute__((noinline))
+static void sampleSensors(void *, Opd2515SubsysEntryV1 *e) {
+    int32_t acc[3] = {0, 0, 0}, lux = -1;
+    int8_t orient = -1;
+    uint8_t alsOn = 0, hallOn = 0, hallClosed = 0;
+    int ok = opd2515_sensors_get_telemetry(acc, &orient, &alsOn, &lux, &hallOn, &hallClosed);
+    e->smmuFsr = opd2515_sensors_get_cb_fsr();
+    e->health = ok ? OPD_SUBSYS_HEALTH_OK : OPD_SUBSYS_HEALTH_OFF;
+    snprintf(e->summary, sizeof(e->summary), "ALS=%s(%d lux) · Hall=%s · orient=%d",
+             alsOn ? "ON" : "OFF", lux, hallClosed ? "合盖" : "展开", orient);
+    addKvU32(e, "als", alsOn, "");
+    addKvI32(e, "lux", lux, "lux");
+    addKvU32(e, "hall_en", hallOn, "");
+    addKvU32(e, "hall_closed", hallClosed, "");
+    addKvI32(e, "orient", orient, "");
+}
+
+__attribute__((noinline))
+static void sampleUfs(void *, Opd2515SubsysEntryV1 *e) {
+    uint64_t rOps = __atomic_load_n(&opd2515_ufs_iokit_reads, __ATOMIC_RELAXED);
+    uint64_t rBytes = __atomic_load_n(&opd2515_ufs_iokit_bytes, __ATOMIC_RELAXED);
+    uint32_t rErr = __atomic_load_n(&opd2515_ufs_iokit_read_errors, __ATOMIC_RELAXED);
+    uint64_t wOps = 0, wBlks = 0, syncs = 0;
+    sm8845_ufs_store_stats(&wOps, &wBlks, &syncs);
+    uint64_t rMiB = rBytes / (1024ULL * 1024ULL);
+    uint64_t wMiB = (wBlks * 4096ULL) / (1024ULL * 1024ULL);
+    e->health = rErr ? OPD_SUBSYS_HEALTH_WARN : OPD_SUBSYS_HEALTH_OK;
+    snprintf(e->summary, sizeof(e->summary), "UFS 4.0 QD=16 · R %llu / W %llu MiB · err=%u",
+             (unsigned long long)rMiB, (unsigned long long)wMiB, rErr);
+    addKvU64(e, "read_mib", rMiB, "MiB");
+    addKvU64(e, "write_mib", wMiB, "MiB");
+    addKvU64(e, "read_ops", rOps, "");
+    addKvU64(e, "write_ops", wOps, "");
+    addKvU64(e, "syncs", syncs, "");
+    addKvU32(e, "err", rErr, "");
+}
+
+__attribute__((noinline))
+static void sampleRtc(void *, Opd2515SubsysEntryV1 *e) {
+    uint8_t valid = 0;
+    uint64_t wall = 0;
+    uint32_t rOk = 0, rMiss = 0;
+    opd2515_rtc_get_hwmon(&valid, &wall, &rOk, &rMiss);
+    e->health = valid ? OPD_SUBSYS_HEALTH_OK : OPD_SUBSYS_HEALTH_WARN;
+    snprintf(e->summary, sizeof(e->summary), "%s · wall=%llu · ok=%u",
+             valid ? "已校时" : "未校时", (unsigned long long)wall, rOk);
+    addKvU32(e, "valid", valid, "");
+    addKvU64(e, "wall", wall, "s");
+    addKvU32(e, "read_ok", rOk, "");
+    addKvU32(e, "read_miss", rMiss, "");
+}
+
+__attribute__((noinline))
+static void sampleFastChg(void *, Opd2515SubsysEntryV1 *e) {
+    uint32_t armed = 0;
+    uint8_t active = 0, mOn = 0, sOn = 0;
+    int32_t vbus = 0, ibus = 0;
+    opd2515_fastchg_get_hwmon(&armed, &active, &mOn, &sOn, &vbus, &ibus);
+    int32_t mw = (vbus > 0 && ibus > 0) ? static_cast<int32_t>((static_cast<int64_t>(vbus) * ibus) / 1000LL) : 0;
+    if (active) e->health = OPD_SUBSYS_HEALTH_OK;
+    else if (armed > 0u) e->health = OPD_SUBSYS_HEALTH_SLEEP;
+    else e->health = OPD_SUBSYS_HEALTH_OFF;
+    snprintf(e->summary, sizeof(e->summary), "%s · armed=%u.%uA · %d.%dW",
+             active ? "SuperVOOC 活跃" : (armed ? "待命" : "OFF"),
+             armed / 10u, armed % 10u, mw / 1000, (mw % 1000) / 100);
+    addKvU32(e, "active", active, "");
+    addKvDeci(e, "armed", static_cast<int32_t>(armed), "A");
+    addKvI32(e, "power", mw, "mW");
+    addKvU32(e, "master_cp", mOn, "");
+    addKvU32(e, "slave_cp", sOn, "");
+}
+
+__attribute__((noinline))
+static void fillCoreLocked(Opd2515CoreTelemetryV1 *out, int forceTsens) {
+    memset(out, 0, sizeof(*out));
+    out->abiVersion = OPD_TELEMETRY_ABI_VERSION;
+    out->structSize = static_cast<uint32_t>(sizeof(*out));
+    out->uptimeMs   = hwmonNowMs();
+    out->alsLux     = -1;
+    out->imuOrient  = -1;
+    out->tsensHotIdx = 0xFFu;
+    out->tsensMaxDeciC = OPD_TSENS_INVALID_DECI_C;
+    for (uint32_t i = 0u; i < OPD_SMMU_LED_COUNT; ++i) {
+        out->smmuCbFsr[i] = OPD_SMMU_FSR_UNAVAILABLE;
+    }
+
+    // CPU & Thermal (500 ms TSENS cache throttle unless forceTsens != 0)
+    uint32_t tValid = opd2515_thermal_get_tsens_flat(out->tsensDeciC, forceTsens ? 0u : 500u);
+    if (tValid > 0u) {
+        out->flags |= OPD_TELEM_FLAG_TSENS;
+        Opd2515TsensZones z = {};
+        opd_tsens_zone_summary(out->tsensDeciC, &z);
+        out->tsensMaxDeciC = z.maxDeciC;
+        out->tsensHotIdx = z.hotIdx;
+        out->tsensValidCount = z.validCount;
+    }
+    opd2515_thermal_get_cpu_state(&out->cpuPerfMhz, &out->cpuPrimeMhz,
+                                  &out->freqGovOn, &out->thermalPressure, nullptr);
+
+    // PSCI idle residency
+    uint64_t wfiC = 0, c4C = 0, cl5C = 0, ss3C = 0;
+    uint64_t wfiNs = 0, c4Ns = 0, cl5Ns = 0, ss3Ns = 0, fails = 0;
+    opd2515_psci_idle_get_stats(&wfiC, &c4C, &cl5C, &ss3C,
+                                &wfiNs, &c4Ns, &cl5Ns, &ss3Ns,
+                                &fails, nullptr, nullptr, nullptr);
+    out->idleMode = opd2515_psci_idle_get_mode();
+    out->idleFailCnt = static_cast<uint32_t>(fails);
+    uint64_t totNs = wfiNs + c4Ns + cl5Ns + ss3Ns;
+    opd_psci_residency_pct(wfiNs, c4Ns, cl5Ns, ss3Ns, totNs,
+                           &out->wfiPct, &out->c4Pct, &out->cl5Pct, &out->ss3Pct);
+    out->flags |= OPD_TELEM_FLAG_PSCI;
+
+    // GPU
+    Opd2515GpuTelemetry gt = {};
+    opd2515_gpu_get_telemetry(&gt);
+    out->gpuUp      = gt.up;
+    out->gpuGxOn    = gt.gxOn;
+    out->gpuOppIdx  = gt.oppIdx;
+    out->gpuBusyPct = gt.busyPct;
+    out->gpuDcvsOn  = gt.dcvsOn;
+    out->gpuIfpcOn  = gt.ifpcOn;
+    out->gpuIfpcPct = gt.ifpcPct;
+    out->gpuMhz     = gt.gpuMhz;
+    out->gpuCb0Fsr  = gt.cb0Fsr;
+    if (gt.up) out->flags |= OPD_TELEM_FLAG_GPU;
+
+    // Display & Frame pacing
+    Opd2515DpuTelemetry dt = {};
+    opd2515_dpu_get_telemetry(&dt);
+    out->dpuDirectLive = dt.directLive;
+    out->blPct         = dt.blPct;
+    out->intfFrame     = dt.intfFrame;
+    out->dpuCb3Fsr     = dt.cb3Fsr;
+    out->dpuRefreshHz  = static_cast<uint8_t>(opd2515_dpu_get_fps());
+    out->displayRotDeg = static_cast<uint16_t>((__atomic_load_n(&opd2515_touch_rotation, __ATOMIC_ACQUIRE) & 3u) * 90u);
+    if (dt.directLive) out->flags |= OPD_TELEM_FLAG_DPU;
+
+    const uint32_t fbPerfMode = opd2515_fb_perf_get_snapshot(&out->fpsX10, &out->distinctFpsX10,
+                                                             &out->frameP50Us, &out->frameP99Us,
+                                                             &out->in2photonP95Us, &out->scanOvl);
+    if (fbPerfMode >= 1u) {
+        out->flags |= OPD_TELEM_FLAG_FB_PERF;
+    }
+    if (fbPerfMode >= 2u) {
+        out->flags |= OPD_TELEM_FLAG_FB_PERF_FULL;
+    }
+
+    // Battery & Charge limit
+    Opd2515BatteryTelemetry bt = {};
+    opd2515_battery_get_telemetry(&bt);
+    out->batValid  = bt.valid;
+    out->socPct    = bt.socPct;
+    out->dischg    = bt.dischg;
+    out->usbOnline = bt.usbOnline;
+    out->chgSusp   = bt.chgSusp;
+    out->vbatMv    = bt.vbatMv;
+    out->ibatMa    = bt.ibatMa;
+    out->powerMw   = bt.powerMw;
+    out->batCentiC = bt.batCentiC;
+    out->vbusMv    = bt.vbusMv;
+    out->ibusMa    = bt.ibusMa;
+    opd2515_battery_get_charge_limit(&out->chgLimitOn, &out->chgLimitPct, &out->chgLimitPaused);
+    if (bt.valid) out->flags |= OPD_TELEM_FLAG_BATTERY;
+
+    // Sensors & RTC
+    if (opd2515_sensors_get_telemetry(out->accelMmS2, &out->imuOrient,
+                                      &out->alsAutoOn, &out->alsLux,
+                                      &out->hallEnable, &out->hallClosed)) {
+        out->flags |= OPD_TELEM_FLAG_SENSORS;
+    }
+    opd2515_rtc_get_hwmon(&out->rtcValid, nullptr, nullptr, nullptr);
+
+    // 7-channel SMMU LED ledger (CB0, CB3, CB7, CB8, CB9, CB78, CB79)
+    uint32_t cb8 = OPD_SMMU_FSR_UNAVAILABLE;
+    opd2515_video_get_hwmon(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &cb8);
+    out->smmuCbFsr[OPD_SMMU_IDX_CB0]  = gt.up ? gt.cb0Fsr : OPD_SMMU_FSR_UNAVAILABLE;
+    out->smmuCbFsr[OPD_SMMU_IDX_CB3]  = dt.directLive ? dt.cb3Fsr : OPD_SMMU_FSR_UNAVAILABLE;
+    out->smmuCbFsr[OPD_SMMU_IDX_CB7]  = opd2515_adsp_get_cb7_fsr();
+    out->smmuCbFsr[OPD_SMMU_IDX_CB8]  = cb8;
+    out->smmuCbFsr[OPD_SMMU_IDX_CB9]  = opd2515_sensors_get_cb_fsr();
+    out->smmuCbFsr[OPD_SMMU_IDX_CB78] = opd2515_wifi_get_cb_fsr();
+    out->smmuCbFsr[OPD_SMMU_IDX_CB79] = opd2515_apps_smmu_read_cb_fsr(79u);
+
+    uint32_t errCnt = 0u;
+    for (uint32_t i = 0u; i < OPD_SMMU_LED_COUNT; ++i) {
+        if (opd_smmu_cb_fsr_is_fault(opd_smmu_led_cb_number(i), out->smmuCbFsr[i])) {
+            errCnt++;
+        }
+    }
+    out->smmuErrCount = errCnt;
+    out->subsysCount  = gRegistry.count;
+    out->subsysFaultMask = gSnapBuf.faultMask;
+}
+
+// ----------------------------------------------------------------------------
+// Sysctl Handlers (`hw.opd2515.*`)
+// ----------------------------------------------------------------------------
+
+static int sysctlTelemetry(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (!gHwMonLock) return ENXIO;
+    IOLockLock(gHwMonLock);
+    fillCoreLocked(&gCoreBuf, 0);
+    int err = SYSCTL_OUT(req, &gCoreBuf, sizeof(gCoreBuf));
+    IOLockUnlock(gHwMonLock);
+    return err;
+}
+
+static int sysctlSubsystems(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (!gHwMonLock) return ENXIO;
+    IOLockLock(gHwMonLock);
+    opd_hwmon_reg_snapshot(&gRegistry, hwmonNowMs(), &gSnapBuf);
+    int err = SYSCTL_OUT(req, &gSnapBuf, sizeof(gSnapBuf));
+    IOLockUnlock(gHwMonLock);
+    return err;
+}
+
+static int sysctlAlsEnable(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    uint8_t on = 0u;
+    (void)opd2515_sensors_get_telemetry(nullptr, nullptr, &on, nullptr, nullptr, nullptr);
+    int32_t val = on ? 1 : 0;
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val != 0 && val != 1) return EINVAL;
+        if (!opd2515_sensors_set_als_enable(val)) return ENXIO;
+    }
+    return err;
+}
+
+static int sysctlChargeLimit(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    uint8_t on = 0u, pct = OPD_CHG_LIMIT_DEFAULT_PCT;
+    opd2515_battery_get_charge_limit(&on, &pct, nullptr);
+    int32_t val = on ? static_cast<int32_t>(pct) : 0;
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        uint8_t en = 0u, newPct = OPD_CHG_LIMIT_DEFAULT_PCT;
+        if (!opd_charge_limit_validate(val, &en, &newPct)) return EINVAL;
+        opd2515_battery_set_charge_limit(en ? 1 : 0, newPct);
+    }
+    return err;
+}
+
+static int sysctlHallEnable(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    uint8_t on = 0u;
+    (void)opd2515_sensors_get_telemetry(nullptr, nullptr, nullptr, nullptr, &on, nullptr);
+    int32_t val = on ? 1 : 0;
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val != 0 && val != 1) return EINVAL;
+        if (!opd2515_sensors_set_hall_enable(val)) return ENXIO;
+    }
+    return err;
+}
+
+static int sysctlFbPerf(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_fb_perf_get_mode());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 2) return EINVAL;
+        opd2515_fb_perf_set_mode(static_cast<uint32_t>(val));
+    }
+    return err;
+}
+
+static void registerSysctls() {
+    if (gSysctlRegistered) return;
+    gSysctlRegistered = true;
+
+    // Note: On XNU 25.5 (macOS 27.3), CTL_HW is plain __security_const_late SYSCTL_NODE
+    // (no OID_MUTABLE_ANCHOR -> data-abort on dynamic sysctl_register_oid), whereas CTL_KERN
+    // is SYSCTL_EXTENSIBLE_NODE. Attach under kern.opd2515.* (zero XNU patches required).
+    memset(&gOidNode, 0, sizeof(gOidNode));
+    gOidNode.oid_parent  = &sysctl__kern_children;
+    gOidNode.oid_number  = OID_AUTO;
+    gOidNode.oid_kind    = static_cast<int>(CTLTYPE_NODE | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gOidNode.oid_arg1    = &gOpd2515Children;
+    gOidNode.oid_name    = "opd2515";
+    gOidNode.oid_fmt     = "N";
+    gOidNode.oid_descr   = "OPD2515 hardware telemetry and safe controls";
+    gOidNode.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gOidNode);
+
+    auto regChild = [](struct sysctl_oid *oid, const char *name, int kind,
+                       int (*fn)(struct sysctl_oid *, void *, int, struct sysctl_req *),
+                       const char *fmt, const char *descr) {
+        memset(oid, 0, sizeof(*oid));
+        oid->oid_parent  = &gOpd2515Children;
+        oid->oid_number  = OID_AUTO;
+        oid->oid_kind    = kind;
+        oid->oid_name    = name;
+        oid->oid_handler = fn;
+        oid->oid_fmt     = fmt;
+        oid->oid_descr   = descr;
+        oid->oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(oid);
+    };
+
+    const int kRoOpaque = static_cast<int>(CTLTYPE_STRUCT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    const int kRwInt    = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
+
+    regChild(&gOidTelemetry,   "telemetry",    kRoOpaque, sysctlTelemetry,   "S,Opd2515CoreTelemetryV1",   "OPD2515 core telemetry snapshot");
+    regChild(&gOidSubsystems,  "subsystems",   kRoOpaque, sysctlSubsystems,  "S,Opd2515SubsysSnapshotV1",  "OPD2515 subsystem registry snapshot");
+    regChild(&gOidAlsEnable,   "als_enable",   kRwInt,    sysctlAlsEnable,   "I", "tcs3720 auto-brightness enable (0/1)");
+    regChild(&gOidChargeLimit, "charge_limit", kRwInt,    sysctlChargeLimit, "I", "Battery charge limit (0=off, 60..95)");
+    regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");
+    regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
+}
+
+static void registerBuiltins() {
+    static const Opd2515HwMonProvider kBuiltins[] = {
+        { "compute",  "Oryon CPU & 温控",   OPD_SUBSYS_CAT_COMPUTE,  -1, nullptr, sampleCompute },
+        { "gpu",      "Adreno 829 GPU",     OPD_SUBSYS_CAT_DISPLAY,   0, nullptr, sampleGpu },
+        { "display",  "DPU13 OLED 显示",    OPD_SUBSYS_CAT_DISPLAY,   3, nullptr, sampleDisplay },
+        { "battery",  "电池与电源",         OPD_SUBSYS_CAT_POWER,    -1, nullptr, sampleBattery },
+        { "fastchg",  "SuperVOOC 快充",     OPD_SUBSYS_CAT_POWER,    -1, nullptr, sampleFastChg },
+        { "wifi",     "WCN7750 Wi-Fi/AWDL", OPD_SUBSYS_CAT_WIRELESS, 78, nullptr, sampleWifi },
+        { "bt",       "WCN7750 蓝牙",       OPD_SUBSYS_CAT_WIRELESS, -1, nullptr, sampleBluetooth },
+        { "video",    "Iris 4 视频引擎",    OPD_SUBSYS_CAT_MEDIA,     8, nullptr, sampleVideo },
+        { "audio",    "ADSP 音频 (双扬/麦)", OPD_SUBSYS_CAT_MEDIA,    7, nullptr, sampleAudio },
+        { "touch",    "Goodix GT9966 触控", OPD_SUBSYS_CAT_SENSOR,   79, nullptr, sampleTouch },
+        { "sensors",  "ADSP 传感器中枢",    OPD_SUBSYS_CAT_SENSOR,    9, nullptr, sampleSensors },
+        { "ufs",      "UFS 4.0 存储",       OPD_SUBSYS_CAT_STORAGE,  -1, nullptr, sampleUfs },
+        { "rtc",      "PMK8550 硬件 RTC",   OPD_SUBSYS_CAT_BUS,      -1, nullptr, sampleRtc },
+    };
+    for (size_t i = 0u; i < sizeof(kBuiltins) / sizeof(kBuiltins[0]); ++i) {
+        (void)opd_hwmon_reg_upsert(&gRegistry, &kBuiltins[i]);
+    }
+}
+
+} // namespace
+
+extern "C" void opd2515_hwmon_init(void) {
+    if (gHwMonInited) return;
+    gHwMonInited = true;
+    gHwMonLock = IOLockAlloc();
+    if (!gHwMonLock) return;
+    IOLockLock(gHwMonLock);
+    registerBuiltins();
+    IOLockUnlock(gHwMonLock);
+    registerSysctls();
+    sm8845_usbcon_printf("[hwmon] ready: abi=v%u core=%uB snap=%uB subsys=%u sysctl=kern.opd2515.*\r\n",
+                         OPD_TELEMETRY_ABI_VERSION,
+                         static_cast<unsigned>(sizeof(Opd2515CoreTelemetryV1)),
+                         static_cast<unsigned>(sizeof(Opd2515SubsysSnapshotV1)),
+                         gRegistry.count);
+}
+
+extern "C" int opd2515_hwmon_register(const Opd2515HwMonProvider *prov) {
+    if (gHwMonLock) IOLockLock(gHwMonLock);
+    int rc = opd_hwmon_reg_upsert(&gRegistry, prov);
+    if (gHwMonLock) IOLockUnlock(gHwMonLock);
+    return rc;
+}
+
+extern "C" void opd2515_hwmon_sample_core(Opd2515CoreTelemetryV1 *out, int forceTsens) {
+    if (!out) return;
+    if (gHwMonLock) IOLockLock(gHwMonLock);
+    fillCoreLocked(out, forceTsens);
+    if (gHwMonLock) IOLockUnlock(gHwMonLock);
+}
+
+extern "C" __attribute__((noinline))
+void opd2515_hwmon_dump_health(void) {
+    if (!gHwMonLock) return;
+    IOLockLock(gHwMonLock);
+    opd_hwmon_reg_snapshot(&gRegistry, hwmonNowMs(), &gSnapBuf);
+    fillCoreLocked(&gHealthCore, 1);
+    IOLockUnlock(gHwMonLock);
+
+    static const char *const kHealthNames[] = { "OK", "WARN", "FAULT", "SLEEP", "OFF" };
+    sm8845_usbcon_printf(
+        "\r\n[sys] health: uptime=%llums subsys=%u fault_mask=0x%x smmu_err=%u "
+        "cb=[0:0x%x 3:0x%x 7:0x%x 8:0x%x 9:0x%x 78:0x%x 79:0x%x]\r\n",
+        (unsigned long long)gHealthCore.uptimeMs,
+        gHealthCore.subsysCount, gSnapBuf.faultMask, gHealthCore.smmuErrCount,
+        gHealthCore.smmuCbFsr[0], gHealthCore.smmuCbFsr[1], gHealthCore.smmuCbFsr[2],
+        gHealthCore.smmuCbFsr[3], gHealthCore.smmuCbFsr[4], gHealthCore.smmuCbFsr[5],
+        gHealthCore.smmuCbFsr[6]);
+    for (uint32_t i = 0u; i < gSnapBuf.count; ++i) {
+        const Opd2515SubsysEntryV1 *e = &gSnapBuf.entries[i];
+        const char *hn = (e->health <= OPD_SUBSYS_HEALTH_OFF) ? kHealthNames[e->health] : "?";
+        sm8845_usbcon_printf("  [%02u] %-10s %-5s cb=%-2d fsr=0x%-8x %s\r\n",
+                             i, e->id, hn, e->smmuCb, e->smmuFsr, e->summary);
+    }
+}

@@ -1,0 +1,193 @@
+From: opd2515 bring-up <opd2515@local>
+Subject: [PATCH] opd2515: wire PE_halt_restart to PSCI SYSTEM_RESET/SYSTEM_OFF and multi-hook reset
+
+1. Register PE_halt_restart = sm8845_pe_halt_restart at the start of
+   sm8845_usbcon_init() (before the usbcon boot-arg guard) so native macOS
+   Apple Menu Restart / Shutdown as well as `reboot` / `shutdown -h now`
+   perform clean DWC3 soft-disconnect + QSCRATCH restore and invoke PSCI
+   SYSTEM_RESET (0x84000009) or PSCI SYSTEM_OFF (0x84000008).
+2. Preserve panic console streaming by returning 0 for non-terminal kPE*
+   panic callout types (kPEPanicBegin/End/Sync/kPEHangCPU).
+3. Upgrade reset_hook from a single pointer to an 8-slot deduplicated array
+   so both Opd2515DpuProbe and Opd2515Battery cleanup hooks always run.
+4. Expose `poweroff` serial command and report `pe_halt_restart: wired` +
+   `reset_hooks=<N>` in `reboot status`.
+
+diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -39,6 +39,14 @@
+ extern volatile int32_t armcpu_smp_psci_rc[8], armcpu_psci[4];
+ extern volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];
+ extern volatile uint64_t armcpu_ipi_sent, armcpu_ipi_interrupts;
++extern int (*PE_halt_restart)(unsigned int type);
++
++/* IOPlatformExpert.h halt/restart action types (kPE*CPU) */
++#define OPD_PE_HALT_CPU                      0u
++#define OPD_PE_RESTART_CPU                   1u
++#define OPD_PE_UPS_DELAY_HALT_CPU            3u
++#define OPD_PE_PANIC_RESTART_CPU             4u
++#define OPD_PE_PANIC_RESTART_CPU_NO_CALLOUTS 9u
+ 
+ void sm8845_usbcon_tap_char(char c);
+ void sm8845_usbcon_init(void);
+@@ -110,6 +118,7 @@
+ #define SDAM_MAX_CANDS           4u
+ 
+ #define PSCI_FN_VERSION          0x84000000ULL
++#define PSCI_FN_SYSTEM_OFF       0x84000008ULL
+ #define PSCI_FN_SYSTEM_RESET     0x84000009ULL
+ #define PSCI_FN_FEATURES         0x8400000aULL
+ #define PSCI_FN_SYSTEM_RESET2_32 0x84000012ULL
+@@ -170,7 +179,10 @@
+ static uint32_t ring_lock;      /* SMP/IRQ-safe atomic line write guard (bounded for panic) */
+ static uint32_t in_op;
+ static void (*volatile fb_status_hook)(void);
+-static void (*volatile reset_hook)(void);
++#define MAX_RESET_HOOKS 8u
++static void (*volatile reset_hooks[MAX_RESET_HOOKS])(void);
++static uint32_t reset_hook_count;
++static uint32_t power_transition_active;
+ typedef int (*sm8845_usbcon_cmd_fn)(const char *line);
+ #define MAX_CMD_HOOKS 32u
+ static sm8845_usbcon_cmd_fn volatile cmd_hooks[MAX_CMD_HOOKS];
+@@ -185,7 +197,19 @@
+ void
+ sm8845_usbcon_register_reset_hook(void (*fn)(void))
+ {
+-	reset_hook = fn;
++	if (!fn) {
++		return;
++	}
++	for (uint32_t i = 0; i < MAX_RESET_HOOKS; i++) {
++		if (reset_hooks[i] == fn) {
++			return;
++		}
++		if (reset_hooks[i] == NULL) {
++			reset_hooks[i] = fn;
++			os_atomic_inc(&reset_hook_count, relaxed);
++			return;
++		}
++	}
+ }
+ 
+ void sm8845_usbcon_register_cmd(sm8845_usbcon_cmd_fn fn);
+@@ -643,7 +667,10 @@
+ 		sdam71_probe_ro();
+ 	}
+ 	note("\r\n[usbcon] reboot status (RO):\r\n");
+-	note("  psci: ver=%#llx reset2_32=%lld reset2_64=%lld (stock mode=cold -> SYSTEM_RESET 0x84000009)\r\n",
++	note("  pe_halt_restart: %s reset_hooks=%u\r\n",
++	    PE_halt_restart ? "wired" : "null",
++	    os_atomic_load(&reset_hook_count, acquire));
++	note("  psci: ver=%#llx reset2_32=%lld reset2_64=%lld (stock mode=cold -> SYSTEM_RESET 0x84000009, SYSTEM_OFF 0x84000008)\r\n",
+ 	    (unsigned long long)u.psci_ver, (long long)u.psci_rst2_32, (long long)u.psci_rst2_64);
+ 	note("  spmi: ver=%08x feat=%08x max_apids=%u ppid=0x%03x matches=%u selected_apid=%d wr_ok=%u\r\n",
+ 	    u.spmi_ver, u.spmi_feat, u.spmi_max_apids, SPMI_SDAM71_PPID, u.sdam_cand_cnt,
+@@ -670,10 +697,20 @@
+ }
+ 
+ static void
+-psci_system_reset(void)
+-{
+-	if (reset_hook) {
+-		reset_hook();
++psci_power_transition(uint64_t psci_fn, bool flush_usb)
++{
++	if (os_atomic_cmpxchg(&power_transition_active, 0u, 1u, acq_rel)) {
++		for (uint32_t i = 0; i < MAX_RESET_HOOKS; i++) {
++			void (*fn)(void) = reset_hooks[i];
++			if (fn) {
++				fn();
++			}
++		}
++	}
++	if (flush_usb && u.state == S_RUN && u.dwc != 0 &&
++	    os_atomic_cmpxchg(&in_op, 0u, 1u, acq_rel)) {
++		flush_tx_before_reset();
++		os_atomic_store(&in_op, 0u, release);
+ 	}
+ 	/* Clean USB soft-disconnect and QSCRATCH restore so macOS xHCI cleanly
+ 	 * detaches AppleUSBCDC and BDS Fastboot starts with pristine PHY/VBUS state. */
+@@ -696,7 +733,7 @@
+ 	}
+ 	wait_us(150000);
+ 
+-	register uint64_t x0 __asm__("x0") = 0x84000009ULL;
++	register uint64_t x0 __asm__("x0") = psci_fn;
+ 	register uint64_t x1 __asm__("x1") = 0;
+ 	register uint64_t x2 __asm__("x2") = 0;
+ 	register uint64_t x3 __asm__("x3") = 0;
+@@ -704,6 +741,40 @@
+ 	for (;;) {
+ 		__asm__ volatile ("wfi");
+ 	}
++}
++
++static void
++psci_system_reset(void)
++{
++	psci_power_transition(PSCI_FN_SYSTEM_RESET, false);
++}
++
++static void
++psci_system_off(void)
++{
++	psci_power_transition(PSCI_FN_SYSTEM_OFF, false);
++}
++
++static int
++sm8845_pe_halt_restart(unsigned int type)
++{
++	switch (type) {
++	case OPD_PE_RESTART_CPU:
++	case OPD_PE_PANIC_RESTART_CPU:
++	case OPD_PE_PANIC_RESTART_CPU_NO_CALLOUTS:
++		note("\r\n[usbcon] PE_halt_restart(type=%u) -> PSCI SYSTEM_RESET...\r\n", type);
++		psci_power_transition(PSCI_FN_SYSTEM_RESET, true);
++		break;
++	case OPD_PE_HALT_CPU:
++	case OPD_PE_UPS_DELAY_HALT_CPU:
++		note("\r\n[usbcon] PE_halt_restart(type=%u) -> PSCI SYSTEM_OFF...\r\n", type);
++		psci_power_transition(PSCI_FN_SYSTEM_OFF, true);
++		break;
++	default:
++		/* Preserve panic console streaming for kPEPanicBegin/End/Sync/kPEHangCPU. */
++		return 0;
++	}
++	return -1;
+ }
+ 
+ static void
+@@ -1016,6 +1087,8 @@
+ 		u.mon_cmd = 3;
+ 	} else if (strcmp(u.mon, "reboot") == 0) {
+ 		u.mon_cmd = 4;
++	} else if (strcmp(u.mon, "poweroff") == 0) {
++		u.mon_cmd = 12;
+ 	} else if (strcmp(u.mon, "reboot status") == 0) {
+ 		u.mon_cmd = 8;
+ 	} else if (strcmp(u.mon, "reboot gbl") == 0) {
+@@ -1061,6 +1134,10 @@
+ 		note("\r\n[usbcon] rebooting via PSCI SYSTEM_RESET...\r\n");
+ 		flush_tx_before_reset();
+ 		psci_system_reset();
++	} else if (c == 12) {
++		note("\r\n[usbcon] powering off via PSCI SYSTEM_OFF...\r\n");
++		flush_tx_before_reset();
++		psci_system_off();
+ 	} else if (c == 8) {
+ 		reboot_status_cmd();
+ 	} else if (c == 11) {
+@@ -1973,6 +2050,11 @@
+ 	vm_offset_t r = 0;
+ 	thread_t thread = NULL;
+ 
++	/* Always wire native macOS Shutdown/Restart (PE_halt_restart) even if usbcon=0. */
++	if (PE_halt_restart == NULL) {
++		PE_halt_restart = sm8845_pe_halt_restart;
++	}
++
+ 	if (!PE_parse_boot_argn("usbcon", &u.level, sizeof(u.level)) || u.level == 0 || u.state != S_OFF) {
+ 		return;
+ 	}

@@ -1,0 +1,258 @@
+# UniXNU Format 2 board description for OPPO Pad Mini (OPD2515 / OP6548L1).
+#
+# Hardware facts verified from live OPD2515 device tree (capture/live.dts):
+# - SoC: Qualcomm SM8845P ("Alor" / Molokai / canoe), soc_id = 727
+# - CPU: 8-core Oryon (Cluster 0: 0x000..0x500, Cluster 1: 0x10000..0x10100), FEAT_PAuth (paca/pacg)
+# - GICv3: GICD 0x17000000 (0x10000), GICR 0x17080000 (0x200000, stride 0x40000)
+# - Timer: 19.2 MHz ARMv8 generic timer; PSCI 1.0 (smc); Gunyah in EL2, XNU in EL1
+# - RAM window: 6 GiB clean high-DDR window @ 0x9_8000_0000 .. 0xB_0000_0000
+# - Display: BOE XN254 1680x2520, cont_splash_region @ 0xFC800000 (0x2B00000)
+#
+# Safety redline: bring-up uses `fastboot boot` in RAM only. Never flash/erase/format
+# boot_a, abl_*, xbl_*, efisp, persist, or userdata, and never write a userdata tail log.
+
+schema_version = 2
+
+[board]
+name = "opd2515"
+soc = "SM8845"
+soc_source = "sm8845"
+os_profile = "macos-27.3-26C5035r"
+description = "OPPO Pad Mini (OPD2515 / OP6548L1, Qualcomm SM8845P / Alor, 12 GB RAM)"
+kit = "opd2515"
+
+[components]
+include = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "GopFramebuffer",
+  "AppleKeyStoreState",
+  "SoftwareAES",
+  "RamBlock",
+  "QcomGeniSpi",
+  "VerifiedRoot",
+  "XnuPrelink",
+  "DarwinBoot",
+]
+
+[kernel]
+defconfig = "opd2515_macos_defconfig"
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+  "component:AppleKeyStoreState",
+  "build-opd2515-drivers.py",
+]
+config_fragments = [
+  "arch:configs/common.config",
+  "soc:configs/sm8845.config",
+  "os:configs/macos.config",
+]
+patch_series = [
+  "arch:patches/xnu/series",
+  "soc:patches/xnu/series",
+  "os:patches/xnu/series",
+  "device:patches/xnu/series",
+]
+
+[kernel.embedded_components]
+SoftwareAES = "build-opd2515-drivers.py"
+GopFramebuffer = "build-opd2515-drivers.py"
+RamBlock = "build-opd2515-drivers.py"
+QcomGeniSpi = "build-opd2515-drivers.py"
+
+[device_tree]
+source = "device:dts/opd2515.dts"
+include_dirs = ["soc:dts"]
+
+[bootimg.image]
+# Header v0 accepted by OPD2515 GBL/BDS for `fastboot boot`.
+base = 0x10000000
+kernel_offset = 0x8000
+ramdisk_offset = 0x01000000
+tags_offset = 0x100
+pagesize = 4096
+header_version = 0
+
+[[bootimg.dtb_node]]
+path = "/reserved-memory/splash_region"
+props = [
+  { name = "label", type = "s", value = "cont_splash_region" },
+  { name = "reg", type = "x", value = ["0x0", "0xfc800000", "0x0", "0x2b00000"] },
+]
+
+[payload]
+volume = "OPD2515"
+size_mib = 184
+root_policies = "{tree}/build/opd2515-drivers/root-policies.bin"
+loader = "firmware"
+title = "OPPO Pad Mini (OPD2515) - macOS 27.3 XNU"
+# Low-DDR bank (2 GiB) in hardware DTS; DarwinBoot dynamically spans the full ~9.8 GiB
+# high-DDR bank via owned_memory_excluded_ranges and offers free low-DDR pages via memory-outside.
+dram_size = "0x80000000"
+panic_screen = false
+tools = true
+timeout = 3
+# WindowServer presents 8-bit BGRA so GopFramebuffer CPU presenter can scan out directly
+# (26C5035r dyld_shared_cache_arm64e.03 offset 0x5de1134: tbnz w8, #0 -> nop).
+text_fixups = ["dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5"]
+# Stage 3: ~10.32 GiB RAM, 8-core SMP, GopFramebuffer (CPU scanout), AppleKeyStoreState, SoftwareAES,
+# owner-verified RO UFS root windows (wr=0), 2 GiB volatile sparse Data RAM disk, apfs_boot_util shim,
+# and live USB-C CDC-ACM console.
+kernel_args = [
+  "cpus=8",
+  "smp=1",
+  "armcpu-self-ipi=1",
+  "armcpu-diagnostics=1",
+  "debug=0x14e",
+  "kt_fixed_zones=120",
+  "-no_slto_panic",
+  "sched_preemption_disable_debug_mode=0",
+  "interrupt-masked-debug-mode=0",
+  "disable-watchdogd=1",
+  "use_contiguous_hint=0",
+  "reclaim-bs=1",
+  "outside-splash-tail=0",
+  "acm_fastsim=1",
+  "offline-mobile-graphics-load=1",
+  "offline-legacy-register=1",
+  "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=2",
+  "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-cpu-present=1",
+  "offline-legacy-phase=4",
+  "dpu-scanout=2",
+  "vsync=120",
+  "vsync-fixed=1",
+  "fb-half=2",
+  "ca-triple-buffer=1",
+  "ca-free-wakeup=1",
+  "ci-mps=0",
+  "ethernet=1",
+  "offline-key-events=1",
+  "aks=1",
+  "native-source-storage=1",
+  "gpu-addon=1",
+  "gpu-bundle-system=1",
+  "apfs-boot-shim=1",
+  "boot-payload-release=1",
+  "cs-lazy=1",
+  "no-lc=1",
+  "timebase-hz=24000000",
+  "timebase-user=1",
+  "usbcon=1",
+  "usbnet=1",
+  "ufsprobe=1",
+  "data-persist=2",
+  "gpuprobe=7",
+  "touchprobe=2",
+  "touchmode=1",
+  "buttons=1",
+  "tu-cb=0",
+  "rproc=3",
+  "vmm-hide=bluetoothd,BlueTool,sharingd,rapportd,wifip2pd",
+  "awdl=1",
+  "bt=1",
+  "opd-stage7=2",
+  # SuperVOOC v5 67W fast charging (dual SC8547D 2:1 CP + WAS4783, fail-closed on USB data hosts,
+  # capped by stock live.dts svooc_charge_strategy SOC/temp/VBAT curve, 1s HW WDT, A3.3 80% gate).
+  # Set opd-fastchg=0 (or `sudo sysctl -w kern.opd2515_fastchg=0`) to disable.
+  "opd-fastchg=61",
+  "vt-paravirt=1",
+  # Dev fastboot-boot cold-boot auto-login gate (paired with tablet `opd-unlock-ctl autologin on|off`
+  # and native /etc/kcpassword; strictly once per cold boot so power-button lockscreen still triggers).
+  # Set to autologin=0 (or remove) to force cold-boot PIN/Pattern lockscreen.
+  "autologin=1",
+]
+
+[payload.adt]
+# Mac17,11 (K114cAP) chip ID from profiles/os/macos-27.3-26C5035r.
+chip_id = "6050"
+# 6 GiB fallback; DarwinDynamicHighWindowSize expands to the full high-DDR bank (~9.8 GiB)
+# and records every firmware hole in darwinboot-memory-excluded.
+owned_memory_size = "0x180000000"
+owned_memory_excluded_ranges = 256
+loader_inputs = true
+owned_memory_outside_ranges = 64
+owned_memory_outside_reserved = [
+  "0x99f00000:0x01900000",  # wpss_region (25 MiB, no-map)
+  "0x9c800000:0x00800000",  # video_region (8 MiB, VPU PAS 9 carveout, no-map)
+  "0x9f080000:0x04b80000",  # q6_adsp_dtb + adspslpi_region (75.5 MiB, no-map)
+  "0xa4400000:0x00640000",  # soccp + soccp_dtb (6.25 MiB, no-map)
+  "0xa7f00000:0x00008000",  # device_info_mem (32 KiB)
+  "0xd4800000:0x00900000",  # UEFI DXE/UFS (8 MiB) + hwfence-shmem (0xd4e23000..0xd5100000, no-map)
+  "0xd6e00000:0x00c00000",  # wlan_msa_region (12 MiB, no-map)
+  "0xfc800000:0x02b00000",  # cont_splash_region (43 MiB)
+  "0xff800000:0x00800000",  # llcc_lpi_region (6 MiB, ADSP LPI, no-map) + ncc_sam_region (2 MiB, no-map)
+]
+packed_data_ramdisk = true
+# Persistent UFS Data store (data-persist=2): omit /chosen/ephemeral-storage so
+# os_variant_uses_ephemeral_storage() returns false and usermanagerd initializes
+# _gPersonaManager instead of aborting 5x (20.1s stall) on cold-boot PersonaLogin.
+persistent_data = true
+psci_method = "smc"
+unique_chip_id = "required"
+
+[adt.chosen.u32]
+# SM8845P has no Apple CTRR; ml_unsafe_kernel_text_init() requires this u32 in /chosen.
+kernel-ctrr-to-be-enabled = 0
+
+[adt.chosen.string]
+# SPPlatformReporter reads both as NUL-terminated C strings, trims whitespace and strips a known
+# boot-loader prefix (iBoot-) when present; unprefixed values are shown verbatim as
+# "System Firmware Version" / "OS Loader Version". Keep each under 32 bytes for XNU's panic header.
+"system-firmware-version" = "OPD2515_16.0.8.310(CN01)"
+"firmware-version" = "DarwinBoot-OPD2515"
+# SPMemoryReporter decodes /chosen dram strings via -[NSString initWithData:encoding:].
+# No DRAM vendor is visible in capture/getprop.txt or sysfs-hw.txt, so dram-vendor stays unset.
+"dram-type" = "LPDDR5X"
+
+[adt.chosen.bytes]
+# 80 x 24-byte slots filled by DarwinBoot with the live UEFI memory map (>=0x80000000).
+opd2515-efi-map = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+
+[adt.product.string]
+# Device identity displayed in macOS About This Mac, System Settings -> General -> About,
+# system_profiler SPHardwareDataType (MobileGestalt marketing-name / marketing-soc-name ->
+# AppleSystemInfo), and `sysctl machdep.cpu.brand_string` (XNU bsd/dev/arm64/sysctl.c).
+# Keep root `model` ("Mac17,11"), `target-type`, `unique-model`, and `chip_id` untouched so
+# Apple platform services (AirDrop/Continuity/SkyLight/lockdownd) continue matching Mac17,11.
+"product-name" = "OPPO Pad Mini (8.8-inch, 2026)"
+"product-description" = "OPPO Pad Mini"
+"product-soc-name" = "Qualcomm Snapdragon 8 Gen 5"
+# Override macos-27.3 profile's Rec2020 gamut so WindowServer presents 8-bit BGRA
+# instead of 10-bit 2-plane 'b3a8' (RGB10A8_2P_XR10, unsupported by metal2vulkan / GOP scanout).
+"artwork-display-gamut" = "sRGB"
+
+[adt.product.u32]
+# OPD2515's BOE XN254 panel has no camera notch/housing cutout or MacBook Pro rounded bezel.
+# CoreUI CUICreateDisplayShapeAndComputeCornerRadius reads ArtworkDeviceSubType -> "Eraserhead_<subtype>";
+# 0 leaves SLCADisplay safe_aperture_rect empty so rot=90/180/270 stay full-frame 1680x2520 without
+# implicit safe-aperture letterboxing (r1=(38,101,1604,2406)) or 1.047x touch scaling.
+"artwork-device-subtype" = 0
+"partially-occluded-display" = 0
+"has-round-cornered-mac-display" = 0
+"builtin-battery" = 1
+
+[adt.root.string]
+# Retail model number only; root model/target-type/manufacturer stay on the Mac17,11 profile values.
+# region-info is deliberately left unset so no regional compliance policy is triggered.
+"model-number" = "OPD2515"
+
+[adt.defaults.u32]
+# No Apple PMGR / SEP on SM8845P; required so AMFI does not panic waiting for PMGR.
+vmm-present = 1
+"sleep-disabled" = 1
+# Raise desiredvnodes from xsmall 1024 to 32768 so macOS desktop does not suffer vnode jetsam.
+"kern.maxvnodes" = 32768
+
+[package]
+unixnu = "../../work/UniXNU"
+
+[package.defconfig]
+"macos-27.3-26C5035r" = "opd2515_macos_defconfig"

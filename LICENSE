@@ -1,6 +1,17 @@
-BSD-2-Clause-Patent License (Scripts, Documentation & OPD2515 Companion Tools)
+BSD-2-Clause-Patent License (Default — Scripts, Docs, Board/Drivers & Companion Tools)
 
 Copyright (c) 2026 OPPO Pad Mini (OPD2515) Native macOS Port Contributors
+
+Unless otherwise indicated by an SPDX-License-Identifier header or noted in
+NOTICE, files in this repository are licensed under BSD-2-Clause-Patent:
+
+  - `board/opd2515/package/qcom_iris/` contains 25 files derived from the Linux
+    kernel Qualcomm Iris video driver, licensed under `GPL-2.0-only` (full text
+    in `LICENSES/GPL-2.0-only.txt`). Check each file's SPDX header for exact terms.
+  - Upstream sources fetched at build time (UniXNU, XNU/IOKit/corecrypto, EDK2,
+    AdrenoMetal, etc.) remain under their respective upstream licenses.
+  - Proprietary Qualcomm/OPPO firmware blobs and Apple OS binaries are NOT
+    distributed in `board/`, `tools/`, `tests/`, or `scripts/`. See `NOTICE`.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are met:

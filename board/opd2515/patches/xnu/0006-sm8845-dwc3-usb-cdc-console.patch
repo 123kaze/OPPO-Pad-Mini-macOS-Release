@@ -1,0 +1,2120 @@
+# Live polled DWC3 USB-C CDC-ACM serial console for SM8845 / OPD2515 (usbcon=1).
+# Taps early & runtime console output in serial_console.c, starts in bsd_init(),
+# and stays alive inside panic_spin_forever() so panics stream over USB-C.
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 60d8aa6..3d04ce7 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -624,3 +624,4 @@ bsd/skywalk/packet/packet_kern.c		optional skywalk bound-checks
+ bsd/skywalk/packet/pbufpool.c			optional skywalk bound-checks
+ bsd/skywalk/packet/pbufpool_kern.c		optional skywalk bound-checks
+ bsd/dev/cpu_copy_in_cksum_gen.c			optional skywalk bound-checks
++bsd/dev/sm8845_usbcon.c				standard
+diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
+new file mode 100644
+index 0000000..35d3dd1
+--- /dev/null
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -0,0 +1,1992 @@
++/*
++ * sm8845_usbcon: live polled DWC3 USB-C CDC-ACM serial console for OPPO Pad Mini
++ * (OPD2515, Qualcomm SM8845P / Alor). Activated by boot-arg usbcon=1 (wait DTR)
++ * or usbcon=2 (stream immediately on configure).
++ *
++ * Exposes one USB 2.0 CDC-ACM function (1209:0001, serial "OPD2515") which macOS
++ * binds automatically via AppleUSBCDC as /dev/cu.usbmodemOPD25151.
++ *
++ * Hardware facts verified from live OPD2515 capture/live.dts:
++ *   usb@a600000 / dwc3@a600000 -> DWC core @ 0x0a60c000, QSCRATCH @ 0x0a6f8000
++ *   SMMU stream 0x40 left in bypass by BDS Superfastboot; M31 eUSB2 PHY & GCC
++ *   clocks remain powered and running across fastboot boot -> DarwinBoot -> XNU.
++ *
++ * Adapted from UniXNU-iceland hakios_iceland_usbcon.c & UniXNU-piano PianoDwc3
++ * (BSD-2-Clause-Patent).
++ */
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <mach/vm_param.h>
++#include <machine/atomic.h>
++#include <machine/machine_routines.h>
++#include <vm/memory_types.h>
++#include <vm/vm_kern.h>
++#include <vm/vm_kern_xnu.h>
++#include <pexpert/pexpert.h>
++#include <sys/systm.h>
++#include <stdarg.h>
++
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++extern uint64_t kvtophys(vm_offset_t va);
++extern kern_return_t thread_terminate(thread_t thread);
++extern volatile uint32_t armcpu_smp_requested, armcpu_smp_running, armcpu_smp_conduit;
++extern volatile uint32_t armcpu_smp_step[8], armcpu_smp_mpidr[8], armcpu_smp_seen_mpidr[8], armcpu_smp_fail[8];
++extern volatile int32_t armcpu_smp_psci_rc[8], armcpu_psci[4];
++extern volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];
++extern volatile uint64_t armcpu_ipi_sent, armcpu_ipi_interrupts;
++
++void sm8845_usbcon_tap_char(char c);
++void sm8845_usbcon_init(void);
++int sm8845_usbcon_panic_poll(void);
++
++/* ---- SM8845P / Alor hardware registers (capture/live.dts) ---- */
++#define DWC_PA          0x0a60c000ULL   /* DWC3 global & device registers 0xc000..0xcfff */
++#define QS_PA           0x0a6f8000ULL   /* QSCRATCH page (offsets 0x808, 0x810, 0x830) */
++
++#define GCTL            0xc110u
++#define GSNPSID         0xc120u
++#define GHWPARAMS0      0xc140u
++#define GHWPARAMS1      0xc144u
++#define GHWPARAMS7      0xc15cu
++#define GUSB2PHYCFG     0xc200u
++#define GUSB3PIPECTL    0xc2c0u
++#define GEVNTADRLO      0xc400u
++#define GEVNTADRHI      0xc404u
++#define GEVNTSIZ        0xc408u
++#define GEVNTCOUNT      0xc40cu
++#define DCFG            0xc700u
++#define DCTL            0xc704u
++#define DEVTEN          0xc708u
++#define DSTS            0xc70cu
++#define DALEPENA        0xc720u
++#define DEPCMD(n)       (0xc80cu + 16u * (n))
++
++#define RUN_STOP        (1u << 31)
++#define CSFTRST         (1u << 30)
++#define DEVCTRLHLT      (1u << 22)
++#define CMDACT          (1u << 10)
++#define FORCERM         (1u << 11)
++#define TRB_HWO         (1u << 0)
++#define TRB_LST         (1u << 1)
++#define TRB_CHN         (1u << 2)
++#define TRB_ISP_IMI     (1u << 10)
++#define TRB_IOC         (1u << 11)
++
++enum { C_EPCFG = 1, C_XFERRES = 2, C_SETSTALL = 4, C_CLRSTALL = 5, C_START = 6, C_END = 8, C_STARTCFG = 9 };
++enum { T_NORMAL = 1, T_SETUP = 2, T_STATUS2 = 3, T_STATUS3 = 4, T_DATA = 5 };
++enum { E_CONTROL = 0, E_BULK = 2, E_INTR = 3 };
++
++#define QS_GENERAL      0x808u
++#define QS_HS_PHY       0x810u
++#define QS_SS_PHY       0x830u
++
++/* ---- SM8845P / OPD2515 reboot-reason ground truth ----
++ * Verified from capture/live.dts + stock vendor_boot_a modules:
++ *   - qcom-reboot-reason.ko: reasons[1] = {"bootloader", 0x02} -> nvmem_cell_write("restart_reason", 1B)
++ *   - nvmem_qcom-spmi-sdam.ko + live.dts: c400000.arbiter / c426000.spmi / qcom,pmk8550@0 /
++ *     sdam@7100 (PPID 0x071) / restart@48 (reg=<0x48 1>, bits=<1 7>, mask 0xfe, preserves bit 0)
++ *   - spmi-pmic-arb.ko v8 (0x80000001): core=0x0c400000, chnl_map=0x0c403000, chnl_owner=0x0c42a000,
++ *     obsrvr=0x0c4c0000 (stride 0x20), chnls=0x0c900000 (stride 0x200), EE=0 (APPS)
++ *   - Android /sys/kernel/reboot/mode = "cold" -> PSCI SYSTEM_RESET (SMC 0x84000009)
++ */
++#define SPMI_CORE_PA             0x0c400000ULL
++#define SPMI_MAP_OFF             0x3000u         /* 0x0c403000 within core+map window */
++#define SPMI_CORE_MAP_BYTES      0xb000u         /* covers core (0x0000..0x2fff) + chnl_map (0x3000..0xafff) */
++#define SPMI_OWN0_PA             0x0c42a000ULL
++#define SPMI_OWN0_BYTES          0x8000u
++#define SPMI_OBS_PA              0x0c4c0000ULL
++#define SPMI_CHN_PA              0x0c900000ULL
++#define SPMI_MAX_APIDS_CAP       2048u
++#define SPMI_SDAM71_PPID         0x071u
++#define SDAM_REG_MEM_SIZE        0x44u           /* live Android: 0x04 (4 * 32 = 128 B) */
++#define SDAM_REG_RESTART_REASON  0x48u           /* bits [7:1], mask 0xfe, preserves bit 0 */
++#define REBOOT_REASON_BOOTLOADER 0x02u           /* shifted << 1 -> 0x04 (ABL Fastboot) */
++#define REBOOT_REASON_GBL        0x3du           /* shifted << 1 -> 0x7a (one-shot GBL Fastboot) */
++#define SDAM_MAX_CANDS           4u
++
++#define PSCI_FN_VERSION          0x84000000ULL
++#define PSCI_FN_SYSTEM_RESET     0x84000009ULL
++#define PSCI_FN_FEATURES         0x8400000aULL
++#define PSCI_FN_SYSTEM_RESET2_32 0x84000012ULL
++#define PSCI_FN_SYSTEM_RESET2_64 0xc4000012ULL
++
++/* ---- Contiguous DMA buffer layout ---- */
++#define DMA_BYTES       0x10000u
++#define EV_OFF          0x0000u
++#define EV_BYTES        0x1000u
++#define TRB_OFF(p)      (0x1000u + 128u * (p))
++#define SETUP_OFF       0x1800u
++#define ZERO_OFF        0x1880u
++#define EP0_OFF         0x2000u
++#define OUT_OFF         0x3000u
++#define OUT_BYTES       0x1000u
++#define IN_OFF          0x4000u
++#define IN_BYTES        0x4000u
++#define ECM_NOTIFY_OFF  0x8000u
++#define ECM_OUT_OFF     0x9000u
++#define ECM_IN_OFF      0xa000u
++#define ECM_BUF_BYTES   2048u
++
++#define NPHYS           10u
++#define P_NOTIFY        3u
++#define P_OUT           4u
++#define P_IN            5u
++#define P_ECM_NOTIFY    7u
++#define P_ECM_OUT       8u
++#define P_ECM_IN        9u
++
++#define ECM_RING_SLOTS  32u
++#define ECM_FRAME_CAP   1536u
++struct ecm_slot {
++	uint32_t len;
++	uint8_t  data[ECM_FRAME_CAP];
++};
++static struct ecm_slot *ecm_tx_ring;
++static struct ecm_slot *ecm_rx_ring;
++static uint32_t ecm_tx_head, ecm_tx_tail;
++static uint32_t ecm_rx_head, ecm_rx_tail;
++static uint64_t ecm_tx_ok, ecm_tx_drop, ecm_tx_bytes;
++static uint64_t ecm_rx_ok, ecm_rx_drop, ecm_rx_bytes;
++
++#define EARLY_RING_BYTES (64u * 1024u)
++#define RUN_RING_BYTES   (256u * 1024u)
++
++enum { S_OFF = 0, S_UP, S_RUN, S_FAIL };
++enum { PH_IDLE = 0, PH_SETUP, PH_DATA, PH_WAIT_STATUS, PH_STATUS };
++enum { R_STALL = 0, R_NONE, R_IN, R_OUT };
++
++/* Static early ring captures every character from _cnputc before bsd_init runs. */
++static char early_ring[EARLY_RING_BYTES];
++static uint32_t early_head;
++
++static char *run_ring;
++static uint32_t run_head;       /* total bytes ever written to run_ring */
++static uint32_t run_sent;       /* next byte offset to transmit over bulk IN */
++static uint32_t ring_lock;      /* SMP/IRQ-safe atomic line write guard (bounded for panic) */
++static uint32_t in_op;
++static void (*volatile fb_status_hook)(void);
++static void (*volatile reset_hook)(void);
++typedef int (*sm8845_usbcon_cmd_fn)(const char *line);
++#define MAX_CMD_HOOKS 32u
++static sm8845_usbcon_cmd_fn volatile cmd_hooks[MAX_CMD_HOOKS];
++
++void
++sm8845_usbcon_register_fb_status(void (*fn)(void))
++{
++	fb_status_hook = fn;
++}
++
++void sm8845_usbcon_register_reset_hook(void (*fn)(void));
++void
++sm8845_usbcon_register_reset_hook(void (*fn)(void))
++{
++	reset_hook = fn;
++}
++
++void sm8845_usbcon_register_cmd(sm8845_usbcon_cmd_fn fn);
++void
++sm8845_usbcon_register_cmd(sm8845_usbcon_cmd_fn fn)
++{
++	if (!fn) {
++		return;
++	}
++	for (uint32_t i = 0; i < MAX_CMD_HOOKS; i++) {
++		if (cmd_hooks[i] == fn) {
++			return;
++		}
++		if (cmd_hooks[i] == NULL) {
++			cmd_hooks[i] = fn;
++			return;
++		}
++	}
++}
++
++static struct {
++	uint32_t level;
++	uint32_t state;
++	bool busy_wait;
++	vm_offset_t dwc;
++	vm_offset_t qs;
++	uint32_t saved_qs_general, saved_qs_hs_phy, saved_qs_ss_phy;
++	bool saved_qs;
++	uint8_t *dma;
++	uint64_t dma_pa;
++	uint32_t line;
++	uint32_t ev_pos;
++	uint32_t snpsid;
++	uint8_t phase, data_phys, status_phys, three_stage;
++	uint8_t configured, address, high_speed, pend_addr, pend_cfg;
++	uint8_t new_addr, new_cfg, out_line_coding, out_ignore;
++	uint8_t ecm_enabled, ecm_alt, ecm_notify_step;
++	uint16_t ecm_filter;
++	uint16_t mps;
++	struct { uint8_t busy, res, zlp; uint32_t posted; uint64_t since; } ep[NPHYS];
++	uint8_t line_coding[7];
++	uint16_t line_state;
++	uint64_t ep0_since;
++	uint32_t events, resets, connects, disconnects, setups, stalls, cmd_errors, stale;
++	uint64_t in_bytes, out_bytes;
++	char mon[128];
++	char mon_line[128];
++	uint32_t mon_len;
++	uint8_t mon_cmd;
++	/* Pure RO SPMI v8 PMK8550 sdam@7100 & PSCI reboot-reason state */
++	bool sdam_probed;
++	bool sdam_wr_ok;
++	uint32_t spmi_ver;
++	uint32_t spmi_feat;
++	uint32_t spmi_max_apids;
++	int32_t sdam_apid;
++	uint32_t sdam_map;
++	uint32_t sdam_own;
++	uint32_t sdam_cand_cnt;
++	uint32_t sdam_cand_apid[SDAM_MAX_CANDS];
++	uint32_t sdam_cand_map[SDAM_MAX_CANDS];
++	uint32_t sdam_cand_own[SDAM_MAX_CANDS];
++	vm_offset_t sdam_obs;
++	vm_offset_t sdam_chn;
++	int64_t psci_ver;
++	int64_t psci_rst2_32;
++	int64_t psci_rst2_64;
++} u;
++
++/* ---- Console ring tap (called from osfmk/console/serial_console.c:_cnputc) ---- */
++static bool
++ring_lock_acquire(boolean_t *istate)
++{
++	*istate = ml_set_interrupts_enabled(FALSE);
++	for (uint32_t spin = 0; spin < 200000u; spin++) {
++		if (os_atomic_xchg(&ring_lock, 1u, acquire) == 0u) {
++			return true;
++		}
++		__asm__ volatile ("yield" : : : "memory");
++	}
++	/* Bounded panic escape: never hang if a halted core died holding ring_lock. */
++	return false;
++}
++
++static void
++ring_lock_release(boolean_t istate, bool locked)
++{
++	if (locked) {
++		os_atomic_store(&ring_lock, 0u, release);
++	}
++	ml_set_interrupts_enabled(istate);
++}
++
++void sm8845_usbcon_write_atomic(const char *buf, uint32_t len);
++void
++sm8845_usbcon_write_atomic(const char *buf, uint32_t len)
++{
++	if (buf == NULL || len == 0u) {
++		return;
++	}
++	boolean_t istate;
++	bool locked = ring_lock_acquire(&istate);
++	char *r = os_atomic_load(&run_ring, acquire);
++	if (r != NULL) {
++		uint32_t h = os_atomic_load(&run_head, relaxed);
++		for (uint32_t i = 0; i < len; i++) {
++			r[(h + i) & (RUN_RING_BYTES - 1)] = buf[i];
++		}
++		os_atomic_store(&run_head, h + len, release);
++	} else {
++		uint32_t eh = os_atomic_load(&early_head, relaxed);
++		for (uint32_t i = 0; i < len; i++) {
++			early_ring[(eh + i) & (EARLY_RING_BYTES - 1)] = buf[i];
++		}
++		os_atomic_store(&early_head, eh + len, release);
++	}
++	ring_lock_release(istate, locked);
++}
++
++void
++sm8845_usbcon_tap_char(char c)
++{
++	sm8845_usbcon_write_atomic(&c, 1u);
++}
++
++static void
++ring_append_str(const char *s)
++{
++	if (s == NULL || *s == '\0') {
++		return;
++	}
++	sm8845_usbcon_write_atomic(s, (uint32_t)strlen(s));
++}
++
++uint32_t sm8845_usbcon_ring_pending(void);
++uint32_t
++sm8845_usbcon_ring_pending(void)
++{
++	if (os_atomic_load(&run_ring, acquire) == NULL) {
++		return 0u;
++	}
++	uint32_t h = os_atomic_load(&run_head, acquire);
++	uint32_t s = os_atomic_load(&run_sent, acquire);
++	uint32_t avail = h - s;
++	return (avail > RUN_RING_BYTES) ? RUN_RING_BYTES : avail;
++}
++
++static uint32_t
++ring_pending(void)
++{
++	uint32_t h = os_atomic_load(&run_head, acquire);
++	uint32_t s = os_atomic_load(&run_sent, relaxed);
++	uint32_t avail = h - s;
++	if (avail > RUN_RING_BYTES) {
++		s = h - RUN_RING_BYTES;
++		os_atomic_store(&run_sent, s, release);
++		avail = RUN_RING_BYTES;
++	}
++	return avail;
++}
++
++static uint32_t
++ring_take(uint8_t *dst, uint32_t cap)
++{
++	uint32_t avail = ring_pending();
++	if (avail > cap) {
++		avail = cap;
++	}
++	uint32_t s = os_atomic_load(&run_sent, relaxed);
++	for (uint32_t i = 0; i < avail; i++) {
++		dst[i] = (uint8_t)run_ring[(s + i) & (RUN_RING_BYTES - 1)];
++	}
++	os_atomic_store(&run_sent, s + avail, release);
++	return avail;
++}
++
++static void
++ring_rewind_all(void)
++{
++	uint32_t h = os_atomic_load(&run_head, acquire);
++	os_atomic_store(&run_sent, (h > RUN_RING_BYTES) ? (h - RUN_RING_BYTES) : 0u, release);
++}
++
++static void
++note(const char *fmt, ...) __printflike(1, 2);
++static void
++note(const char *fmt, ...)
++{
++	char line[256];
++	va_list ap;
++	va_start(ap, fmt);
++	vsnprintf(line, sizeof(line), fmt, ap);
++	va_end(ap);
++	ring_append_str(line);
++}
++
++void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
++void
++sm8845_usbcon_printf(const char *fmt, ...)
++{
++	char line[384];
++	va_list ap;
++	va_start(ap, fmt);
++	vsnprintf(line, sizeof(line), fmt, ap);
++	va_end(ap);
++	ring_append_str(line);
++}
++
++/* ---- MMIO, timebase, cache coherency ---- */
++static inline uint32_t
++rd(vm_offset_t a)
++{
++	uint32_t v;
++	__asm__ volatile ("ldr %w0, [%1]" : "=r" (v) : "r" (a) : "memory");
++	return v;
++}
++
++static inline void
++wr(vm_offset_t a, uint32_t v)
++{
++	__asm__ volatile ("str %w0, [%1]" : : "r" (v), "r" (a) : "memory");
++}
++
++static inline void
++dsb(void)
++{
++	__asm__ volatile ("dsb sy" : : : "memory");
++}
++
++#define DWC(o)  (u.dwc + ((o) - 0xc000u))
++#define QS(o)   (u.qs + (o))
++
++static uint64_t
++now_us(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000;
++}
++
++static void
++wait_us(uint32_t us)
++{
++	uint64_t interval = 0, deadline;
++	if (!u.busy_wait) {
++		delay(us);
++		return;
++	}
++	nanoseconds_to_absolutetime((uint64_t)us * NSEC_PER_USEC, &interval);
++	deadline = mach_absolute_time() + interval;
++	while (mach_absolute_time() < deadline) {
++		__asm__ volatile ("yield" : : : "memory");
++	}
++}
++
++static bool
++wait_bits(vm_offset_t reg, uint32_t mask, uint32_t want, uint32_t limit_us, uint32_t step_us)
++{
++	for (uint32_t t = 0; t <= limit_us; t += step_us) {
++		if ((rd(reg) & mask) == want) {
++			return true;
++		}
++		wait_us(step_us);
++	}
++	return (rd(reg) & mask) == want;
++}
++
++static void
++set_bits(vm_offset_t r, uint32_t clear, uint32_t set)
++{
++	wr(r, (rd(r) & ~clear) | set);
++	dsb();
++}
++
++static void
++dma_sync(uint32_t off, uint32_t len)
++{
++	uintptr_t a = ((uintptr_t)u.dma + off) & ~((uintptr_t)u.line - 1);
++	uintptr_t end = (uintptr_t)u.dma + off + len;
++	for (; a < end; a += u.line) {
++		__asm__ volatile ("dc civac, %0" : : "r" (a) : "memory");
++	}
++	dsb();
++}
++
++static uint32_t poll_events(void);
++static uint32_t pump(void);
++
++static int64_t
++psci_smc(uint64_t fn, uint64_t a, uint64_t b, uint64_t c)
++{
++	register uint64_t x0 __asm__("x0") = fn;
++	register uint64_t x1 __asm__("x1") = a;
++	register uint64_t x2 __asm__("x2") = b;
++	register uint64_t x3 __asm__("x3") = c;
++	__asm__ volatile ("smc #0"
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
++	    :
++	    : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++	      "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	return (int64_t)x0;
++}
++
++/* Pure read-only discovery (0 SPMI writes). Safe to run at end of bring_up(). */
++static void
++sdam71_probe_ro(void)
++{
++	if (u.sdam_probed) {
++		return;
++	}
++	u.sdam_probed = true;
++	u.sdam_wr_ok = false;
++	u.sdam_apid = -1;
++	u.sdam_cand_cnt = 0;
++
++	u.psci_ver     = psci_smc(PSCI_FN_VERSION, 0, 0, 0);
++	u.psci_rst2_32 = psci_smc(PSCI_FN_FEATURES, PSCI_FN_SYSTEM_RESET2_32, 0, 0);
++	u.psci_rst2_64 = psci_smc(PSCI_FN_FEATURES, PSCI_FN_SYSTEM_RESET2_64, 0, 0);
++
++	vm_offset_t core_map = ml_io_map_unmappable((vm_offset_t)SPMI_CORE_PA, SPMI_CORE_MAP_BYTES, VM_WIMG_IO);
++	vm_offset_t own_va   = ml_io_map_unmappable((vm_offset_t)SPMI_OWN0_PA, SPMI_OWN0_BYTES, VM_WIMG_IO);
++	if (!core_map || !own_va) {
++		return;
++	}
++
++	u.spmi_ver  = rd(core_map + 0x00u);
++	u.spmi_feat = rd(core_map + 0x04u);
++	if (((u.spmi_ver >> 28) & 0xfu) < 8u) {
++		return;
++	}
++	uint32_t max_apids = u.spmi_feat & 0x1fffu;
++	if (max_apids == 0u || max_apids > SPMI_MAX_APIDS_CAP) {
++		max_apids = SPMI_MAX_APIDS_CAP;
++	}
++	u.spmi_max_apids = max_apids;
++
++	for (uint32_t apid = 0; apid < max_apids; apid++) {
++		uint32_t m = rd(core_map + SPMI_MAP_OFF + apid * 4u);
++		if (m == 0u || m == 0xffffffffu) {
++			continue;
++		}
++		if ((m & 0xfffu) != SPMI_SDAM71_PPID) {
++			continue;
++		}
++		uint32_t o = rd(own_va + apid * 4u);
++		uint32_t ee = o & 7u;
++		if (u.sdam_cand_cnt < SDAM_MAX_CANDS) {
++			uint32_t idx = u.sdam_cand_cnt++;
++			u.sdam_cand_apid[idx] = apid;
++			u.sdam_cand_map[idx]  = m;
++			u.sdam_cand_own[idx]  = o;
++		}
++		/* Match pmic_arb_init_apid_v8: prefer EE=0 (APPS) writable APID. */
++		if (u.sdam_apid < 0 || (ee == 0u && !u.sdam_wr_ok)) {
++			u.sdam_apid  = (int32_t)apid;
++			u.sdam_map   = m;
++			u.sdam_own   = o;
++			u.sdam_wr_ok = (ee == 0u);
++		}
++	}
++
++	if (u.sdam_apid >= 0) {
++		uint64_t obs_pa = SPMI_OBS_PA + (uint64_t)(uint32_t)u.sdam_apid * 0x20ULL;
++		u.sdam_obs = ml_io_map_unmappable((vm_offset_t)obs_pa, 0x20, VM_WIMG_IO);
++		if (u.sdam_wr_ok) {
++			uint64_t chn_pa = SPMI_CHN_PA + (uint64_t)(uint32_t)u.sdam_apid * 0x200ULL;
++			u.sdam_chn = ml_io_map_unmappable((vm_offset_t)chn_pa, 0x200, VM_WIMG_IO);
++			if (!u.sdam_chn) {
++				u.sdam_wr_ok = false;
++			}
++		}
++	}
++}
++
++static int
++sdam71_obs_rd8(uint8_t reg, uint8_t *out_val, uint32_t *out_st)
++{
++	if (!u.sdam_obs || !out_val) {
++		return -1;
++	}
++	wr(u.sdam_obs + 0x00u, (1u << 27) | ((uint32_t)reg << 4));
++	dsb();
++	uint32_t st = 0;
++	for (uint32_t i = 0; i < 5000u; i++) {
++		st = rd(u.sdam_obs + 0x08u);
++		if (st & 1u) {
++			break;
++		}
++		wait_us(2);
++	}
++	if (out_st) {
++		*out_st = st;
++	}
++	if ((st & 1u) == 0u) {
++		return -2;
++	}
++	if (st != 1u) {
++		return -3;
++	}
++	*out_val = (uint8_t)(rd(u.sdam_obs + 0x18u) & 0xffu);
++	return 0;
++}
++
++/* Whitelisted single-register write: strictly SDAM_REG_RESTART_REASON (0x48) on EE=0 PPID 0x071. */
++static int
++sdam71_chn_wr8(uint8_t reg, uint8_t val, uint32_t *out_st)
++{
++	if (reg != SDAM_REG_RESTART_REASON || !u.sdam_wr_ok || !u.sdam_chn) {
++		return -1;
++	}
++	wr(u.sdam_chn + 0x10u, (uint32_t)val);
++	dsb();
++	wr(u.sdam_chn + 0x00u, (uint32_t)reg << 4);
++	dsb();
++	uint32_t st = 0;
++	for (uint32_t i = 0; i < 5000u; i++) {
++		st = rd(u.sdam_chn + 0x08u);
++		if (st & 1u) {
++			break;
++		}
++		wait_us(2);
++	}
++	if (out_st) {
++		*out_st = st;
++	}
++	if ((st & 1u) == 0u) {
++		return -2;
++	}
++	if (st != 1u) {
++		return -3;
++	}
++	return 0;
++}
++
++static void
++flush_tx_before_reset(void)
++{
++	bool prev = u.busy_wait;
++	u.busy_wait = true;
++	for (uint32_t ms = 0; ms < 80u; ms++) {
++		poll_events();
++		pump();
++		if (!u.configured || (ring_pending() == 0 && !u.ep[P_IN].busy)) {
++			break;
++		}
++		wait_us(1000);
++	}
++	u.busy_wait = prev;
++}
++
++static void
++reboot_status_cmd(void)
++{
++	if (!u.sdam_probed && !u.busy_wait) {
++		sdam71_probe_ro();
++	}
++	note("\r\n[usbcon] reboot status (RO):\r\n");
++	note("  psci: ver=%#llx reset2_32=%lld reset2_64=%lld (stock mode=cold -> SYSTEM_RESET 0x84000009)\r\n",
++	    (unsigned long long)u.psci_ver, (long long)u.psci_rst2_32, (long long)u.psci_rst2_64);
++	note("  spmi: ver=%08x feat=%08x max_apids=%u ppid=0x%03x matches=%u selected_apid=%d wr_ok=%u\r\n",
++	    u.spmi_ver, u.spmi_feat, u.spmi_max_apids, SPMI_SDAM71_PPID, u.sdam_cand_cnt,
++	    u.sdam_apid, u.sdam_wr_ok ? 1u : 0u);
++	for (uint32_t i = 0; i < u.sdam_cand_cnt; i++) {
++		note("    cand[%u]: apid=%u map=%08x own=%08x ee=%u irq_own=%u\r\n",
++		    i, u.sdam_cand_apid[i], u.sdam_cand_map[i], u.sdam_cand_own[i],
++		    u.sdam_cand_own[i] & 7u, u.sdam_cand_map[i] >> 31);
++	}
++	if (u.sdam_apid < 0 || !u.sdam_obs) {
++		note("  sdam@7100: unavailable (no PPID 0x071 APID or obs map failed)\r\n");
++		return;
++	}
++	uint8_t sz = 0, r48 = 0;
++	uint32_t st44 = 0, st48 = 0;
++	int rc44 = sdam71_obs_rd8(SDAM_REG_MEM_SIZE, &sz, &st44);
++	int rc48 = sdam71_obs_rd8(SDAM_REG_RESTART_REASON, &r48, &st48);
++	uint8_t plan_gbl = (uint8_t)((r48 & 0x01u) | ((REBOOT_REASON_GBL << 1) & 0xfeu));
++	uint8_t plan_abl = (uint8_t)((r48 & 0x01u) | ((REBOOT_REASON_BOOTLOADER << 1) & 0xfeu));
++	note("  sdam@7144 (size):    rc=%d st=%08x val=0x%02x (%uB; expected 0x04=128B)\r\n",
++	    rc44, st44, sz, (unsigned)sz * 32u);
++	note("  sdam@7148 (restart): rc=%d st=%08x val=0x%02x (reason=0x%02x bit0=%u; gbl=0x%02x abl=0x%02x)\r\n",
++	    rc48, st48, r48, (unsigned)(r48 >> 1), (unsigned)(r48 & 1u), plan_gbl, plan_abl);
++}
++
++static void
++psci_system_reset(void)
++{
++	if (reset_hook) {
++		reset_hook();
++	}
++	/* Clean USB soft-disconnect and QSCRATCH restore so macOS xHCI cleanly
++	 * detaches AppleUSBCDC and BDS Fastboot starts with pristine PHY/VBUS state. */
++	u.busy_wait = true;
++	if (u.dwc != 0) {
++		set_bits(DWC(DCTL), RUN_STOP, 0);
++		(void)wait_bits(DWC(DSTS), DEVCTRLHLT, DEVCTRLHLT, 100000, 100);
++		wr(DWC(DEVTEN), 0);
++		dsb();
++	}
++	if (u.qs != 0) {
++		set_bits(QS(QS_HS_PHY), (1u << 20) | (1u << 28), 0);
++		set_bits(QS(QS_SS_PHY), 1u << 24, 0);
++		if (u.saved_qs) {
++			wr(QS(QS_GENERAL), u.saved_qs_general);
++			wr(QS(QS_HS_PHY), u.saved_qs_hs_phy);
++			wr(QS(QS_SS_PHY), u.saved_qs_ss_phy);
++			dsb();
++		}
++	}
++	wait_us(150000);
++
++	register uint64_t x0 __asm__("x0") = 0x84000009ULL;
++	register uint64_t x1 __asm__("x1") = 0;
++	register uint64_t x2 __asm__("x2") = 0;
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile ("smc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
++	for (;;) {
++		__asm__ volatile ("wfi");
++	}
++}
++
++static void
++reboot_with_sdam_reason(uint8_t reason, const char *label)
++{
++	if (!u.sdam_probed && !u.busy_wait) {
++		sdam71_probe_ro();
++	}
++	if (!u.sdam_probed || !u.sdam_wr_ok || u.sdam_apid < 0 || !u.sdam_obs || !u.sdam_chn) {
++		note("\r\n[usbcon] reboot %s ABORT: sdam@7100 EE=0 channel unavailable (apid=%d wr_ok=%u)\r\n",
++		    label, u.sdam_apid, u.sdam_wr_ok ? 1u : 0u);
++		return;
++	}
++	uint8_t sz = 0, old = 0, rb = 0;
++	uint32_t st = 0;
++	int rc = sdam71_obs_rd8(SDAM_REG_MEM_SIZE, &sz, &st);
++	if (rc != 0 || sz == 0u || sz > 8u) {
++		note("\r\n[usbcon] reboot %s ABORT: sdam@7144 sanity failed rc=%d st=%08x val=0x%02x\r\n",
++		    label, rc, st, sz);
++		return;
++	}
++	rc = sdam71_obs_rd8(SDAM_REG_RESTART_REASON, &old, &st);
++	if (rc != 0) {
++		note("\r\n[usbcon] reboot %s ABORT: sdam@7148 read failed rc=%d st=%08x\r\n", label, rc, st);
++		return;
++	}
++	uint8_t val = (uint8_t)((old & 0x01u) | (((uint32_t)reason << 1) & 0xfeu));
++	rc = sdam71_chn_wr8(SDAM_REG_RESTART_REASON, val, &st);
++	if (rc != 0) {
++		note("\r\n[usbcon] reboot %s ABORT: sdam@7148 write 0x%02x failed rc=%d st=%08x\r\n",
++		    label, val, rc, st);
++		return;
++	}
++	rc = sdam71_obs_rd8(SDAM_REG_RESTART_REASON, &rb, &st);
++	if (rc != 0 || rb != val) {
++		note("\r\n[usbcon] reboot %s ABORT: sdam@7148 verify failed rc=%d st=%08x wr=0x%02x rb=0x%02x\r\n",
++		    label, rc, st, val, rb);
++		return;
++	}
++	note("\r\n[usbcon] reboot %s: sdam@7148 old=0x%02x -> wr=0x%02x rb=0x%02x (reason=0x%02x apid=%d ee=0 sz=0x%02x); resetting via PSCI SYSTEM_RESET...\r\n",
++	    label, old, val, rb, reason, u.sdam_apid, sz);
++	flush_tx_before_reset();
++	psci_system_reset();
++}
++
++/* ---- DWC3 endpoint commands & TRB transfers ---- */
++static bool
++cmd(uint32_t phys, uint32_t command, uint32_t p0, uint32_t p1, uint32_t p2, uint32_t *result)
++{
++	vm_offset_t c = DWC(DEPCMD(phys));
++	uint32_t v = 0;
++
++	wr(c - 12, p2);
++	wr(c - 8, p1);
++	wr(c - 4, p0);
++	dsb();
++	wr(c, command | CMDACT);
++	if ((command & 0xf) == C_END) {
++		wait_us(2000);
++		return true;
++	}
++	for (uint32_t i = 0; i < 1000; i++) {
++		v = rd(c);
++		if (!(v & CMDACT)) {
++			if (result != NULL) {
++				*result = v;
++			}
++			if ((v >> 12) & 0xf) {
++				u.cmd_errors++;
++				return false;
++			}
++			return true;
++		}
++		wait_us(10);
++	}
++	u.cmd_errors++;
++	return false;
++}
++
++static bool
++ep_config(uint32_t phys, uint32_t type, uint32_t mps, bool modify, uint32_t interval_m1)
++{
++	uint32_t p0 = (type << 1) | (mps << 3) | (modify ? 2u << 30 : 0);
++	uint32_t p1 = (1u << 8) | (phys << 25);
++
++	if ((phys & 1) && type != E_CONTROL) {
++		p0 |= (phys >> 1) << 17;
++	}
++	if (type == E_CONTROL) {
++		p1 |= 1u << 10;
++	}
++	if (type == E_INTR) {
++		p1 |= interval_m1 << 16;
++	}
++	return cmd(phys, C_EPCFG, p0, p1, 0, NULL);
++}
++
++static bool
++xfer_start(uint32_t phys, uint32_t off, uint32_t len, uint32_t ctl, bool zlp)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(void *)(u.dma + TRB_OFF(phys));
++	uint64_t buf = u.dma_pa + off;
++	uint64_t zero = u.dma_pa + ZERO_OFF;
++	uint64_t trb = u.dma_pa + TRB_OFF(phys);
++	uint32_t v = 0;
++
++	t[0] = (uint32_t)buf;
++	t[1] = (uint32_t)(buf >> 32);
++	t[2] = len;
++	if (zlp) {
++		t[4] = (uint32_t)zero;
++		t[5] = (uint32_t)(zero >> 32);
++		t[6] = 0;
++		t[7] = TRB_HWO | TRB_LST | TRB_IOC | TRB_ISP_IMI | (ctl << 4);
++		/* Separate packet TRB0 (no TRB_CHN!) so DWC3 actually transmits a 0-byte ZLP in TRB1. */
++		t[3] = TRB_HWO | (ctl << 4);
++	} else {
++		t[3] = TRB_HWO | TRB_LST | TRB_IOC | TRB_ISP_IMI | (ctl << 4);
++	}
++	if (len != 0) {
++		dma_sync(off, len);
++	}
++	dma_sync(TRB_OFF(phys), 32);
++	u.ep[phys].busy = 1;
++	u.ep[phys].zlp = zlp ? 1u : 0u;
++	u.ep[phys].posted = len;
++	u.ep[phys].since = now_us();
++	if (!cmd(phys, C_START, (uint32_t)(trb >> 32), (uint32_t)trb, 0, &v)) {
++		cmd(phys, C_END | FORCERM, 0, 0, 0, NULL);
++		u.ep[phys].busy = 0;
++		return false;
++	}
++	u.ep[phys].res = (uint8_t)((v >> 16) & 0x7f);
++	return true;
++}
++
++static void
++xfer_end(uint32_t phys)
++{
++	if (!u.ep[phys].busy) {
++		return;
++	}
++	cmd(phys, C_END | FORCERM | ((uint32_t)u.ep[phys].res << 16), 0, 0, 0, NULL);
++	u.ep[phys].busy = 0;
++}
++
++static void
++arm_setup(void)
++{
++	u.phase = PH_SETUP;
++	u.ep0_since = now_us();
++	(void)xfer_start(0, SETUP_OFF, 8, T_SETUP, false);
++}
++
++static void
++stall_restart(void)
++{
++	u.stalls++;
++	xfer_end(0);
++	xfer_end(1);
++	cmd(0, C_SETSTALL, 0, 0, 0, NULL);
++	u.pend_addr = u.pend_cfg = 0;
++	arm_setup();
++}
++
++/* ---- USB 2.0 Descriptors: CDC-ACM + optional CDC-ECM Composite (1209:0001) ---- */
++static const uint8_t d_device[18] = {
++	18, 1, 0x00, 0x02, 0xef, 0x02, 0x01, 64,
++	0x09, 0x12, 0x01, 0x00, 0x00, 0x01, 1, 2, 3, 1
++};
++static const uint8_t d_config_acm[75] = {
++	9, 2, 75, 0, 2, 1, 0, 0xc0, 50,
++	8, 0x0b, 0, 2, 0x02, 0x02, 0x01, 0,
++	9, 4, 0, 0, 1, 0x02, 0x02, 0x01, 0,
++	5, 0x24, 0x00, 0x10, 0x01,
++	5, 0x24, 0x01, 0x00, 1,
++	4, 0x24, 0x02, 0x02,
++	5, 0x24, 0x06, 0, 1,
++	7, 5, 0x81, 0x03, 16, 0, 9,
++	9, 4, 1, 0, 2, 0x0a, 0, 0, 0,
++	7, 5, 0x02, 0x02, 0, 2, 0,
++	7, 5, 0x82, 0x02, 0, 2, 0,
++};
++static const uint8_t d_config_ecm[154] = {
++	9, 2, 154, 0, 4, 1, 0, 0xc0, 50,
++	/* Function 1: CDC-ACM Serial (interfaces 0, 1; EPs 0x81, 0x02, 0x82) */
++	8, 0x0b, 0, 2, 0x02, 0x02, 0x01, 0,
++	9, 4, 0, 0, 1, 0x02, 0x02, 0x01, 0,
++	5, 0x24, 0x00, 0x10, 0x01,
++	5, 0x24, 0x01, 0x00, 1,
++	4, 0x24, 0x02, 0x02,
++	5, 0x24, 0x06, 0, 1,
++	7, 5, 0x81, 0x03, 16, 0, 9,
++	9, 4, 1, 0, 2, 0x0a, 0, 0, 0,
++	7, 5, 0x02, 0x02, 0, 2, 0,
++	7, 5, 0x82, 0x02, 0, 2, 0,
++	/* Function 2: CDC-ECM Ethernet (interfaces 2, 3; EPs 0x83, 0x04, 0x84) */
++	8, 0x0b, 2, 2, 0x02, 0x06, 0x00, 0,
++	9, 4, 2, 0, 1, 0x02, 0x06, 0x00, 0,
++	5, 0x24, 0x00, 0x10, 0x01,
++	5, 0x24, 0x06, 2, 3,
++	13, 0x24, 0x0f, 4, 0, 0, 0, 0, 0xea, 0x05, 0, 0, 0,
++	7, 5, 0x83, 0x03, 16, 0, 9,
++	9, 4, 3, 0, 0, 0x0a, 0, 0, 0,
++	9, 4, 3, 1, 2, 0x0a, 0, 0, 0,
++	7, 5, 0x04, 0x02, 0, 2, 0,
++	7, 5, 0x84, 0x02, 0, 2, 0,
++};
++static const char s_maker[] = "OPPO Pad Mini";
++static const char s_product[] = "OPD2515 XNU Console+Net";
++static const char s_serial[] = "OPD2515";
++static const char s_ecm_mac[] = "024F50442516";
++
++static uint32_t
++config_descriptor(uint8_t *out, uint8_t type, bool hs)
++{
++	if (u.ecm_enabled) {
++		memcpy(out, d_config_ecm, sizeof(d_config_ecm));
++		out[1] = type;
++		out[51] = hs ? 9 : 32;
++		out[65] = out[72] = hs ? 0x00 : 0x40;
++		out[66] = out[73] = hs ? 0x02 : 0x00;
++		out[121] = hs ? 9 : 32;
++		out[144] = out[151] = hs ? 0x00 : 0x40;
++		out[145] = out[152] = hs ? 0x02 : 0x00;
++		return sizeof(d_config_ecm);
++	}
++	memcpy(out, d_config_acm, sizeof(d_config_acm));
++	out[1] = type;
++	out[51] = hs ? 9 : 32;
++	out[65] = out[72] = hs ? 0x00 : 0x40;
++	out[66] = out[73] = hs ? 0x02 : 0x00;
++	return sizeof(d_config_acm);
++}
++
++static uint32_t
++string_descriptor(uint8_t *out, uint32_t index)
++{
++	const char *s = (index == 1) ? s_maker : (index == 2) ? s_product : (index == 3) ? s_serial : s_ecm_mac;
++	uint32_t n = 0;
++
++	if (index == 0) {
++		out[0] = 4; out[1] = 3; out[2] = 0x09; out[3] = 0x04;
++		return 4;
++	}
++	if (index > (u.ecm_enabled ? 4u : 3u)) {
++		return 0;
++	}
++	for (; s[n] != 0; n++) {
++		out[2 + 2 * n] = (uint8_t)s[n];
++		out[3 + 2 * n] = 0;
++	}
++	out[0] = (uint8_t)(2 + 2 * n);
++	out[1] = 3;
++	return 2 + 2 * n;
++}
++
++static void
++unconfigure(void)
++{
++	for (uint32_t p = 2; p < NPHYS; p++) {
++		xfer_end(p);
++	}
++	wr(DWC(DALEPENA), 3);
++	u.configured = 0;
++	u.ecm_alt = 0;
++	u.ecm_notify_step = 0;
++}
++
++static bool
++configure(void)
++{
++	uint32_t mps = u.high_speed ? 512 : 64;
++	uint32_t ena = 3u | (1u << P_NOTIFY) | (1u << P_OUT) | (1u << P_IN);
++	if (!ep_config(P_NOTIFY, E_INTR, 16, false, u.high_speed ? 8 : 0) ||
++	    !ep_config(P_OUT, E_BULK, mps, false, 0) ||
++	    !ep_config(P_IN, E_BULK, mps, false, 0)) {
++		return false;
++	}
++	if (u.ecm_enabled) {
++		if (!ep_config(P_ECM_NOTIFY, E_INTR, 16, false, u.high_speed ? 8 : 0) ||
++		    !ep_config(P_ECM_OUT, E_BULK, mps, false, 0) ||
++		    !ep_config(P_ECM_IN, E_BULK, mps, false, 0)) {
++			return false;
++		}
++		ena |= (1u << P_ECM_NOTIFY) | (1u << P_ECM_OUT) | (1u << P_ECM_IN);
++	}
++	wr(DWC(DALEPENA), ena);
++	return true;
++}
++
++static void
++monitor_byte(uint8_t c)
++{
++	if (c != '\r' && c != '\n') {
++		if (u.mon_len < sizeof(u.mon) - 1) {
++			u.mon[u.mon_len++] = (char)c;
++		}
++		return;
++	}
++	if (u.mon_len == 0) {
++		return;
++	}
++	u.mon[u.mon_len] = 0;
++	if (strcmp(u.mon, "status") == 0) {
++		u.mon_cmd = 1;
++	} else if (strcmp(u.mon, "help") == 0) {
++		u.mon_cmd = 2;
++	} else if (strcmp(u.mon, "replay") == 0) {
++		u.mon_cmd = 3;
++	} else if (strcmp(u.mon, "reboot") == 0) {
++		u.mon_cmd = 4;
++	} else if (strcmp(u.mon, "reboot status") == 0) {
++		u.mon_cmd = 8;
++	} else if (strcmp(u.mon, "reboot gbl") == 0) {
++		u.mon_cmd = 11;
++	} else if (strcmp(u.mon, "reboot abl") == 0) {
++		u.mon_cmd = 9;
++	} else if (strcmp(u.mon, "reboot bootloader") == 0) {
++		u.mon_cmd = 10;
++	} else if (strcmp(u.mon, "smp") == 0) {
++		u.mon_cmd = 5;
++	} else if (strcmp(u.mon, "fb") == 0) {
++		u.mon_cmd = 6;
++	} else {
++		strlcpy(u.mon_line, u.mon, sizeof(u.mon_line));
++		u.mon_cmd = 7;
++	}
++	u.mon_len = 0;
++}
++
++static void
++run_monitor_cmd(void)
++{
++	uint8_t c = u.mon_cmd;
++	if (c == 0) {
++		return;
++	}
++	u.mon_cmd = 0;
++	if (c == 1) {
++		note("\r\n[usbcon] status: %s addr=%u dtr=%u ev=%u rst=%u cfg_in=%lluB out=%lluB pending=%uB dsts=%08x\r\n",
++		    u.configured ? "configured" : "unconfigured", u.address, u.line_state & 1,
++		    u.events, u.resets, u.in_bytes, u.out_bytes, ring_pending(), rd(DWC(DSTS)));
++		note("[usbcon] smp: req=%u sec_run=%u conduit=%u psci=%#x ipi_tx=%llu ipi_rx=%llu\r\n",
++		    armcpu_smp_requested, armcpu_smp_running, armcpu_smp_conduit,
++		    (unsigned)armcpu_psci[1], armcpu_ipi_sent, armcpu_ipi_interrupts);
++		if (fb_status_hook) {
++			fb_status_hook();
++		}
++	} else if (c == 2) {
++		note("\r\n[usbcon] commands: help | status | fb | gpu | dpu | kbd | touch | net | ips | smp | replay | reboot [status|gbl|abl]\r\n");
++	} else if (c == 3) {
++		ring_rewind_all();
++	} else if (c == 4) {
++		note("\r\n[usbcon] rebooting via PSCI SYSTEM_RESET...\r\n");
++		flush_tx_before_reset();
++		psci_system_reset();
++	} else if (c == 8) {
++		reboot_status_cmd();
++	} else if (c == 11) {
++		reboot_with_sdam_reason(REBOOT_REASON_GBL, "gbl");
++	} else if (c == 9) {
++		reboot_with_sdam_reason(REBOOT_REASON_BOOTLOADER, "abl");
++	} else if (c == 10) {
++		note("\r\n[usbcon] Use 'reboot gbl' for one-shot GBL Fastboot (0x3d), or 'reboot abl' for ABL Fastboot (0x02).\r\n");
++	} else if (c == 5) {
++		note("\r\n[usbcon] smp: req=%u sec_run=%u conduit=%u psci=%#x ipi_tx=%llu ipi_rx=%llu\r\n",
++		    armcpu_smp_requested, armcpu_smp_running, armcpu_smp_conduit,
++		    (unsigned)armcpu_psci[1], armcpu_ipi_sent, armcpu_ipi_interrupts);
++		for (unsigned i = 0; i < 8; i++) {
++			note("  cpu%u: step=%u mpidr=%#x seen=%#x psci_rc=%d fail=%u tmr=%u sgi=%u\r\n",
++			    i, armcpu_smp_step[i], armcpu_smp_mpidr[i], armcpu_smp_seen_mpidr[i],
++			    armcpu_smp_psci_rc[i], armcpu_smp_fail[i], armcpu_core_timer[i], armcpu_core_sgi[i]);
++		}
++	} else if (c == 6) {
++		if (fb_status_hook) {
++			fb_status_hook();
++		}
++	} else if (c == 7) {
++		int handled = 0;
++		if (!u.busy_wait) {
++			char cmdline[128];
++			strlcpy(cmdline, u.mon_line, sizeof(cmdline));
++			for (uint32_t i = 0; i < MAX_CMD_HOOKS; i++) {
++				sm8845_usbcon_cmd_fn fn = cmd_hooks[i];
++				if (fn && fn(cmdline)) {
++					handled = 1;
++					break;
++				}
++			}
++		}
++		if (!handled) {
++			note("\r\n[usbcon] unknown command; try: help | status | fb | smp | touch help | replay | reboot\r\n");
++		}
++	}
++}
++
++static uint32_t
++pump(void)
++{
++	uint8_t *in = u.dma + IN_OFF;
++	uint32_t n = 0, mps = u.high_speed ? 512 : 64;
++
++	if (!u.configured) {
++		return 0;
++	}
++	if (!u.ep[P_OUT].busy) {
++		xfer_start(P_OUT, OUT_OFF, OUT_BYTES, T_NORMAL, false);
++	}
++	if (u.ecm_enabled && u.ecm_alt == 1 && !u.busy_wait) {
++		if (u.ecm_notify_step > 0 && !u.ep[P_ECM_NOTIFY].busy) {
++			uint8_t *nb = u.dma + ECM_NOTIFY_OFF;
++			if (u.ecm_notify_step == 2) {
++				static const uint8_t conn[8] = { 0xa1, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00 };
++				memcpy(nb, conn, 8);
++				if (xfer_start(P_ECM_NOTIFY, ECM_NOTIFY_OFF, 8, T_NORMAL, false)) {
++					u.ecm_notify_step = 1;
++				}
++			} else {
++				static const uint8_t spd[16] = {
++					0xa1, 0x2a, 0x00, 0x00, 0x02, 0x00, 0x08, 0x00,
++					0x00, 0x36, 0x9c, 0x1c, 0x00, 0x36, 0x9c, 0x1c
++				};
++				memcpy(nb, spd, 16);
++				if (xfer_start(P_ECM_NOTIFY, ECM_NOTIFY_OFF, 16, T_NORMAL, false)) {
++					u.ecm_notify_step = 0;
++				}
++			}
++		}
++		if (u.ep[P_ECM_IN].busy && now_us() - u.ep[P_ECM_IN].since > 500000ULL) {
++			xfer_end(P_ECM_IN);
++			ecm_tx_drop++;
++		}
++		if (!u.ep[P_ECM_OUT].busy) {
++			xfer_start(P_ECM_OUT, ECM_OUT_OFF, ECM_BUF_BYTES, T_NORMAL, false);
++		}
++		if (!u.ep[P_ECM_IN].busy && ecm_tx_ring != NULL) {
++			uint32_t tail = os_atomic_load(&ecm_tx_tail, relaxed);
++			uint32_t head = os_atomic_load(&ecm_tx_head, acquire);
++			if (tail != head) {
++				struct ecm_slot *sl = &ecm_tx_ring[tail & (ECM_RING_SLOTS - 1)];
++				uint32_t flen = sl->len;
++				if (flen >= 14u && flen <= ECM_FRAME_CAP) {
++					memcpy(u.dma + ECM_IN_OFF, sl->data, flen);
++					if (xfer_start(P_ECM_IN, ECM_IN_OFF, flen, T_NORMAL, (flen % mps) == 0)) {
++						ecm_tx_ok++;
++						ecm_tx_bytes += flen;
++						n += flen;
++					}
++				}
++				os_atomic_store(&ecm_tx_tail, tail + 1u, release);
++			}
++		}
++	}
++	/* Wait for host DTR (port open) unless usbcon=2 was requested. */
++	if (u.level != 2 && !(u.line_state & 1)) {
++		return n;
++	}
++	if (u.ep[P_IN].busy) {
++		return n;
++	}
++	uint32_t cn = ring_take(in, IN_BYTES);
++	if (cn != 0) {
++		xfer_start(P_IN, IN_OFF, cn, T_NORMAL, (cn % mps) == 0);
++		n += cn;
++	}
++	return n;
++}
++
++static void
++bulk_complete(uint32_t phys)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(void *)(u.dma + TRB_OFF(phys));
++	uint32_t got;
++
++	dma_sync(TRB_OFF(phys), 32);
++	uint32_t last_ctl = u.ep[phys].zlp ? t[7] : t[3];
++	if (!u.ep[phys].busy || (last_ctl & TRB_HWO)) {
++		u.stale++;
++		return;
++	}
++	u.ep[phys].busy = 0;
++	u.ep[phys].zlp = 0;
++	if (phys == P_IN) {
++		u.in_bytes += u.ep[phys].posted;
++	} else if (phys == P_OUT) {
++		got = (t[2] & 0xffffff) <= u.ep[phys].posted ? u.ep[phys].posted - (t[2] & 0xffffff) : 0;
++		dma_sync(OUT_OFF, OUT_BYTES);
++		u.out_bytes += got;
++		for (uint32_t i = 0; i < got; i++) {
++			monitor_byte(u.dma[OUT_OFF + i]);
++		}
++	} else if (phys == P_ECM_OUT && ecm_rx_ring != NULL) {
++		got = (t[2] & 0xffffff) <= u.ep[phys].posted ? u.ep[phys].posted - (t[2] & 0xffffff) : 0;
++		if (got >= 14u && got <= ECM_FRAME_CAP) {
++			dma_sync(ECM_OUT_OFF, got);
++			uint32_t head = os_atomic_load(&ecm_rx_head, relaxed);
++			uint32_t tail = os_atomic_load(&ecm_rx_tail, acquire);
++			if ((head - tail) < ECM_RING_SLOTS) {
++				struct ecm_slot *sl = &ecm_rx_ring[head & (ECM_RING_SLOTS - 1)];
++				sl->len = got;
++				memcpy(sl->data, u.dma + ECM_OUT_OFF, got);
++				os_atomic_store(&ecm_rx_head, head + 1u, release);
++				ecm_rx_ok++;
++				ecm_rx_bytes += got;
++			} else {
++				ecm_rx_drop++;
++			}
++		}
++	}
++}
++
++static uint32_t
++dispatch(const uint8_t *s, uint32_t *len)
++{
++	uint8_t type = s[0], req = s[1], *d = u.dma + EP0_OFF;
++	uint16_t value = (uint16_t)(s[2] | (s[3] << 8));
++	uint16_t index = (uint16_t)(s[4] | (s[5] << 8));
++	uint16_t length = (uint16_t)(s[6] | (s[7] << 8));
++	bool in = (type & 0x80) != 0;
++
++	*len = 0;
++	if ((type & 0x60) == 0x00) {
++		switch (req) {
++		case 0x00:
++			if (!in || length < 2) {
++				return R_STALL;
++			}
++			d[0] = (type & 0x1f) == 0 ? 1 : 0;
++			d[1] = 0;
++			*len = 2;
++			return R_IN;
++		case 0x01:
++		case 0x03:
++			if (in || length) {
++				return R_STALL;
++			}
++			if ((type & 0x1f) == 2 && value == 0) {
++				uint32_t phys = ((index & 0xf) << 1) | ((index >> 7) & 1);
++				if (phys < 2 || phys >= NPHYS || phys == 2 || phys == 6 || !u.configured) {
++					return phys < 2 ? R_NONE : R_STALL;
++				}
++				if (req == 0x01) {
++					xfer_end(phys);
++				}
++				cmd(phys, req == 0x01 ? C_CLRSTALL : C_SETSTALL, 0, 0, 0, NULL);
++				return R_NONE;
++			}
++			return ((type & 0x1f) == 0 && value == 1) ? R_NONE : R_STALL;
++		case 0x05:
++			if (in || length || value > 127) {
++				return R_STALL;
++			}
++			wr(DWC(DCFG), (rd(DWC(DCFG)) & ~(0x7fu << 3)) | ((uint32_t)value << 3));
++			u.pend_addr = 1;
++			u.new_addr = (uint8_t)value;
++			return R_NONE;
++		case 0x06:
++			if (!in) {
++				return R_STALL;
++			}
++			switch (value >> 8) {
++			case 1:
++				memcpy(d, d_device, sizeof(d_device));
++				if (u.ecm_enabled) {
++					d[12] = 0x01;
++				}
++				*len = sizeof(d_device);
++				break;
++			case 2:
++				*len = config_descriptor(d, 2, u.high_speed);
++				break;
++			case 3:
++				*len = string_descriptor(d, value & 0xff);
++				break;
++			case 6:
++				memcpy(d, d_device, 10);
++				d[0] = 10; d[1] = 6; d[8] = 1; d[9] = 0;
++				*len = 10;
++				break;
++			case 7:
++				*len = config_descriptor(d, 7, !u.high_speed);
++				break;
++			default:
++				break;
++			}
++			return (*len != 0) ? R_IN : R_STALL;
++		case 0x08:
++			if (!in || length < 1) {
++				return R_STALL;
++			}
++			d[0] = u.configured;
++			*len = 1;
++			return R_IN;
++		case 0x09:
++			if (in || length || value > 1 || u.address == 0) {
++				return R_STALL;
++			}
++			unconfigure();
++			if (value == 1 && !configure()) {
++				return R_STALL;
++			}
++			u.pend_cfg = 1;
++			u.new_cfg = (uint8_t)value;
++			return R_NONE;
++		case 0x0a:
++			if (!in || length < 1 || index > (u.ecm_enabled ? 3u : 1u) || !u.configured) {
++				return R_STALL;
++			}
++			d[0] = (index == 3u) ? u.ecm_alt : 0;
++			*len = 1;
++			return R_IN;
++		case 0x0b:
++			if (in || length || !u.configured || index > (u.ecm_enabled ? 3u : 1u)) {
++				return R_STALL;
++			}
++			if (u.ecm_enabled && index == 3u) {
++				if (value > 1u) {
++					return R_STALL;
++				}
++				u.ecm_alt = (uint8_t)value;
++				if (value == 1u) {
++					u.ecm_notify_step = 2;
++				} else {
++					xfer_end(P_ECM_OUT);
++					xfer_end(P_ECM_IN);
++					u.ecm_notify_step = 0;
++				}
++				return R_NONE;
++			}
++			return (value != 0) ? R_STALL : R_NONE;
++		default:
++			return R_STALL;
++		}
++	}
++	if ((type & 0x7f) == 0x21 && index == 0) {
++		switch (req) {
++		case 0x20:
++			if (in || length < 7 || length > 64) {
++				return R_STALL;
++			}
++			u.out_line_coding = 1;
++			*len = length;
++			return R_OUT;
++		case 0x21:
++			if (!in || length == 0) {
++				return R_STALL;
++			}
++			memcpy(d, u.line_coding, 7);
++			*len = 7;
++			return R_IN;
++		case 0x22:
++		case 0x23:
++			if (in || length) {
++				return R_STALL;
++			}
++			if (req == 0x22) {
++				uint16_t prev = u.line_state;
++				u.line_state = value;
++				if (!(prev & 1) && (value & 1)) {
++					/* Host just opened the serial port: replay full boot log from start */
++					ring_rewind_all();
++				}
++			}
++			return R_NONE;
++		default:
++			return R_STALL;
++		}
++	}
++	if (u.ecm_enabled && (type & 0x7f) == 0x21 && index == 2) {
++		switch (req) {
++		case 0x43:
++			if (in || length != 0) {
++				return R_STALL;
++			}
++			u.ecm_filter = value;
++			return R_NONE;
++		case 0x40:
++			if (in || length > 256) {
++				return R_STALL;
++			}
++			if (length == 0) {
++				return R_NONE;
++			}
++			u.out_ignore = 1;
++			*len = length;
++			return R_OUT;
++		default:
++			return R_STALL;
++		}
++	}
++	return R_STALL;
++}
++
++static void
++setup_stage(void)
++{
++	uint8_t s[8];
++	uint32_t n = 0, kind, length;
++
++	dma_sync(SETUP_OFF, 8);
++	for (uint32_t i = 0; i < 8; i++) {
++		s[i] = u.dma[SETUP_OFF + i];
++	}
++	u.setups++;
++	length = (uint32_t)(s[6] | (s[7] << 8));
++	u.pend_addr = u.pend_cfg = u.out_line_coding = u.out_ignore = 0;
++	kind = dispatch(s, &n);
++	switch (kind) {
++	case R_STALL:
++		stall_restart();
++		return;
++	case R_NONE:
++		u.three_stage = 0;
++		u.status_phys = 1;
++		u.phase = PH_WAIT_STATUS;
++		return;
++	case R_IN:
++		if (n > length) {
++			n = length;
++		}
++		u.three_stage = 1;
++		u.data_phys = 1;
++		u.status_phys = 0;
++		u.phase = PH_DATA;
++		if (!xfer_start(1, EP0_OFF, n, T_DATA, n < length && n != 0 && (n % u.mps) == 0)) {
++			stall_restart();
++		}
++		return;
++	default:
++		u.three_stage = 1;
++		u.data_phys = 0;
++		u.status_phys = 1;
++		u.phase = PH_DATA;
++		if (!xfer_start(0, EP0_OFF, (n + u.mps - 1) / u.mps * u.mps, T_DATA, false)) {
++			stall_restart();
++		}
++		return;
++	}
++}
++
++static void
++ep0_event(uint32_t phys, uint32_t type, uint32_t status)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(void *)(u.dma + TRB_OFF(phys));
++
++	if (type == 1) {
++		dma_sync(TRB_OFF(phys), 32);
++		if (!u.ep[phys].busy || (t[3] & TRB_HWO)) {
++			u.stale++;
++			return;
++		}
++		u.ep[phys].busy = 0;
++		u.ep0_since = now_us();
++		switch (u.phase) {
++		case PH_SETUP:
++			if (phys == 0) {
++				setup_stage();
++			}
++			return;
++		case PH_DATA:
++			if ((t[2] >> 28) == 2) {
++				arm_setup();
++				return;
++			}
++			if (phys != u.data_phys) {
++				u.stale++;
++				return;
++			}
++			if (phys == 0 && u.out_line_coding) {
++				dma_sync(EP0_OFF, 64);
++				memcpy(u.line_coding, u.dma + EP0_OFF, 7);
++			}
++			u.phase = PH_WAIT_STATUS;
++			return;
++		case PH_STATUS:
++			if (phys == u.status_phys) {
++				if (u.pend_addr) {
++					u.address = u.new_addr;
++				}
++				if (u.pend_cfg) {
++					u.configured = u.new_cfg;
++				}
++				u.pend_addr = u.pend_cfg = 0;
++				arm_setup();
++			}
++			return;
++		default:
++			u.stale++;
++			return;
++		}
++	}
++	if (type != 3) {
++		return;
++	}
++	if ((status & 3) == 1 && u.phase == PH_DATA && phys != u.data_phys) {
++		stall_restart();
++		return;
++	}
++	if ((status & 3) == 2 && (u.phase == PH_WAIT_STATUS || u.phase == PH_DATA)) {
++		u.ep0_since = now_us();
++		if (phys != u.status_phys) {
++			stall_restart();
++			return;
++		}
++		if (u.phase == PH_DATA) {
++			xfer_end(u.data_phys);
++		}
++		u.phase = PH_STATUS;
++		if (!xfer_start(phys, ZERO_OFF, 0, u.three_stage ? T_STATUS3 : T_STATUS2, false)) {
++			stall_restart();
++		}
++	}
++}
++
++static void
++bus_reset(bool rearm)
++{
++	unconfigure();
++	xfer_end(0);
++	xfer_end(1);
++	wr(DWC(DCFG), rd(DWC(DCFG)) & ~(0x7fu << 3));
++	u.address = 0;
++	u.pend_addr = u.pend_cfg = 0;
++	u.line_state = 0;
++	u.phase = PH_IDLE;
++	if (rearm) {
++		arm_setup();
++	}
++}
++
++static void
++handle_event(uint32_t e)
++{
++	uint32_t phys, type;
++	u.events++;
++	if (e & 1) {
++		if ((e >> 1) & 0x7f) {
++			return;
++		}
++		switch ((e >> 8) & 0xf) {
++		case 0:
++			u.disconnects++;
++			bus_reset(false);
++			break;
++		case 1:
++			u.resets++;
++			bus_reset(true);
++			break;
++		case 2:
++			u.connects++;
++			u.high_speed = (rd(DWC(DSTS)) & 7) == 0;
++			u.mps = 64;
++			ep_config(0, E_CONTROL, 64, true, 0);
++			ep_config(1, E_CONTROL, 64, true, 0);
++			if (!u.ep[0].busy && !u.ep[1].busy) {
++				arm_setup();
++			}
++			break;
++		default:
++			break;
++		}
++		return;
++	}
++	phys = (e >> 1) & 0x1f;
++	type = (e >> 6) & 0xf;
++	if (phys < 2) {
++		ep0_event(phys, type, (e >> 12) & 0xf);
++	} else if (phys < NPHYS && type == 1) {
++		bulk_complete(phys);
++	}
++}
++
++static uint32_t
++poll_events(void)
++{
++	uint32_t count = rd(DWC(GEVNTCOUNT)) & 0xfffc;
++	if (count == 0) {
++		return 0;
++	}
++	if (count > EV_BYTES) {
++		count = EV_BYTES;
++	}
++	dsb();
++	dma_sync(EV_OFF, EV_BYTES);
++	for (uint32_t done = 0; done < count; done += 4) {
++		uint32_t e = *(volatile uint32_t *)(void *)(u.dma + EV_OFF + u.ev_pos);
++		u.ev_pos = (u.ev_pos + 4) % EV_BYTES;
++		handle_event(e);
++	}
++	wr(DWC(GEVNTCOUNT), count);
++	return count / 4;
++}
++
++static void
++ep0_watchdog(void)
++{
++	uint64_t now = now_us();
++	if ((u.phase == PH_DATA || u.phase == PH_WAIT_STATUS || u.phase == PH_STATUS) && now - u.ep0_since > 1000000) {
++		xfer_end(0);
++		xfer_end(1);
++		arm_setup();
++	} else if (u.phase == PH_SETUP && !u.ep[0].busy && now - u.ep0_since > 100000) {
++		arm_setup();
++	}
++}
++
++static bool
++bring_up(void)
++{
++	uint64_t midr = __builtin_arm_rsr64("MIDR_EL1");
++	uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
++	vm_offset_t va = 0;
++	uint32_t id, waited = 0, v, nump, ram;
++	bool dwc31;
++
++	if (((midr >> 24) & 0xff) != 0x51) {
++		note("usbcon: non-Qualcomm MIDR %llx, skipped\n", midr);
++		return false;
++	}
++	u.dwc = ml_io_map_unmappable((vm_offset_t)DWC_PA, 0x1000, VM_WIMG_IO);
++	u.qs  = ml_io_map_unmappable((vm_offset_t)QS_PA, 0x1000, VM_WIMG_IO);
++	if (!u.dwc || !u.qs) {
++		note("usbcon: failed to map DWC3/QSCRATCH\n");
++		return false;
++	}
++	u.snpsid = rd(DWC(GSNPSID));
++	id = u.snpsid >> 16;
++	if (id != 0x5533 && id != 0x3331 && id != 0x3332) {
++		note("usbcon: unexpected GSNPSID %08x (core off?)\n", u.snpsid);
++		return false;
++	}
++	u.line = 4u << ((ctr >> 16) & 0xf);
++	if (kmem_alloc_contig(kernel_map, &va, DMA_BYTES, 0, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		note("usbcon: DMA alloc failed\n");
++		return false;
++	}
++	u.dma = (uint8_t *)va;
++	u.dma_pa = kvtophys(va);
++	if (u.dma_pa == 0 || kvtophys(va + DMA_BYTES - 1) != u.dma_pa + DMA_BYTES - 1) {
++		note("usbcon: DMA not contiguous\n");
++		return false;
++	}
++	bzero(u.dma, DMA_BYTES);
++	dma_sync(0, DMA_BYTES);
++
++	dwc31 = (id != 0x5533);
++	if (rd(DWC(DCTL)) & RUN_STOP) {
++		set_bits(DWC(DCTL), RUN_STOP, 0);
++		wait_bits(DWC(DSTS), DEVCTRLHLT, DEVCTRLHLT, 100000, 100);
++	}
++	wr(DWC(DEVTEN), 0);
++	wr(DWC(GEVNTSIZ), 1u << 31);
++
++	/* Save BDS/UEFI QSCRATCH state before modifying clock/VBUS overrides. */
++	u.saved_qs_general = rd(QS(QS_GENERAL));
++	u.saved_qs_hs_phy  = rd(QS(QS_HS_PHY));
++	u.saved_qs_ss_phy  = rd(QS(QS_SS_PHY));
++	u.saved_qs = true;
++
++	/* Route UTMI clock as PIPE clock (high-speed USB2 CDC-ACM, no QMP PHY needed). */
++	set_bits(QS(QS_GENERAL), 0, 1u << 8);
++	delay(100);
++	set_bits(QS(QS_GENERAL), 0, (1u << 0) | (1u << 3));
++	delay(100);
++	set_bits(QS(QS_GENERAL), 1u << 8, 0);
++
++	set_bits(DWC(GCTL), 3u << 12, 2u << 12);
++	set_bits(DWC(GUSB2PHYCFG), (1u << 6) | (1u << 8), 0);
++	set_bits(DWC(GUSB3PIPECTL), 1u << 17, 0);
++	delay(1000);
++
++	wr(DWC(DCTL), (rd(DWC(DCTL)) & ~(RUN_STOP | (0xfu << 5))) | CSFTRST);
++	while (rd(DWC(DCTL)) & CSFTRST) {
++		if (waited >= (dwc31 ? 200000u : 100000u)) {
++			note("usbcon: DWC3 soft reset timeout (dctl=%08x)\n", rd(DWC(DCTL)));
++			return false;
++		}
++		delay(dwc31 ? 20000 : 10);
++		waited += dwc31 ? 20000 : 10;
++	}
++	if (dwc31) {
++		delay(50000);
++	}
++	set_bits(DWC(GUSB2PHYCFG), (1u << 6) | (1u << 8), 0);
++	set_bits(DWC(GUSB3PIPECTL), 1u << 17, 0);
++
++	v = rd(DWC(GCTL)) & ~((3u << 12) | (3u << 4) | (1u << 1));
++	if (((rd(DWC(GHWPARAMS1)) >> 24) & 3) == 1) {
++		v &= ~1u;
++	}
++	wr(DWC(GCTL), v | (2u << 12));
++
++	wr(DWC(GEVNTADRLO), (uint32_t)(u.dma_pa + EV_OFF));
++	wr(DWC(GEVNTADRHI), (uint32_t)((u.dma_pa + EV_OFF) >> 32));
++	wr(DWC(GEVNTSIZ), (1u << 31) | EV_BYTES);
++	v = rd(DWC(GEVNTCOUNT)) & 0xfffc;
++	if (v != 0) {
++		wr(DWC(GEVNTCOUNT), v);
++	}
++	u.ev_pos = 0;
++
++	ram = (rd(DWC(GHWPARAMS7)) >> 16) * ((rd(DWC(GHWPARAMS0)) >> 8) & 0xff) / 8;
++	nump = ram > 40 ? (ram - 40) / 1024 : 1;
++	nump = nump < 1 ? 1 : (nump > 16 ? 16 : nump);
++	set_bits(DWC(DCFG), 7u | (0x7fu << 3) | (0x1fu << 17) | (1u << 22), nump << 17);
++	u.mps = 64;
++	u.high_speed = 1;
++
++	if (!cmd(0, C_STARTCFG, 0, 0, 0, NULL) ||
++	    !ep_config(0, E_CONTROL, 64, false, 0) ||
++	    !ep_config(1, E_CONTROL, 64, false, 0)) {
++		note("usbcon: EP0 config failed\n");
++		return false;
++	}
++	for (uint32_t p = 0; p < NPHYS; p++) {
++		if (!cmd(p, C_XFERRES, 1, 0, 0, NULL)) {
++			note("usbcon: XFERRES ep %u failed\n", p);
++			return false;
++		}
++	}
++	wr(DWC(DALEPENA), 3);
++	wr(DWC(DEVTEN), (1u << 0) | (1u << 1) | (1u << 2) | (1u << 9));
++
++	/* Assert VBUS / session valid in QSCRATCH so host sees attach immediately. */
++	set_bits(QS(QS_SS_PHY), 0, 1u << 24);
++	set_bits(QS(QS_HS_PHY), 0, (1u << 20) | (1u << 28));
++
++	arm_setup();
++	set_bits(DWC(GUSB3PIPECTL), 0, 1u << 17);
++	set_bits(DWC(DCTL), (0xfu << 1) | (0xfu << 5) | (0xfu << 9), RUN_STOP);
++	(void)wait_bits(DWC(DSTS), DEVCTRLHLT, 0, 100000, 100);
++
++	sdam71_probe_ro();
++	note("usbcon: DWC3 %08x up (dma=%#llx, dsts=%08x), CDC-ACM 1209:0001 ready\n",
++	    u.snpsid, u.dma_pa, rd(DWC(DSTS)));
++	return true;
++}
++
++static uint64_t usbcon_quiet_until;
++
++void
++sm8845_usbcon_set_quiet(uint32_t sec)
++{
++	if (sec == 0) {
++		os_atomic_store(&usbcon_quiet_until, 0ull, release);
++		note("\r\n[usbcon] quiet OFF (poll=4ms)\r\n");
++		return;
++	}
++	if (sec > 120u) {
++		sec = 120u;
++	}
++	uint64_t dur = 0;
++	nanoseconds_to_absolutetime((uint64_t)sec * NSEC_PER_SEC, &dur);
++	os_atomic_store(&usbcon_quiet_until, mach_absolute_time() + dur, release);
++	note("\r\n[usbcon] quiet ON for %us (poll=250ms, auto-restore on timeout or RX)\r\n", sec);
++}
++
++static void
++usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
++{
++	while (u.state == S_RUN) {
++		os_atomic_store(&in_op, 1, release);
++		uint32_t n = poll_events();
++		ep0_watchdog();
++		uint32_t moved = pump();
++		os_atomic_store(&in_op, 0, release);
++		run_monitor_cmd();
++		uint32_t ms = (n || moved) ? 1u : 4u;
++		/* Self-heal QSCRATCH VBUS session valid if PMIC INPUT_SUSPEND briefly drops Type-C VBUS */
++		if (!u.configured) {
++			static uint32_t uncfg_ticks = 0;
++			if (++uncfg_ticks >= 750u) {
++				uncfg_ticks = 0;
++				set_bits(QS(QS_SS_PHY), 0, 1u << 24);
++				set_bits(QS(QS_HS_PHY), 0, (1u << 20) | (1u << 28));
++			}
++		}
++		if (n || moved) {
++			if (os_atomic_load(&usbcon_quiet_until, relaxed) != 0) {
++				os_atomic_store(&usbcon_quiet_until, 0ull, release);
++			}
++		} else {
++			uint64_t q = os_atomic_load(&usbcon_quiet_until, acquire);
++			if (q != 0) {
++				if (mach_absolute_time() < q) {
++					ms = 250u;
++				} else {
++					os_atomic_store(&usbcon_quiet_until, 0ull, release);
++				}
++			}
++		}
++		delay_for_interval(ms, NSEC_PER_MSEC);
++	}
++	thread_terminate(current_thread());
++}
++
++void
++sm8845_usbcon_init(void)
++{
++	vm_offset_t r = 0;
++	thread_t thread = NULL;
++
++	if (!PE_parse_boot_argn("usbcon", &u.level, sizeof(u.level)) || u.level == 0 || u.state != S_OFF) {
++		return;
++	}
++	{
++		uint32_t net_arg = 0;
++		if (PE_parse_boot_argn("usbnet", &net_arg, sizeof(net_arg)) && net_arg != 0) {
++			vm_offset_t txr = 0, rxr = 0;
++			vm_size_t rsz = (vm_size_t)(ECM_RING_SLOTS * sizeof(struct ecm_slot));
++			if (kmem_alloc(kernel_map, &txr, rsz, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS &&
++			    kmem_alloc(kernel_map, &rxr, rsz, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
++				ecm_tx_ring = (struct ecm_slot *)txr;
++				ecm_rx_ring = (struct ecm_slot *)rxr;
++				u.ecm_enabled = 1;
++			}
++		}
++	}
++	u.line_coding[1] = 0xc2; /* 115200 8N1 */
++	u.line_coding[2] = 0x01;
++	u.line_coding[6] = 8;
++	u.state = S_UP;
++
++	if (kmem_alloc(kernel_map, &r, RUN_RING_BYTES, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("usbcon: ring alloc failed\n");
++		u.state = S_FAIL;
++		return;
++	}
++	/* Copy early boot log bytes into the 256 KiB runtime ring before switching the tap. */
++	char *buf = (char *)r;
++	uint32_t eh = os_atomic_load(&early_head, acquire);
++	uint32_t count = (eh > EARLY_RING_BYTES) ? EARLY_RING_BYTES : eh;
++	uint32_t start = eh - count;
++	for (uint32_t i = 0; i < count; i++) {
++		buf[i] = early_ring[(start + i) & (EARLY_RING_BYTES - 1)];
++	}
++	run_sent = 0;
++	os_atomic_store(&run_head, count, release);
++	os_atomic_store(&run_ring, buf, release);
++
++	/* Bring DWC3 up synchronously so even an early bsd_init panic streams over USB-C. */
++	os_atomic_store(&in_op, 1, release);
++	bool ok = bring_up();
++	u.state = ok ? S_RUN : S_FAIL;
++	os_atomic_store(&in_op, 0, release);
++	if (!ok) {
++		return;
++	}
++
++	if (kernel_thread_start(usbcon_thread, NULL, &thread) != KERN_SUCCESS) {
++		u.state = S_FAIL;
++		return;
++	}
++	thread_deallocate(thread);
++}
++
++/* ---- USB-C CDC-ECM Ethernet bridge API for Opd2515Ethernet (en0) ---- */
++int sm8845_usbnet_active(void);
++int
++sm8845_usbnet_active(void)
++{
++	return (u.state == S_RUN && u.configured && u.ecm_enabled && u.ecm_alt == 1) ? 1 : 0;
++}
++
++int sm8845_usbnet_tx(const void *buf, uint32_t len);
++int
++sm8845_usbnet_tx(const void *buf, uint32_t len)
++{
++	if (!sm8845_usbnet_active() || ecm_tx_ring == NULL || buf == NULL || len < 14u || len > ECM_FRAME_CAP) {
++		ecm_tx_drop++;
++		return 0;
++	}
++	uint32_t head = os_atomic_load(&ecm_tx_head, relaxed);
++	uint32_t tail = os_atomic_load(&ecm_tx_tail, acquire);
++	if ((head - tail) >= ECM_RING_SLOTS) {
++		ecm_tx_drop++;
++		return 0;
++	}
++	struct ecm_slot *sl = &ecm_tx_ring[head & (ECM_RING_SLOTS - 1)];
++	sl->len = len;
++	memcpy(sl->data, buf, len);
++	os_atomic_store(&ecm_tx_head, head + 1u, release);
++	return 1;
++}
++
++uint32_t sm8845_usbnet_rx(void *buf, uint32_t cap);
++uint32_t
++sm8845_usbnet_rx(void *buf, uint32_t cap)
++{
++	if (ecm_rx_ring == NULL || buf == NULL || cap < 14u) {
++		return 0;
++	}
++	uint32_t tail = os_atomic_load(&ecm_rx_tail, relaxed);
++	uint32_t head = os_atomic_load(&ecm_rx_head, acquire);
++	if (tail == head) {
++		return 0;
++	}
++	struct ecm_slot *sl = &ecm_rx_ring[tail & (ECM_RING_SLOTS - 1)];
++	uint32_t len = sl->len;
++	if (len > cap) {
++		len = 0;
++	} else if (len > 0) {
++		memcpy(buf, sl->data, len);
++	}
++	os_atomic_store(&ecm_rx_tail, tail + 1u, release);
++	return len;
++}
++
++void sm8845_usbnet_get_stats(uint32_t *active, uint32_t *alt, uint32_t *filter,
++    uint64_t *tx_ok, uint64_t *tx_drop, uint64_t *tx_bytes,
++    uint64_t *rx_ok, uint64_t *rx_drop, uint64_t *rx_bytes);
++void
++sm8845_usbnet_get_stats(uint32_t *active, uint32_t *alt, uint32_t *filter,
++    uint64_t *tx_ok, uint64_t *tx_drop, uint64_t *tx_bytes,
++    uint64_t *rx_ok, uint64_t *rx_drop, uint64_t *rx_bytes)
++{
++	if (active) *active = (uint32_t)sm8845_usbnet_active();
++	if (alt) *alt = u.ecm_alt;
++	if (filter) *filter = u.ecm_filter;
++	if (tx_ok) *tx_ok = ecm_tx_ok;
++	if (tx_drop) *tx_drop = ecm_tx_drop;
++	if (tx_bytes) *tx_bytes = ecm_tx_bytes;
++	if (rx_ok) *rx_ok = ecm_rx_ok;
++	if (rx_drop) *rx_drop = ecm_rx_drop;
++	if (rx_bytes) *rx_bytes = ecm_rx_bytes;
++}
++
++/* Called from panic_spin_forever()/panic_spin_shmcon()/halt_all_cpus(): keep USB-C console alive after panic! */
++int
++sm8845_usbcon_panic_poll(void)
++{
++	static uint32_t stuck_in_op = 0;
++	if (u.state != S_RUN || u.dwc == 0 || u.dma == NULL) {
++		return 0;
++	}
++	if (os_atomic_load(&in_op, acquire) != 0) {
++		if (++stuck_in_op < 50) {
++			wait_us(1000);
++			return 0;
++		}
++		os_atomic_store(&in_op, 0, release);
++	}
++	stuck_in_op = 0;
++	u.busy_wait = true;
++	poll_events();
++	ep0_watchdog();
++	pump();
++	run_monitor_cmd();
++	wait_us(500);
++	return 1;
++}
++
++extern int disableConsoleOutput;
++extern void console_write_unbuffered(char c);
++void sm8845_usbcon_early_panic(const char *fmt, va_list *args, unsigned long caller);
++void
++sm8845_usbcon_early_panic(const char *fmt, va_list *args, unsigned long caller)
++{
++	static volatile uint32_t seen = 0;
++	char msg[384], line[448];
++	if (os_atomic_xchg(&seen, 1, acq_rel) != 0) {
++		return;
++	}
++	disableConsoleOutput = 0;
++	if (fmt && args) {
++		va_list ap;
++		va_copy(ap, *args);
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wformat-nonliteral"
++		vsnprintf(msg, sizeof(msg), fmt, ap);
++#pragma clang diagnostic pop
++		va_end(ap);
++	} else {
++		strlcpy(msg, fmt ? fmt : "(null)", sizeof(msg));
++	}
++	snprintf(line, sizeof(line), "\r\n=== EARLY PANIC caller=0x%lx: %s ===\r\n", caller, msg);
++	for (const char *p = line; *p; p++) {
++		console_write_unbuffered(*p);
++	}
++	if (u.state == S_RUN) {
++		uint64_t t0 = now_us();
++		while (now_us() - t0 < 150000ULL && ring_pending() > 0) {
++			__asm__ volatile ("yield" ::: "memory");
++		}
++	}
++}
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index ffe7ce0..d324adc 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -780,6 +780,11 @@ bsd_init(void)
+ 	bsd_init_kprintf("calling IOKitInitializeTime\n");
+ 	IOKitInitializeTime();
+ 
++	{
++		extern void sm8845_usbcon_init(void);
++		sm8845_usbcon_init();
++	}
++
+ 	/* Initialize the file systems. */
+ 	bsd_init_kprintf("calling vfsinit\n");
+ 	vfsinit();
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 7784e72..3395d7a 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -264,7 +264,9 @@ _cnputc(char c, bool poll)
+ 		_cnputc('\r', poll);
+ 	}
+ 
++	extern void sm8845_usbcon_tap_char(char c);
++	sm8845_usbcon_tap_char(c);
+ 	cons_ops[idx].putc(c, poll);
+ 	if (console_mirror) {
+ 		cons_ops[idx == SERIAL_CONS_OPS ? VC_CONS_OPS : SERIAL_CONS_OPS].putc(c, poll);
+ 	}
+ 
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 48f9405..3de82e6 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1253,6 +1253,10 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ {
+ #pragma clang diagnostic pop
+ 
++	{
++		extern void sm8845_usbcon_early_panic(const char *, va_list *, unsigned long);
++		sm8845_usbcon_early_panic(panic_format_str, panic_args, panic_caller);
++	}
+ #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
+ 	read_lbr();
+ #endif
+@@ -1370,7 +1374,11 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ void __attribute__((noinline, optnone))
+ panic_spin_forever(void)
+ {
++	extern int sm8845_usbcon_panic_poll(void);
+ 	for (;;) {
++		if (sm8845_usbcon_panic_poll()) {
++			continue;
++		}
+ #if defined(__arm__) || defined(__arm64__)
+ 		/* On arm32, which doesn't have a WFE timeout, this may not return.  But that should be OK on this path. */
+ 		__builtin_arm_wfe();
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -977,7 +977,11 @@ halt_all_cpus(boolean_t reboot)
+ 		printf("CPU halted\n");
+ 		PEHaltRestart(kPEHaltCPU);
+ 	}
++	extern int sm8845_usbcon_panic_poll(void);
+ 	while (1) {
++		if (sm8845_usbcon_panic_poll()) {
++			continue;
++		}
+ 		;
+ 	}
+ }
+diff --git a/osfmk/kdp/output_stages/out_shmem.c b/osfmk/kdp/output_stages/out_shmem.c
+--- a/osfmk/kdp/output_stages/out_shmem.c
++++ b/osfmk/kdp/output_stages/out_shmem.c
+@@ -679,6 +679,10 @@ panic_spin_shmcon(void)
+ 			hwsd_info->xhsdci_seq_no = 0;
+ 			FlushPoC_DcacheRegion((vm_offset_t) hwsd_info, sizeof(*hwsd_info));
+ 		}
++		extern int sm8845_usbcon_panic_poll(void);
++		if (sm8845_usbcon_panic_poll()) {
++			continue;
++		}
+ #ifdef __arm64__
+ 		/* Avoid stalling in WFE on arm32, which may not have a maximum WFE timeout like arm64. */
+ 		__builtin_arm_wfe();
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -2269,6 +2269,9 @@ shared_region_map_and_slide_2_np(
+ 	files_count = uap->files_count;
+ 	mappings_count = uap->mappings_count;
+ 
++	if (proc_getpid(p) == 1) {
++		printf("OPD2515-SR: pid1 enter map_and_slide files=%u mappings=%u\n", files_count, mappings_count);
++	}
+ 	SHARED_REGION_TRACE_DEBUG(
+ 		("shared_region: %p [%d(%s)] -> map_and_slide(0x%llx)\n",
+ 		(void *)VM_KERNEL_ADDRPERM(current_thread()),
+@@ -2438,6 +2441,9 @@ done:
+ 	kfree_data(shared_files, files_count * sizeof(shared_files[0]));
+ 	kfree_data(mappings, mappings_count * sizeof(mappings[0]));
+ 
++	if (proc_getpid(p) == 1) {
++		printf("OPD2515-SR: pid1 exit map_and_slide kr=0x%x\n", kr);
++	}
+ 	SHARED_REGION_TRACE_DEBUG(
+ 		("shared_region: %p [%d(%s)] map_and_slide(0x%llx) <- 0x%x\n",
+ 		(void *)VM_KERNEL_ADDRPERM(current_thread()),

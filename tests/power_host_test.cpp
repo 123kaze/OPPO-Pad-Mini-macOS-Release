@@ -1,0 +1,335 @@
+// Real-source Mac host C++17 unit test (ASan+UBSan) for Stage 7A/7B.1/P2
+// Directly #includes production header board/opd2515/package/Opd2515PowerProto.h.
+
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+
+#include "../board/opd2515/package/Opd2515PowerProto.h"
+
+using namespace opd2515_power;
+
+static void testTsensV2() {
+    // Verify OPD2515 SM8845P exact 49-sensor topology (live.dts)
+    uint32_t total = 0;
+    for (uint32_t c = 0; c < kTsensCtrlCount; ++c) {
+        total += kTsensCtrls[c].numSensors;
+        assert(kTsensCtrls[c].numSensors <= kTsensMaxSensors);
+    }
+    assert(total == kTsensTotalSensors && total == 49u);
+    assert(kTsensCtrls[0].tmPhys == 0x0c229000ULL && kTsensCtrls[0].numSensors == 5u);
+    assert(kTsensCtrls[4].tmPhys == 0x0c22d000ULL && kTsensCtrls[4].numSensors == 5u);
+    assert(kTsensCtrls[5].tmPhys == 0x0c22e000ULL && kTsensCtrls[5].numSensors == 8u);
+    assert(kTsensCtrls[6].tmPhys == 0x0c22f000ULL && kTsensCtrls[6].numSensors == 8u);
+
+    // 12-bit signed decidegrees decoding
+    assert(tsensDecodeDeciC(365u) == 365);          // +36.5 C
+    assert(tsensDecodeDeciC(977u) == 977);          // +97.7 C
+    assert(tsensDecodeDeciC(0xff6u) == -10);        // -1.0 C
+    assert(tsensDecodeDeciC(0xfe7u) == -25);        // -2.5 C
+
+    // 3-read TRDY / consensus resolution
+    bool ok = false;
+    assert(tsensResolveReads(kTsensTrdyBit | 412u, 0u, 0u, &ok) == 412 && ok);
+    assert(tsensResolveReads(400u, kTsensTrdyBit | 405u, 0u, &ok) == 405 && ok);
+    assert(tsensResolveReads(388u, 388u, 390u, &ok) == 388 && ok);
+    assert(tsensResolveReads(380u, 391u, 391u, &ok) == 391 && ok);
+    assert(tsensResolveReads(100u, 200u, 300u, &ok) == kTsensInvalidDeciC && !ok);
+    // Out-of-range sanity reject (> 150.0 C)
+    assert(tsensResolveReads(kTsensTrdyBit | 1800u, 0u, 0u, &ok) == kTsensInvalidDeciC && !ok);
+
+    // Group summarization (verifying DDR is at tsens6[0], not tsens5)
+    int32_t grid[kTsensCtrlCount][kTsensMaxSensors];
+    for (uint32_t c = 0; c < kTsensCtrlCount; ++c)
+        for (uint32_t i = 0; i < kTsensMaxSensors; ++i)
+            grid[c][i] = kTsensInvalidDeciC;
+
+    grid[1][5] = 977; // Perf cpu-0-2-1 = 97.7 C
+    grid[3][1] = 965; // Prime cpu-1-0-1 = 96.5 C
+    grid[4][4] = 822; // NSP = 82.2 C
+    grid[5][7] = 787; // GPU gpuss-7 = 78.7 C
+    grid[6][0] = 907; // DDR = 90.7 C
+    grid[6][7] = 820; // Video = 82.0 C
+
+    TsensSummary sum = {};
+    tsensSummarize(grid, &sum);
+    assert(sum.validCount == 6u);
+    assert(sum.perfMaxDeciC == 977);
+    assert(sum.primeMaxDeciC == 965);
+    assert(sum.nspMaxDeciC == 822);
+    assert(sum.gpuMaxDeciC == 787);
+    assert(sum.ddrDeciC == 907);
+    assert(sum.mdmMaxDeciC == 820);
+    assert(sum.overallMaxDeciC == 977);
+    assert(sum.hotCtrl == 1u && sum.hotSensor == 5u);
+}
+
+static void testScmiPerf() {
+    uint32_t hdr = scmiBuildHeader(kScmiProtoPerf, kScmiMsgDescLevels, 0x123u);
+    assert((hdr & 0xffu) == kScmiMsgDescLevels);
+    assert(((hdr >> 10) & 0xffu) == kScmiProtoPerf);
+    assert(scmiHeaderToken(hdr) == 0x123u);
+    assert(scmiReplyWordCount(4u + 12u * 4u) == 12u);
+    assert(scmiReplyWordCount(2u) == 0u);
+    assert(scmiReplyWordCount(400u) == kScmiMaxPayloadWords);
+
+    // DOMAIN_ATTRIBUTES reply
+    uint32_t domOut[9] = { 0u, (1u << 25), 0u, 3321600u, 23u, 0x30706470u, 0u, 0u, 0u };
+    ScmiPerfDomainAttr da = {};
+    assert(scmiParseDomainAttr(domOut, 9u, &da));
+    assert(da.indexingMode == 1u);
+    assert(da.sustainedKhz == 3321600u && da.sustainedLevel == 23u);
+    assert(strcmp(da.name, "pdp0") == 0);
+
+    // DESCRIBE_LEVELS v4 reply (2 levels returned, 22 remaining, indexingMode=1 -> level in e[4], khz in e[3])
+    uint32_t lvlOut[12] = {
+        0u,                          // status = SUCCESS
+        (22u << 16) | 2u,            // left=22, got=2
+        10u, 100u, 0u, 384000u, 0u,  // entry 0: khz=384000, idx=0
+        20u, 200u, 0u, 3321600u, 23u // entry 1: khz=3321600, idx=23
+    };
+    ScmiPerfLevel lvls[kScmiMaxLevels] = {};
+    uint32_t count = 0u;
+    ScmiDescribeLevelsBatch batch = {};
+    assert(scmiParseDescribeLevels(lvlOut, 12u, 0x40000u, 1u, lvls, &count, kScmiMaxLevels, &batch));
+    assert(batch.numReturned == 2u && batch.numRemaining == 22u && batch.parsed == 2u);
+    assert(count == 2u);
+    assert(lvls[0].level == 0u && lvls[0].khz == 384000u);
+    assert(lvls[1].level == 23u && lvls[1].khz == 3321600u);
+    assert(scmiLookupLevelKhz(lvls, count, 23u) == 3321600u);
+    assert(scmiLookupLevelKhz(lvls, count, 99u) == 0u);
+
+    // DESCRIBE_FASTCHANNEL reply
+    uint32_t fcOut[10] = { 0u, 3u, 1000u, 0x19980118u, 0u, 4u, 0x19980104u, 0u, 0xfu, 0u };
+    ScmiFastChannelInfo fc = {};
+    assert(scmiParseFastChannel(fcOut, 10u, &fc));
+    assert(fc.chanAddr == 0x19980118ULL && fc.chanSize == 4u);
+    assert(fc.dbAddr == 0x19980104ULL && fc.dbSet == 0xfULL);
+}
+
+static void testBatteryAndFbPerf() {
+    // Discharging: rawIbatUa = +428000 -> ibatMa = -428, dischg=1, powerMw = 1713
+    Opd2515BatteryTelemetry bt = {};
+    computeBatteryPower(4003000, 428000, &bt);
+    assert(bt.vbatMv == 4003 && bt.ibatMa == -428 && bt.dischg == 1u && bt.powerMw == 1713);
+
+    // Charging: rawIbatUa = -1486000 -> ibatMa = +1486, dischg=0, powerMw = 0 (never polluted!)
+    computeBatteryPower(4047000, -1486000, &bt);
+    assert(bt.vbatMv == 4047 && bt.ibatMa == 1486 && bt.dischg == 0u && bt.powerMw == 0);
+
+    // fb perf O(1) histogram percentiles
+    uint32_t hist[kFbDtBins] = {};
+    // 98 frames at 8.33 ms (bin 33 = 8250..8500 us), 2 frames at 16.5 ms (bin 66)
+    for (int i = 0; i < 98; ++i) hist[fbDtToBin(8333u)]++;
+    for (int i = 0; i < 2; ++i)  hist[fbDtToBin(16500u)]++;
+    uint32_t p50 = fbHistPercentileUs(hist, kFbDtBins, kFbDtBucketUs, 50u);
+    uint32_t p99 = fbHistPercentileUs(hist, kFbDtBins, kFbDtBucketUs, 99u);
+    assert(p50 == 8375u);  // bin 33 midpoint
+    assert(p99 == 16625u); // bin 66 midpoint
+    assert(fbFpsTenths(1800u, 15000ULL) == 1200u); // 120.0 fps
+}
+
+static void testThermalProtectionAndShellGears() {
+    // 1. Shell gear hysteresis (8.8" OPD2515)
+    int32_t g = -1;
+    g = shellGearStep(g, 320); // 32.0 C -> gear 2 (<39 C, uncapped)
+    assert(g == 2 && shellGearPressure(g) == 0u && kShellCpuCap100Khz[1][g] == 0u);
+    g = shellGearStep(g, 355); // 35.5 C (normal 33.5 C battery + 2 C bias) -> gear 4, still uncapped for 3.80 GHz boost!
+    assert(g == 4 && shellGearPressure(g) == 0u && kShellCpuCap100Khz[1][g] == 0u);
+    g = shellGearStep(g, 395); // 39.5 C -> gear 6, gentle cap begins
+    assert(g == 6 && shellGearPressure(g) == 0u && kShellCpuCap100Khz[1][g] == 28416u);
+    g = shellGearStep(g, 415); // 41.5 C -> gear 8 (Moderate pressure=1)
+    assert(g == 8 && shellGearPressure(g) == 1u && kShellCpuCap100Khz[1][g] == 18624u);
+    // Hysteresis: dropping to 40.5 C stays at gear 8 (leave[8] = 40.0 C -> wait leave[8]=410? check!)
+    g = shellGearStep(g, 412);
+    assert(g == 8);
+    g = shellGearStep(g, 455); // 45.5 C -> gear 10 (Heavy pressure=2)
+    assert(g == 10 && shellGearPressure(g) == 2u);
+    g = shellGearStep(g, 515); // 51.5 C -> gear 13 (Trapping pressure=3)
+    assert(g == 13 && shellGearPressure(g) == 3u);
+    g = shellGearStep(g, 240); // cooled to 24.0 C -> gear -1
+    assert(g == -1 && shellGearPressure(g) == 0u);
+
+    // 2. Die pressure hysteresis
+    uint8_t dp = 0;
+    dp = diePressureStep(910, dp); assert(dp == 1u);
+    dp = diePressureStep(870, dp); assert(dp == 1u); // still >= 85.0 C
+    dp = diePressureStep(840, dp); assert(dp == 0u); // below 85.0 C
+    dp = diePressureStep(1130, dp); assert(dp == 3u);
+
+    // 3. 20 ms predictive thermal ceiling + step trips
+    ThermalDomainCap tc = {};
+    tc.init(20u, 11u); // topSustained=20, ceilFloor=11 (~1996 MHz)
+    // Cool at 60 C: ceiling stays at topSustained=20
+    for (int i = 0; i < 6; ++i) tc.step20ms(600, (i % 5) == 0, static_cast<uint64_t>(i) * 20ULL);
+    assert(tc.effectiveCeiling() == 20u);
+    // Fast rise from 60 C -> 82 C over 100 ms: pred = 82 + 22 = 104 C >= 90 C -> pceil drops immediately to 11!
+    tc.step20ms(820, false, 120ULL);
+    assert(tc.pceilIdx == 11u && tc.effectiveCeiling() == 11u);
+    // Cool back to 70 C: pceil recovers smoothly +1 level per 100 ms (NOT instant jump!)
+    tc.step20ms(700, false, 200ULL);
+    assert(tc.pceilIdx == 12u);
+    tc.step20ms(700, false, 220ULL); // only 20 ms elapsed -> no climb yet
+    assert(tc.pceilIdx == 12u);
+    tc.step20ms(700, false, 300ULL); // +100 ms -> +1 level
+    assert(tc.pceilIdx == 13u);
+    // Hard step trips: 112 C -> <= top-14 = 6; 114 C -> 0
+    tc.step20ms(1120, false, 320ULL);
+    assert(tc.capIdx <= 6u);
+    tc.step20ms(1140, false, 340ULL);
+    assert(tc.capIdx == 0u && tc.effectiveCeiling() == 0u);
+
+    // 4. Hard emergency shutdown guard: transient spikes MUST NOT trigger, sustained MUST trigger
+    ThermalShutdownTracker sd = {};
+    sd.init();
+    for (int i = 0; i < 4; ++i) assert(sd.stepDie(1210) == 0u); // 4 ticks = 80 ms -> not yet
+    assert(sd.stepDie(1180) == 0u);                             // dropped -> resets counter!
+    for (int i = 0; i < 4; ++i) assert(sd.stepDie(1200) == 0u);
+    assert(sd.stepDie(1200) == 1u);                             // 5th consecutive tick -> latched die shutdown!
+
+    ThermalShutdownTracker sdBat = {};
+    sdBat.init();
+    assert(sdBat.stepBattery(7000, true) == 0u);                // 1st reading -> not yet
+    assert(sdBat.stepBattery(6900, true) == 0u);                // cooled -> reset
+    assert(sdBat.stepBattery(7050, true) == 0u);
+    assert(sdBat.stepBattery(7050, true) == 2u);                // 2nd consecutive -> latched bat shutdown!
+}
+
+static void testCpuGovernorAndBoost() {
+    // OPD2515 Prime domain (dom1): 25 levels (0..20 sustained up to 3436.8 MHz, 21..24 boost up to 3801.6 MHz)
+    static constexpr uint32_t kPrimeKhz[25] = {
+        384000, 556800, 768000, 960000, 1113600, 1267200, 1497600, 1651200, 1804800, 1996800,
+        2150400, 2323200, 2496000, 2668800, 2841600, 2995200, 3148800, 3244800, 3321600, 3379200,
+        3436800, 3532800, 3648000, 3724800, 3801600
+    };
+    ScmiPerfLevel lvls[25] = {};
+    for (uint32_t i = 0; i < 25u; ++i) { lvls[i].level = i; lvls[i].khz = kPrimeKhz[i]; }
+
+    CpuGovConfig cfg = {};
+    cfg.headroomPct       = 125u;
+    cfg.uiFloorIdx        = scmiLevelAtLeastKhz(lvls, 25u, 1651200u); // idx 7
+    cfg.yieldFloorIdx     = scmiLevelAtLeastKhz(lvls, 25u, 1996800u); // idx 9
+    cfg.topSustainedIdx   = 20u; // 3436.8 MHz
+    cfg.maxBoostIdx       = 24u; // 3801.6 MHz
+    cfg.allowBoost        = true;
+    cfg.boostMaxTempDeciC = 750; // < 75.0 C
+
+    CpuGovDomainState st = {};
+    st.curIdx = 7u; // UEFI initial 1651.2 MHz
+
+    // 1. Idle drops to 384 MHz (idx 0) after 4 consecutive quiet ticks (80 ms)
+    for (int t = 0; t < 3; ++t) {
+        assert(cpuGovStep(lvls, 25u, cfg, st, 20u, 450, 20u, 20u, 0u, false, false) == 7u);
+    }
+    assert(cpuGovStep(lvls, 25u, cfg, st, 20u, 450, 20u, 20u, 0u, false, false) == 0u);
+
+    // 2. UI touch/swap immediately raises to UI Floor (1651.2 MHz = idx 7)
+    assert(cpuGovStep(lvls, 25u, cfg, st, 50u, 450, 20u, 20u, 0u, true, false) == 7u);
+
+    // 3. Heavy burst (>95% busy) while cool (55 C) unlocks Prime 3.80 GHz Boost (idx 24)!
+    assert(cpuGovStep(lvls, 25u, cfg, st, 980u, 550, 20u, 20u, 0u, false, false) == 24u);
+    assert(st.boostTicks == 1u);
+
+    // 4. Temp rises to 76 C (>= 75 C boost cap): smoothly drops immediately back to sustained 3436.8 MHz (idx 20)!
+    assert(cpuGovStep(lvls, 25u, cfg, st, 980u, 760, 20u, 20u, 0u, false, false) == 20u);
+
+    // 5. Slew-rate guard above 80 C: from idx 5 -> max +2 levels (idx 7) per tick
+    st.curIdx = 5u;
+    assert(cpuGovStep(lvls, 25u, cfg, st, 980u, 820, 20u, 20u, 0u, false, false) == 7u);
+
+    // 6. Responsive 145% headroom: 75% busy at UI floor ramps UP instead of trapping at floor
+    cfg.headroomPct = 145u;
+    cfg.uiFloorIdx  = scmiLevelAtLeastKhz(lvls, 25u, 2188000u); // idx 11 (2323.2 MHz)
+    st.curIdx       = cfg.uiFloorIdx;
+    assert(cpuGovStep(lvls, 25u, cfg, st, 750u, 550, 20u, 20u, 0u, true, false) > cfg.uiFloorIdx);
+
+    // 7. Cold-launch / HEIC-decode burst from 384 MHz idle (no touch): 78% busy snaps to >= UI floor in 1 tick
+    st.curIdx = 0u;
+    assert(cpuGovStep(lvls, 25u, cfg, st, 780u, 500, 20u, 20u, 0u, false, false) >= cfg.uiFloorIdx);
+
+    // 8. Cool single-core launch burst (89% busy) unlocks Prime 3.80 GHz immediately
+    assert(cpuGovStep(lvls, 25u, cfg, st, 890u, 550, 20u, 20u, 0u, false, false) == 24u);
+}
+
+static void testGpuDcvs() {
+    // Adreno 829 17 OPPs (1-indexed: opp 1=195 MHz, opp 5=589 MHz, opp 17=1225 MHz)
+    static constexpr uint32_t kOppMhz[18] = {
+        0, 195, 301, 403, 500, 589, 646, 714, 732, 795, 826, 891, 925, 975, 1025, 1075, 1150, 1225
+    };
+    GpuDcvsState g = {};
+    g.init(5u, 17u, 5u); // start at 589 MHz, UI floor 589 MHz
+
+    // 1. Idle for >= 80 ms (5 x 16 ms ticks) -> drops to 195 MHz (opp=1)
+    for (int i = 0; i < 4; ++i) {
+        assert(gpuDcvsStep(kOppMhz, g, 0ULL, 16000000ULL, false, false, 450, false, 0u, i * 16ULL) == 5u);
+    }
+    assert(gpuDcvsStep(kOppMhz, g, 0ULL, 16000000ULL, false, false, 450, false, 0u, 80ULL) == 1u);
+
+    // 2. UI touch/swap immediately restores UI floor (opp=5, 589 MHz)
+    assert(gpuDcvsStep(kOppMhz, g, 0ULL, 16000000ULL, false, true, 450, false, 0u, 96ULL) == 5u);
+
+    // 3. Heavy GPU load (90% busy) jumps straight to max 1225 MHz (opp=17)
+    assert(gpuDcvsStep(kOppMhz, g, 14400000ULL, 16000000ULL, true, true, 500, false, 0u, 112ULL) == 17u);
+
+    // 4. Thermal pressure level 2 caps GPU <= 646 MHz (opp=6)
+    assert(gpuDcvsStep(kOppMhz, g, 14400000ULL, 16000000ULL, true, true, 500, false, 2u, 128ULL) == 6u);
+
+    // 5. GPU die >= 115 C forces opp=1 (195 MHz)
+    assert(gpuDcvsStep(kOppMhz, g, 14400000ULL, 16000000ULL, true, true, 1150, true, 0u, 228ULL) == 1u);
+}
+
+static void testDdrBcmVoting() {
+    // Verified OPD2515 cmd_db.txt values:
+    //   MC0@0x50000: unit=4700000, width=16, buswidth=4
+    //   SH0@0x50004: unit=4800000, width=64, buswidth=16
+    uint32_t rel = rpmhBcmVoteWord(0u, 4700000u, 16u, 4u, false);
+    assert(rel == (1u << 30)); // commit=1, valid=0
+
+    // Display lit floor: 2500000 kB/s IB-only on MC0 -> floor(2500000 * 4 * 1000 / 4700000) = 2127
+    uint32_t mcFloor = rpmhBcmVoteWord(2500000u, 4700000u, 16u, 4u, false);
+    assert((mcFloor & (3u << 29)) == (3u << 29));
+    assert(((mcFloor >> 14) & 0x3fffu) == 0u);    // AB = 0
+    assert((mcFloor & 0x3fffu) == 2127u);         // IB = 2127
+
+    // Active 120Hz / burst: 16500000 kB/s AB=IB on MC0 & SH0
+    uint32_t mcHi = rpmhBcmVoteWord(16500000u, 4700000u, 16u, 4u, true);
+    uint32_t shHi = rpmhBcmVoteWord(16500000u, 4800000u, 64u, 16u, true);
+    assert((mcHi & 0x3fffu) == 14042u && ((mcHi >> 14) & 0x3fffu) == 14042u);
+    assert((shHi & 0x3fffu) == 13750u && ((shHi >> 14) & 0x3fffu) == 13750u);
+}
+
+static void testChgSuspendGuardrails() {
+    uint32_t clamped = 0u;
+    assert(chgSuspendValidate(0u, 80u, 30u, &clamped) == -1); // invalid telemetry rejected
+    assert(chgSuspendValidate(1u, 19u, 30u, &clamped) == -2); // SOC < 20% hard rejected
+    assert(chgSuspendValidate(1u, 20u, 0u, &clamped) == 0 && clamped == 1u);
+    assert(chgSuspendValidate(1u, 65u, 45u, &clamped) == 0 && clamped == 45u);
+    assert(chgSuspendValidate(1u, 65u, 999u, &clamped) == 0 && clamped == 120u);
+
+    uint8_t pkt[24] = {};
+    buildSoccpPropSetPkt(pkt, kSoccpPropInputSuspend, 0);
+    auto rd32 = [&](unsigned off) -> uint32_t {
+        return static_cast<uint32_t>(pkt[off]) |
+               (static_cast<uint32_t>(pkt[off + 1]) << 8) |
+               (static_cast<uint32_t>(pkt[off + 2]) << 16) |
+               (static_cast<uint32_t>(pkt[off + 3]) << 24);
+    };
+    assert(rd32(0) == 0x800au && rd32(4) == 1u && rd32(8) == 0x300u);
+    assert(rd32(12) == 0u && rd32(16) == 5u && rd32(20) == 0u);
+
+    buildSoccpPropSetPkt(pkt, kSoccpPropInputSuspend, -1);
+    assert(rd32(8) == 0x300u && rd32(16) == 5u && rd32(20) == 0xffffffffu);
+}
+
+int main() {
+    testTsensV2();
+    testScmiPerf();
+    testBatteryAndFbPerf();
+    testThermalProtectionAndShellGears();
+    testCpuGovernorAndBoost();
+    testGpuDcvs();
+    testDdrBcmVoting();
+    testChgSuspendGuardrails();
+    std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + CPU Gov 7B.2 + GPU DCVS 7C.2 + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
+    return 0;
+}

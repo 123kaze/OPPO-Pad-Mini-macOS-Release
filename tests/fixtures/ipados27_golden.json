@@ -1,0 +1,878 @@
+{
+  "schema_version": 1,
+  "source_runtime": "iPadOS 27.0 (24A434)",
+  "reference_device": {
+    "name": "iPad mini (A17 Pro)",
+    "screen_portrait_pt": [
+      744.0,
+      1133.0
+    ],
+    "screen_landscape_pt": [
+      1133.0,
+      744.0
+    ],
+    "scale": 2.0,
+    "ppi": 326.0
+  },
+  "scroll_physics": {
+    "deceleration_rate_normal_per_ms": 0.998,
+    "deceleration_rate_fast_per_ms": 0.99,
+    "rubber_band_coefficient": 0.55,
+    "pan_hysteresis_pt": 10.0,
+    "velocity_window_frames": 4,
+    "target_refresh_hz": 120.0,
+    "frame_interval_us": 8333
+  },
+  "touch_system_gestures": {
+    "source_class": "SBHomeGestureSettings / SBCornerFingerPanGestureSettings",
+    "hysteresis_pt": 10.0,
+    "edge_angle_window_deg": 155.0,
+    "edge_band_pt": 22.0,
+    "corner_band_pt": 44.0,
+    "min_y_distance_home_or_switcher_pt": 10.0,
+    "min_x_distance_arc_portrait_pt": 17.0,
+    "min_x_distance_arc_landscape_pt": 37.0,
+    "max_y_distance_arc_by_distance_pt": 9.0,
+    "max_y_distance_arc_by_flick_pt": 21.0,
+    "velocity_y_unconditional_home_pt_s": -204.0,
+    "min_y_velocity_home_pt_s": -51.0,
+    "pause_velocity_definite_switcher_pt_s": 27.0,
+    "max_velocity_dock_pt_s": 308.0,
+    "max_distance_y_present_dock_pt": 260.0,
+    "velocity_slope_bottom_arc": 0.5,
+    "velocity_slope_scrunch_arc": 1.0,
+    "three_finger_edit_swipe_pt": 42.0,
+    "three_finger_pinch_delta_pt": 34.0,
+    "palm_min_area_taxels": 24,
+    "palm_min_major_mm": 22.0
+  },
+  "keyboard_geometry_ipad_mini_portrait": {
+    "total_height_pt": 340.0,
+    "assistant_bar_height_pt": 58.0,
+    "keyplane_height_pt": 282.0,
+    "total_height_ratio": 0.3001,
+    "key_hit_size_pt": [
+      66.5,
+      64.5
+    ],
+    "key_visual_size_pt": [
+      60.5,
+      60.5
+    ],
+    "key_gap_h_pt": 6.0,
+    "key_gap_v_pt": 4.0,
+    "row_y_pt": [
+      7.0,
+      71.5,
+      136.0,
+      200.5
+    ],
+    "animation_curve_id": 7,
+    "animation_duration_s": 0.3833,
+    "spring_response_s": 0.32,
+    "spring_damping": 0.88
+  },
+  "keyboard_typing_engine": {
+    "touch_centroid_y_bias_pt": 2.5,
+    "rollover_commit_on_next_down": true,
+    "flick_preview_dy_pt": 10.0,
+    "flick_commit_dy_pt": 18.0,
+    "flick_max_duration_ms": 340,
+    "flick_min_vertical_ratio": 1.2,
+    "double_space_period_max_gap_ms": 420,
+    "backspace_word_accel_delay_ms": 1200,
+    "backspace_char_repeat_ms": 55,
+    "backspace_word_repeat_ms": 115,
+    "key_fade_out_ms": 65,
+    "flick_map": {
+      "q": "1",
+      "w": "2",
+      "e": "3",
+      "r": "4",
+      "t": "5",
+      "y": "6",
+      "u": "7",
+      "i": "8",
+      "o": "9",
+      "p": "0",
+      "a": "@",
+      "s": "#",
+      "d": "$",
+      "f": "&",
+      "g": "*",
+      "h": "(",
+      "j": ")",
+      "k": "'",
+      "l": "\"",
+      "z": "%",
+      "x": "-",
+      "c": "+",
+      "v": "=",
+      "b": "/",
+      "n": ";",
+      "m": ":",
+      ",": "!",
+      ".": "?"
+    },
+    "context_layouts": {
+      "url_row4_extras": [
+        ":",
+        "/",
+        "_",
+        "-",
+        ".com"
+      ],
+      "email_row4_extras": [
+        "@",
+        ".",
+        "_",
+        "-"
+      ]
+    }
+  },
+  "variants": {
+    "Roman-Accent-!": {
+      "direction": "right",
+      "items": [
+        "¡",
+        "!"
+      ]
+    },
+    "Roman-Accent-\"": {
+      "direction": "strictly-left",
+      "items": [
+        "”",
+        "“",
+        "„",
+        "»",
+        "«",
+        "\""
+      ]
+    },
+    "Roman-Accent-%": {
+      "direction": "right",
+      "items": [
+        "‰",
+        "%"
+      ]
+    },
+    "Roman-Accent-&": {
+      "direction": "right",
+      "items": [
+        "§",
+        "&"
+      ]
+    },
+    "Roman-Accent-'": {
+      "direction": "left",
+      "items": [
+        "’",
+        "‘",
+        "`",
+        "'"
+      ]
+    },
+    "Roman-Accent-'\"": {
+      "direction": "right",
+      "items": [
+        "\""
+      ]
+    },
+    "Roman-Accent-,!": {
+      "direction": "left",
+      "items": [
+        "'"
+      ]
+    },
+    "Roman-Accent-,<": {
+      "direction": "right",
+      "items": [
+        "<"
+      ]
+    },
+    "Roman-Accent--": {
+      "direction": "right",
+      "items": [
+        "–",
+        "—",
+        "•",
+        "-"
+      ]
+    },
+    "Roman-Accent--_": {
+      "direction": "right",
+      "items": [
+        "_"
+      ]
+    },
+    "Roman-Accent-.": {
+      "direction": "right",
+      "items": [
+        "…",
+        "."
+      ]
+    },
+    "Roman-Accent-.>": {
+      "direction": "right",
+      "items": [
+        ">"
+      ]
+    },
+    "Roman-Accent-.?": {
+      "direction": "left",
+      "items": [
+        "\""
+      ]
+    },
+    "Roman-Accent-/": {
+      "direction": "right",
+      "items": [
+        "\\",
+        "/"
+      ]
+    },
+    "Roman-Accent-/?": {
+      "direction": "right",
+      "items": [
+        "?"
+      ]
+    },
+    "Roman-Accent-0": {
+      "direction": "left",
+      "items": [
+        "°",
+        "0"
+      ]
+    },
+    "Roman-Accent-0)": {
+      "direction": "right",
+      "items": [
+        ")"
+      ]
+    },
+    "Roman-Accent-1!": {
+      "direction": "right",
+      "items": [
+        "!"
+      ]
+    },
+    "Roman-Accent-2@": {
+      "direction": "right",
+      "items": [
+        "@"
+      ]
+    },
+    "Roman-Accent-3#": {
+      "direction": "right",
+      "items": [
+        "#"
+      ]
+    },
+    "Roman-Accent-4$": {
+      "direction": "right",
+      "items": [
+        "$"
+      ]
+    },
+    "Roman-Accent-5%": {
+      "direction": "right",
+      "items": [
+        "%"
+      ]
+    },
+    "Roman-Accent-6^": {
+      "direction": "right",
+      "items": [
+        "^"
+      ]
+    },
+    "Roman-Accent-7&": {
+      "direction": "right",
+      "items": [
+        "&"
+      ]
+    },
+    "Roman-Accent-8*": {
+      "direction": "right",
+      "items": [
+        "*"
+      ]
+    },
+    "Roman-Accent-9(": {
+      "direction": "right",
+      "items": [
+        "("
+      ]
+    },
+    "Roman-Accent-;:": {
+      "direction": "right",
+      "items": [
+        ":"
+      ]
+    },
+    "Roman-Accent-=+": {
+      "direction": "right",
+      "items": [
+        "+"
+      ]
+    },
+    "Roman-Accent-?": {
+      "direction": "right",
+      "items": [
+        "¿",
+        "?"
+      ]
+    },
+    "Roman-Accent-A": {
+      "direction": "right",
+      "items": [
+        "A",
+        "À",
+        "Á",
+        "Â",
+        "Ä",
+        "Ǎ",
+        "Æ",
+        "Ã",
+        "Å",
+        "Ā",
+        "Ă",
+        "Ą"
+      ]
+    },
+    "Roman-Accent-C": {
+      "direction": "right",
+      "items": [
+        "C",
+        "Ç",
+        "Ć",
+        "Č",
+        "Ċ"
+      ]
+    },
+    "Roman-Accent-D": {
+      "direction": "right",
+      "items": [
+        "D",
+        "Ď",
+        "Ð"
+      ]
+    },
+    "Roman-Accent-E": {
+      "direction": "right",
+      "items": [
+        "E",
+        "È",
+        "É",
+        "Ê",
+        "Ë",
+        "Ě",
+        "Ẽ",
+        "Ē",
+        "Ė",
+        "Ę"
+      ]
+    },
+    "Roman-Accent-G": {
+      "direction": "right",
+      "items": [
+        "G",
+        "Ğ",
+        "Ġ"
+      ]
+    },
+    "Roman-Accent-H": {
+      "direction": "right",
+      "items": [
+        "H",
+        "Ħ"
+      ]
+    },
+    "Roman-Accent-I": {
+      "direction": "left",
+      "items": [
+        "I",
+        "Ì",
+        "Í",
+        "Î",
+        "Ï",
+        "Ǐ",
+        "Ĩ",
+        "Ī",
+        "İ",
+        "Į"
+      ]
+    },
+    "Roman-Accent-K": {
+      "direction": "left",
+      "items": [
+        "K",
+        "Ķ"
+      ]
+    },
+    "Roman-Accent-L": {
+      "direction": "left",
+      "items": [
+        "L",
+        "Ł",
+        "Ļ",
+        "Ľ"
+      ]
+    },
+    "Roman-Accent-N": {
+      "direction": "left",
+      "items": [
+        "N",
+        "Ñ",
+        "Ń",
+        "Ņ",
+        "Ň"
+      ]
+    },
+    "Roman-Accent-O": {
+      "direction": "left",
+      "items": [
+        "O",
+        "Ò",
+        "Ó",
+        "Ô",
+        "Ö",
+        "Ǒ",
+        "Œ",
+        "Ø",
+        "Õ",
+        "Ō",
+        "Ő"
+      ]
+    },
+    "Roman-Accent-R": {
+      "direction": "right",
+      "items": [
+        "R",
+        "Ř"
+      ]
+    },
+    "Roman-Accent-S": {
+      "direction": "right",
+      "items": [
+        "S",
+        "ẞ",
+        "Ś",
+        "Š",
+        "Ş",
+        "Ș"
+      ]
+    },
+    "Roman-Accent-T": {
+      "direction": "right",
+      "items": [
+        "T",
+        "Ț",
+        "Ť",
+        "Þ"
+      ]
+    },
+    "Roman-Accent-U": {
+      "direction": "left",
+      "items": [
+        "U",
+        "Ù",
+        "Ú",
+        "Û",
+        "Ü",
+        "Ǔ",
+        "Ũ",
+        "Ū",
+        "Ű",
+        "Ů",
+        "Ų"
+      ]
+    },
+    "Roman-Accent-W": {
+      "direction": "right",
+      "items": [
+        "W",
+        "Ŵ"
+      ]
+    },
+    "Roman-Accent-Y": {
+      "direction": "left",
+      "items": [
+        "Y",
+        "Ý",
+        "Ŷ",
+        "Ÿ"
+      ]
+    },
+    "Roman-Accent-Z": {
+      "direction": "right",
+      "items": [
+        "Z",
+        "Ź",
+        "Ž",
+        "Ż"
+      ]
+    },
+    "Roman-Accent-[{": {
+      "direction": "right",
+      "items": [
+        "{"
+      ]
+    },
+    "Roman-Accent-\\|": {
+      "direction": "right",
+      "items": [
+        "|"
+      ]
+    },
+    "Roman-Accent-]}": {
+      "direction": "right",
+      "items": [
+        "}"
+      ]
+    },
+    "Roman-Accent-a": {
+      "direction": "right",
+      "items": [
+        "a",
+        "à",
+        "á",
+        "â",
+        "ä",
+        "ǎ",
+        "æ",
+        "ã",
+        "å",
+        "ā",
+        "ă",
+        "ą"
+      ]
+    },
+    "Roman-Accent-c": {
+      "direction": "right",
+      "items": [
+        "c",
+        "ç",
+        "ć",
+        "č",
+        "ċ"
+      ]
+    },
+    "Roman-Accent-d": {
+      "direction": "right",
+      "items": [
+        "d",
+        "ď",
+        "ð"
+      ]
+    },
+    "Roman-Accent-e": {
+      "direction": "right",
+      "items": [
+        "e",
+        "è",
+        "é",
+        "ê",
+        "ë",
+        "ě",
+        "ẽ",
+        "ē",
+        "ė",
+        "ę"
+      ]
+    },
+    "Roman-Accent-g": {
+      "direction": "right",
+      "items": [
+        "g",
+        "ğ",
+        "ġ"
+      ]
+    },
+    "Roman-Accent-h": {
+      "direction": "right",
+      "items": [
+        "h",
+        "ħ"
+      ]
+    },
+    "Roman-Accent-i": {
+      "direction": "left",
+      "items": [
+        "i",
+        "ì",
+        "í",
+        "î",
+        "ï",
+        "ǐ",
+        "ĩ",
+        "ī",
+        "ı",
+        "į"
+      ]
+    },
+    "Roman-Accent-k": {
+      "direction": "left",
+      "items": [
+        "k",
+        "ķ"
+      ]
+    },
+    "Roman-Accent-l": {
+      "direction": "left",
+      "items": [
+        "l",
+        "ł",
+        "ļ",
+        "ľ"
+      ]
+    },
+    "Roman-Accent-n": {
+      "direction": "left",
+      "items": [
+        "n",
+        "ñ",
+        "ń",
+        "ņ",
+        "ň"
+      ]
+    },
+    "Roman-Accent-o": {
+      "direction": "left",
+      "items": [
+        "o",
+        "ò",
+        "ó",
+        "ô",
+        "ö",
+        "ǒ",
+        "œ",
+        "ø",
+        "õ",
+        "ō",
+        "ő"
+      ]
+    },
+    "Roman-Accent-r": {
+      "direction": "right",
+      "items": [
+        "r",
+        "ř"
+      ]
+    },
+    "Roman-Accent-s": {
+      "direction": "right",
+      "items": [
+        "s",
+        "ß",
+        "ş",
+        "ș",
+        "ś",
+        "š"
+      ]
+    },
+    "Roman-Accent-t": {
+      "direction": "right",
+      "items": [
+        "t",
+        "ț",
+        "ť",
+        "þ"
+      ]
+    },
+    "Roman-Accent-u": {
+      "direction": "left",
+      "items": [
+        "u",
+        "ù",
+        "ú",
+        "û",
+        "ü",
+        "ǔ",
+        "ũ",
+        "ū",
+        "ű",
+        "ů",
+        "ų"
+      ]
+    },
+    "Roman-Accent-w": {
+      "direction": "right",
+      "items": [
+        "w",
+        "ŵ"
+      ]
+    },
+    "Roman-Accent-y": {
+      "direction": "left",
+      "items": [
+        "y",
+        "ý",
+        "ŷ",
+        "ÿ"
+      ]
+    },
+    "Roman-Accent-z": {
+      "direction": "right",
+      "items": [
+        "z",
+        "ź",
+        "ž",
+        "ż"
+      ]
+    },
+    "Roman-Accent-«": {
+      "direction": "left",
+      "items": [
+        "\"",
+        "“",
+        "„",
+        "'",
+        "«"
+      ]
+    },
+    "Roman-Accent-»": {
+      "direction": "left",
+      "items": [
+        "\"",
+        "”",
+        "'",
+        "»"
+      ]
+    },
+    "UI-Currency-$": {
+      "direction": "left",
+      "items": [
+        "$",
+        "€",
+        "£",
+        "¥",
+        "₩",
+        "₽"
+      ]
+    },
+    "UI-Currency-kr": {
+      "direction": "left",
+      "items": [
+        "kr",
+        "€",
+        "$",
+        "£",
+        "¥",
+        "₩",
+        "₽"
+      ]
+    },
+    "UI-Currency-£": {
+      "direction": "left",
+      "items": [
+        "£",
+        "€",
+        "$",
+        "¥",
+        "₩",
+        "₽"
+      ]
+    },
+    "UI-Currency-¥": {
+      "direction": "left",
+      "items": [
+        "¥",
+        "$",
+        "€",
+        "£",
+        "₩",
+        "₽",
+        "￥",
+        "＄"
+      ]
+    },
+    "UI-Currency-฿": {
+      "direction": "left",
+      "items": [
+        "฿",
+        "$",
+        "€",
+        "£",
+        "¥",
+        "₽"
+      ]
+    },
+    "UI-Currency-₩": {
+      "direction": "left",
+      "items": [
+        "₩",
+        "$",
+        "€",
+        "¥",
+        "£",
+        "₽"
+      ]
+    },
+    "UI-Currency-€": {
+      "direction": "left",
+      "items": [
+        "€",
+        "$",
+        "£",
+        "¥",
+        "₩",
+        "₽"
+      ]
+    },
+    "UI-Currency-₱": {
+      "direction": "left",
+      "items": [
+        "₱",
+        "$",
+        "€",
+        "£",
+        "¥",
+        "₽"
+      ]
+    },
+    "UI-Currency-₹": {
+      "direction": "left",
+      "items": [
+        "₹",
+        "$",
+        "€",
+        "£",
+        "¥",
+        "₩",
+        "₽"
+      ]
+    },
+    "UI-Currency-₽": {
+      "direction": "left",
+      "items": [
+        "₽",
+        "$",
+        "€",
+        "£",
+        "¥",
+        "₩"
+      ]
+    },
+    "UI-Currency-＄": {
+      "direction": "left",
+      "items": [
+        "＄",
+        "€",
+        "£",
+        "¥",
+        "₩",
+        "₽"
+      ]
+    },
+    "UI-TopLevelDomain": {
+      "direction": "left",
+      "items": [
+        ".com",
+        ".org",
+        ".edu",
+        ".net"
+      ]
+    }
+  }
+}

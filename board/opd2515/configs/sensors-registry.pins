@@ -1,0 +1,13 @@
+# OPPO Pad Mini (OPD2515 / SM8845P alor) ADSP SSC Sensor Registry Archive SHA-256 pin.
+#
+# Proprietary sensor calibration & registry blobs are NEVER committed to Git;
+# local builds pack them read-only from capture/groundtruth/vendor_configs/ into
+# gitignored inputs/sensors-registry/sensors_registry.bin via:
+#   python3 scripts/pack_sensors_registry.py
+#
+# Contains 462 files: sns_reg_config, json.lst, sns_reg_version,
+# parsed_file_list.csv, all 339 pre-parsed persist/sensors/registry/registry/*
+# (icm456xx, sns_device_orient, tcs3720, bu52053nvx, ak0991x), and synthetic soc0/*.
+#
+# <sha256>                                                          <bytes>  <filename>
+b1200fc3ec9f94a141957edc855342dfd90d4b6e179e853411e0a332b23e7c40  620104  sensors_registry.bin

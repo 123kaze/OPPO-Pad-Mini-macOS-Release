@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+//
+// OPPO Pad Mini (OPD2515 / OP6548L1), Qualcomm SM8845P ("Alor").
+// Hardware values verified against capture/live.dts (2026-12-12).
+
+/dts-v1/;
+/include/ "sm8845.dtsi"
+
+/ {
+    model = "OPPO Pad Mini (OPD2515)";
+    compatible = "oppo,opd2515", "qcom,alor-mtp", "qcom,alor", "qcom,mtp", "qcom,alorp-mtp", "qcom,alorp";
+
+    // Low-DDR DRAM span [0x80000000 .. 0x100000000) (2 GiB), matching UniXNU's outside-memory
+    // adoption rule (arm_vm_outside_init adopts free runs inside [gDramBase, gDramBase + gDramSize)).
+    // The main kernel window spans the full ~9.8 GiB high-DDR bank (0x8_8600_0000 .. 0xA_FFDB_F000)
+    // dynamically via DarwinBoot's owned_memory_excluded_ranges (DarwinDynamicHighWindowSize).
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x0 0x80000000>;
+    };
+
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        // Verified on OPD2515: BOE XN254 1680x2520 @ 0xFC800000 (size 43 MiB).
+        splash_region: framebuffer@fc800000 {
+            label = "cont_splash_region";
+            reg = <0x0 0xfc800000 0x0 0x2b00000>;
+            no-map;
+        };
+    };
+};

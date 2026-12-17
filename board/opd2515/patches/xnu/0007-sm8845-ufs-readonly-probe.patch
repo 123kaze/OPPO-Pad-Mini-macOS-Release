@@ -1,0 +1,874 @@
+# Strictly READ-ONLY UFS 4.0 host controller probe for SM8845P / OPD2515 (ufsprobe=1|2).
+# Exits UEFI HIBERN8 (0x18), checks bCurrentPowerMode / SSU ACTIVE, and probes LUN0..5 + GPT.
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -625,3 +625,4 @@ bsd/skywalk/packet/pbufpool.c			optional skywalk bound-checks
+ bsd/skywalk/packet/pbufpool_kern.c		optional skywalk bound-checks
+ bsd/dev/cpu_copy_in_cksum_gen.c			optional skywalk bound-checks
+ bsd/dev/sm8845_usbcon.c				standard
++bsd/dev/sm8845_ufs.c				standard
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/bsd/dev/sm8845_ufs.c
+@@ -0,0 +1,842 @@
++/*
++ * sm8845_ufs: strictly READ-ONLY UFS 4.0 host probe for OPPO Pad Mini
++ * (OPD2515, Qualcomm SM8845P / Alor). Activated by boot-arg ufsprobe=1|2.
++ *
++ * Read-only by construction:
++ *   - Zero storage write opcodes exist anywhere in this file.
++ *   - Every UPIU is verified by ufs_permitted() after writing into the slot
++ *     and before ringing UTRLDBR: only NOP OUT, QUERY READ ATTRIBUTE (idn 0x02),
++ *     TEST UNIT READY, INQUIRY, READ CAPACITY(10/16), READ(10/16) (D2H/none),
++ *     plus START STOP UNIT (POWER CONDITION ACTIVE) to W-LU 0xd0 during wake.
++ *   - Issues UIC DME_HIBER_EXIT (0x18) unconditionally before commands in case
++ *     Qualcomm UEFI UfsDxe put the M-PHY link into HIBERN8 at ExitBootServices.
++ *   - Uses its own 8 KiB contiguous kernel UTRL/UCD pages (own_list).
++ *
++ * Hardware facts verified from live OPD2515 capture/live.dts & boot7/9 logs:
++ *   ufshc@1d84000: CAP=0xd5c7031f VER=0x400 HCS=0x10f HCE=1 RSR=1 MEM_CFG=0
++ *   UniPro link: pwr=0x11 tx_gear=5 rx_gear=5
++ *   apps-smmu@15000000: SMR[0]=0x80000060 -> CB0 (CBAR=0x1f000 CBA2R=1 SCTLR.M=0)
++ */
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <mach/vm_param.h>
++#include <vm/memory_types.h>
++#include <vm/vm_kern.h>
++#include <vm/vm_kern_xnu.h>
++#include <pexpert/pexpert.h>
++#include <sys/systm.h>
++
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++extern uint64_t kvtophys(vm_offset_t va);
++extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
++extern kern_return_t thread_terminate(thread_t thread);
++
++void sm8845_ufs_init(void);
++
++#define UFSHC_PHYS          0x01d84000UL
++#define UFSHC_SIZE          0x3000UL
++#define APPS_SMMU_PHYS      0x15000000UL
++
++/* UFSHCI standard register offsets */
++#define REG_CAP             0x00u
++#define REG_VER             0x08u
++#define REG_IS              0x20u
++#define REG_IE              0x24u
++#define REG_HCS             0x30u
++#define REG_HCE             0x34u
++#define REG_UECPA           0x38u
++#define REG_UECDL           0x3cu
++#define REG_UTRLBA          0x50u
++#define REG_UTRLBAU         0x54u
++#define REG_UTRLDBR         0x58u
++#define REG_UTRLCLR         0x5cu
++#define REG_UTRLRSR         0x60u
++#define REG_UICCMD          0x90u
++#define REG_UCMDARG1        0x94u
++#define REG_UCMDARG2        0x98u
++#define REG_UCMDARG3        0x9cu
++#define REG_MEM_CFG         0x300u
++
++#define IS_UTRCS            (1u << 0)
++#define IS_UE               (1u << 2)
++#define IS_UPMS             (1u << 4)
++#define IS_UHXS             (1u << 5)
++#define IS_UHES             (1u << 6)
++#define IS_ULLS             (1u << 7)
++#define IS_UCCS             (1u << 10)
++
++#define HCS_DP              (1u << 0)
++#define HCS_UTRLRDY         (1u << 1)
++#define HCS_UCRDY           (1u << 3)
++#define UIC_DME_GET         0x01u
++#define UIC_DME_HIBER_EXIT  0x18u
++#define WLUN_UFS_DEVICE     0xd0u
++
++/* Own descriptor page layout: 8 KiB contiguous (page 0 = UTRD, page 1 = UCD) */
++#define OWN_UCD_OFF         4096u
++#define UCD_CMD             0u
++#define UCD_RESP            512u
++#define UCD_PRDT            1024u
++#define PRDT_MAX            128u
++#define BLOCK_SIZE          4096u
++#define BUF_SIZE            (512u * 1024u)
++#define BUF_BLOCKS          (BUF_SIZE / BLOCK_SIZE)
++
++#define ufs_log(fmt, ...)   printf("sm8845_ufs: " fmt, ##__VA_ARGS__)
++
++struct ufs_cmd {
++	uint8_t upiu[32];
++	uint32_t length;
++	bool read;
++	bool nop;
++	bool query;
++};
++
++static LCK_GRP_DECLARE(ufs_grp, "sm8845_ufs");
++static LCK_MTX_DECLARE(ufs_mtx, &ufs_grp);
++
++static vm_offset_t g_hc;
++static vm_offset_t g_own_va;
++static uint64_t g_own_pa;
++static vm_offset_t g_buf;
++static uint32_t g_dline = 64;
++static bool g_waking;
++static bool g_dead;
++static uint32_t g_probe_level;
++static volatile uint32_t g_ready;
++static uint64_t g_lun0_blocks;
++
++static inline uint32_t
++rd32(vm_offset_t a)
++{
++	uint32_t v;
++	__asm__ volatile ("ldr %w0, [%1]" : "=r" (v) : "r" (a) : "memory");
++	return v;
++}
++
++static inline void
++wr32(vm_offset_t a, uint32_t v)
++{
++	__asm__ volatile ("str %w0, [%1]" : : "r" (v), "r" (a) : "memory");
++}
++
++static inline void
++dsb_sy(void)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static uint64_t
++now_us(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000;
++}
++
++static void
++cache_sync(vm_offset_t va, size_t len)
++{
++	uintptr_t p = (uintptr_t)va & ~((uintptr_t)g_dline - 1);
++	uintptr_t end = (uintptr_t)va + len;
++	for (; p < end; p += g_dline) {
++		__asm__ volatile ("dc civac, %0" : : "r" (p) : "memory");
++	}
++	dsb_sy();
++}
++
++static void
++put_be32(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)(v >> 24);
++	p[1] = (uint8_t)(v >> 16);
++	p[2] = (uint8_t)(v >> 8);
++	p[3] = (uint8_t)v;
++}
++
++static uint32_t
++be32(const uint8_t *p)
++{
++	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
++}
++
++static uint64_t
++be64(const uint8_t *p)
++{
++	return ((uint64_t)be32(p) << 32) | be32(p + 4);
++}
++
++static uint32_t
++le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static uint64_t
++le64(const uint8_t *p)
++{
++	return (uint64_t)le32(p) | ((uint64_t)le32(p + 4) << 32);
++}
++
++static uint32_t
++crc32_le(const uint8_t *p, size_t n)
++{
++	uint32_t c = 0xffffffffu;
++	while (n--) {
++		c ^= *p++;
++		for (int k = 0; k < 8; k++) {
++			c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
++		}
++	}
++	return ~c;
++}
++
++static uint64_t
++fnv1a(uint64_t h, const uint8_t *p, size_t n)
++{
++	for (size_t i = 0; i < n; i++) {
++		h ^= p[i];
++		h *= 1099511628211ULL;
++	}
++	return h;
++}
++
++static void
++make_nop(struct ufs_cmd *c)
++{
++	bzero(c, sizeof(*c));
++	c->nop = true;
++}
++
++static void
++make_query_read_attr(struct ufs_cmd *c, uint8_t idn)
++{
++	bzero(c, sizeof(*c));
++	c->upiu[0] = 0x16; /* QUERY REQUEST */
++	c->upiu[5] = 0x01; /* Standard Read Request */
++	c->upiu[12] = 0x03; /* READ ATTRIBUTE */
++	c->upiu[13] = idn;
++	c->query = true;
++}
++
++static void
++make_cmd(struct ufs_cmd *c, uint8_t lun, const uint8_t *cdb, unsigned cdb_len, uint32_t length)
++{
++	bzero(c, sizeof(*c));
++	c->upiu[0] = 0x01;                      /* COMMAND UPIU */
++	c->upiu[1] = length ? 0x40 : 0x00;      /* R flag only (never W) */
++	c->upiu[2] = lun;
++	c->upiu[3] = 0;                         /* task tag = 0 */
++	put_be32(c->upiu + 12, length);
++	memcpy(c->upiu + 16, cdb, cdb_len);
++	c->length = length;
++	c->read = (length != 0);
++}
++
++static bool
++ufs_permitted(const uint8_t *u, uint32_t dw0)
++{
++	uint8_t op = u[16];
++	uint32_t dir = (dw0 >> 25) & 3u;
++
++	if ((dw0 >> 28) != 1u) {
++		return false;
++	}
++	if ((u[1] & 0x20u) != 0 || dir == 1u) {
++		return false;
++	}
++	if (u[0] == 0x00) { /* NOP OUT */
++		if (dir != 0u) {
++			return false;
++		}
++		for (unsigned i = 1; i < 32; i++) {
++			if (u[i] != 0) {
++				return false;
++			}
++		}
++		return true;
++	}
++	if (u[0] == 0x16) { /* QUERY REQUEST: READ ATTRIBUTE bCurrentPowerMode (0x02) only */
++		return dir == 0u && u[1] == 0 && u[2] == 0 && u[5] == 0x01 && u[12] == 0x03 && u[13] == 0x02;
++	}
++	if (u[0] != 0x01) {
++		return false;
++	}
++	if (u[2] == WLUN_UFS_DEVICE) {
++		return g_waking && op == 0x1b && u[16 + 4] == 0x10 && (u[16 + 1] & 1u) == 0 &&
++		    dir == 0u && (u[1] & 0x60u) == 0 && be32(u + 12) == 0;
++	}
++	if (u[2] > 7u) {
++		return false;
++	}
++	switch (op) {
++	case 0x00: /* TEST UNIT READY */
++	case 0x12: /* INQUIRY */
++	case 0x25: /* READ CAPACITY(10) */
++	case 0x28: /* READ(10) */
++	case 0x88: /* READ(16) */
++		return true;
++	case 0x9e: /* SERVICE ACTION IN(16): READ CAPACITY(16) only */
++		return (u[17] & 0x1fu) == 0x10;
++	default:
++		return false;
++	}
++}
++
++static bool
++dme_get(uint32_t attr, uint32_t *val)
++{
++	uint64_t t0;
++	if (!(rd32(g_hc + REG_HCS) & HCS_UCRDY)) {
++		return false;
++	}
++	uint32_t stale = rd32(g_hc + REG_IS) & IS_UCCS;
++	if (stale) {
++		wr32(g_hc + REG_IS, stale);
++	}
++	wr32(g_hc + REG_UCMDARG1, attr << 16);
++	wr32(g_hc + REG_UCMDARG2, 0);
++	wr32(g_hc + REG_UCMDARG3, 0);
++	dsb_sy();
++	wr32(g_hc + REG_UICCMD, UIC_DME_GET);
++	for (t0 = now_us(); !(rd32(g_hc + REG_IS) & IS_UCCS) && now_us() - t0 < 200000ULL;) {
++		__asm__ volatile ("yield" ::: "memory");
++	}
++	if (!(rd32(g_hc + REG_IS) & IS_UCCS)) {
++		return false;
++	}
++	wr32(g_hc + REG_IS, IS_UCCS);
++	if ((rd32(g_hc + REG_UCMDARG2) & 0xffu) != 0) {
++		return false;
++	}
++	*val = rd32(g_hc + REG_UCMDARG3);
++	return true;
++}
++
++/* Unconditionally issue UIC DME_HIBER_EXIT (0x18) in case UEFI parked the link in H8. */
++static void
++try_hiber_exit(void)
++{
++	uint64_t t0;
++	if (!(rd32(g_hc + REG_HCS) & HCS_UCRDY)) {
++		ufs_log("H8 exit skipped: UCRDY=0\n");
++		return;
++	}
++	wr32(g_hc + REG_IS, 0xffffffffu);
++	wr32(g_hc + REG_UCMDARG1, 0);
++	wr32(g_hc + REG_UCMDARG2, 0);
++	wr32(g_hc + REG_UCMDARG3, 0);
++	dsb_sy();
++	wr32(g_hc + REG_UICCMD, UIC_DME_HIBER_EXIT);
++
++	for (t0 = now_us(); !(rd32(g_hc + REG_IS) & IS_UCCS) && now_us() - t0 < 500000ULL;) {
++		__asm__ volatile ("yield" ::: "memory");
++	}
++	uint32_t is1 = rd32(g_hc + REG_IS);
++	uint32_t arg2 = rd32(g_hc + REG_UCMDARG2) & 0xffu;
++	if ((is1 & IS_UCCS) && arg2 == 0) {
++		/* Command accepted: wait for UHXS (hibern8 exit status) up to 500 ms. */
++		for (t0 = now_us(); !(rd32(g_hc + REG_IS) & IS_UHXS) && now_us() - t0 < 500000ULL;) {
++			__asm__ volatile ("yield" ::: "memory");
++		}
++	}
++	uint32_t is2 = rd32(g_hc + REG_IS);
++	uint32_t hcs2 = rd32(g_hc + REG_HCS);
++	wr32(g_hc + REG_IS, is2 & (IS_UCCS | IS_UHXS | IS_UHES | IS_UPMS));
++	ufs_log("DME_HIBER_EXIT: arg2=%#x IS=%#x->%#x HCS=%#x\n", arg2, is1, is2, hcs2);
++}
++
++static const char *
++run_slot0(const struct ufs_cmd *c, uint8_t *resp, uint64_t timeout_us)
++{
++	vm_offset_t utrd = g_own_va;
++	vm_offset_t ucd = g_own_va + OWN_UCD_OFF;
++	uint32_t prdt = 0, dw0, ocs;
++	uint8_t check[32];
++	uint64_t t0;
++	boolean_t intr;
++
++	if (g_dead) {
++		return "controller marked dead after earlier timeout";
++	}
++	if (!(rd32(g_hc + REG_UTRLRSR) & 1u) || (rd32(g_hc + REG_UTRLDBR) & 1u) || !(rd32(g_hc + REG_HCS) & HCS_UTRLRDY)) {
++		return "UTRL not ready or slot 0 busy";
++	}
++	if (c->read) {
++		prdt = (c->length + PAGE_SIZE - 1) / PAGE_SIZE;
++		if (c->length > BUF_SIZE || prdt > PRDT_MAX) {
++			return "transfer length exceeds buffer";
++		}
++		cache_sync(g_buf, c->length);
++	}
++
++	bzero((void *)(ucd + UCD_CMD), 32);
++	bzero((void *)(ucd + UCD_RESP), 64);
++	memcpy((void *)(ucd + UCD_CMD), c->upiu, 32);
++	for (uint32_t e = 0; e < prdt; e++) {
++		uint64_t pa = kvtophys(g_buf + (vm_offset_t)e * PAGE_SIZE);
++		uint32_t rem = c->length - e * PAGE_SIZE;
++		uint32_t bytes = rem < PAGE_SIZE ? rem : PAGE_SIZE;
++		wr32(ucd + UCD_PRDT + 16u * e + 0, (uint32_t)pa);
++		wr32(ucd + UCD_PRDT + 16u * e + 4, (uint32_t)(pa >> 32));
++		wr32(ucd + UCD_PRDT + 16u * e + 8, 0);
++		wr32(ucd + UCD_PRDT + 16u * e + 12, bytes - 1u);
++	}
++
++	dw0 = (1u << 28) | (c->read ? (2u << 25) : 0u);
++	wr32(utrd + 0, dw0);
++	wr32(utrd + 4, 0);
++	wr32(utrd + 8, 0x0fu);
++	wr32(utrd + 12, 0);
++	wr32(utrd + 28, ((UCD_PRDT / 4u) << 16) | prdt);
++	dsb_sy();
++
++	memcpy(check, (const void *)(ucd + UCD_CMD), 32);
++	if (!ufs_permitted(check, rd32(utrd + 0))) {
++		return "REFUSED by read-only whitelist";
++	}
++
++	cache_sync(g_own_va, 2 * PAGE_SIZE);
++	wr32(g_hc + REG_IS, IS_UTRCS);
++
++	intr = ml_set_interrupts_enabled(FALSE);
++	wr32(g_hc + REG_UTRLDBR, 1u);
++	dsb_sy();
++	(void)ml_set_interrupts_enabled(intr);
++
++	for (t0 = now_us(); (rd32(g_hc + REG_UTRLDBR) & 1u) != 0;) {
++		if (now_us() - t0 > timeout_us) {
++			break;
++		}
++		__asm__ volatile ("yield" ::: "memory");
++	}
++	if ((rd32(g_hc + REG_UTRLDBR) & 1u) != 0) {
++		ufs_log("TIMEOUT diag: IS=%#x HCS=%#x DBR=%#x UECPA=%#x UECDL=%#x\n",
++		    rd32(g_hc + REG_IS), rd32(g_hc + REG_HCS), rd32(g_hc + REG_UTRLDBR),
++		    rd32(g_hc + REG_UECPA), rd32(g_hc + REG_UECDL));
++		g_dead = true;
++		return "slot 0 completion timeout";
++	}
++	if (rd32(g_hc + REG_IS) & IS_UTRCS) {
++		wr32(g_hc + REG_IS, IS_UTRCS);
++	}
++
++	cache_sync(g_own_va, 2 * PAGE_SIZE);
++	ocs = rd32(utrd + 8) & 0xffu;
++	if (resp != NULL) {
++		memcpy(resp, (const void *)(ucd + UCD_RESP), 64);
++	}
++	if (c->read) {
++		cache_sync(g_buf, c->length);
++	}
++	if (ocs != 0) {
++		ufs_log("slot0 error: OCS=%#x\n", ocs);
++		return "controller OCS error";
++	}
++	if (c->nop) {
++		if (resp != NULL && (resp[0] != 0x20 || resp[6] != 0)) {
++			return "NOP IN error";
++		}
++		return NULL;
++	}
++	if (c->query) {
++		if (resp != NULL && (resp[0] != 0x36 || resp[6] != 0)) {
++			return "QUERY RESP error";
++		}
++		return NULL;
++	}
++	if (resp != NULL && (resp[6] != 0 || resp[7] != 0)) {
++		return "device response/SCSI status error";
++	}
++	return NULL;
++}
++
++static bool
++setup_own_list(void)
++{
++	uint64_t ucd_pa;
++	uint64_t t0;
++
++	if (rd32(g_hc + REG_UTRLDBR) != 0) {
++		ufs_log("ownlist: doorbell busy (%#x)\n", rd32(g_hc + REG_UTRLDBR));
++		return false;
++	}
++	if (kmem_alloc_contig(kernel_map, &g_own_va, 2 * PAGE_SIZE, 0, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		ufs_log("ownlist: kmem_alloc_contig failed\n");
++		return false;
++	}
++	g_own_pa = kvtophys(g_own_va);
++	if (g_own_pa == 0 || (g_own_pa & 0x3ffULL) != 0 ||
++	    kvtophys(g_own_va + 2 * PAGE_SIZE - 1) != g_own_pa + 2 * PAGE_SIZE - 1) {
++		ufs_log("ownlist: not contiguous (pa=%#llx)\n", g_own_pa);
++		return false;
++	}
++
++	ucd_pa = g_own_pa + OWN_UCD_OFF;
++	wr32(g_own_va + 16, (uint32_t)ucd_pa);
++	wr32(g_own_va + 20, (uint32_t)(ucd_pa >> 32));
++	wr32(g_own_va + 24, ((UCD_RESP / 4u) << 16) | (512u / 4u));
++	wr32(g_own_va + 28, (UCD_PRDT / 4u) << 16);
++	cache_sync(g_own_va, 2 * PAGE_SIZE);
++
++	wr32(g_hc + REG_IE, 0);
++	wr32(g_hc + REG_UTRLRSR, 0);
++	dsb_sy();
++	for (t0 = now_us(); (rd32(g_hc + REG_UTRLRSR) & 1u) != 0 && now_us() - t0 < 20000ULL;) {
++		__asm__ volatile ("yield" ::: "memory");
++	}
++	wr32(g_hc + REG_UTRLBA, (uint32_t)g_own_pa);
++	wr32(g_hc + REG_UTRLBAU, (uint32_t)(g_own_pa >> 32));
++	wr32(g_hc + REG_IS, 0xffffffffu);
++	dsb_sy();
++	wr32(g_hc + REG_UTRLRSR, 1u);
++	dsb_sy();
++	for (t0 = now_us(); !(rd32(g_hc + REG_HCS) & HCS_UTRLRDY) && now_us() - t0 < 50000ULL;) {
++		__asm__ volatile ("yield" ::: "memory");
++	}
++	ufs_log("ownlist: utrd=%#llx ucd=%#llx rsr=%#x hcs=%#x\n",
++	    g_own_pa, ucd_pa, rd32(g_hc + REG_UTRLRSR), rd32(g_hc + REG_HCS));
++	return (rd32(g_hc + REG_UTRLRSR) & 1u) != 0 && (rd32(g_hc + REG_HCS) & HCS_UTRLRDY) != 0;
++}
++
++static const char *
++read_blocks_lun0(uint64_t lba, uint32_t blocks)
++{
++	uint8_t cdb[16];
++	uint8_t resp[64];
++	struct ufs_cmd c;
++
++	if (blocks == 0 || blocks > BUF_BLOCKS) {
++		return "block count out of range";
++	}
++	bzero(cdb, sizeof(cdb));
++	cdb[0] = 0x88; /* READ(16) */
++	put_be32(cdb + 2, (uint32_t)(lba >> 32));
++	put_be32(cdb + 6, (uint32_t)lba);
++	put_be32(cdb + 10, blocks);
++	make_cmd(&c, 0, cdb, 16, blocks * BLOCK_SIZE);
++	return run_slot0(&c, resp, 2000000ULL);
++}
++
++static void
++dump_lun0_gpt(uint64_t lun0_blocks)
++{
++	const char *err = read_blocks_lun0(0, 2);
++	if (err != NULL) {
++		ufs_log("GPT read LBA 0..1 failed: %s\n", err);
++		return;
++	}
++	const uint8_t *hdr = (const uint8_t *)g_buf + BLOCK_SIZE;
++	if (memcmp(hdr, "EFI PART", 8) != 0) {
++		ufs_log("LUN0 LBA1 missing EFI PART signature (%02x %02x %02x %02x)\n",
++		    hdr[0], hdr[1], hdr[2], hdr[3]);
++		return;
++	}
++	uint32_t hdr_size = le32(hdr + 12);
++	uint32_t hdr_crc_want = le32(hdr + 16);
++	uint64_t entries_lba = le64(hdr + 72);
++	uint32_t num_entries = le32(hdr + 80);
++	uint32_t entry_size = le32(hdr + 84);
++	uint32_t entries_crc_want = le32(hdr + 88);
++
++	uint8_t hdr_copy[92];
++	if (hdr_size != 92 || entry_size != 128 || num_entries == 0 || num_entries > 128) {
++		ufs_log("GPT unexpected geometry: hdr=%u entry=%u count=%u\n", hdr_size, entry_size, num_entries);
++		return;
++	}
++	memcpy(hdr_copy, hdr, 92);
++	bzero(hdr_copy + 16, 4);
++	uint32_t hdr_crc = crc32_le(hdr_copy, 92);
++	if (hdr_crc != hdr_crc_want) {
++		ufs_log("GPT header CRC mismatch: got %#x want %#x\n", hdr_crc, hdr_crc_want);
++		return;
++	}
++	uint32_t entry_blocks = (num_entries * entry_size + BLOCK_SIZE - 1u) / BLOCK_SIZE;
++	if (entries_lba < 2 || entries_lba + entry_blocks > lun0_blocks || entry_blocks > 8) {
++		ufs_log("GPT entries out of range: lba=%llu blocks=%u\n", entries_lba, entry_blocks);
++		return;
++	}
++	err = read_blocks_lun0(entries_lba, entry_blocks);
++	if (err != NULL) {
++		ufs_log("GPT read entries failed: %s\n", err);
++		return;
++	}
++	const uint8_t *ent = (const uint8_t *)g_buf;
++	uint32_t ent_crc = crc32_le(ent, (size_t)num_entries * entry_size);
++	if (ent_crc != entries_crc_want) {
++		ufs_log("GPT entries CRC mismatch: got %#x want %#x\n", ent_crc, entries_crc_want);
++		return;
++	}
++	ufs_log("LUN0 GPT OK (hdr CRC %#x, entries CRC %#x, slots=%u):\n", hdr_crc, ent_crc, num_entries);
++	for (uint32_t i = 0; i < num_entries; i++) {
++		const uint8_t *e = ent + (size_t)i * 128u;
++		uint64_t first = le64(e + 32);
++		uint64_t last = le64(e + 40);
++		if (first == 0 && last == 0) {
++			continue;
++		}
++		char name[37];
++		unsigned k = 0;
++		for (; k < 36; k++) {
++			uint16_t ch = (uint16_t)(e[56 + 2 * k] | ((uint16_t)e[56 + 2 * k + 1] << 8));
++			if (ch == 0) {
++				break;
++			}
++			name[k] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
++		}
++		name[k] = '\0';
++		uint64_t blks = (last >= first) ? (last - first + 1) : 0;
++		uint64_t mib = (blks * BLOCK_SIZE) >> 20;
++		ufs_log("  p%02u: %9llu..%9llu (%6llu MiB) %s\n", i + 1, first, last, mib, name);
++	}
++}
++
++static void
++ufs_probe_thread(__unused void *arg, __unused wait_result_t wr_)
++{
++	static const uint8_t tur[6] = { 0x00 };
++	static const uint8_t inq[6] = { 0x12, 0, 0, 0, 36, 0 };
++	static const uint8_t cap16[16] = { 0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0 };
++	static const uint8_t bad_write[10] = { 0x2a };
++	uint8_t resp[64];
++	struct ufs_cmd c;
++	const char *err = NULL;
++	uint64_t lun0_blocks = 0;
++
++	delay_for_interval(1500, NSEC_PER_MSEC);
++
++	uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
++	g_dline = 4u << ((ctr >> 16) & 0xfu);
++
++	g_hc = ml_io_map_unmappable(UFSHC_PHYS, UFSHC_SIZE, VM_WIMG_IO);
++	if (!g_hc) {
++		ufs_log("failed to map UFSHC @ %#lx\n", UFSHC_PHYS);
++		thread_terminate(current_thread());
++	}
++
++	uint32_t ver = rd32(g_hc + REG_VER);
++	uint32_t hcs = rd32(g_hc + REG_HCS);
++	uint32_t hce = rd32(g_hc + REG_HCE);
++	uint32_t mem_cfg = (ver >= 0x400u) ? rd32(g_hc + REG_MEM_CFG) : 0;
++
++	ufs_log("UFSHC: CAP=%#x VER=%#x HCS=%#x HCE=%#x IS=%#x UTRLBA=%#x:%#x RSR=%#x MEM_CFG=%#x\n",
++	    rd32(g_hc + REG_CAP), ver, hcs, hce, rd32(g_hc + REG_IS),
++	    rd32(g_hc + REG_UTRLBAU), rd32(g_hc + REG_UTRLBA), rd32(g_hc + REG_UTRLRSR), mem_cfg);
++
++	if (!(hce & 1u) || !(hcs & HCS_DP) || (mem_cfg & 1u) != 0) {
++		ufs_log("controller unavailable or MCQ enabled, stopping\n");
++		thread_terminate(current_thread());
++	}
++
++	if (kmem_alloc(kernel_map, &g_buf, BUF_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		ufs_log("failed to allocate 512 KiB read buffer\n");
++		thread_terminate(current_thread());
++	}
++
++	lck_mtx_lock(&ufs_mtx);
++
++	/* Wake M-PHY link if Qualcomm UEFI parked it in HIBERN8 at ExitBootServices. */
++	try_hiber_exit();
++
++	{
++		uint32_t pwr = 0, txg = 0, rxg = 0;
++		bool p_ok = dme_get(0x1571u, &pwr);
++		bool t_ok = dme_get(0x1568u, &txg);
++		bool r_ok = dme_get(0x1583u, &rxg);
++		ufs_log("UniPro link: pwr=%#x(%u) tx_gear=%u(%u) rx_gear=%u(%u)\n",
++		    pwr, p_ok, txg, t_ok, rxg, r_ok);
++	}
++
++	if (!setup_own_list()) {
++		ufs_log("ownlist setup failed, stopping\n");
++		lck_mtx_unlock(&ufs_mtx);
++		thread_terminate(current_thread());
++	}
++
++	/* Whitelist self-test: WRITE(10) MUST be refused before ringing doorbell. */
++	make_cmd(&c, 0, bad_write, 10, 0);
++	err = run_slot0(&c, resp, 500000ULL);
++	ufs_log("whitelist self-test WRITE(10): %s\n", err ? err : "UNEXPECTED ALLOW!");
++	if (err == NULL) {
++		lck_mtx_unlock(&ufs_mtx);
++		thread_terminate(current_thread());
++	}
++
++	/* Zero-data NOP OUT litmus test */
++	make_nop(&c);
++	err = run_slot0(&c, resp, 1000000ULL);
++	ufs_log("NOP OUT: %s (resp0=%#x resp6=%#x)\n", err ? err : "OK", resp[0], resp[6]);
++	if (err != NULL) {
++		lck_mtx_unlock(&ufs_mtx);
++		thread_terminate(current_thread());
++	}
++
++	/* Check bCurrentPowerMode (0x02); if Sleep/PowerDown (!= 0x11), wake with SSU ACTIVE W-LU 0xd0. */
++	make_query_read_attr(&c, 0x02u);
++	err = run_slot0(&c, resp, 1000000ULL);
++	uint32_t pwr_mode = (err == NULL) ? be32(resp + 20) : 0xffffffffu;
++	ufs_log("bCurrentPowerMode: %s (%#x)\n", err ? err : "ok", pwr_mode);
++	if (err == NULL && pwr_mode != 0x11u) {
++		static const uint8_t ssu[6] = { 0x1b, 0, 0, 0, 0x10, 0 };
++		make_cmd(&c, WLUN_UFS_DEVICE, ssu, 6, 0);
++		g_waking = true;
++		err = run_slot0(&c, resp, 2000000ULL);
++		g_waking = false;
++		ufs_log("SSU ACTIVE W-LU 0xd0: %s (resp6=%#x scsi=%#x)\n", err ? err : "ok", resp[6], resp[7]);
++		delay_for_interval(50, NSEC_PER_MSEC);
++		make_query_read_attr(&c, 0x02u);
++		if (run_slot0(&c, resp, 1000000ULL) == NULL) {
++			ufs_log("bCurrentPowerMode after SSU: %#x\n", be32(resp + 20));
++		}
++	}
++
++	/* LUN 0: TEST UNIT READY -> INQUIRY -> READ CAPACITY(16) -> GPT */
++	make_cmd(&c, 0, tur, 6, 0);
++	unsigned tries = 0;
++	for (tries = 1; tries <= 5; tries++) {
++		err = run_slot0(&c, resp, 2000000ULL);
++		if (err == NULL || g_dead) {
++			break;
++		}
++		delay_for_interval(20, NSEC_PER_MSEC);
++	}
++	ufs_log("LUN0 TUR: %s (tries=%u)\n", err ? err : "ok", tries);
++
++	make_cmd(&c, 0, inq, 6, 36);
++	err = run_slot0(&c, resp, 2000000ULL);
++	if (err == NULL) {
++		char model[29];
++		memcpy(model, (const void *)(g_buf + 8), 28);
++		model[28] = '\0';
++		ufs_log("LUN0 INQUIRY: \"%s\"\n", model);
++	} else {
++		ufs_log("LUN0 INQUIRY failed: %s\n", err);
++	}
++
++	make_cmd(&c, 0, cap16, 16, 32);
++	err = run_slot0(&c, resp, 2000000ULL);
++	if (err == NULL) {
++		const uint8_t *b = (const uint8_t *)g_buf;
++		uint64_t last = be64(b);
++		uint32_t blksz = be32(b + 8);
++		lun0_blocks = last + 1;
++		ufs_log("LUN0 CAPACITY(16): %llu blocks x %u B (%llu MiB)\n",
++		    lun0_blocks, blksz, (lun0_blocks * blksz) >> 20);
++		if (blksz == BLOCK_SIZE) {
++			dump_lun0_gpt(lun0_blocks);
++		}
++	} else {
++		ufs_log("LUN0 CAPACITY(16) failed: %s\n", err);
++	}
++
++	for (uint8_t lun = 1; lun <= 5 && !g_dead; lun++) {
++		make_cmd(&c, lun, tur, 6, 0);
++		(void)run_slot0(&c, resp, 1000000ULL);
++		make_cmd(&c, lun, cap16, 16, 32);
++		err = run_slot0(&c, resp, 1000000ULL);
++		if (err == NULL) {
++			const uint8_t *b = (const uint8_t *)g_buf;
++			uint64_t blks = be64(b) + 1;
++			uint32_t blksz = be32(b + 8);
++			ufs_log("LUN%u: %llu blocks x %u B (%llu MiB)\n",
++			    lun, blks, blksz, (blks * blksz) >> 20);
++		}
++	}
++
++	if (g_probe_level >= 2 && lun0_blocks >= 4096 && !g_dead) {
++		const uint32_t total_blocks = 4096; /* 16 MiB */
++		uint64_t t0 = now_us();
++		uint64_t hash = 14695981039346656037ULL;
++		uint32_t done = 0;
++		err = NULL;
++		while (done < total_blocks) {
++			err = read_blocks_lun0(done, BUF_BLOCKS);
++			if (err != NULL) {
++				break;
++			}
++			hash = fnv1a(hash, (const uint8_t *)g_buf, BUF_SIZE);
++			done += BUF_BLOCKS;
++		}
++		uint64_t elapsed_us = now_us() - t0;
++		if (err == NULL && elapsed_us > 0) {
++			uint64_t mbps = (16ULL * 1000000ULL) / elapsed_us;
++			ufs_log("RO bench 16 MiB: %llu ms (%llu MB/s) fnv1a=%016llx\n",
++			    elapsed_us / 1000ULL, mbps, hash);
++		} else {
++			ufs_log("RO bench failed at block %u: %s\n", done, err ? err : "zero elapsed");
++		}
++	}
++
++	if (lun0_blocks > 0 && !g_dead) {
++		g_lun0_blocks = lun0_blocks;
++		__atomic_store_n(&g_ready, 1u, __ATOMIC_RELEASE);
++	}
++	lck_mtx_unlock(&ufs_mtx);
++	thread_terminate(current_thread());
++}
++
++int sm8845_ufs_wait_ready(uint32_t timeout_ms, uint64_t *out_blocks, uint32_t *out_block_size);
++int sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst);
++
++int
++sm8845_ufs_wait_ready(uint32_t timeout_ms, uint64_t *out_blocks, uint32_t *out_block_size)
++{
++	uint64_t deadline = now_us() + (uint64_t)timeout_ms * 1000ULL;
++	while (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0) {
++		if (g_dead || now_us() >= deadline) {
++			return -1;
++		}
++		delay_for_interval(20, NSEC_PER_MSEC);
++	}
++	if (out_blocks) {
++		*out_blocks = g_lun0_blocks;
++	}
++	if (out_block_size) {
++		*out_block_size = BLOCK_SIZE;
++	}
++	return 0;
++}
++
++int
++sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst)
++{
++	uint8_t *out = (uint8_t *)dst;
++	uint32_t done = 0;
++
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0 || g_dead || !dst || count == 0) {
++		return -1;
++	}
++	if (lba >= g_lun0_blocks || count > g_lun0_blocks - lba) {
++		return -1;
++	}
++	lck_mtx_lock(&ufs_mtx);
++	while (done < count) {
++		uint32_t chunk = (count - done > BUF_BLOCKS) ? BUF_BLOCKS : (count - done);
++		const char *err = read_blocks_lun0(lba + done, chunk);
++		if (err != NULL) {
++			lck_mtx_unlock(&ufs_mtx);
++			return -1;
++		}
++		memcpy(out + (size_t)done * BLOCK_SIZE, (const void *)g_buf, (size_t)chunk * BLOCK_SIZE);
++		done += chunk;
++	}
++	lck_mtx_unlock(&ufs_mtx);
++	return 0;
++}
++
++void
++sm8845_ufs_init(void)
++{
++	thread_t th = NULL;
++	if (!PE_parse_boot_argn("ufsprobe", &g_probe_level, sizeof(g_probe_level)) || g_probe_level == 0) {
++		return;
++	}
++	if (kernel_thread_start(ufs_probe_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -794,6 +794,11 @@ bsd_init(void)
+ 	{
+ 		extern void sm8845_usbcon_init(void);
+ 		sm8845_usbcon_init();
+ 	}
+ 
++	{
++		extern void sm8845_ufs_init(void);
++		sm8845_ufs_init();
++	}
++
+ 	/* Initialize the file systems. */
+ 	bsd_init_kprintf("calling vfsinit\n");

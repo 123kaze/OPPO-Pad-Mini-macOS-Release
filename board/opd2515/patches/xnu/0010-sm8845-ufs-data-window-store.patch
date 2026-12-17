@@ -1,0 +1,294 @@
+# SM8845P / OPD2515 Stage 5A: LBA-whitelisted persistent Data window on LUN 0 unixnu.
+# Keeps whole-disk UFS strictly read-only; allows WRITE(16) and SYNCHRONIZE CACHE(10)
+# ONLY when data-persist=2 AND inside verified [unixnu+20GiB .. unixnu_end-1GiB].
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+--- a/bsd/dev/sm8845_ufs.c	2026-12-13 00:22:07
++++ b/bsd/dev/sm8845_ufs.c	2026-12-13 00:22:07
+@@ -92,6 +92,7 @@
+ 	uint8_t upiu[32];
+ 	uint32_t length;
+ 	bool read;
++	bool write;
+ 	bool nop;
+ 	bool query;
+ };
+@@ -109,6 +110,22 @@
+ static uint32_t g_probe_level;
+ static volatile uint32_t g_ready;
+ static uint64_t g_lun0_blocks;
++static bool g_gpt_recorded;
++static uint32_t g_gpt_hdr_crc;
++static uint32_t g_gpt_ent_crc;
++static uint64_t g_gpt_entries_lba;
++static uint32_t g_gpt_num_entries;
++static uint32_t g_gpt_entry_blocks;
++static bool g_unixnu_found;
++static uint64_t g_unixnu_first;
++static uint64_t g_unixnu_last;
++static bool g_data_win_set;
++static bool g_data_win_rw;
++static uint64_t g_data_win_first;
++static uint64_t g_data_win_last;
++static uint64_t g_write_ops;
++static uint64_t g_write_blocks;
++static uint64_t g_sync_ops;
+ 
+ static inline uint32_t
+ rd32(vm_offset_t a)
+@@ -235,6 +252,20 @@
+ 	memcpy(c->upiu + 16, cdb, cdb_len);
+ 	c->length = length;
+ 	c->read = (length != 0);
++}
++
++static void
++make_write_cmd(struct ufs_cmd *c, const uint8_t *cdb, uint32_t length)
++{
++	bzero(c, sizeof(*c));
++	c->upiu[0] = 0x01;                      /* COMMAND UPIU */
++	c->upiu[1] = 0x20;                      /* W flag (host to device) */
++	c->upiu[2] = 0;                         /* LUN 0 only */
++	c->upiu[3] = 0;
++	put_be32(c->upiu + 12, length);
++	memcpy(c->upiu + 16, cdb, 16);
++	c->length = length;
++	c->write = true;
+ }
+ 
+ static bool
+@@ -246,7 +277,20 @@
+ 	if ((dw0 >> 28) != 1u) {
+ 		return false;
+ 	}
+-	if ((u[1] & 0x20u) != 0 || dir == 1u) {
++	if (dir == 1u) {
++		/* Hard LBA-whitelisted WRITE(16) inside unixnu persistent Data window only. */
++		if (!g_data_win_set || !g_data_win_rw || u[0] != 0x01 || u[1] != 0x20 || u[2] != 0 ||
++		    op != 0x8a || (u[17] & ~0x08u) != 0) {
++			return false;
++		}
++		uint64_t lba = be64(u + 18);
++		uint32_t cnt = be32(u + 26);
++		if (cnt == 0 || cnt > BUF_BLOCKS || be32(u + 12) != cnt * BLOCK_SIZE) {
++			return false;
++		}
++		return lba >= g_data_win_first && lba < g_data_win_last && cnt <= g_data_win_last - lba;
++	}
++	if ((u[1] & 0x20u) != 0) {
+ 		return false;
+ 	}
+ 	if (u[0] == 0x00) { /* NOP OUT */
+@@ -280,6 +324,8 @@
+ 	case 0x28: /* READ(10) */
+ 	case 0x88: /* READ(16) */
+ 		return true;
++	case 0x35: /* SYNCHRONIZE CACHE(10): allowed on LUN 0 only when RW Data window is open */
++		return g_data_win_set && g_data_win_rw && dir == 0u && u[1] == 0 && u[2] == 0 && be32(u + 12) == 0;
+ 	case 0x9e: /* SERVICE ACTION IN(16): READ CAPACITY(16) only */
+ 		return (u[17] & 0x1fu) == 0x10;
+ 	default:
+@@ -366,9 +412,9 @@
+ 	if (!(rd32(g_hc + REG_UTRLRSR) & 1u) || (rd32(g_hc + REG_UTRLDBR) & 1u) || !(rd32(g_hc + REG_HCS) & HCS_UTRLRDY)) {
+ 		return "UTRL not ready or slot 0 busy";
+ 	}
+-	if (c->read) {
++	if (c->read || c->write) {
+ 		prdt = (c->length + PAGE_SIZE - 1) / PAGE_SIZE;
+-		if (c->length > BUF_SIZE || prdt > PRDT_MAX) {
++		if (c->length == 0 || c->length > BUF_SIZE || prdt > PRDT_MAX) {
+ 			return "transfer length exceeds buffer";
+ 		}
+ 		cache_sync(g_buf, c->length);
+@@ -387,7 +433,7 @@
+ 		wr32(ucd + UCD_PRDT + 16u * e + 12, bytes - 1u);
+ 	}
+ 
+-	dw0 = (1u << 28) | (c->read ? (2u << 25) : 0u);
++	dw0 = (1u << 28) | (c->read ? (2u << 25) : (c->write ? (1u << 25) : 0u));
+ 	wr32(utrd + 0, dw0);
+ 	wr32(utrd + 4, 0);
+ 	wr32(utrd + 8, 0x0fu);
+@@ -572,6 +618,12 @@
+ 		ufs_log("GPT entries CRC mismatch: got %#x want %#x\n", ent_crc, entries_crc_want);
+ 		return;
+ 	}
++	g_gpt_recorded = true;
++	g_gpt_hdr_crc = hdr_crc;
++	g_gpt_ent_crc = ent_crc;
++	g_gpt_entries_lba = entries_lba;
++	g_gpt_num_entries = num_entries;
++	g_gpt_entry_blocks = entry_blocks;
+ 	ufs_log("LUN0 GPT OK (hdr CRC %#x, entries CRC %#x, slots=%u):\n", hdr_crc, ent_crc, num_entries);
+ 	for (uint32_t i = 0; i < num_entries; i++) {
+ 		const uint8_t *e = ent + (size_t)i * 128u;
+@@ -593,6 +645,11 @@
+ 		uint64_t blks = (last >= first) ? (last - first + 1) : 0;
+ 		uint64_t mib = (blks * BLOCK_SIZE) >> 20;
+ 		ufs_log("  p%02u: %9llu..%9llu (%6llu MiB) %s\n", i + 1, first, last, mib, name);
++		if (strcmp(name, "unixnu") == 0 && first <= last && last < lun0_blocks) {
++			g_unixnu_found = true;
++			g_unixnu_first = first;
++			g_unixnu_last = last;
++		}
+ 	}
+ }
+ 
+@@ -782,6 +839,11 @@
+ 
+ int sm8845_ufs_wait_ready(uint32_t timeout_ms, uint64_t *out_blocks, uint32_t *out_block_size);
+ int sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst);
++int sm8845_ufs_gpt_verify(void);
++int sm8845_ufs_set_data_window(uint64_t first_lba, uint64_t blocks, int rw);
++int sm8845_ufs_write_blocks(uint64_t lba, uint32_t count, const void *src, int fua);
++int sm8845_ufs_sync(void);
++void sm8845_ufs_store_stats(uint64_t *writes, uint64_t *blocks, uint64_t *syncs);
+ 
+ int
+ sm8845_ufs_wait_ready(uint32_t timeout_ms, uint64_t *out_blocks, uint32_t *out_block_size)
+@@ -829,7 +891,146 @@
+ 	return 0;
+ }
+ 
++int
++sm8845_ufs_gpt_verify(void)
++{
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0 || g_dead || !g_gpt_recorded || !g_unixnu_found) {
++		return 0;
++	}
++	lck_mtx_lock(&ufs_mtx);
++	int ok = 0;
++	const char *err = read_blocks_lun0(0, 2);
++	if (err == NULL) {
++		const uint8_t *hdr = (const uint8_t *)g_buf + BLOCK_SIZE;
++		uint8_t copy[92];
++		if (memcmp(hdr, "EFI PART", 8) == 0 && le32(hdr + 12) == 92 &&
++		    le64(hdr + 72) == g_gpt_entries_lba && le32(hdr + 80) == g_gpt_num_entries &&
++		    le32(hdr + 84) == 128 && le32(hdr + 88) == g_gpt_ent_crc) {
++			memcpy(copy, hdr, 92);
++			bzero(copy + 16, 4);
++			if (crc32_le(copy, 92) == g_gpt_hdr_crc && le32(hdr + 16) == g_gpt_hdr_crc) {
++				err = read_blocks_lun0(g_gpt_entries_lba, g_gpt_entry_blocks);
++				if (err == NULL && crc32_le((const uint8_t *)g_buf, (size_t)g_gpt_num_entries * 128u) == g_gpt_ent_crc) {
++					const uint8_t *ent = (const uint8_t *)g_buf;
++					for (uint32_t i = 0; i < g_gpt_num_entries; i++) {
++						const uint8_t *e = ent + (size_t)i * 128u;
++						if (le64(e + 32) == g_unixnu_first && le64(e + 40) == g_unixnu_last) {
++							ok = 1;
++							break;
++						}
++					}
++				}
++			}
++		}
++	}
++	lck_mtx_unlock(&ufs_mtx);
++	return ok;
++}
++
++int
++sm8845_ufs_set_data_window(uint64_t first_lba, uint64_t blocks, int rw)
++{
++	const uint64_t kRootGuard = (20ULL << 30) / BLOCK_SIZE;
++	const uint64_t kTailGuard = (1ULL << 30) / BLOCK_SIZE;
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0 || g_dead || !g_unixnu_found) {
++		return -1;
++	}
++	uint32_t persist_arg = 0;
++	(void)PE_parse_boot_argn("data-persist", &persist_arg, sizeof(persist_arg));
++	bool allow_rw = (rw != 0 && persist_arg == 2);
++	lck_mtx_lock(&ufs_mtx);
++	if (g_data_win_set || blocks == 0 || first_lba + blocks <= first_lba ||
++	    first_lba < g_unixnu_first + kRootGuard ||
++	    g_unixnu_last + 1ULL < kTailGuard ||
++	    first_lba + blocks > g_unixnu_last + 1ULL - kTailGuard) {
++		lck_mtx_unlock(&ufs_mtx);
++		ufs_log("data window REFUSED: req=%llu..%llu unixnu=%llu..%llu set=%d\n",
++		    first_lba, first_lba + blocks, g_unixnu_first, g_unixnu_last, g_data_win_set ? 1 : 0);
++		return -1;
++	}
++	g_data_win_first = first_lba;
++	g_data_win_last = first_lba + blocks;
++	g_data_win_rw = allow_rw;
++	g_data_win_set = true;
++	lck_mtx_unlock(&ufs_mtx);
++	ufs_log("data window LOCKED: LBA %llu..%llu (%llu blocks / %llu MiB) mode=%s (unixnu %llu..%llu)\n",
++	    g_data_win_first, g_data_win_last - 1ULL, blocks, (blocks * BLOCK_SIZE) >> 20,
++	    allow_rw ? "RW-WHITELISTED" : "RO-PROBE", g_unixnu_first, g_unixnu_last);
++	return 0;
++}
++
++int
++sm8845_ufs_write_blocks(uint64_t lba, uint32_t count, const void *src, int fua)
++{
++	const uint8_t *in = (const uint8_t *)src;
++	uint32_t done = 0;
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0 || g_dead || !g_data_win_set || !g_data_win_rw ||
++	    !src || count == 0) {
++		return -1;
++	}
++	if (lba < g_data_win_first || lba >= g_data_win_last || count > g_data_win_last - lba) {
++		return -1;
++	}
++	lck_mtx_lock(&ufs_mtx);
++	while (done < count) {
++		uint32_t chunk = (count - done > BUF_BLOCKS) ? BUF_BLOCKS : (count - done);
++		uint8_t cdb[16];
++		uint8_t resp[64];
++		struct ufs_cmd c;
++		memcpy((void *)g_buf, in + (size_t)done * BLOCK_SIZE, (size_t)chunk * BLOCK_SIZE);
++		bzero(cdb, sizeof(cdb));
++		cdb[0] = 0x8a; /* WRITE(16) */
++		cdb[1] = fua ? 0x08u : 0x00u;
++		put_be32(cdb + 2, (uint32_t)((lba + done) >> 32));
++		put_be32(cdb + 6, (uint32_t)(lba + done));
++		put_be32(cdb + 10, chunk);
++		make_write_cmd(&c, cdb, chunk * BLOCK_SIZE);
++		const char *err = run_slot0(&c, resp, 5000000ULL);
++		if (err != NULL) {
++			ufs_log("WRITE(16) failed lba=%llu cnt=%u fua=%d: %s\n", lba + done, chunk, fua, err);
++			lck_mtx_unlock(&ufs_mtx);
++			return -1;
++		}
++		g_write_ops++;
++		g_write_blocks += chunk;
++		done += chunk;
++	}
++	lck_mtx_unlock(&ufs_mtx);
++	return 0;
++}
++
++int
++sm8845_ufs_sync(void)
++{
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0 || g_dead || !g_data_win_set || !g_data_win_rw) {
++		return -1;
++	}
++	lck_mtx_lock(&ufs_mtx);
++	uint8_t cdb[10];
++	uint8_t resp[64];
++	struct ufs_cmd c;
++	bzero(cdb, sizeof(cdb));
++	cdb[0] = 0x35; /* SYNCHRONIZE CACHE(10) */
++	make_cmd(&c, 0, cdb, 10, 0);
++	const char *err = run_slot0(&c, resp, 5000000ULL);
++	if (err == NULL) {
++		g_sync_ops++;
++	} else {
++		ufs_log("SYNC(10) failed: %s\n", err);
++	}
++	lck_mtx_unlock(&ufs_mtx);
++	return err == NULL ? 0 : -1;
++}
++
+ void
++sm8845_ufs_store_stats(uint64_t *writes, uint64_t *blocks, uint64_t *syncs)
++{
++	if (writes) *writes = g_write_ops;
++	if (blocks) *blocks = g_write_blocks;
++	if (syncs) *syncs = g_sync_ops;
++}
++
++void
+ sm8845_ufs_init(void)
+ {
+ 	thread_t th = NULL;

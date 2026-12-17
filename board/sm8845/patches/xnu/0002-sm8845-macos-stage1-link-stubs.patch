@@ -1,0 +1,30 @@
+# Stage 1 macOS 27.3 link stubs for SM8845 under Xcode 27 ld (-Wl,-kernel):
+# 1. macos-owner-root-authenticated-open.patch references native_owner_root_accepted
+#    and native_owner_root_mount_device unconditionally, whereas they are only defined
+#    when XNU_OWNER_ROOT_AUDIT=1 (enabled in Stage 2 with UFS storage).
+# 2. arm64_platform_sleep_hook (ArmCpu) and native_exit_trace (kern_exit) are
+#    weak_import optional board hooks; Xcode 27 ld rejects unresolved weak_import
+#    symbols in -kernel links, so provide weak NULL/no-op fallbacks.
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1221,6 +1221,19 @@ bsd_init(void)
+ 	bsd_init_kprintf("done\n");
+ }
+ 
++#if !defined(XNU_OWNER_ROOT_AUDIT) || !XNU_OWNER_ROOT_AUDIT
++volatile int native_owner_root_accepted = 0;
++volatile dev_t native_owner_root_mount_device = NODEV;
++#endif
++
++void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
++
++void
++native_exit_trace(int pid, const char *name, int status)
++{
++	(void)pid; (void)name; (void)status;
++}
++
+ #if defined(XNU_OWNER_ROOT_AUDIT) && XNU_OWNER_ROOT_AUDIT
+ #if defined(XNU_OWNER_ROOT_TRUST) && XNU_OWNER_ROOT_TRUST
+ volatile int native_owner_root_trust_enabled = 1;

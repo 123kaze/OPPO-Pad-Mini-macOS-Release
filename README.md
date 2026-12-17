@@ -32,7 +32,7 @@
 > **不是远程桌面，不是 VNC，不是模拟器，不是套壳。**  
 > 这是直接裸金属运行在高通 **骁龙 8 Gen 5（SM8845P / 8 核 Oryon）+ Adreno 829 Metal GPU + 306 GiB UFS 4.0** 上的**原生 ARM64e macOS 27.3（Golden Gate `26C5035r`）**——支持 **60/90/120/144Hz OLED 真高刷**、**原生 AirDrop 隔空投送**、**AV1 10-bit 600fps 硬件解码**、**全套类 iPadOS 液态玻璃触控/软键盘/自动旋屏/PIN 手势锁屏**，以及**脱离电脑线的无损 Android ↔ macOS 真双系统**！
 
-[AI 一句话自动引导](#ai-agent-一句话自动引导启动) · [降级解锁与 Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [从零装机教程 (0→1)](docs/FIRST_TIME_INSTALL.md) · [安全升级指南 (→v0.2.1)](docs/UPGRADE_GUIDE.md) · [日常启动](docs/BOOT_GUIDE.md) · [无损双系统](docs/DUALBOOT_GUIDE.md) · [风险说明](#风险说明与免责声明) · [校验清单](releases/SHA256SUMS.txt)
+[AI 一句话自动引导](#ai-agent-一句话自动引导启动) · [降级解锁与 Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [从零装机教程 (0→1)](docs/FIRST_TIME_INSTALL.md) · [安全升级指南 (→v0.2.1)](docs/UPGRADE_GUIDE.md) · [日常启动](docs/BOOT_GUIDE.md) · [无损双系统](docs/DUALBOOT_GUIDE.md) · [从源码构建](docs/BUILD_FROM_SOURCE.md) · [风险说明](#风险说明与免责声明) · [校验清单](releases/SHA256SUMS.txt)
 
 </div>
 

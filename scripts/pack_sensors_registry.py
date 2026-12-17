@@ -1,9 +1,19 @@
 #!/usr/bin/env python3
-"""Pack stock OPD2515 sensor registry files (extracted from YOUR OWN tablet's
-stock Android) into the flat read-only `OPDSNSR1` archive (`sensors_registry.bin`)
-expected by the OPD2515 ADSP SSC sensor driver (`Opd2515Sensors.cpp`).
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Pack stock OPD2515 sensor registry files into a deterministic flat RO archive
+(`inputs/sensors-registry/sensors_registry.bin`, gitignored) and write its SHA-256
+pin manifest (`board/opd2515/configs/sensors-registry.pins`, tracked in Git).
 
-Zero third-party dependencies. Strictly host-side read-only packing.
+Format (`OPDSNSR1`, little-endian):
+  Header (16 bytes):
+    char     magic[8]   = "OPDSNSR1"
+    uint32_t count      = number of entries (sorted lexicographically by path)
+    uint32_t totalBytes = total archive byte size
+  Entry[count] (104 bytes each):
+    char     path[96]   = NUL-terminated virtual relative path
+    uint32_t offset     = byte offset from start of archive
+    uint32_t size       = byte length of file payload
+  Payload bytes (each entry starts at 4-byte aligned offset).
 """
 from __future__ import annotations
 
@@ -12,13 +22,14 @@ import hashlib
 import struct
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parent.parent
 MAGIC = b"OPDSNSR1"
 ENTRY_FMT = "<96sII"
-ENTRY_SIZE = struct.calcsize(ENTRY_FMT)   # 104 bytes
+ENTRY_SIZE = struct.calcsize(ENTRY_FMT)  # 104 bytes
 HEADER_FMT = "<8sII"
 HEADER_SIZE = struct.calcsize(HEADER_FMT)  # 16 bytes
 
-# SM8845P (alor / OPD2515) fallback /sys/devices/soc0/* read-only values
+# SM8845P (alor / OPD2515) synthetic /sys/devices/soc0/* read-only values
 SYNTHETIC_SOCINFO = {
     "socinfo/soc_id": b"727\n",
     "socinfo/hw_platform": b"MTP\n",
@@ -32,7 +43,7 @@ SYNTHETIC_SOCINFO = {
 def collect_files(capture_root: Path) -> list[tuple[str, bytes]]:
     entries: dict[str, bytes] = {}
 
-    # 1. /sys/devices/soc0/*
+    # 1. /sys/devices/soc0/* (prefer live-pulled ground truth, fallback to verified OPD2515 values)
     soc0_dir = capture_root / "soc0"
     for k, default_v in SYNTHETIC_SOCINFO.items():
         fname = k.split("/", 1)[1]
@@ -45,7 +56,7 @@ def collect_files(capture_root: Path) -> list[tuple[str, bytes]]:
         else:
             entries[k] = default_v
 
-    # 2. /vendor/etc/sensors/sns_reg_config & config/*
+    # 2. /vendor/etc/sensors/sns_reg_config & ALL config/* (json.lst + 97 *.json files)
     vendor_sns = capture_root / "vendor/etc/sensors"
     reg_cfg = vendor_sns / "sns_reg_config"
     if not reg_cfg.is_file():
@@ -62,7 +73,7 @@ def collect_files(capture_root: Path) -> list[tuple[str, bytes]]:
                 raise ValueError(f"Virtual path too long (>=96B): {vpath}")
             entries[vpath] = p.read_bytes()
 
-    # 3. /odm/etc/sensor/* & /odm/etc/sensor/config/* (OPD2515 board-specific IMU/ALS/Hall configs)
+    # 2b. /odm/etc/sensor/* & /odm/etc/sensor/config/* (OPD2515 board-specific icm456xx/tcs3720/ak09919/bu52053nvx)
     odm_sns = capture_root / "odm/etc/sensor"
     if not (odm_sns / "config/json_list").is_file():
         raise FileNotFoundError(f"Missing OPD2515 ODM sensor configs at {odm_sns / 'config/json_list'}")
@@ -81,7 +92,7 @@ def collect_files(capture_root: Path) -> list[tuple[str, bytes]]:
             raise ValueError(f"Virtual path too long (>=96B): {vpath}")
         entries[vpath] = p.read_bytes()
 
-    # 4. /mnt/vendor/persist/sensors/registry/{sns_reg_version, parsed_file_list.csv}
+    # 3. /mnt/vendor/persist/sensors/registry/{sns_reg_version, parsed_file_list.csv}
     persist_root = capture_root / "mnt/vendor/persist/sensors/registry"
     for fname in ("sns_reg_version", "parsed_file_list.csv"):
         p = persist_root / fname
@@ -89,7 +100,7 @@ def collect_files(capture_root: Path) -> list[tuple[str, bytes]]:
             raise FileNotFoundError(f"Missing {p}")
         entries[f"sensors/regroot/{fname}"] = p.read_bytes()
 
-    # 5. All pre-parsed files in /mnt/vendor/persist/sensors/registry/registry/*
+    # 4. All pre-parsed files in /mnt/vendor/persist/sensors/registry/registry/*
     reg_dir = persist_root / "registry"
     if not reg_dir.is_dir():
         raise FileNotFoundError(f"Missing {reg_dir}")
@@ -132,9 +143,23 @@ def build_archive(items: list[tuple[str, bytes]]) -> bytes:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Pack OPD2515 sensor registry archive (OPDSNSR1)")
-    ap.add_argument("--capture-root", type=Path, required=True, help="Directory holding pulled vendor/odm/persist/soc0 files")
-    ap.add_argument("--out", type=Path, required=True, help="Output sensors_registry.bin path")
+    ap = argparse.ArgumentParser(description="Pack OPD2515 sensor registry archive + .pins")
+    ap.add_argument(
+        "--capture-root",
+        type=Path,
+        default=ROOT / "capture/groundtruth/vendor_configs",
+    )
+    ap.add_argument(
+        "--out",
+        type=Path,
+        default=ROOT / "inputs/sensors-registry/sensors_registry.bin",
+    )
+    ap.add_argument(
+        "--pins",
+        type=Path,
+        default=ROOT / "board/opd2515/configs/sensors-registry.pins",
+    )
+    ap.add_argument("--write-pins", action="store_true", help="Write/update .pins manifest")
     args = ap.parse_args()
 
     items = collect_files(args.capture_root)
@@ -142,7 +167,26 @@ def main() -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(blob)
     sha = hashlib.sha256(blob).hexdigest()
-    print(f"OK: packed {len(items)} files -> {args.out} ({len(blob):,} B, sha256={sha})")
+    print(f"Packed {len(items)} sensor registry files -> {args.out} ({len(blob)} bytes, sha256={sha})")
+
+    if args.write_pins:
+        pins_txt = (
+            "# OPPO Pad Mini (OPD2515 / SM8845P alor) ADSP SSC Sensor Registry Archive SHA-256 pin.\n"
+            "#\n"
+            "# Proprietary sensor calibration & registry blobs are NEVER committed to Git;\n"
+            "# local builds pack them read-only from capture/groundtruth/vendor_configs/ into\n"
+            "# gitignored inputs/sensors-registry/sensors_registry.bin via:\n"
+            "#   python3 scripts/pack_sensors_registry.py\n"
+            "#\n"
+            f"# Contains {len(items)} files: sns_reg_config, json.lst, sns_reg_version,\n"
+            "# parsed_file_list.csv, all 339 pre-parsed persist/sensors/registry/registry/*\n"
+            "# (icm456xx, sns_device_orient, tcs3720, bu52053nvx, ak0991x), and synthetic soc0/*.\n"
+            "#\n"
+            "# <sha256>                                                          <bytes>  <filename>\n"
+            f"{sha}  {len(blob)}  sensors_registry.bin\n"
+        )
+        args.pins.write_text(pins_txt)
+        print(f"Wrote pin manifest -> {args.pins}")
     return 0
 
 

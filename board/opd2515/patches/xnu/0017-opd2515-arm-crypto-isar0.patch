@@ -1,0 +1,44 @@
+# SM8845P / OPD2515 (docs/21 Phase B1.2): Dynamically probe ID_AA64ISAR0_EL1
+# for ARMv8 Crypto extensions (AES, PMULL, SHA1, SHA256) when building with
+# MACHINE_CONFIG=BCM2837 where __ARM_V8_CRYPTO_EXTENSIONS__ is not defined.
+# Toggleable via boot-arg `arm-crypto=0|1` (default 1).
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -73,6 +73,7 @@ static int commpage_cpus( void );
+ #if defined (__arm64__)
+ #include <arm64/proc_reg.h>
+ #include <pexpert/arm64/apt_msg.h>
++#include <pexpert/pexpert.h>
+ #endif
+ 
+ 
+@@ -449,6 +450,28 @@ commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
+ 	gARM_FEAT_AES = 1;
+ 	gARM_FEAT_SHA256 = 1;
+ 	bits |= kHasARMv8Crypto;
++#else
++	{
++		uint32_t arm_crypto_arg = 1;
++		(void)PE_parse_boot_argn("arm-crypto", &arm_crypto_arg, sizeof(arm_crypto_arg));
++		if (arm_crypto_arg) {
++			if ((isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_EN) {
++				gARM_FEAT_AES = 1;
++			}
++			if ((isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_PMULL_EN) {
++				gARM_FEAT_PMULL = 1;
++			}
++			if ((isar0 & ID_AA64ISAR0_EL1_SHA1_MASK) >= ID_AA64ISAR0_EL1_SHA1_EN) {
++				gARM_FEAT_SHA1 = 1;
++			}
++			if ((isar0 & ID_AA64ISAR0_EL1_SHA2_MASK) >= ID_AA64ISAR0_EL1_SHA2_EN) {
++				gARM_FEAT_SHA256 = 1;
++			}
++			if (gARM_FEAT_AES && gARM_FEAT_PMULL && gARM_FEAT_SHA1 && gARM_FEAT_SHA256) {
++				bits |= kHasARMv8Crypto;
++			}
++		}
++	}
+ #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
+ 
+ 	*commpage_bits |= bits;

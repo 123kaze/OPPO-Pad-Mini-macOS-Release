@@ -1,0 +1,19 @@
+# Upstream UniXNU patches/xnu-12377/zzz-boot-progress.patch expects this
+# #if defined(XNU_SHENG_PMGR) guard in bsd/kern/bsd_init.c (introduced by
+# sm8550-common). On SM8845 XNU_SHENG_PMGR is undefined, so this compiles to
+# zero instructions while keeping upstream zzz-boot-progress.patch unmodified.
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -689,6 +689,11 @@ bsd_init(void)
+ 	bsd_init_kprintf("calling bsd_bufferinit\n");
+ 	bsd_bufferinit();
+ 
++#if defined(XNU_SHENG_PMGR) && XNU_SHENG_PMGR
++	extern void sheng_pmgr_run(void);
++	sheng_pmgr_run();
++#endif
++
+ 	/*
+ 	 * Initialize the calendar.
+ 	 */

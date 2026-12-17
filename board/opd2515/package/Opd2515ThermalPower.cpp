@@ -1,0 +1,1632 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// OPPO Pad Mini (OPD2515 / SM8845P):
+//   - Stage 7A.1/7A.3: TSENS-v2 49-sensor telemetry, 20 ms predictive thermal ceiling,
+//     8.8" OPD2515 shell-temperature gears, IOPMrootDomain thermal pressure warning,
+//     and hard emergency overtemp shutdown (Die >= 120 C x 5 ticks or Battery >= 70 C x 2).
+//   - Stage 7B.1/7B.2: SCMI 0x13 Perf/Prime discovery, FastChannel writes (pdp0/pdp1 TX),
+//     20 ms dynamic CPU governor with UI Floor Boost & 3.80 GHz Prime Boost (DEFAULT OFF at boot).
+//   - Unified `sys snap` atomic telemetry line.
+//
+// Safety invariants:
+//   - NEVER writes to RX block 0x17610000 or performs 64-bit RMW; strictly ISV=1 32-bit ldr/str.
+//   - Governor & active thermal throttling default OFF at boot (hot-toggle first via `freq gov on` / `thermal gov on`).
+//   - Gate A compliant: all functions strictly <= 512 B stack frame, zero weak imports.
+
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOService.h>
+#include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <kern/clock.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
+#include <libkern/c++/OSSymbol.h>
+#include <libkern/libkern.h>
+#include <string.h>
+
+#include "Opd2515PowerProto.h"
+#include "Opd2515HwMon.h"
+
+using namespace opd2515_power;
+
+typedef struct processor *processor_t;
+#define OPD_PROCESSOR_NULL ((processor_t)0)
+
+extern "C" {
+void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
+void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
+void sm8845_usbcon_write_atomic(const char *buf, uint32_t len);
+void sm8845_usbcon_set_quiet(uint32_t sec);
+
+uint64_t opd2515_cpu_idle_mach(int cpu);
+unsigned int ml_get_cpu_count(void);
+processor_t cpu_to_processor(int cpu);
+processor_t thread_bind(processor_t processor);
+
+void opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out);
+void opd2515_battery_refresh_now(void);
+void opd2515_battery_dump(void);
+void opd2515_battery_probe_susp_ro(void);
+void opd2515_battery_probe_out_susp_ro(void);
+void opd2515_battery_set_charge_limit(int enable, uint32_t limitPct);
+void opd2515_battery_dump_charge_limit(void);
+void opd2515_rtc_dump(void);
+int  opd2515_rtc_sync(uint64_t unixSec);
+void sm8845_ufs_dump_diag(void);
+void sm8845_ufs_run_bench(void);
+int  opd2515_battery_chg_suspend(uint32_t sec);
+void opd2515_battery_chg_resume(void);
+void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
+void opd2515_dpu_set_panel_sleep(int sleep);
+void opd2515_touch_set_sleep(int sleep);
+void opd2515_sensors_set_sleep(int sleeping);
+uint32_t opd2515_sensors_get_cb_fsr(void);
+void opd2515_gpu_get_telemetry(Opd2515GpuTelemetry *out);
+void opd2515_gpu_set_dcvs(int on);
+void opd2515_gpu_set_ifpc(int on);
+uint32_t opd2515_adsp_get_cb7_fsr(void);
+int opd2515_rpmh_bcm_info(const char *name, uint32_t *out_addr, uint32_t *out_unit, uint32_t *out_width);
+int opd2515_rpmh_bcm_vote(const char *name, uint32_t cmd, int quiet);
+
+void opd2515_psci_idle_probe(uint32_t *out_ver, int32_t *out_susp_feat, int32_t *out_set_mode, int32_t *out_res);
+int  opd2515_psci_idle_set_mode(uint32_t mode);
+uint32_t opd2515_psci_idle_get_mode(void);
+void opd2515_psci_idle_set_ui_until(uint64_t until_abs);
+void opd2515_psci_idle_get_stats(uint64_t *wfi_cnt, uint64_t *c4_cnt, uint64_t *cl5_cnt, uint64_t *ss3_cnt,
+                                 uint64_t *wfi_ns, uint64_t *c4_ns, uint64_t *cl5_ns, uint64_t *ss3_ns,
+                                 uint64_t *fails, uint64_t *ui_skips, int32_t *last_err, uint32_t *osi);
+
+extern volatile uint64_t opd2515_ui_swap_abs;
+extern volatile uint64_t opd2515_ui_touch_abs;
+extern volatile uint64_t opd2515_ui_hid_abs;
+extern volatile uint32_t native_legacy_swap_accepted_count;
+}
+
+namespace {
+
+// Strict Gunyah EL2 ISV=1 single-instruction 32-bit aligned MMIO accessors
+static inline uint32_t mmioRd32(volatile uint8_t *base, uint32_t off) {
+    uint32_t v;
+    volatile uint8_t *p = base + off;
+    __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(p) : "memory");
+    return v;
+}
+
+static inline void mmioWr32(volatile uint8_t *base, uint32_t off, uint32_t v) {
+    volatile uint8_t *p = base + off;
+    __asm__ volatile("str %w0, [%1]" : : "r"(v), "r"(p) : "memory");
+}
+
+static uint64_t nowMs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ULL;
+}
+
+static uint64_t absDeltaMs(uint64_t a, uint64_t b) {
+    if (a <= b) return 0ULL;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(a - b, &ns);
+    return ns / 1000000ULL;
+}
+
+static void psciSystemOff() {
+    register uint64_t x0 __asm__("x0") = 0x84000008ULL; // PSCI SYSTEM_OFF
+    register uint64_t x1 __asm__("x1") = 0ULL;
+    register uint64_t x2 __asm__("x2") = 0ULL;
+    register uint64_t x3 __asm__("x3") = 0ULL;
+    __asm__ volatile("smc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
+}
+
+static IOMemoryMap *mapDevicePage(uint64_t phys, volatile uint8_t **outVa) {
+    IODeviceMemory *dm = IODeviceMemory::withRange(static_cast<IOPhysicalAddress>(phys), 0x1000u);
+    if (!dm) return nullptr;
+    IOMemoryMap *m = dm->map(kIOMapAnywhere | kIOMapInhibitCache);
+    dm->release();
+    if (!m) return nullptr;
+    *outVa = reinterpret_cast<volatile uint8_t *>(m->getVirtualAddress());
+    return m;
+}
+
+// ============================================================================
+// 1. TSENS-v2 State (static .bss — keeps stack tiny)
+// ============================================================================
+struct TsensState {
+    bool              mapped;
+    IOMemoryMap      *maps[kTsensCtrlCount];
+    volatile uint8_t *va[kTsensCtrlCount];
+    int32_t           grid[kTsensCtrlCount][kTsensMaxSensors];
+    TsensSummary      last;
+    volatile int32_t  cachedGpuDeciC;
+    volatile int32_t  cachedOverallDeciC;
+    uint64_t          lastReadMs;
+};
+
+static TsensState gTsens = {};
+
+static bool tsensEnsureMapped() {
+    if (gTsens.mapped) return true;
+    uint32_t ok = 0;
+    for (uint32_t c = 0; c < kTsensCtrlCount; ++c) {
+        if (!gTsens.va[c]) {
+            gTsens.maps[c] = mapDevicePage(kTsensCtrls[c].tmPhys, &gTsens.va[c]);
+        }
+        if (gTsens.va[c]) ok++;
+    }
+    gTsens.mapped = (ok > 0u);
+    return gTsens.mapped;
+}
+
+__attribute__((noinline))
+static void tsensReadAll() {
+    if (!tsensEnsureMapped()) return;
+    for (uint32_t c = 0; c < kTsensCtrlCount; ++c) {
+        volatile uint8_t *base = gTsens.va[c];
+        const uint32_t n = kTsensCtrls[c].numSensors;
+        for (uint32_t i = 0; i < kTsensMaxSensors; ++i) {
+            if (!base || i >= n) {
+                gTsens.grid[c][i] = kTsensInvalidDeciC;
+                continue;
+            }
+            const uint32_t off = kTsensTmStatusOff + i * 4u;
+            uint32_t r0 = mmioRd32(base, off);
+            uint32_t r1 = (r0 & kTsensTrdyBit) ? r0 : mmioRd32(base, off);
+            uint32_t r2 = ((r0 & kTsensTrdyBit) || (r1 & kTsensTrdyBit) || ((r0 & 0xfffu) == (r1 & 0xfffu)))
+                              ? r1
+                              : mmioRd32(base, off);
+            gTsens.grid[c][i] = tsensResolveReads(r0, r1, r2, nullptr);
+        }
+    }
+    tsensSummarize(gTsens.grid, &gTsens.last);
+    gTsens.lastReadMs = nowMs();
+    __atomic_store_n(&gTsens.cachedGpuDeciC, gTsens.last.gpuMaxDeciC, __ATOMIC_RELEASE);
+    __atomic_store_n(&gTsens.cachedOverallDeciC, gTsens.last.overallMaxDeciC, __ATOMIC_RELEASE);
+}
+
+static void fmtDeci(int32_t d, int32_t &whole, int32_t &frac) {
+    if (d <= kTsensInvalidDeciC) { whole = 0; frac = 0; return; }
+    whole = d / 10;
+    frac = (d < 0 ? -d : d) % 10;
+}
+
+// ============================================================================
+// 2. SCMI 0x13 State (PDP0 TX + PDP1 TX FastChannel; NEVER touches RX 0x17610000!)
+// ============================================================================
+constexpr uint64_t kKnownFcChan[kScmiMaxDomains] = { 0x19980118ULL, 0x1a980118ULL };
+constexpr uint64_t kKnownFcDb[kScmiMaxDomains]   = { 0x1998011cULL, 0x1a98011cULL };
+
+struct ScmiDomainState {
+    bool                discovered;
+    ScmiPerfDomainAttr  attr;
+    uint32_t            numLevels;
+    uint32_t            topSustainedIdx;
+    ScmiPerfLevel       levels[kScmiMaxLevels];
+    uint32_t            minLimit;
+    uint32_t            maxLimit;
+    uint32_t            curLevel;
+    uint32_t            curKhz;
+    bool                fcSetValid;
+    ScmiFastChannelInfo fcSet;
+    bool                fcGetValid;
+    ScmiFastChannelInfo fcGet;
+    bool                fcTrusted; // matches exact hardware-verified pdp0/pdp1 TX addresses
+};
+
+struct ScmiState {
+    bool              mapped;
+    bool              probed;
+    bool              ok;
+    IOMemoryMap      *pdp0Map;
+    IOMemoryMap      *pdp1Map;
+    IOMemoryMap      *shmemMap;
+    volatile uint8_t *pdp0Va;
+    volatile uint8_t *pdp1Va;
+    volatile uint8_t *shmemVa;
+    uint16_t          token;
+    uint32_t          baseVer;
+    uint32_t          perfVer;
+    uint32_t          numDomains;
+    ScmiDomainState   dom[kScmiMaxDomains];
+    uint32_t          outBuf[kScmiMaxPayloadWords];
+    IOLock           *lock;
+};
+
+static ScmiState gScmi = {};
+
+static bool scmiEnsureMapped() {
+    if (gScmi.mapped) return true;
+    if (!gScmi.pdp0Va)   gScmi.pdp0Map  = mapDevicePage(kPdp0TxPhys, &gScmi.pdp0Va);
+    if (!gScmi.pdp1Va)   gScmi.pdp1Map  = mapDevicePage(kPdp1TxPhys, &gScmi.pdp1Va);
+    if (!gScmi.shmemVa)  gScmi.shmemMap = mapDevicePage(kPdpShmemPagePhys, &gScmi.shmemVa);
+    gScmi.mapped = (gScmi.pdp0Va != nullptr && gScmi.shmemVa != nullptr);
+    return gScmi.mapped;
+}
+
+__attribute__((noinline))
+static int scmiXferLocked(uint8_t protoId, uint8_t msgId,
+                          const uint32_t *in, uint32_t nin,
+                          uint32_t *outWords) {
+    if (!scmiEnsureMapped() || nin > kScmiMaxPayloadWords) return -1;
+    volatile uint8_t *sh = gScmi.shmemVa + kPdpShmemTxOff;
+
+    uint32_t st = 0;
+    for (uint32_t t = 0; t < 2000u; ++t) {
+        st = mmioRd32(sh, 0x04u);
+        if (st & 1u) break;
+        IODelay(10);
+    }
+    if ((st & 1u) == 0u) return -2;
+
+    gScmi.token = static_cast<uint16_t>((gScmi.token + 1u) & 0x3ffu);
+    if (gScmi.token == 0u) gScmi.token = 1u;
+    const uint16_t tok = gScmi.token;
+    const uint32_t hdr = scmiBuildHeader(protoId, msgId, tok);
+
+    mmioWr32(sh, 0x04u, 0u);
+    mmioWr32(sh, 0x10u, 0u);
+    mmioWr32(sh, 0x14u, 4u + nin * 4u);
+    mmioWr32(sh, 0x18u, hdr);
+    for (uint32_t i = 0; i < nin; ++i) {
+        mmioWr32(sh, 0x1cu + i * 4u, in[i]);
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    mmioWr32(gScmi.pdp0Va, kPdpTxDoorbellOff, static_cast<uint32_t>(tok) | 1u);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    bool done = false;
+    for (uint32_t t = 0; t < 4000u; ++t) {
+        st = mmioRd32(sh, 0x04u);
+        if (st & 3u) {
+            uint32_t rh = mmioRd32(sh, 0x18u);
+            if (scmiHeaderToken(rh) == tok) {
+                done = true;
+                break;
+            }
+        }
+        IODelay(10);
+    }
+    if (!done) return -3;
+    if (st & 2u) return -4;
+
+    uint32_t lenBytes = mmioRd32(sh, 0x14u);
+    uint32_t nw = scmiReplyWordCount(lenBytes);
+    for (uint32_t i = 0; i < nw; ++i) {
+        gScmi.outBuf[i] = mmioRd32(sh, 0x1cu + i * 4u);
+    }
+    if (outWords) *outWords = nw;
+    if (nw == 0u) return -5;
+    return static_cast<int32_t>(gScmi.outBuf[0]);
+}
+
+__attribute__((noinline))
+static void scmiProbeDomainLocked(uint32_t d) {
+    if (d >= kScmiMaxDomains) return;
+    ScmiDomainState &ds = gScmi.dom[d];
+    uint32_t nw = 0;
+    uint32_t in[2] = { d, 0u };
+
+    if (scmiXferLocked(kScmiProtoPerf, kScmiMsgDomAttr, in, 1u, &nw) == 0) {
+        (void)scmiParseDomainAttr(gScmi.outBuf, nw, &ds.attr);
+    }
+
+    ds.numLevels = 0u;
+    uint32_t idx = 0u;
+    for (uint32_t iter = 0; iter < 32u; ++iter) {
+        in[0] = d;
+        in[1] = idx;
+        if (scmiXferLocked(kScmiProtoPerf, kScmiMsgDescLevels, in, 2u, &nw) != 0) break;
+        ScmiDescribeLevelsBatch b = {};
+        if (!scmiParseDescribeLevels(gScmi.outBuf, nw, gScmi.perfVer, ds.attr.indexingMode,
+                                     ds.levels, &ds.numLevels, kScmiMaxLevels, &b)) break;
+        if (b.numReturned == 0u || b.numRemaining == 0u) break;
+        idx += b.numReturned;
+    }
+
+    // Identify highest sustained (non-boost) level index
+    ds.topSustainedIdx = (ds.numLevels > 0u) ? (ds.numLevels - 1u) : 0u;
+    if (ds.attr.sustainedKhz > 0u && ds.numLevels > 0u) {
+        ds.topSustainedIdx = scmiLevelAtMostKhz(ds.levels, ds.numLevels, ds.attr.sustainedKhz);
+    }
+
+    in[0] = d;
+    if (scmiXferLocked(kScmiProtoPerf, kScmiMsgLimitsGet, in, 1u, &nw) == 0 && nw >= 3u) {
+        ds.maxLimit = gScmi.outBuf[1];
+        ds.minLimit = gScmi.outBuf[2];
+    }
+
+    in[0] = d;
+    in[1] = kScmiMsgLevelSet;
+    if (scmiXferLocked(kScmiProtoPerf, kScmiMsgDescFastCh, in, 2u, &nw) == 0) {
+        ds.fcSetValid = scmiParseFastChannel(gScmi.outBuf, nw, &ds.fcSet);
+        ds.fcTrusted  = ds.fcSetValid &&
+                        ds.fcSet.chanAddr == kKnownFcChan[d] &&
+                        ds.fcSet.dbAddr   == kKnownFcDb[d] &&
+                        ds.fcSet.dbSet    == 0xfULL &&
+                        ds.fcSet.chanSize == 4u;
+    }
+
+    in[0] = d;
+    in[1] = kScmiMsgLevelGet;
+    if (scmiXferLocked(kScmiProtoPerf, kScmiMsgDescFastCh, in, 2u, &nw) == 0) {
+        ds.fcGetValid = scmiParseFastChannel(gScmi.outBuf, nw, &ds.fcGet);
+    }
+
+    ds.discovered = (ds.numLevels > 0u);
+}
+
+__attribute__((noinline))
+static void scmiRefreshCurLocked() {
+    for (uint32_t d = 0; d < gScmi.numDomains && d < kScmiMaxDomains; ++d) {
+        uint32_t in[1] = { d };
+        uint32_t nw = 0;
+        if (scmiXferLocked(kScmiProtoPerf, kScmiMsgLevelGet, in, 1u, &nw) == 0 && nw >= 2u) {
+            gScmi.dom[d].curLevel = gScmi.outBuf[1];
+            uint32_t khz = scmiLookupLevelKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, gScmi.outBuf[1]);
+            gScmi.dom[d].curKhz = khz ? khz : gScmi.outBuf[1];
+        }
+    }
+}
+
+__attribute__((noinline))
+static bool scmiProbeReadOnly() {
+    if (!gScmi.lock) return false;
+    IOLockLock(gScmi.lock);
+    if (!gScmi.probed) {
+        gScmi.probed = true;
+        uint32_t nw = 0;
+        int rcBase = scmiXferLocked(kScmiProtoBase, kScmiMsgProtoVer, nullptr, 0u, &nw);
+        if (rcBase == 0 && nw >= 2u) gScmi.baseVer = gScmi.outBuf[1];
+
+        int rcPerf = scmiXferLocked(kScmiProtoPerf, kScmiMsgProtoVer, nullptr, 0u, &nw);
+        if (rcPerf == 0 && nw >= 2u) {
+            gScmi.perfVer = gScmi.outBuf[1];
+            int rcAttr = scmiXferLocked(kScmiProtoPerf, kScmiMsgProtoAttr, nullptr, 0u, &nw);
+            if (rcAttr == 0 && nw >= 2u) {
+                gScmi.numDomains = gScmi.outBuf[1] & 0xffffu;
+                uint32_t cap = (gScmi.numDomains > kScmiMaxDomains) ? kScmiMaxDomains : gScmi.numDomains;
+                for (uint32_t d = 0; d < cap; ++d) scmiProbeDomainLocked(d);
+                gScmi.ok = (cap > 0u && gScmi.dom[0].discovered);
+            }
+        }
+        sm8845_usbcon_printf("[freq] SCMI 0x13 RO probe: ok=%u baseVer=0x%x perfVer=0x%x domains=%u (perf=%u/%u prime=%u/%u fc=%u/%u)\r\n",
+                             gScmi.ok ? 1u : 0u, gScmi.baseVer, gScmi.perfVer, gScmi.numDomains,
+                             gScmi.dom[0].numLevels, gScmi.dom[0].topSustainedIdx,
+                             gScmi.dom[1].numLevels, gScmi.dom[1].topSustainedIdx,
+                             gScmi.dom[0].fcTrusted ? 1u : 0u, gScmi.dom[1].fcTrusted ? 1u : 0u);
+    }
+    if (gScmi.ok) scmiRefreshCurLocked();
+    bool ok = gScmi.ok;
+    IOLockUnlock(gScmi.lock);
+    return ok;
+}
+
+// FastChannel 32-bit ISV=1 level write (strictly verified pdp0/pdp1 TX addresses only; NEVER touches RX!)
+__attribute__((noinline))
+static bool scmiFastSet(uint32_t d, uint32_t idx) {
+    if (d >= kScmiMaxDomains || !gScmi.ok) return false;
+    ScmiDomainState &ds = gScmi.dom[d];
+    if (!ds.fcTrusted || idx >= ds.numLevels) return false;
+    volatile uint8_t *base = (d == 0u) ? gScmi.pdp0Va : gScmi.pdp1Va;
+    if (!base) return false;
+    const uint32_t chanOff = static_cast<uint32_t>(ds.fcSet.chanAddr & 0xfffULL);
+    const uint32_t dbOff   = static_cast<uint32_t>(ds.fcSet.dbAddr & 0xfffULL);
+    const uint32_t lvlVal  = ds.levels[idx].level;
+    mmioWr32(base, chanOff, lvlVal);
+    __asm__ volatile("dsb sy" ::: "memory");
+    mmioWr32(base, dbOff, static_cast<uint32_t>(ds.fcSet.dbSet));
+    __asm__ volatile("dsb sy" ::: "memory");
+    ds.curLevel = lvlVal;
+    ds.curKhz   = ds.levels[idx].khz;
+    return true;
+}
+
+// ============================================================================
+// 3. Stage 7A.3 Thermal Protection + Stage 7B.2 CPU Governor (DEFAULT OFF!)
+// ============================================================================
+struct Stage7GovState {
+    volatile uint32_t runRequested;  // 1 = governor thread should run
+    volatile uint32_t running;       // 1 = governor thread currently alive
+    volatile uint32_t freqGovOn;     // 1 = dynamic CPU frequency scaling active
+    volatile uint32_t thermGovOn;    // 1 = thermal ceiling + shell gears + shutdown guard active
+    volatile uint32_t turboOn;       // 1 = Prime 3.53-3.80 GHz boost allowed
+    volatile uint8_t  pressure;      // 0..3 fused max(die, shell)
+    volatile uint8_t  diePressure;
+    volatile uint8_t  shellPressure;
+    volatile int8_t   shellGear;
+    volatile int32_t  peakDieDeciC;
+    volatile int32_t  lastShellDeciC;
+    volatile uint32_t lastBusyPm[kScmiMaxDomains];
+    volatile uint32_t curMhz[kScmiMaxDomains];
+    int32_t           lastIopmWarn;
+
+    ThermalDomainCap       tcap[kScmiMaxDomains];
+    ThermalShutdownTracker shutdown;
+    CpuGovConfig           cfg[kScmiMaxDomains];
+    CpuGovDomainState      dom[kScmiMaxDomains];
+    uint64_t               lastIdle[8];
+    uint64_t               lastAbs;
+    uint32_t               ticks;
+};
+
+static Stage7GovState gGov = {};
+
+// ============================================================================
+// 3b. Stage 7B.4 DDR / LLCC BCM Voting (MC0 + SH0 via apps_rsc DRV2, DEFAULT OFF!)
+// ============================================================================
+struct DdrBcmState {
+    bool              probed;
+    uint32_t          mcAddr, mcUnit, mcWidth;
+    uint32_t          shAddr, shUnit, shWidth;
+    volatile uint32_t autoOn;
+    volatile uint32_t curKbps;
+    volatile uint32_t changes;
+    int               state;      // -1=unvoted, 0=low(4.8G), 1=high(16.5G)
+    uint32_t          downStreak; // 20ms ticks below high threshold (100 = 2000ms hysteresis)
+};
+
+static DdrBcmState gDdr = { false, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0 };
+
+__attribute__((noinline))
+static bool ddrEnsureProbed() {
+    if (gDdr.probed) return (gDdr.mcAddr != 0u && gDdr.shAddr != 0u);
+    gDdr.probed = true;
+    (void)opd2515_rpmh_bcm_info("MC0", &gDdr.mcAddr, &gDdr.mcUnit, &gDdr.mcWidth);
+    (void)opd2515_rpmh_bcm_info("SH0", &gDdr.shAddr, &gDdr.shUnit, &gDdr.shWidth);
+    return (gDdr.mcAddr != 0u && gDdr.shAddr != 0u);
+}
+
+__attribute__((noinline))
+static int ddrVoteKbps(uint32_t kbps, bool abEqIb, bool quiet) {
+    if (!ddrEnsureProbed()) return -2;
+    const uint32_t mcCmd = rpmhBcmVoteWord(kbps, gDdr.mcUnit, gDdr.mcWidth, 4u, abEqIb);
+    const uint32_t shCmd = rpmhBcmVoteWord(kbps, gDdr.shUnit, gDdr.shWidth, 16u, abEqIb);
+    int r0 = opd2515_rpmh_bcm_vote("SH0", shCmd, quiet ? 1 : 0);
+    int r1 = opd2515_rpmh_bcm_vote("MC0", mcCmd, quiet ? 1 : 0);
+    if (r0 == 0 && r1 == 0) {
+        __atomic_store_n(&gDdr.curKbps, kbps, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gDdr.changes, 1u, __ATOMIC_RELAXED);
+    }
+    return (r0 != 0) ? r0 : r1;
+}
+
+__attribute__((noinline))
+static void dumpDdrStatus() {
+    (void)ddrEnsureProbed();
+    sm8845_usbcon_printf(
+        "\r\n[ddr] auto=%u cur_kbps=%u state=%d changes=%u MC0@0x%x(u=%u,w=%u) SH0@0x%x(u=%u,w=%u)\r\n",
+        gDdr.autoOn, gDdr.curKbps, gDdr.state, gDdr.changes,
+        gDdr.mcAddr, gDdr.mcUnit, gDdr.mcWidth,
+        gDdr.shAddr, gDdr.shUnit, gDdr.shWidth);
+}
+
+// ============================================================================
+// 3c. P2 `sys trace` 200 ms Silent Multi-Metric Ring (256 samples, 0 serial spam)
+// ============================================================================
+constexpr uint32_t kSysTraceCap = 256u;
+struct SysTraceRing {
+    volatile uint32_t active;
+    uint32_t          intervalMs;
+    uint32_t          count;
+    uint32_t          head;
+    uint64_t          lastSampleMs;
+    uint32_t          lastFlips;
+    SysTraceSample    buf[kSysTraceCap];
+};
+
+static SysTraceRing gTrace = {};
+
+__attribute__((noinline))
+static void sysTraceSampleNow(uint64_t ms) {
+    Opd2515BatteryTelemetry bt = {};
+    Opd2515GpuTelemetry gt = {};
+    opd2515_battery_get_telemetry(&bt);
+    opd2515_gpu_get_telemetry(&gt);
+    const uint32_t curFlips = __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_RELAXED);
+    SysTraceSample &s = gTrace.buf[gTrace.head];
+    s.uptimeMs      = static_cast<uint32_t>(ms);
+    s.cpuPerfMhz    = static_cast<uint16_t>(gGov.freqGovOn ? __atomic_load_n(&gGov.curMhz[0], __ATOMIC_ACQUIRE)
+                                                           : (gScmi.ok ? (gScmi.dom[0].curKhz + 500u) / 1000u : 0u));
+    s.cpuPrimeMhz   = static_cast<uint16_t>(gGov.freqGovOn ? __atomic_load_n(&gGov.curMhz[1], __ATOMIC_ACQUIRE)
+                                                           : (gScmi.ok ? (gScmi.dom[1].curKhz + 500u) / 1000u : 0u));
+    s.gpuMhz        = static_cast<uint16_t>(gt.gpuMhz);
+    s.gpuBusyPct    = gt.busyPct;
+    s.pressure      = __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
+    s.tsensMaxDeciC = static_cast<int16_t>(gTsens.last.overallMaxDeciC);
+    s.batMa         = static_cast<int16_t>(bt.ibatMa);
+    s.ddrKbps       = __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE);
+    s.flipsDelta    = curFlips - gTrace.lastFlips;
+    gTrace.lastFlips = curFlips;
+    gTrace.head = (gTrace.head + 1u) % kSysTraceCap;
+    if (gTrace.count < kSysTraceCap) gTrace.count++;
+    gTrace.lastSampleMs = ms;
+}
+
+static void sysTraceThread(void *, wait_result_t) {
+    while (__atomic_load_n(&gTrace.active, __ATOMIC_ACQUIRE) != 0u) {
+        const uint32_t iv = (gTrace.intervalMs >= 50u && gTrace.intervalMs <= 2000u) ? gTrace.intervalMs : 200u;
+        IOSleep(iv);
+        if (__atomic_load_n(&gTrace.active, __ATOMIC_ACQUIRE) == 0u) break;
+        if (!__atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE)) tsensReadAll();
+        sysTraceSampleNow(nowMs());
+    }
+    thread_terminate(current_thread());
+}
+
+__attribute__((noinline))
+static void dumpSysTrace() {
+    __atomic_store_n(&gTrace.active, 0u, __ATOMIC_RELEASE);
+    IOSleep(20);
+    const uint32_t n = gTrace.count;
+    const uint32_t start = (n < kSysTraceCap) ? 0u : gTrace.head;
+    sm8845_usbcon_printf("\r\n[sys] trace: samples=%u interval=%ums (ms perf prime gpu gbusy%% tsens_c ma ddrK flips)\r\n",
+                         n, gTrace.intervalMs);
+    for (uint32_t i = 0; i < n; ++i) {
+        const SysTraceSample &s = gTrace.buf[(start + i) % kSysTraceCap];
+        int32_t tw = 0, tf = 0;
+        fmtDeci(s.tsensMaxDeciC, tw, tf);
+        sm8845_usbcon_printf("[sys] T %u %u %u %u %u %d.%d %d %u %u\r\n",
+                             s.uptimeMs, s.cpuPerfMhz, s.cpuPrimeMhz, s.gpuMhz, s.gpuBusyPct,
+                             tw, tf, static_cast<int>(s.batMa), s.ddrKbps / 1000u, s.flipsDelta);
+        if ((i & 7u) == 7u) IOSleep(4); // gentle USB-C ring pacing
+    }
+    sm8845_usbcon_printf("[sys] trace: END (%u samples)\r\n", n);
+}
+
+__attribute__((noinline))
+static void notifyIopmThermal(uint8_t pressure) {
+    // Map pressure 0..3 -> IOPM thermal level warning (0=nominal, 10=moderate, 30=heavy, 100=danger)
+    static constexpr uint32_t kIopmLvl[4] = { 0u, 10u, 30u, kIOPMThermalLevelWarning };
+    const int32_t want = static_cast<int32_t>(kIopmLvl[pressure > 3u ? 3u : pressure]);
+    if (want == gGov.lastIopmWarn) return;
+    IOPMrootDomain *root = IOService::getPMRootDomain();
+    if (!root) return;
+    const OSSymbol *sym = OSSymbol::withCString(kIOPMThermalLevelWarningKey);
+    if (!sym) return;
+    root->systemPowerEventOccurred(sym, static_cast<uint32_t>(want));
+    sym->release();
+    gGov.lastIopmWarn = want;
+}
+
+__attribute__((noinline))
+static void govInitDomains() {
+    for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
+        const ScmiDomainState &ds = gScmi.dom[d];
+        uint32_t topS = ds.topSustainedIdx;
+        uint32_t ceilFloor = scmiLevelAtLeastKhz(ds.levels, ds.numLevels, kThermalCeilFloorKhz);
+        gGov.tcap[d].init(topS, ceilFloor);
+
+        gGov.cfg[d].headroomPct       = 145u;
+        gGov.cfg[d].uiFloorIdx        = scmiLevelAtLeastKhz(ds.levels, ds.numLevels, 2188000u);
+        gGov.cfg[d].yieldFloorIdx     = ceilFloor;
+        gGov.cfg[d].topSustainedIdx   = topS;
+        gGov.cfg[d].maxBoostIdx       = (ds.numLevels > 0u) ? (ds.numLevels - 1u) : 0u;
+        gGov.cfg[d].allowBoost        = (d == 1u); // Prime 3.53-3.80 GHz boost
+        gGov.cfg[d].boostMaxTempDeciC = 750;       // < 75.0 C
+
+        uint32_t curIdx = 0u;
+        for (uint32_t i = 0; i < ds.numLevels; ++i) {
+            if (ds.levels[i].level == ds.curLevel) { curIdx = i; break; }
+        }
+        memset(&gGov.dom[d], 0, sizeof(gGov.dom[d]));
+        gGov.dom[d].curIdx     = curIdx;
+        gGov.dom[d].lastLimIdx = topS;
+        __atomic_store_n(&gGov.curMhz[d], (ds.curKhz + 500u) / 1000u, __ATOMIC_RELEASE);
+    }
+    gGov.shutdown.init();
+    gGov.shellGear      = -1;
+    gGov.diePressure    = 0u;
+    gGov.shellPressure  = 0u;
+    gGov.pressure       = 0u;
+    gGov.peakDieDeciC   = kTsensInvalidDeciC;
+    gGov.lastShellDeciC = kTsensInvalidDeciC;
+    gGov.lastIopmWarn   = -1;
+    gGov.ticks          = 0u;
+
+    const unsigned ncpu = ml_get_cpu_count();
+    for (unsigned c = 0; c < ncpu && c < 8u; ++c) {
+        gGov.lastIdle[c] = opd2515_cpu_idle_mach(static_cast<int>(c));
+    }
+    gGov.lastAbs = mach_absolute_time();
+}
+
+__attribute__((noinline))
+static void govHandleEmergencyShutdown(uint8_t reason, int32_t dieDeciC, int32_t batCentiC) {
+    for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
+        (void)scmiFastSet(d, 0u);
+        gGov.dom[d].curIdx = 0u;
+        __atomic_store_n(&gGov.curMhz[d], gScmi.dom[d].levels[0].khz / 1000u, __ATOMIC_RELEASE);
+    }
+    int32_t dw = 0, df = 0;
+    fmtDeci(dieDeciC, dw, df);
+    sm8845_usbcon_printf(
+        "\r\n[thermal] EMERGENCY OVERTEMP SHUTDOWN (reason=%u die=%d.%dC bat=%d.%02dC): clocks dropped to 384 MHz, PSCI SYSTEM_OFF in 300ms!\r\n",
+        reason, dw, df, batCentiC / 100, (batCentiC < 0 ? -batCentiC : batCentiC) % 100);
+    IOSleep(300);
+    psciSystemOff();
+}
+
+__attribute__((noinline))
+static void govTickOnce() {
+    const uint64_t nowAbs = mach_absolute_time();
+    const uint64_t spanAbs = (nowAbs > gGov.lastAbs) ? (nowAbs - gGov.lastAbs) : 1ULL;
+    gGov.lastAbs = nowAbs;
+    const uint64_t ms = nowMs();
+    gGov.ticks++;
+
+    // 1. Sample per-CPU busy (per-mille) via recount_processor_usage helper: cpu0..5 -> dom0, cpu6..7 -> dom1
+    uint32_t busiest[kScmiMaxDomains] = { 0u, 0u };
+    const unsigned ncpu = ml_get_cpu_count();
+    for (unsigned c = 0; c < ncpu && c < 8u; ++c) {
+        const uint64_t idl = opd2515_cpu_idle_mach(static_cast<int>(c));
+        const uint64_t di  = (idl >= gGov.lastIdle[c]) ? (idl - gGov.lastIdle[c]) : 0ULL;
+        gGov.lastIdle[c] = idl;
+        const uint32_t bpm = (spanAbs > di) ? static_cast<uint32_t>(((spanAbs - di) * 1000ULL) / spanAbs) : 0u;
+        const uint32_t cl  = (c < 6u) ? 0u : 1u;
+        if (bpm > busiest[cl]) busiest[cl] = bpm;
+    }
+    __atomic_store_n(&gGov.lastBusyPm[0], busiest[0], __ATOMIC_RELEASE);
+    __atomic_store_n(&gGov.lastBusyPm[1], busiest[1], __ATOMIC_RELEASE);
+
+    // 2. Read TSENS-v2 (49 sensors) every 20 ms
+    tsensReadAll();
+    const TsensSummary &ts = gTsens.last;
+    if (ts.overallMaxDeciC > gGov.peakDieDeciC) {
+        __atomic_store_n(&gGov.peakDieDeciC, ts.overallMaxDeciC, __ATOMIC_RELEASE);
+    }
+
+    const bool thermOn = (__atomic_load_n(&gGov.thermGovOn, __ATOMIC_ACQUIRE) != 0u);
+    const bool isBase100ms = ((gGov.ticks % 8u) == 0u);
+    const int32_t domTemp[kScmiMaxDomains] = { ts.perfMaxDeciC, ts.primeMaxDeciC };
+    uint32_t shellCapIdx[kScmiMaxDomains]  = { gScmi.dom[0].topSustainedIdx, gScmi.dom[1].topSustainedIdx };
+
+    if (thermOn) {
+        for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
+            gGov.tcap[d].step20ms(domTemp[d], isBase100ms, ms);
+        }
+        if (isBase100ms) {
+            gGov.diePressure = diePressureStep(ts.overallMaxDeciC, gGov.diePressure);
+            // Update battery-derived 8.8" shell gear every ~5 seconds (400 x 12 ms) or on first base tick
+            if (gGov.ticks == 8u || (gGov.ticks % 400u) == 0u) {
+                Opd2515BatteryTelemetry bt = {};
+                opd2515_battery_get_telemetry(&bt);
+                if (bt.valid) {
+                    const int32_t shellDeci = (bt.batCentiC / 10) + 20; // battery + 2.0 C bias
+                    gGov.lastShellDeciC = shellDeci;
+                    gGov.shellGear = static_cast<int8_t>(shellGearStep(gGov.shellGear, shellDeci));
+                    gGov.shellPressure = shellGearPressure(gGov.shellGear);
+                    const uint8_t batSd = gGov.shutdown.stepBattery(bt.batCentiC, true);
+                    if (batSd != 0u) {
+                        govHandleEmergencyShutdown(batSd, ts.overallMaxDeciC, bt.batCentiC);
+                        return;
+                    }
+                }
+            }
+            const uint8_t p = (gGov.diePressure > gGov.shellPressure) ? gGov.diePressure : gGov.shellPressure;
+            __atomic_store_n(&gGov.pressure, p, __ATOMIC_RELEASE);
+            notifyIopmThermal(p);
+        }
+
+        // Check hard die shutdown every 20 ms (5 consecutive ticks >= 120.0 C)
+        const uint8_t dieSd = gGov.shutdown.stepDie(ts.overallMaxDeciC);
+        if (dieSd != 0u) {
+            govHandleEmergencyShutdown(dieSd, ts.overallMaxDeciC, 0);
+            return;
+        }
+
+        if (gGov.shellGear >= 3 && gGov.shellGear < static_cast<int8_t>(kShellGearCount)) {
+            for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
+                uint16_t cap100 = kShellCpuCap100Khz[d][gGov.shellGear];
+                if (cap100 > 0u) {
+                    shellCapIdx[d] = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
+                                                        static_cast<uint32_t>(cap100) * 100u);
+                }
+            }
+        }
+    }
+
+    // 3. CPU Dynamic Governor (7B.2)
+    if (__atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) != 0u) {
+        const uint64_t swapAbs  = __atomic_load_n(&opd2515_ui_swap_abs, __ATOMIC_ACQUIRE);
+        const uint64_t touchAbs = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
+        const uint64_t hidAbs   = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
+        const bool uiActive = (swapAbs  != 0ULL && absDeltaMs(nowAbs, swapAbs)  < 250ULL) ||
+                              (touchAbs != 0ULL && absDeltaMs(nowAbs, touchAbs) < 900ULL) ||
+                              (hidAbs   != 0ULL && absDeltaMs(nowAbs, hidAbs)   < 900ULL);
+        if (uiActive) {
+            uint64_t uiHold = 0ULL;
+            nanoseconds_to_absolutetime(120ULL * NSEC_PER_MSEC, &uiHold);
+            opd2515_psci_idle_set_ui_until(nowAbs + uiHold);
+        }
+        const uint8_t p = __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
+        const bool turbo = (__atomic_load_n(&gGov.turboOn, __ATOMIC_ACQUIRE) != 0u);
+
+        for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
+            gGov.cfg[d].allowBoost = (d == 1u) && turbo;
+            const uint32_t tceil = thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx;
+            const uint32_t prev  = gGov.dom[d].curIdx;
+            const uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
+                                              gGov.cfg[d], gGov.dom[d],
+                                              busiest[d], domTemp[d], tceil, shellCapIdx[d],
+                                              p, uiActive, gGov.shutdown.latchedReason != 0u);
+            if (next != prev) {
+                if (scmiFastSet(d, next)) {
+                    __atomic_store_n(&gGov.curMhz[d], (gScmi.dom[d].levels[next].khz + 500u) / 1000u, __ATOMIC_RELEASE);
+                }
+            }
+        }
+        // 3b. Stage 7B.4 DDR/LLCC bandwidth coupling (default OFF; active only when `ddr auto on`)
+        // Uses 2000 ms down-hysteresis (100 ticks) and always keeps AB=IB >= 4.8 GB/s floor so
+        // 120Hz DPU scanout + UFS DMA never starve or oscillate on 20 ms ticks.
+        if (__atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) != 0u) {
+            const bool wantHigh = uiActive || busiest[0] >= 700u || busiest[1] >= 700u;
+            int wantState = gDdr.state;
+            if (wantHigh) {
+                gDdr.downStreak = 0u;
+                wantState = 1;
+            } else if (gDdr.state != 0) {
+                if (++gDdr.downStreak >= 100u) {
+                    wantState = 0;
+                }
+            }
+            if (wantState >= 0 && wantState != gDdr.state) {
+                const uint32_t targetKbps = (wantState == 1) ? 16500000u : 4800000u;
+                if (ddrVoteKbps(targetKbps, true, true) == 0) {
+                    gDdr.state = wantState;
+                }
+            }
+        }
+    }
+}
+
+static void govThreadMain(void *, wait_result_t) {
+    __atomic_store_n(&gGov.running, 1u, __ATOMIC_RELEASE);
+    govInitDomains();
+    sm8845_usbcon_printf("\r\n[s7] gov thread STARTED (freq=%u thermal=%u turbo=%u, 12ms tick)\r\n",
+                         gGov.freqGovOn, gGov.thermGovOn, gGov.turboOn);
+    while (__atomic_load_n(&gGov.runRequested, __ATOMIC_ACQUIRE) != 0u) {
+        IOSleep(12);
+        if (__atomic_load_n(&gGov.runRequested, __ATOMIC_ACQUIRE) == 0u) break;
+        govTickOnce();
+    }
+    notifyIopmThermal(0u);
+    __atomic_store_n(&gGov.running, 0u, __ATOMIC_RELEASE);
+    sm8845_usbcon_printf("\r\n[s7] gov thread STOPPED (d0 chg=%u ui=%u, d1 chg=%u boost=%u)\r\n",
+                         gGov.dom[0].changes, gGov.dom[0].uiFloorTicks,
+                         gGov.dom[1].changes, gGov.dom[1].boostTicks);
+    thread_terminate(current_thread());
+}
+
+static bool ensureGovThreadStarted() {
+    if (!scmiProbeReadOnly()) return false;
+    if (!gScmi.dom[0].fcTrusted || !gScmi.dom[1].fcTrusted) {
+        sm8845_usbcon_printf("\r\n[s7] REFUSED: FastChannel addresses not verified\r\n");
+        return false;
+    }
+    if (__atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) != 0u) return true;
+    __atomic_store_n(&gGov.runRequested, 1u, __ATOMIC_RELEASE);
+    thread_t th = nullptr;
+    if (kernel_thread_start(govThreadMain, nullptr, &th) != KERN_SUCCESS) {
+        __atomic_store_n(&gGov.runRequested, 0u, __ATOMIC_RELEASE);
+        return false;
+    }
+    thread_deallocate(th);
+    for (int i = 0; i < 50 && __atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) == 0u; ++i) IOSleep(10);
+    return __atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) != 0u;
+}
+
+static void maybeStopGovThread() {
+    if (__atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&gGov.thermGovOn, __ATOMIC_ACQUIRE) != 0u) {
+        return;
+    }
+    __atomic_store_n(&gGov.runRequested, 0u, __ATOMIC_RELEASE);
+    for (int i = 0; i < 50 && __atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) != 0u; ++i) IOSleep(10);
+}
+
+// ============================================================================
+// 4. Built-in Real Silicon Clock Measurement (`freq load <dom> <ms>`)
+// ============================================================================
+__attribute__((noinline))
+static uint32_t measureClockHereMhz(uint32_t sampleMs) {
+    uint64_t span = 0;
+    nanoseconds_to_absolutetime(static_cast<uint64_t>(sampleMs) * NSEC_PER_MSEC, &span);
+    uint64_t x = 1ULL, rounds = 0ULL;
+    const uint64_t start = mach_absolute_time();
+    uint64_t now = start;
+    do {
+        for (int i = 0; i < 1000; ++i) {
+            __asm__ volatile(
+                "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
+                "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
+                "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
+                "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
+                : "+r"(x));
+        }
+        rounds += 1000ULL;
+        now = mach_absolute_time();
+    } while (now - start < span);
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(now - start, &ns);
+    return ns ? static_cast<uint32_t>((rounds * 16ULL * 1000ULL) / ns) : 0u;
+}
+
+__attribute__((noinline))
+static void runCpuLoadBench(uint32_t dom, uint32_t durMs) {
+    if (dom >= kScmiMaxDomains) dom = 0u;
+    if (durMs < 100u) durMs = 100u;
+    if (durMs > 10000u) durMs = 10000u;
+    const int cpu = (dom == 1u) ? 6 : 1;
+    processor_t p = cpu_to_processor(cpu);
+    if (p == OPD_PROCESSOR_NULL) {
+        sm8845_usbcon_printf("\r\n[freq] load: cpu%d unavailable\r\n", cpu);
+        return;
+    }
+    thread_bind(p);
+    thread_block(THREAD_CONTINUE_NULL);
+
+    uint32_t minMhz = 0xffffffffu, maxMhz = 0u, lastMhz = 0u, samples = 0u;
+    uint64_t sumMhz = 0ULL;
+    const uint64_t t0 = nowMs();
+    while (nowMs() - t0 < durMs) {
+        const uint32_t mhz = measureClockHereMhz(50u);
+        lastMhz = mhz;
+        sumMhz += mhz;
+        samples++;
+        if (mhz < minMhz) minMhz = mhz;
+        if (mhz > maxMhz) maxMhz = mhz;
+    }
+
+    thread_bind(OPD_PROCESSOR_NULL);
+    thread_block(THREAD_CONTINUE_NULL);
+
+    tsensReadAll();
+    int32_t tw = 0, tf = 0;
+    fmtDeci(gTsens.last.overallMaxDeciC, tw, tf);
+    const uint32_t avgMhz = samples ? static_cast<uint32_t>(sumMhz / samples) : 0u;
+    const uint32_t govMhz = __atomic_load_n(&gGov.curMhz[dom], __ATOMIC_ACQUIRE);
+    sm8845_usbcon_printf(
+        "\r\n[freq] load: dom=%u cpu=%d dur=%ums measured_avg=%uMHz min=%uMHz max=%uMHz last=%uMHz gov_mhz=%uMHz tsens_max_c=%d.%d\r\n",
+        dom, cpu, durMs, avgMhz, (samples ? minMhz : 0u), maxMhz, lastMhz, govMhz, tw, tf);
+}
+
+// ============================================================================
+// 5. Console Dump Helpers
+// ============================================================================
+__attribute__((noinline))
+static void dumpThermal(bool allSensors) {
+    tsensReadAll();
+    const TsensSummary &s = gTsens.last;
+    int32_t ow, of, pw, pf, rw, rf, gw, gf, dw, df, nw, nf, mw, mf;
+    fmtDeci(s.overallMaxDeciC, ow, of);
+    fmtDeci(s.perfMaxDeciC,    pw, pf);
+    fmtDeci(s.primeMaxDeciC,   rw, rf);
+    fmtDeci(s.gpuMaxDeciC,     gw, gf);
+    fmtDeci(s.ddrDeciC,        dw, df);
+    fmtDeci(s.nspMaxDeciC,     nw, nf);
+    fmtDeci(s.mdmMaxDeciC,     mw, mf);
+    sm8845_usbcon_printf(
+        "\r\n[thermal] valid=%u/49 tsens_max_c=%d.%d (tsens%u[%u]) perf=%d.%d prime=%d.%d gpu=%d.%d ddr=%d.%d nsp=%d.%d mdm=%d.%d\r\n",
+        s.validCount, ow, of, s.hotCtrl, s.hotSensor,
+        pw, pf, rw, rf, gw, gf, dw, df, nw, nf, mw, mf);
+    if (!allSensors) return;
+    for (uint32_t c = 0; c < kTsensCtrlCount; ++c) {
+        sm8845_usbcon_printf("[thermal]  %s:", kTsensCtrls[c].name);
+        for (uint32_t i = 0; i < kTsensCtrls[c].numSensors; ++i) {
+            int32_t d = gTsens.grid[c][i];
+            if (d <= kTsensInvalidDeciC) {
+                sm8845_usbcon_printf(" [%u]=na", i);
+            } else {
+                int32_t w = d / 10, f = (d < 0 ? -d : d) % 10;
+                sm8845_usbcon_printf(" [%u]=%d.%d", i, w, f);
+            }
+        }
+        sm8845_usbcon_printf("\r\n");
+    }
+}
+
+__attribute__((noinline))
+static void dumpThermalGovStatus() {
+    tsensReadAll();
+    int32_t pw = 0, pf = 0, sw = 0, sf = 0;
+    fmtDeci(gGov.peakDieDeciC, pw, pf);
+    fmtDeci(gGov.lastShellDeciC, sw, sf);
+    sm8845_usbcon_printf(
+        "\r\n[thermal] gov=%u running=%u pressure=%u(die=%u,shell=%u) shell_gear=%d shell=%d.%dC peak_die=%d.%dC "
+        "ceil=d0:%u/%u d1:%u/%u sd_latch=%u\r\n",
+        gGov.thermGovOn, gGov.running, gGov.pressure, gGov.diePressure, gGov.shellPressure,
+        static_cast<int>(gGov.shellGear), sw, sf, pw, pf,
+        gGov.tcap[0].pceilIdx, gGov.tcap[0].capIdx,
+        gGov.tcap[1].pceilIdx, gGov.tcap[1].capIdx,
+        gGov.shutdown.latchedReason);
+}
+
+__attribute__((noinline))
+static void dumpFreq(bool showTable, bool showFc) {
+    bool ok = scmiProbeReadOnly();
+    if (!ok) {
+        sm8845_usbcon_printf("\r\n[freq] SCMI 0x13 probe unavailable (base=0x%x perf=0x%x doms=%u)\r\n",
+                             gScmi.baseVer, gScmi.perfVer, gScmi.numDomains);
+        return;
+    }
+    const uint32_t perfMhz  = (gScmi.dom[0].curKhz + 500u) / 1000u;
+    const uint32_t primeMhz = (gScmi.dom[1].curKhz + 500u) / 1000u;
+    sm8845_usbcon_printf(
+        "\r\n[freq] cpu_perf_mhz=%u (lvl=%u lim=%u..%u sust=%uMHz) cpu_prime_mhz=%u (lvl=%u lim=%u..%u sust=%uMHz) "
+        "gov=%u turbo=%u busy=%u%%/%u%%\r\n",
+        perfMhz,  gScmi.dom[0].curLevel, gScmi.dom[0].minLimit, gScmi.dom[0].maxLimit, gScmi.dom[0].attr.sustainedKhz / 1000u,
+        primeMhz, gScmi.dom[1].curLevel, gScmi.dom[1].minLimit, gScmi.dom[1].maxLimit, gScmi.dom[1].attr.sustainedKhz / 1000u,
+        gGov.freqGovOn, gGov.turboOn, gGov.lastBusyPm[0] / 10u, gGov.lastBusyPm[1] / 10u);
+
+    if (showTable) {
+        for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
+            const ScmiDomainState &ds = gScmi.dom[d];
+            sm8845_usbcon_printf("[freq] dom%u (%s, idx=%u, n=%u, topSust=%u):", d, ds.attr.name, ds.attr.indexingMode, ds.numLevels, ds.topSustainedIdx);
+            for (uint32_t i = 0; i < ds.numLevels; ++i) {
+                sm8845_usbcon_printf(" %u:%u", ds.levels[i].level, ds.levels[i].khz / 1000u);
+            }
+            sm8845_usbcon_printf("\r\n");
+        }
+    }
+    if (showFc) {
+        for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
+            const ScmiDomainState &ds = gScmi.dom[d];
+            sm8845_usbcon_printf("[freq] dom%u FC trusted=%u set(ok=%u chan=0x%llx/%u db=0x%llx set=0x%llx) get(ok=%u chan=0x%llx/%u)\r\n",
+                                 d, ds.fcTrusted ? 1u : 0u, ds.fcSetValid ? 1u : 0u,
+                                 (unsigned long long)ds.fcSet.chanAddr, ds.fcSet.chanSize,
+                                 (unsigned long long)ds.fcSet.dbAddr, (unsigned long long)ds.fcSet.dbSet,
+                                 ds.fcGetValid ? 1u : 0u,
+                                 (unsigned long long)ds.fcGet.chanAddr, ds.fcGet.chanSize);
+        }
+    }
+}
+
+__attribute__((noinline))
+static void doFreqSetSingle(uint32_t d, uint32_t idx) {
+    if (!scmiProbeReadOnly()) {
+        sm8845_usbcon_printf("\r\n[freq] set failed: SCMI unavailable\r\n");
+        return;
+    }
+    if (d >= kScmiMaxDomains || idx >= gScmi.dom[d].numLevels) {
+        sm8845_usbcon_printf("\r\n[freq] set invalid: dom=%u idx=%u (max=%u)\r\n",
+                             d, idx, (d < kScmiMaxDomains) ? gScmi.dom[d].numLevels : 0u);
+        return;
+    }
+    const uint32_t targetMhz = (gScmi.dom[d].levels[idx].khz + 500u) / 1000u;
+    const bool ok = scmiFastSet(d, idx);
+    IOSleep(2);
+    IOLockLock(gScmi.lock);
+    scmiRefreshCurLocked();
+    IOLockUnlock(gScmi.lock);
+    const uint32_t rbMhz = (gScmi.dom[d].curKhz + 500u) / 1000u;
+    __atomic_store_n(&gGov.curMhz[d], rbMhz, __ATOMIC_RELEASE);
+    sm8845_usbcon_printf("\r\n[freq] set dom=%u idx=%u target=%uMHz ok=%u readback_lvl=%u readback=%uMHz\r\n",
+                         d, idx, targetMhz, ok ? 1u : 0u, gScmi.dom[d].curLevel, rbMhz);
+}
+
+// ============================================================================
+// 6. Unified `sys snap`
+// ============================================================================
+__attribute__((noinline))
+static void dumpSysSnap(bool pollScmi) {
+    if (pollScmi && !__atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE)) {
+        (void)scmiProbeReadOnly();
+    }
+
+    static Opd2515CoreTelemetryV1 sCore = {};
+    opd2515_hwmon_sample_core(&sCore, 1);
+
+    int32_t tmaxW = 0, tmaxF = 0;
+    fmtDeci(sCore.tsensMaxDeciC, tmaxW, tmaxF);
+    int32_t bcAbs = (sCore.batCentiC < 0) ? -sCore.batCentiC : sCore.batCentiC;
+    const uint32_t gpuBusy = (sCore.gpuBusyPct > 0u) ? 1u : 0u;
+
+    sm8845_usbcon_printf(
+        "\r\n[sys] snap: uptime_ms=%llu battery_mv=%d battery_ma=%d dischg=%u chg_susp=%u power_mw=%d soc=%u%% bat_c=%d.%02d "
+        "tsens_max_c=%d.%d cpu_perf_mhz=%u cpu_prime_mhz=%u gpu_mhz=%u gpu_busy=%u gpu_busy_pct=%u gpu_gx=%u gpu_dcvs=%u gpu_ifpc=%u/%u%% "
+        "cstate=%u(%u/%u/%u%%) ddr_kbps=%u gov=%u press=%u bl_pct=%u intf=%u cb3_fsr=0x%x cb0_fsr=0x%x smmu_err=%u\r\n",
+        (unsigned long long)sCore.uptimeMs,
+        sCore.vbatMv, sCore.ibatMa, sCore.dischg, sCore.chgSusp, sCore.powerMw, sCore.socPct,
+        sCore.batCentiC / 100, bcAbs % 100,
+        tmaxW, tmaxF, sCore.cpuPerfMhz, sCore.cpuPrimeMhz,
+        sCore.gpuMhz, gpuBusy, sCore.gpuBusyPct, sCore.gpuGxOn, sCore.gpuDcvsOn, sCore.gpuIfpcOn, sCore.gpuIfpcPct,
+        sCore.idleMode, sCore.c4Pct, sCore.cl5Pct, sCore.ss3Pct,
+        __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE),
+        sCore.freqGovOn, sCore.thermalPressure,
+        sCore.blPct, sCore.intfFrame, sCore.dpuCb3Fsr, sCore.gpuCb0Fsr, sCore.smmuErrCount);
+}
+
+__attribute__((noinline))
+static void dumpPmIdle(bool doProbe) {
+    if (doProbe) {
+        uint32_t ver = 0u;
+        int32_t susp = 0, smod = 0, res = 0;
+        opd2515_psci_idle_probe(&ver, &susp, &smod, &res);
+        sm8845_usbcon_printf(
+            "\r\n[pm] PSCI %u.%u: CPU_SUSPEND feat=0x%x (OSI=%u extID=%u) SET_SUSPEND_MODE=%d STAT_RES=%d\r\n",
+            ver >> 16, ver & 0xffffu, static_cast<uint32_t>(susp),
+            (susp >= 0 && (susp & 1)) ? 1u : 0u, (susp >= 0 && (susp & 2)) ? 1u : 0u, smod, res);
+    }
+    uint64_t wfiC = 0, c4C = 0, cl5C = 0, ss3C = 0, wfiNs = 0, c4Ns = 0, cl5Ns = 0, ss3Ns = 0, fails = 0, uiSk = 0;
+    int32_t lastErr = 0;
+    uint32_t osi = 0u;
+    opd2515_psci_idle_get_stats(&wfiC, &c4C, &cl5C, &ss3C, &wfiNs, &c4Ns, &cl5Ns, &ss3Ns,
+                                &fails, &uiSk, &lastErr, &osi);
+    const uint64_t tot = wfiNs + c4Ns + cl5Ns + ss3Ns;
+    sm8845_usbcon_printf(
+        "\r\n[pm] idle mode=%u (0=wfi,1=c4,2=cl5,3=ss3) osi=%u wfi=%llu(%u%%) c4=%llu(%u%%) cl5=%llu(%u%%) ss3=%llu(%u%%) ui_skip=%llu fail=%llu err=%d\r\n",
+        opd2515_psci_idle_get_mode(), osi,
+        (unsigned long long)wfiC, tot ? static_cast<uint32_t>((wfiNs * 100ULL) / tot) : 0u,
+        (unsigned long long)c4C,  tot ? static_cast<uint32_t>((c4Ns  * 100ULL) / tot) : 0u,
+        (unsigned long long)cl5C, tot ? static_cast<uint32_t>((cl5Ns * 100ULL) / tot) : 0u,
+        (unsigned long long)ss3C, tot ? static_cast<uint32_t>((ss3Ns * 100ULL) / tot) : 0u,
+        (unsigned long long)uiSk, (unsigned long long)fails, lastErr);
+}
+
+__attribute__((noinline))
+static void runPmSleep(uint32_t sec, bool useChgSusp) {
+    if (sec < 3u) sec = 3u;
+    if (sec > 60u) sec = 60u;
+    sm8845_usbcon_printf("\r\n[pm] sleep ENTER dur=%us chg_susp=%u (OLED 0x28/0x10 + Touch pause + CPU 384MHz + GPU IFPC + PSCI C4 + usbcon quiet)\r\n",
+                         sec, useChgSusp ? 1u : 0u);
+    const uint32_t prevFreqGov = __atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE);
+    const uint32_t prevIdleMode = opd2515_psci_idle_get_mode();
+    Opd2515GpuTelemetry gt0 = {};
+    opd2515_gpu_get_telemetry(&gt0);
+
+    // 1. Pause Goodix GT9966 touch scan, ADSP SSC IMU stream, & put BOE XN254 OLED into DCS Sleep In (0x28 + 0x10)
+    opd2515_touch_set_sleep(1);
+    opd2515_sensors_set_sleep(1);
+    opd2515_dpu_set_panel_sleep(1);
+
+    // 2. Lock CPU Perf+Prime to 384 MHz (pause dynamic gov briefly so it stays at floor), enable GPU IFPC & PSCI C4
+    if (prevFreqGov) __atomic_store_n(&gGov.freqGovOn, 0u, __ATOMIC_RELEASE);
+    if (scmiProbeReadOnly()) {
+        (void)scmiFastSet(0u, 0u);
+        (void)scmiFastSet(1u, 0u);
+        __atomic_store_n(&gGov.curMhz[0], (gScmi.dom[0].levels[0].khz + 500u) / 1000u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGov.curMhz[1], (gScmi.dom[1].levels[0].khz + 500u) / 1000u, __ATOMIC_RELEASE);
+    }
+    opd2515_gpu_set_dcvs(1);
+    opd2515_gpu_set_ifpc(1);
+    (void)opd2515_psci_idle_set_mode(prevIdleMode >= 1u ? prevIdleMode : 1u);
+    opd2515_psci_idle_set_ui_until(0ULL);
+
+    // 3. Optional plugged-in INPUT_SUSPEND for true battery-only sleep_mw measurement
+    bool didSusp = false;
+    if (useChgSusp && sec >= 15u) {
+        didSusp = (opd2515_battery_chg_suspend(sec + 4u) == 0);
+    }
+
+    // 4. Relax USB-C console polling during sleep window (auto-restores on timeout or RX)
+    sm8845_usbcon_set_quiet(sec);
+
+    // Sleep in 2s slices, refreshing battery near the end of the window (after 10s gauge settle!)
+    for (uint32_t e = 0; e < sec; e += 2u) {
+        IOSleep(2000);
+        if (e + 4u >= sec) {
+            opd2515_battery_refresh_now();
+        }
+    }
+    IOSleep(300);
+    Opd2515BatteryTelemetry btSleep = {};
+    opd2515_battery_get_telemetry(&btSleep);
+    Opd2515GpuTelemetry gtSleep = {};
+    opd2515_gpu_get_telemetry(&gtSleep);
+
+    // 5. Clean Wake: restore usbcon, USB charging, PSCI/CPU/GPU, touch, and BOE XN254 OLED (0x11 + 0x29 + BL)
+    sm8845_usbcon_set_quiet(0u);
+    if (didSusp) opd2515_battery_chg_resume();
+    (void)opd2515_psci_idle_set_mode(prevIdleMode);
+    if (!gt0.ifpcOn) opd2515_gpu_set_ifpc(0);
+    if (!gt0.dcvsOn) opd2515_gpu_set_dcvs(0);
+    if (prevFreqGov) {
+        __atomic_store_n(&gGov.freqGovOn, 1u, __ATOMIC_RELEASE);
+    } else if (gScmi.ok) {
+        const uint32_t safe0 = scmiLevelAtLeastKhz(gScmi.dom[0].levels, gScmi.dom[0].numLevels, 1651200u);
+        const uint32_t safe1 = scmiLevelAtLeastKhz(gScmi.dom[1].levels, gScmi.dom[1].numLevels, 1651200u);
+        (void)scmiFastSet(0u, safe0);
+        (void)scmiFastSet(1u, safe1);
+    }
+    opd2515_dpu_set_panel_sleep(0);
+    opd2515_touch_set_sleep(0);
+    opd2515_sensors_set_sleep(0);
+
+    sm8845_usbcon_printf(
+        "\r\n[pm] sleep WAKE OK dur=%us sleep_mw=%d battery_mv=%d battery_ma=%d dischg=%u chg_susp=%u gpu_gx=%u ifpc=%u%%\r\n",
+        sec, btSleep.powerMw, btSleep.vbatMv, btSleep.ibatMa, btSleep.dischg,
+        didSusp ? 1u : 0u, gtSleep.gxOn, gtSleep.ifpcPct);
+}
+
+// ============================================================================
+// 7. Async Worker for Console Commands (usbcon thread never blocks)
+// ============================================================================
+enum Stage7Cmd : uint32_t {
+    kCmdNone           = 0,
+    kCmdThermal        = 1,
+    kCmdThermalAll     = 2,
+    kCmdThermalGovOn   = 3,
+    kCmdThermalGovOff  = 4,
+    kCmdThermalGovStat = 5,
+    kCmdFreq           = 6,
+    kCmdFreqTable      = 7,
+    kCmdFreqFc         = 8,
+    kCmdFreqSet        = 9,
+    kCmdFreqGovOn      = 10,
+    kCmdFreqGovOff     = 11,
+    kCmdFreqLoad       = 12,
+    kCmdSysSnap        = 13,
+    kCmdBatt           = 14,
+    kCmdBattProbe      = 15,
+    kCmdDdrStatus      = 16,
+    kCmdDdrVote        = 17,
+    kCmdDdrAutoOn      = 18,
+    kCmdDdrAutoOff     = 19,
+    kCmdSysTraceStart  = 20,
+    kCmdSysTraceStop   = 21,
+    kCmdSysTraceDump   = 22,
+    kCmdBattSuspend    = 23,
+    kCmdBattResume     = 24,
+    kCmdPmIdleProbe    = 25,
+    kCmdPmIdleSet      = 26,
+    kCmdPmIdleStatus   = 27,
+    kCmdPmSleep        = 28,
+    kCmdUfsBench       = 29,
+    kCmdRtcDump        = 30,
+    kCmdRtcSync        = 31,
+    kCmdSysHealth      = 32,
+};
+
+static volatile uint32_t gPendingCmd = kCmdNone;
+static volatile uint32_t gCmdArg0    = 0u;
+static volatile uint32_t gCmdArg1    = 0u;
+static volatile uint64_t gCmdArg64   = 0ULL;
+static volatile uint32_t gBusy       = 0u;
+
+static uint64_t parseU64(const char *&p) {
+    while (*p == ' ') p++;
+    uint64_t v = 0ULL;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10ULL + static_cast<uint64_t>(*p - '0');
+        p++;
+    }
+    return v;
+}
+
+static uint32_t parseU32(const char *&p) {
+    while (*p == ' ') p++;
+    uint32_t v = 0u;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10u + static_cast<uint32_t>(*p - '0');
+        p++;
+    }
+    return v;
+}
+
+static void stage7Worker(void *, wait_result_t) {
+    const uint32_t cmd = __atomic_exchange_n(&gPendingCmd, kCmdNone, __ATOMIC_ACQ_REL);
+    const uint32_t a0  = gCmdArg0;
+    const uint32_t a1  = gCmdArg1;
+    switch (cmd) {
+    case kCmdThermal:        dumpThermal(false); break;
+    case kCmdThermalAll:     dumpThermal(true); break;
+    case kCmdThermalGovOn:
+        __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
+        (void)ensureGovThreadStarted();
+        dumpThermalGovStatus();
+        break;
+    case kCmdThermalGovOff:
+        __atomic_store_n(&gGov.thermGovOn, 0u, __ATOMIC_RELEASE);
+        maybeStopGovThread();
+        dumpThermalGovStatus();
+        break;
+    case kCmdThermalGovStat: dumpThermalGovStatus(); break;
+    case kCmdFreq:           dumpFreq(false, false); break;
+    case kCmdFreqTable:      dumpFreq(true, false); break;
+    case kCmdFreqFc:         dumpFreq(false, true); break;
+    case kCmdFreqSet:        doFreqSetSingle(a0, a1); break;
+    case kCmdFreqGovOn:
+        // Safety rule: enabling CPU governor always enables thermal protection too!
+        __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGov.freqGovOn, 1u, __ATOMIC_RELEASE);
+        if (!ensureGovThreadStarted()) {
+            __atomic_store_n(&gGov.freqGovOn, 0u, __ATOMIC_RELEASE);
+        }
+        dumpFreq(false, false);
+        break;
+    case kCmdFreqGovOff:
+        __atomic_store_n(&gGov.freqGovOn, 0u, __ATOMIC_RELEASE);
+        maybeStopGovThread();
+        // Restore safe UEFI-equivalent 1651 MHz on both domains when stopping governor
+        if (gScmi.ok) {
+            const uint32_t safe0 = scmiLevelAtLeastKhz(gScmi.dom[0].levels, gScmi.dom[0].numLevels, 1651200u);
+            const uint32_t safe1 = scmiLevelAtLeastKhz(gScmi.dom[1].levels, gScmi.dom[1].numLevels, 1651200u);
+            (void)scmiFastSet(0u, safe0);
+            (void)scmiFastSet(1u, safe1);
+            __atomic_store_n(&gGov.curMhz[0], (gScmi.dom[0].levels[safe0].khz + 500u) / 1000u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gGov.curMhz[1], (gScmi.dom[1].levels[safe1].khz + 500u) / 1000u, __ATOMIC_RELEASE);
+        }
+        dumpFreq(false, false);
+        break;
+    case kCmdFreqLoad:       runCpuLoadBench(a0, a1); break;
+    case kCmdSysSnap:        dumpSysSnap(true); break;
+    case kCmdSysHealth:
+        opd2515_hwmon_dump_health();
+        break;
+    case kCmdBatt:
+        opd2515_battery_refresh_now();
+        IOSleep(150);
+        opd2515_battery_dump();
+        break;
+    case kCmdBattProbe:
+        opd2515_battery_probe_susp_ro();
+        break;
+    case kCmdBattSuspend:
+        (void)opd2515_battery_chg_suspend(a0 ? a0 : 35u);
+        break;
+    case kCmdBattResume:
+        opd2515_battery_chg_resume();
+        break;
+    case kCmdPmIdleProbe:
+        dumpPmIdle(true);
+        break;
+    case kCmdPmIdleSet:
+        (void)opd2515_psci_idle_set_mode(a0);
+        dumpPmIdle(false);
+        break;
+    case kCmdPmIdleStatus:
+        dumpPmIdle(false);
+        break;
+    case kCmdPmSleep:
+        runPmSleep(a0 ? a0 : 18u, a1 != 0u);
+        break;
+    case kCmdUfsBench:
+        sm8845_ufs_run_bench();
+        break;
+    case kCmdRtcDump:
+        opd2515_rtc_dump();
+        break;
+    case kCmdRtcSync:
+        (void)opd2515_rtc_sync(gCmdArg64);
+        break;
+    case kCmdDdrStatus:
+        dumpDdrStatus();
+        break;
+    case kCmdDdrVote: {
+        if (a0 < 16500000u) {
+            sm8845_usbcon_printf(
+                "\r\n[ddr] REFUSED kbps=%u (<16500000): Boot #101/102 proved low MC0/SH0 vote without full CN0/SN0 ICC corrupts UFS/APFS reads\r\n",
+                a0);
+            break;
+        }
+        int rc = ddrVoteKbps(a0, true, false);
+        sm8845_usbcon_printf("\r\n[ddr] vote kbps=%u rc=%d\r\n", a0, rc);
+        break;
+    }
+    case kCmdDdrAutoOn:
+        sm8845_usbcon_printf(
+            "\r\n[ddr] auto REFUSED: SM8845P MC0/SH0 kept read-only (ddr status) — low-BW vote without CN0/SN0 ICC causes APFS hash mismatch\r\n");
+        dumpDdrStatus();
+        break;
+    case kCmdDdrAutoOff:
+        __atomic_store_n(&gDdr.autoOn, 0u, __ATOMIC_RELEASE);
+        gDdr.state = -1;
+        dumpDdrStatus();
+        break;
+    case kCmdSysTraceStart: {
+        __atomic_store_n(&gTrace.active, 0u, __ATOMIC_RELEASE);
+        IOSleep(20);
+        gTrace.count = 0u;
+        gTrace.head  = 0u;
+        gTrace.intervalMs = (a0 >= 50u && a0 <= 2000u) ? a0 : 200u;
+        gTrace.lastFlips = __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_RELAXED);
+        __atomic_store_n(&gTrace.active, 1u, __ATOMIC_RELEASE);
+        thread_t th = nullptr;
+        if (kernel_thread_start(sysTraceThread, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
+        sm8845_usbcon_printf("\r\n[sys] trace: STARTED interval=%ums cap=%u\r\n", gTrace.intervalMs, kSysTraceCap);
+        break;
+    }
+    case kCmdSysTraceStop:
+        __atomic_store_n(&gTrace.active, 0u, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[sys] trace: STOPPED samples=%u\r\n", gTrace.count);
+        break;
+    case kCmdSysTraceDump:
+        dumpSysTrace();
+        break;
+    default: break;
+    }
+    __atomic_store_n(&gBusy, 0u, __ATOMIC_RELEASE);
+    thread_terminate(current_thread());
+}
+
+static void dispatchStage7(uint32_t cmd, uint32_t a0 = 0u, uint32_t a1 = 0u) {
+    if (__atomic_exchange_n(&gBusy, 1u, __ATOMIC_ACQ_REL) != 0u) {
+        sm8845_usbcon_printf("\r\n[s7] busy\r\n");
+        return;
+    }
+    gCmdArg0 = a0;
+    gCmdArg1 = a1;
+    __atomic_store_n(&gPendingCmd, cmd, __ATOMIC_RELEASE);
+    thread_t th = nullptr;
+    if (kernel_thread_start(stage7Worker, nullptr, &th) == KERN_SUCCESS) {
+        thread_deallocate(th);
+    } else {
+        __atomic_store_n(&gBusy, 0u, __ATOMIC_RELEASE);
+    }
+}
+
+static int parseStage7Cmd(const char *line) {
+    if (strcmp(line, "thermal") == 0)            { dispatchStage7(kCmdThermal); return 1; }
+    if (strcmp(line, "thermal all") == 0)        { dispatchStage7(kCmdThermalAll); return 1; }
+    if (strcmp(line, "thermal gov on") == 0)     { dispatchStage7(kCmdThermalGovOn); return 1; }
+    if (strcmp(line, "thermal gov off") == 0)    { dispatchStage7(kCmdThermalGovOff); return 1; }
+    if (strcmp(line, "thermal gov status") == 0 || strcmp(line, "thermal gov") == 0) {
+        dispatchStage7(kCmdThermalGovStat); return 1;
+    }
+    if (strcmp(line, "freq") == 0)               { dispatchStage7(kCmdFreq); return 1; }
+    if (strcmp(line, "freq table") == 0)         { dispatchStage7(kCmdFreqTable); return 1; }
+    if (strcmp(line, "freq fc") == 0)            { dispatchStage7(kCmdFreqFc); return 1; }
+    if (strcmp(line, "freq gov on") == 0)        { dispatchStage7(kCmdFreqGovOn); return 1; }
+    if (strcmp(line, "freq gov off") == 0)       { dispatchStage7(kCmdFreqGovOff); return 1; }
+    if (strcmp(line, "freq gov status") == 0 || strcmp(line, "freq gov") == 0) {
+        dispatchStage7(kCmdFreq); return 1;
+    }
+    if (strcmp(line, "freq turbo on") == 0) {
+        __atomic_store_n(&gGov.turboOn, 1u, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[freq] turbo=1 (Prime boost up to 3801 MHz enabled)\r\n");
+        return 1;
+    }
+    if (strcmp(line, "freq turbo off") == 0) {
+        __atomic_store_n(&gGov.turboOn, 0u, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[freq] turbo=0 (Prime capped at sustained 3436 MHz)\r\n");
+        return 1;
+    }
+    if (strncmp(line, "freq set ", 9) == 0) {
+        const char *p = line + 9;
+        uint32_t d = parseU32(p);
+        uint32_t idx = parseU32(p);
+        dispatchStage7(kCmdFreqSet, d, idx);
+        return 1;
+    }
+    if (strncmp(line, "freq load ", 10) == 0) {
+        const char *p = line + 10;
+        uint32_t d = parseU32(p);
+        uint32_t ms = parseU32(p);
+        if (ms == 0u) ms = 2000u;
+        dispatchStage7(kCmdFreqLoad, d, ms);
+        return 1;
+    }
+    if (strcmp(line, "batt") == 0)               { dispatchStage7(kCmdBatt); return 1; }
+    if (strcmp(line, "batt probe_susp") == 0)    { dispatchStage7(kCmdBattProbe); return 1; }
+    if (strcmp(line, "batt prop70") == 0)        { opd2515_battery_probe_out_susp_ro(); return 1; }
+    if (strcmp(line, "ufs diag") == 0 || strcmp(line, "ufs status") == 0) {
+        sm8845_ufs_dump_diag();
+        return 1;
+    }
+    if (strcmp(line, "ufs bench") == 0) {
+        dispatchStage7(kCmdUfsBench);
+        return 1;
+    }
+    if (strcmp(line, "isa") == 0 || strcmp(line, "isa status") == 0) {
+        uint64_t isar0 = 0;
+        __asm__ volatile("mrs %0, ID_AA64ISAR0_EL1" : "=r"(isar0));
+        sm8845_usbcon_printf(
+            "\r\n[isa] ID_AA64ISAR0_EL1=0x%016llx aes=%u sha1=%u sha2=%u crc32=%u atomic=%u rdm=%u sha3=%u dp=%u fhm=%u ts=%u\r\n",
+            (unsigned long long)isar0,
+            (unsigned)((isar0 >> 4) & 0xfu), (unsigned)((isar0 >> 8) & 0xfu),
+            (unsigned)((isar0 >> 12) & 0xfu), (unsigned)((isar0 >> 16) & 0xfu),
+            (unsigned)((isar0 >> 20) & 0xfu), (unsigned)((isar0 >> 28) & 0xfu),
+            (unsigned)((isar0 >> 32) & 0xfu), (unsigned)((isar0 >> 44) & 0xfu),
+            (unsigned)((isar0 >> 48) & 0xfu), (unsigned)((isar0 >> 52) & 0xfu));
+        return 1;
+    }
+    if (strcmp(line, "batt resume") == 0)        { dispatchStage7(kCmdBattResume); return 1; }
+    if (strcmp(line, "batt limit") == 0 || strcmp(line, "batt limit status") == 0) {
+        opd2515_battery_dump_charge_limit();
+        return 1;
+    }
+    if (strcmp(line, "batt limit off") == 0) {
+        opd2515_battery_set_charge_limit(0, 80u);
+        return 1;
+    }
+    if (strcmp(line, "batt limit on") == 0 || strncmp(line, "batt limit on ", 14) == 0) {
+        uint32_t cap = 80u;
+        if (line[13] == ' ') {
+            const char *p = line + 14;
+            uint32_t v = parseU32(p);
+            if (v >= 60u && v <= 100u) cap = v;
+        }
+        opd2515_battery_set_charge_limit(1, cap);
+        return 1;
+    }
+    if (strcmp(line, "rtc") == 0 || strcmp(line, "rtc status") == 0) {
+        dispatchStage7(kCmdRtcDump);
+        return 1;
+    }
+    if (strncmp(line, "rtc sync ", 9) == 0) {
+        const char *p = line + 9;
+        gCmdArg64 = parseU64(p);
+        dispatchStage7(kCmdRtcSync);
+        return 1;
+    }
+    if (strncmp(line, "batt suspend", 12) == 0 && (line[12] == '\0' || line[12] == ' ')) {
+        const char *p = line + 12;
+        uint32_t sec = parseU32(p);
+        dispatchStage7(kCmdBattSuspend, sec ? sec : 35u);
+        return 1;
+    }
+    if (strcmp(line, "usbcon quiet off") == 0) {
+        sm8845_usbcon_set_quiet(0u);
+        return 1;
+    }
+    if (strncmp(line, "usbcon quiet ", 13) == 0) {
+        const char *p = line + 13;
+        sm8845_usbcon_set_quiet(parseU32(p));
+        return 1;
+    }
+    if (strcmp(line, "sys snap") == 0 || strcmp(line, "sys") == 0) {
+        dispatchStage7(kCmdSysSnap); return 1;
+    }
+    if (strcmp(line, "sys health") == 0) {
+        dispatchStage7(kCmdSysHealth); return 1;
+    }
+    if (strcmp(line, "sys trace start") == 0) { dispatchStage7(kCmdSysTraceStart, 200u); return 1; }
+    if (strncmp(line, "sys trace start ", 16) == 0) {
+        const char *p = line + 16;
+        dispatchStage7(kCmdSysTraceStart, parseU32(p)); return 1;
+    }
+    if (strcmp(line, "sys trace stop") == 0)  { dispatchStage7(kCmdSysTraceStop); return 1; }
+    if (strcmp(line, "sys trace dump") == 0)  { dispatchStage7(kCmdSysTraceDump); return 1; }
+    if (strcmp(line, "ddr") == 0 || strcmp(line, "ddr status") == 0) { dispatchStage7(kCmdDdrStatus); return 1; }
+    if (strcmp(line, "ddr auto on") == 0)     { dispatchStage7(kCmdDdrAutoOn); return 1; }
+    if (strcmp(line, "ddr auto off") == 0)    { dispatchStage7(kCmdDdrAutoOff); return 1; }
+    if (strncmp(line, "ddr vote ", 9) == 0) {
+        const char *p = line + 9;
+        dispatchStage7(kCmdDdrVote, parseU32(p)); return 1;
+    }
+    if (strcmp(line, "pm idle probe") == 0)  { dispatchStage7(kCmdPmIdleProbe); return 1; }
+    if (strcmp(line, "pm idle status") == 0 || strcmp(line, "pm idle") == 0) {
+        dispatchStage7(kCmdPmIdleStatus); return 1;
+    }
+    if (strcmp(line, "pm idle wfi") == 0)    { dispatchStage7(kCmdPmIdleSet, 0u); return 1; }
+    if (strcmp(line, "pm idle c4") == 0)     { dispatchStage7(kCmdPmIdleSet, 1u); return 1; }
+    if (strcmp(line, "pm idle cl5") == 0)    { dispatchStage7(kCmdPmIdleSet, 2u); return 1; }
+    if (strcmp(line, "pm idle ss3") == 0)    { dispatchStage7(kCmdPmIdleSet, 3u); return 1; }
+    if (strncmp(line, "pm sleep", 8) == 0 && (line[8] == '\0' || line[8] == ' ')) {
+        const char *p = line + 8;
+        uint32_t sec = parseU32(p);
+        while (*p == ' ') p++;
+        uint32_t useChg = (strncmp(p, "chg", 3) == 0) ? 1u : 0u;
+        dispatchStage7(kCmdPmSleep, sec ? sec : 18u, useChg);
+        return 1;
+    }
+    if (strncmp(line, "bench ", 6) == 0) {
+        const char *arg = line + 6;
+        if (strncmp(arg, "begin ", 6) == 0) {
+            sm8845_usbcon_printf("\r\n[bench] BEGIN %s\r\n", arg + 6);
+            return 1;
+        }
+        if (strncmp(arg, "end ", 4) == 0) {
+            sm8845_usbcon_printf("\r\n[bench] END %s\r\n", arg + 4);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+} // namespace
+
+extern "C" uint8_t opd2515_thermal_get_pressure(void) {
+    return __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int32_t opd2515_thermal_get_gpu_deci(void) {
+    int32_t v = __atomic_load_n(&gTsens.cachedGpuDeciC, __ATOMIC_ACQUIRE);
+    return (v == 0 && !gTsens.mapped) ? kTsensInvalidDeciC : v;
+}
+
+extern "C" uint32_t opd2515_thermal_get_tsens_flat(int16_t out[49], uint32_t maxAgeMs) {
+    const uint64_t now = nowMs();
+    if (!gTsens.mapped || maxAgeMs == 0u || (now - gTsens.lastReadMs) >= maxAgeMs) {
+        tsensReadAll();
+    }
+    if (!gTsens.mapped) {
+        for (uint32_t i = 0u; i < 49u; ++i) out[i] = static_cast<int16_t>(kTsensInvalidDeciC);
+        return 0u;
+    }
+    uint32_t idx = 0u, valid = 0u;
+    for (uint32_t c = 0u; c < kTsensCtrlCount; ++c) {
+        const uint32_t n = kTsensCtrls[c].numSensors;
+        for (uint32_t i = 0u; i < n && idx < 49u; ++i, ++idx) {
+            int32_t v = gTsens.grid[c][i];
+            if (v > kTsensInvalidDeciC && v >= -400 && v <= 1600) {
+                out[idx] = static_cast<int16_t>(v);
+                valid++;
+            } else {
+                out[idx] = static_cast<int16_t>(kTsensInvalidDeciC);
+            }
+        }
+    }
+    while (idx < 49u) out[idx++] = static_cast<int16_t>(kTsensInvalidDeciC);
+    return valid;
+}
+
+extern "C" void opd2515_thermal_get_cpu_state(uint32_t *outPerfMhz,
+                                              uint32_t *outPrimeMhz,
+                                              uint8_t *outGovOn,
+                                              uint8_t *outPressure,
+                                              uint32_t *outDdrKbps) {
+    const uint32_t gov = __atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE);
+    const uint32_t perf = gov ? __atomic_load_n(&gGov.curMhz[0], __ATOMIC_ACQUIRE)
+                              : (gScmi.ok ? ((gScmi.dom[0].curKhz + 500u) / 1000u) : 0u);
+    const uint32_t prime = gov ? __atomic_load_n(&gGov.curMhz[1], __ATOMIC_ACQUIRE)
+                               : (gScmi.ok ? ((gScmi.dom[1].curKhz + 500u) / 1000u) : 0u);
+    if (outPerfMhz)  *outPerfMhz  = perf;
+    if (outPrimeMhz) *outPrimeMhz = prime;
+    if (outGovOn)    *outGovOn    = gov ? 1u : 0u;
+    if (outPressure) *outPressure = __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
+    if (outDdrKbps)  *outDdrKbps  = __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
+    if (!arg) return 0;
+    if (strcmp(arg, "pm status") == 0 || strcmp(arg, "pm") == 0) {
+        dispatchStage7(kCmdSysSnap);
+        return 1;
+    }
+    if (strncmp(arg, "pm chg_suspend", 14) == 0 && (arg[14] == '\0' || arg[14] == ' ')) {
+        const char *p = arg + 14;
+        uint32_t sec = parseU32(p);
+        dispatchStage7(kCmdBattSuspend, sec ? sec : 35u);
+        return 1;
+    }
+    if (strcmp(arg, "pm chg_resume") == 0) {
+        dispatchStage7(kCmdBattResume);
+        return 1;
+    }
+    return parseStage7Cmd(arg);
+}
+
+// Stage 7D.4: Optional Release/Auto boot-arg (`opd-stage7=1|2` or `opd-release=1`).
+// Strictly OFF when boot-arg is absent (preserves Hot-Toggle Default OFF bring-up invariant!).
+static uint32_t gStage7BootLevel = 0u;
+static void stage7AutoEnableThread(void *, wait_result_t) {
+    // Wait 75s so boot, desktop login, Wi-Fi/BT, and USB-C serial settle cleanly first
+    IOSleep(75000);
+    const uint32_t lvl = __atomic_load_n(&gStage7BootLevel, __ATOMIC_ACQUIRE);
+    sm8845_usbcon_printf("\r\n[s7] opd-stage7=%u auto-activating verified Stage 7 policy...\r\n", lvl);
+    __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGov.freqGovOn, 1u, __ATOMIC_RELEASE);
+    (void)ensureGovThreadStarted();
+    opd2515_gpu_set_dcvs(1);
+    if (lvl >= 2u) {
+        opd2515_gpu_set_ifpc(1);
+        (void)opd2515_psci_idle_set_mode(1u); // C4 core retention
+    }
+    thread_terminate(current_thread());
+}
+
+extern "C" void opd2515_thermal_power_init(void) {
+    static bool sInit = false;
+    if (sInit) return;
+    sInit = true;
+    gScmi.lock = IOLockAlloc();
+    gGov.turboOn = 1u; // Ready when user hot-toggles `freq gov on` (governor itself defaults OFF at boot!)
+    gGov.shellGear = -1;
+    gGov.peakDieDeciC = kTsensInvalidDeciC;
+    gGov.lastShellDeciC = kTsensInvalidDeciC;
+    gGov.lastIopmWarn = -1;
+    gTsens.cachedGpuDeciC = kTsensInvalidDeciC;
+    gTsens.cachedOverallDeciC = kTsensInvalidDeciC;
+    sm8845_usbcon_register_cmd(parseStage7Cmd);
+
+    uint32_t s7 = 0u, rel = 0u;
+    (void)PE_parse_boot_argn("opd-stage7", &s7, sizeof(s7));
+    (void)PE_parse_boot_argn("opd-release", &rel, sizeof(rel));
+    if (rel != 0u && s7 == 0u) s7 = 2u;
+    if (s7 != 0u) {
+        __atomic_store_n(&gStage7BootLevel, s7, __ATOMIC_RELEASE);
+        thread_t th = nullptr;
+        if (kernel_thread_start(stage7AutoEnableThread, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
+    }
+}

@@ -1,0 +1,17 @@
+# Preserve MPIDR Aff2 in ml_get_cpu_number() for dual-cluster Qualcomm Oryon SoCs.
+# On SM8845P (Alor), Cluster 0 uses MPIDR 0x000..0x500 (Aff2=0) and Cluster 1 uses
+# MPIDR 0x10000..0x10100 (Aff2=1). Masking only Aff1|Aff0 aliased cpu6 (0x10000) to
+# cpu0 (0x00000), causing ArmCpu to register the boot CPU twice and panic with
+# "ArmCpu: CPU 0 registration failed: 5".
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1473,7 +1473,7 @@ ml_get_boot_cluster_type(void)
+ int
+ ml_get_cpu_number(uint32_t phys_id)
+ {
+-	phys_id &= MPIDR_AFF1_MASK | MPIDR_AFF0_MASK;
++	phys_id &= MPIDR_AFF2_MASK | MPIDR_AFF1_MASK | MPIDR_AFF0_MASK;
+ 
+ 	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
+ 		if (topology_info.cpus[i].phys_id == phys_id) {

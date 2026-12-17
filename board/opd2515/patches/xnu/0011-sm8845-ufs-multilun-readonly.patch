@@ -1,0 +1,182 @@
+# SM8845P / OPD2515 Stage 5C Wave P4: Multi-LUN strictly READ-ONLY UFS helpers
+# (sm8845_ufs_read_blocks_lun, native_ufs_part_find, native_ufs_part_read).
+# Enables on-device read-only firmware reading from LUN4 modem_a / soccp_a while
+# keeping all write paths strictly locked to LUN0 unixnu persistent Data window.
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -110,6 +110,7 @@
+ static uint32_t g_probe_level;
+ static volatile uint32_t g_ready;
+ static uint64_t g_lun0_blocks;
++static uint64_t g_lun_blocks[6];
+ static bool g_gpt_recorded;
+ static uint32_t g_gpt_hdr_crc;
+ static uint32_t g_gpt_ent_crc;
+@@ -551,22 +552,28 @@
+ }
+ 
+ static const char *
+-read_blocks_lun0(uint64_t lba, uint32_t blocks)
++read_blocks_lun(uint8_t lun, uint64_t lba, uint32_t blocks)
+ {
+ 	uint8_t cdb[16];
+ 	uint8_t resp[64];
+ 	struct ufs_cmd c;
+ 
+-	if (blocks == 0 || blocks > BUF_BLOCKS) {
+-		return "block count out of range";
++	if (lun >= 6 || blocks == 0 || blocks > BUF_BLOCKS) {
++		return "block count or lun out of range";
+ 	}
+ 	bzero(cdb, sizeof(cdb));
+ 	cdb[0] = 0x88; /* READ(16) */
+ 	put_be32(cdb + 2, (uint32_t)(lba >> 32));
+ 	put_be32(cdb + 6, (uint32_t)lba);
+ 	put_be32(cdb + 10, blocks);
+-	make_cmd(&c, 0, cdb, 16, blocks * BLOCK_SIZE);
++	make_cmd(&c, lun, cdb, 16, blocks * BLOCK_SIZE);
+ 	return run_slot0(&c, resp, 2000000ULL);
++}
++
++static const char *
++read_blocks_lun0(uint64_t lba, uint32_t blocks)
++{
++	return read_blocks_lun(0, lba, blocks);
+ }
+ 
+ static void
+@@ -800,6 +807,9 @@
+ 			const uint8_t *b = (const uint8_t *)g_buf;
+ 			uint64_t blks = be64(b) + 1;
+ 			uint32_t blksz = be32(b + 8);
++			if (blksz == BLOCK_SIZE && lun < 6) {
++				g_lun_blocks[lun] = blks;
++			}
+ 			ufs_log("LUN%u: %llu blocks x %u B (%llu MiB)\n",
+ 			    lun, blks, blksz, (blks * blksz) >> 20);
+ 		}
+@@ -831,6 +841,7 @@
+ 
+ 	if (lun0_blocks > 0 && !g_dead) {
+ 		g_lun0_blocks = lun0_blocks;
++		g_lun_blocks[0] = lun0_blocks;
+ 		__atomic_store_n(&g_ready, 1u, __ATOMIC_RELEASE);
+ 	}
+ 	lck_mtx_unlock(&ufs_mtx);
+@@ -839,6 +850,9 @@
+ 
+ int sm8845_ufs_wait_ready(uint32_t timeout_ms, uint64_t *out_blocks, uint32_t *out_block_size);
+ int sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst);
++int sm8845_ufs_read_blocks_lun(uint32_t lun, uint64_t lba, uint32_t count, void *dst);
++int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks);
++int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst);
+ int sm8845_ufs_gpt_verify(void);
+ int sm8845_ufs_set_data_window(uint64_t first_lba, uint64_t blocks, int rw);
+ int sm8845_ufs_write_blocks(uint64_t lba, uint32_t count, const void *src, int fua);
+@@ -1022,6 +1036,105 @@
+ 	return err == NULL ? 0 : -1;
+ }
+ 
++int
++sm8845_ufs_read_blocks_lun(uint32_t lun, uint64_t lba, uint32_t count, void *dst)
++{
++	uint8_t *out = (uint8_t *)dst;
++	uint32_t done = 0;
++
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0 || g_dead || !dst || count == 0 || lun >= 6) {
++		return -1;
++	}
++	if (g_lun_blocks[lun] == 0 || lba >= g_lun_blocks[lun] || count > g_lun_blocks[lun] - lba) {
++		return -1;
++	}
++	lck_mtx_lock(&ufs_mtx);
++	while (done < count) {
++		uint32_t chunk = (count - done > BUF_BLOCKS) ? BUF_BLOCKS : (count - done);
++		const char *err = read_blocks_lun((uint8_t)lun, lba + done, chunk);
++		if (err != NULL) {
++			lck_mtx_unlock(&ufs_mtx);
++			return -1;
++		}
++		memcpy(out + (size_t)done * BLOCK_SIZE, (const void *)g_buf, (size_t)chunk * BLOCK_SIZE);
++		done += chunk;
++	}
++	lck_mtx_unlock(&ufs_mtx);
++	return 0;
++}
++
++int
++native_ufs_part_find(const char *name, uint32_t *lun_out, uint64_t *first_out, uint64_t *blocks_out)
++{
++	static const uint8_t kOrder[6] = { 4, 0, 5, 1, 2, 3 };
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0 || g_dead || !name || !name[0]) {
++		return 0;
++	}
++	lck_mtx_lock(&ufs_mtx);
++	for (unsigned k = 0; k < 6; k++) {
++		uint8_t lun = kOrder[k];
++		if (g_lun_blocks[lun] < 4) {
++			continue;
++		}
++		if (read_blocks_lun(lun, 0, 2) != NULL) {
++			continue;
++		}
++		const uint8_t *hdr = (const uint8_t *)g_buf + BLOCK_SIZE;
++		if (memcmp(hdr, "EFI PART", 8) != 0 || le32(hdr + 12) != 92) {
++			continue;
++		}
++		uint64_t entries_lba = le64(hdr + 72);
++		uint32_t num_entries = le32(hdr + 80);
++		uint32_t ent_size = le32(hdr + 84);
++		if (ent_size != 128 || num_entries == 0 || num_entries > 128) {
++			continue;
++		}
++		uint32_t ent_blocks = (num_entries * ent_size + BLOCK_SIZE - 1u) / BLOCK_SIZE;
++		if (ent_blocks == 0 || ent_blocks > BUF_BLOCKS || entries_lba + ent_blocks > g_lun_blocks[lun]) {
++			continue;
++		}
++		if (read_blocks_lun(lun, entries_lba, ent_blocks) != NULL) {
++			continue;
++		}
++		const uint8_t *ent = (const uint8_t *)g_buf;
++		for (uint32_t i = 0; i < num_entries; i++) {
++			const uint8_t *e = ent + (size_t)i * 128u;
++			bool zero_type = true;
++			for (int j = 0; j < 16; j++) {
++				if (e[j] != 0) { zero_type = false; break; }
++			}
++			if (zero_type) continue;
++			char pname[37];
++			int p = 0;
++			for (int j = 0; j < 36; j++) {
++				uint16_t ch = (uint16_t)e[56 + j * 2] | ((uint16_t)e[56 + j * 2 + 1] << 8);
++				if (ch == 0) break;
++				pname[p++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
++			}
++			pname[p] = '\0';
++			if (strcmp(pname, name) == 0) {
++				uint64_t first = le64(e + 32);
++				uint64_t last = le64(e + 40);
++				if (first <= last && last < g_lun_blocks[lun]) {
++					if (lun_out) *lun_out = lun;
++					if (first_out) *first_out = first;
++					if (blocks_out) *blocks_out = last - first + 1;
++					lck_mtx_unlock(&ufs_mtx);
++					return 1;
++				}
++			}
++		}
++	}
++	lck_mtx_unlock(&ufs_mtx);
++	return 0;
++}
++
++int
++native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst)
++{
++	return sm8845_ufs_read_blocks_lun(lun, lba, blocks, dst) == 0 ? 1 : 0;
++}
++
+ void
+ sm8845_ufs_store_stats(uint64_t *writes, uint64_t *blocks, uint64_t *syncs)
+ {

@@ -1,0 +1,8 @@
+# Ordered SM8845 SoC-specific XNU patches.
+0001-bsd-init-pmgr-hook-context.patch
+0002-sm8845-macos-stage1-link-stubs.patch
+0003-stack-alignment-shift.patch
+0004-arm-vm-prot-finalize-nested-text.patch
+0005-mpidr-aff2-cpu-lookup.patch
+0006-start-s-mpidr-aff2-reset-lookup.patch
+0007-bootstrap-table-size-12gb.patch

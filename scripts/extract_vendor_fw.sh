@@ -6,11 +6,24 @@
 #   1. vpu40_1v.mbn          -> Iris 4 hardware video decode (H.264/HEVC/AV1/HDR)
 #   2. sensors_registry.bin  -> ADSP SSC IMU + Auto-Rotate (preserving your unit's calibration)
 #
+# Usage:
+#   bash scripts/extract_vendor_fw.sh [out_dir]            # runtime blobs only (default: vendor-fw-out/)
+#   bash scripts/extract_vendor_fw.sh --for-build          # also stage build-time GPU/Wi-Fi/video/sensor blobs into inputs/
+#
 # Safety guarantee: 100% READ-ONLY on Android. Only copies files out via `adb`.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT_DIR="${1:-${REPO_DIR}/vendor-fw-out}"
+FOR_BUILD=0
+OUT_DIR=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --for-build) FOR_BUILD=1; shift ;;
+        -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+        *) OUT_DIR="$1"; shift ;;
+    esac
+done
+OUT_DIR="${OUT_DIR:-${REPO_DIR}/vendor-fw-out}"
 STAGE_DIR="${OUT_DIR}/.stage-android"
 
 EXPECTED_VPU_SHA="7a9c22263ed1c31e6339658cc092fb6ee4d105549f4af1197685f4210ae24c4b"
@@ -86,6 +99,50 @@ python3 "${REPO_DIR}/scripts/pack_sensors_registry.py" \
     --out "${OUT_DIR}/sensors_registry.bin"
 
 rm -rf "$STAGE_DIR"
+
+if [[ "$FOR_BUILD" -eq 1 ]]; then
+    echo "[3b/4] Extracting build-time GPU & Wi-Fi BDF blobs into inputs/ (for source builds)..."
+    mkdir -p "${REPO_DIR}/inputs/gpu-firmware" "${REPO_DIR}/inputs/wifi-bdf" \
+             "${REPO_DIR}/inputs/video-firmware" "${REPO_DIR}/inputs/sensors-registry"
+
+    for f in gen80900_gmu.bin gen80900_sqe.fw gen80900_zap.mbn; do
+        SRC=$(adb shell su -c "for d in /vendor/firmware /vendor/firmware_mnt/image; do [ -f \"\$d/${f}\" ] && echo \"\$d/${f}\" && break; done" | tr -d '\r')
+        if [[ -z "$SRC" ]]; then
+            echo "ERROR: Could not find ${f} on device" >&2
+            exit 1
+        fi
+        adb exec-out "su -c 'cat ${SRC}'" > "${REPO_DIR}/inputs/gpu-firmware/${f}"
+        echo "  Extracted ${SRC} -> inputs/gpu-firmware/${f}"
+    done
+
+    for f in bdwlan.elf regdb.bin; do
+        SRC="/odm/etc/wifi/wcn7750/${f}"
+        if ! adb shell su -c "[ -f '${SRC}' ]" 2>/dev/null; then
+            echo "ERROR: Could not find ${SRC} on device" >&2
+            exit 1
+        fi
+        adb exec-out "su -c 'cat ${SRC}'" > "${REPO_DIR}/inputs/wifi-bdf/${f}"
+        echo "  Extracted ${SRC} -> inputs/wifi-bdf/${f}"
+    done
+
+    cp "${OUT_DIR}/vpu40_1v.mbn" "${REPO_DIR}/inputs/video-firmware/vpu40_1v.mbn"
+    cp "${OUT_DIR}/sensors_registry.bin" "${REPO_DIR}/inputs/sensors-registry/sensors_registry.bin"
+
+    # Verify build-time pins strictly against board/opd2515/configs/*.pins
+    for spec in "gpu-firmware.pins:inputs/gpu-firmware" "wifi-bdf.pins:inputs/wifi-bdf"; do
+        PINS="${REPO_DIR}/board/opd2515/configs/${spec%%:*}"
+        DIR="${REPO_DIR}/${spec#*:}"
+        while read -r sha sz fname; do
+            [[ -z "${sha:-}" || "$sha" == \#* ]] && continue
+            got=$(sha256_file "${DIR}/${fname}")
+            if [[ "$got" != "$sha" ]]; then
+                echo "WARNING: ${spec#*:}/${fname} SHA-256 mismatch (got ${got}, pin ${sha})" >&2
+            else
+                echo "  PIN OK: ${spec#*:}/${fname}"
+            fi
+        done < "$PINS"
+    done
+fi
 
 echo "[4/4] Done! Output files ready in: ${OUT_DIR}"
 ls -lh "${OUT_DIR}/vpu40_1v.mbn" "${OUT_DIR}/sensors_registry.bin"

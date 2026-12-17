@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# One-command incremental build + bootimg pack + 4-gate mechanical preflight audit
+# for OPPO Pad Mini (OPD2515) macOS 27.3 bring-up.
+#
+# Usage:
+#   bash scripts/build_and_audit.sh                      # Gate C fast-fail + kernel + payload + pack + 4-gate audit
+#   bash scripts/build_and_audit.sh --build-only         # Gate C fast-fail + kernel + payload only (skip pack & full audit)
+#   bash scripts/build_and_audit.sh --pack-and-audit-only # pack bootimg + 4-gate audit only
+#   bash scripts/build_and_audit.sh --audit-only         # 4-gate audit only
+#   bash scripts/build_and_audit.sh --no-audit           # build + pack without running audit or Gate C fast-fail
+#   bash scripts/build_and_audit.sh --no-fast-gate-c     # skip pre-compile Gate C fast-fail (still runs full audit at [3/3])
+#   bash scripts/build_and_audit.sh --output out/foo.img
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+ORIG_ARGS=("$@")
+AUDIT_ONLY=0
+BUILD_ONLY=0
+PACK_AND_AUDIT_ONLY=0
+RUN_AUDIT=1
+FAST_GATE_C=1
+OUTPUT_IMG="out/opd2515-stage6b.img"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --audit-only)          AUDIT_ONLY=1; shift ;;
+    --build-only)          BUILD_ONLY=1; shift ;;
+    --pack-and-audit-only) PACK_AND_AUDIT_ONLY=1; shift ;;
+    --no-audit)            RUN_AUDIT=0; FAST_GATE_C=0; shift ;;
+    --no-fast-gate-c)      FAST_GATE_C=0; shift ;;
+    --output)              OUTPUT_IMG="$2"; shift 2 ;;
+    -h|--help)
+      sed -n '2,12p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+MODE_COUNT=$((AUDIT_ONLY + BUILD_ONLY + PACK_AND_AUDIT_ONLY))
+if [[ "$MODE_COUNT" -gt 1 ]]; then
+  echo "ERROR: --audit-only, --build-only, and --pack-and-audit-only are mutually exclusive" >&2
+  exit 2
+fi
+
+# Serialize concurrent builds targeting the same work/UniXNU tree WITHOUT holding the tablet device lease.
+if [[ -z "${OPD_BUILD_LOCK_WRAPPED:-}" && "${OPD_BUILD_LOCK_BYPASS:-0}" != "1" && -f "$ROOT/scripts/device_lease.py" ]]; then
+  export OPD_BUILD_LOCK_WRAPPED=1
+  if [[ ${#ORIG_ARGS[@]} -gt 0 ]]; then
+    exec python3 "$ROOT/scripts/device_lease.py" run \
+      --resource build \
+      --build-root "$ROOT/work/UniXNU" \
+      --mode exclusive-build \
+      --owner "${OPD_LEASE_OWNER:-build_and_audit}" \
+      --wait "${OPD_BUILD_WAIT_SEC:-600}" \
+      -- bash "$0" "${ORIG_ARGS[@]}"
+  else
+    exec python3 "$ROOT/scripts/device_lease.py" run \
+      --resource build \
+      --build-root "$ROOT/work/UniXNU" \
+      --mode exclusive-build \
+      --owner "${OPD_LEASE_OWNER:-build_and_audit}" \
+      --wait "${OPD_BUILD_WAIT_SEC:-600}" \
+      -- bash "$0"
+  fi
+fi
+
+OUT_BASE="$ROOT/work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos"
+UNIXNU_EFI="$OUT_BASE/package/Build/Out/AARCH64-DEBUG/UniXNU.efi"
+PAYLOAD_IMG="$OUT_BASE/payload/payload.img"
+DARWINBOOT_EFI="$OUT_BASE/tree/build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi"
+
+if [[ -f "$ROOT/work/toolchain/env.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "$ROOT/work/toolchain/env.sh"
+elif command -v brew >/dev/null 2>&1; then
+  _LLVM_PREFIX="$(brew --prefix llvm 2>/dev/null || true)"
+  if [[ -n "$_LLVM_PREFIX" && -d "$_LLVM_PREFIX/bin" ]]; then
+    case ":$PATH:" in
+      *":$_LLVM_PREFIX/bin:"*) ;;
+      *) export PATH="$_LLVM_PREFIX/bin:$PATH" ;;
+    esac
+  fi
+  unset _LLVM_PREFIX
+fi
+
+T_START=$SECONDS
+
+if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 && "$RUN_AUDIT" -eq 1 && "$FAST_GATE_C" -eq 1 ]]; then
+  echo "==> [0/3] Fast-Fail Gate C (<1s Mac host ASan/UBSan unit test)..."
+  T0=$SECONDS
+  python3 -c '
+import sys
+sys.path.insert(0, "scripts")
+import preflight_audit as pa
+errs = pa.gate_c_host_unit_test()
+if errs:
+    print("\nFAST-FAIL GATE C FAILED:", file=sys.stderr)
+    for e in errs:
+        print(f"  - {e}", file=sys.stderr)
+    sys.exit(1)
+'
+  echo "    done in $((SECONDS - T0))s"
+fi
+
+if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 ]]; then
+  echo "==> [1/3] Building kernel & payload (./unixnu kernel && ./unixnu payload)..."
+  T1=$SECONDS
+  (cd "$ROOT/work/UniXNU" && ./unixnu kernel && ./unixnu payload)
+  echo "    done in $((SECONDS - T1))s"
+fi
+
+if [[ "$AUDIT_ONLY" -eq 0 && "$BUILD_ONLY" -eq 0 ]]; then
+  echo "==> [2/3] Packing memory-only boot image -> $OUTPUT_IMG..."
+  T2=$SECONDS
+  mkdir -p "$(dirname "$OUTPUT_IMG")"
+  python3 "$ROOT/scripts/pack_bootimg.py" \
+    --unixnu-efi "$UNIXNU_EFI" \
+    --payload "$PAYLOAD_IMG" \
+    --darwinboot-efi "$DARWINBOOT_EFI" \
+    --output "$OUTPUT_IMG"
+  echo "    done in $((SECONDS - T2))s"
+fi
+
+if [[ "$RUN_AUDIT" -eq 1 && "$BUILD_ONLY" -eq 0 ]]; then
+  echo "==> [3/3] Running pre-flight audit (scripts/preflight_audit.py)..."
+  T3=$SECONDS
+  python3 "$ROOT/scripts/preflight_audit.py" --boot-img "$OUTPUT_IMG"
+  echo "    done in $((SECONDS - T3))s"
+fi
+
+echo "==> Total elapsed: $((SECONDS - T_START))s"

@@ -1,0 +1,24 @@
+# Third-Party Licenses & Attribution Notice
+
+This repository contains original board support, drivers, patches, scripts,
+tests, and companion tools for bringing up macOS 27.3 (`26C5035r`) on OPPO Pad
+Mini (`OPD2515` / `SM8845P`).
+
+## Repository Components
+
+| Path | License | Notes |
+|---|---|---|
+| `board/`, `tools/`, `tests/`, `scripts/`, `docs/` (default) | `BSD-2-Clause-Patent` | See `LICENSE` and per-file `SPDX-License-Identifier` headers. |
+| `board/opd2515/package/qcom/` | `BSD-2-Clause-Patent` | Qualcomm IPC/RPMh/GLINK/SMEM/MDT/AudioReach/GPR helpers; portions adapted from `UniXNU`, `UniXNU-sheng`, and `UniXNU-iceland`. |
+| `board/opd2515/package/qcom_iris/` | `GPL-2.0-only` (25 files) / `BSD-2-Clause-Patent` (`QcomIrisColor.h`) | Derived from the Linux kernel Qualcomm Iris (`drivers/media/platform/qcom/iris`) driver. Full `GPL-2.0-only` text is in `LICENSES/GPL-2.0-only.txt`. |
+| `board/opd2515/scripts/*-26C5035r.json` | Metadata only | Public vtable/PAC slot offset tables referencing `26C5035r` `kernelcache` addresses (contains no Apple executable code or assets). |
+| `board/opd2515/configs/*.pins` | Metadata only | SHA-256 checksums and byte sizes for vendor firmware extracted by the user from their own `OPD2515` device. |
+
+## Upstream Projects Fetched at Build Time
+
+`scripts/setup_build.sh` and `UniXNU` fetch upstream repositories into the
+gitignored `work/` directory, each governed by its own license:
+
+- **UniXNU** (`https://github.com/UniXNU/UniXNU`) and its submodules (`DarwinBoot`, `AdrenoMetal`, `ArmCpu`, `ArmDTPlatform`, `GopFramebuffer`, `VerifiedRoot`, `XnuPrelink`, etc.)
+- **Apple Open Source** (`xnu`, `IOStorageFamily`, `IOHIDFamily`, `corecrypto-2023`, `libdispatch`, `libplatform`, `libpthread`, `AvailabilityVersions`) — Apple Public Source License (APSL) / respective licenses
+- **TianoCore EDK2** — BSD-2-Clause-Patent

@@ -1,0 +1,73 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/BootRamDisk.c b/package/UniXNUPkg/Library/UniXNULib/BootRamDisk.c
+--- a/package/UniXNUPkg/Library/UniXNULib/BootRamDisk.c
++++ b/package/UniXNUPkg/Library/UniXNULib/BootRamDisk.c
+@@ -56,6 +56,7 @@
+ STATIC UINT8                    *mBootRamDiskBase;
+ STATIC EFI_BLOCK_IO_MEDIA       mBootRamDiskMedia;
+ STATIC EFI_BLOCK_IO_PROTOCOL    mBootRamDiskBlockIo;
++STATIC EFI_HANDLE               mBootRamDiskHandle;
+ STATIC CHAR16                   mBootRamDiskStatus[64] = L"ramdisk: none";
+ 
+ STATIC
+@@ -73,6 +74,14 @@
+   )
+ {
+   return mBootRamDiskStatus;
++}
++
++EFI_HANDLE
++UniXNUGetBootRamDiskHandle (
++  VOID
++  )
++{
++  return mBootRamDiskHandle;
+ }
+ 
+ STATIC
+@@ -451,6 +460,7 @@
+     ReadUnaligned32 (mBootRamDiskBase) & 0xFFFF
+     );
+ 
++  mBootRamDiskHandle = Handle;
+   gBS->ConnectController (Handle, NULL, NULL, TRUE);
+   return EFI_SUCCESS;
+ }
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
+index 59db487..6952f18 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Config.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
+@@ -1556,9 +1556,17 @@ UniXNUConfigLoad (
+   Loaded = FALSE;
+ 
+   //
+-  // The volume UniXNU was started from wins; then every other volume.
++  // An active in-memory fastboot boot ramdisk ALWAYS wins over persistent disk
++  // volumes so tethered dev/rescue `fastboot boot` never boots a stale on-disk
++  // unixnu.toml. Otherwise the volume UniXNU was started from wins, then every
++  // other volume (e.g. LUN0 p17 unixnu_esp).
+   //
+-  if (!EFI_ERROR (gBS->HandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&Self))) {
++  if (UniXNUGetBootRamDiskHandle () != NULL) {
++    Loaded = TryVolume (Config, UniXNUGetBootRamDiskHandle ());
++  }
++
++  if (!Loaded && (Config->Error[0] == '\0') &&
++      !EFI_ERROR (gBS->HandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&Self))) {
+     Loaded = TryVolume (Config, Self->DeviceHandle);
+   }
+ 
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+--- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -459,6 +459,11 @@
+ 
+ CONST CHAR16 *
+ UniXNUGetBootRamDiskStatus (
++  VOID
++  );
++
++EFI_HANDLE
++UniXNUGetBootRamDiskHandle (
+   VOID
+   );
+ 

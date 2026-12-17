@@ -1,0 +1,264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OPD2515 Bringup <opd2515@local>
+Date: Tue, 15 Dec 2026 19:55:00 -0800
+Subject: [PATCH] opd2515: add kern.opd2515_reboot_gbl sysctl and DWC3 soft-reconnect self-heal
+
+1. Expose kern.opd2515_reboot_gbl (1=one-shot GBL 0x3d via PMK8550 sdam@7148,
+   2=PSCI reset) and kern.opd2515_usbcon_reconnect (1=trigger DWC3 soft-reconnect)
+   with CTLFLAG_ANYBODY so Wi-Fi SSH can trigger 0-button GBL reboot or recover
+   USB enumeration even when /dev/cu.usbmodemOPD25151 has dropped.
+2. Upgrade usbcon_thread() self-heal from QSCRATCH VBUS-only poke to a full
+   DCTL.RUN_STOP 0 -> DEVCTRLHLT -> 60ms VBUS drop -> re-arm EP0 -> RUN_STOP=1
+   soft-disconnect/reconnect sequence on sustained unconfigured (>=6s) or
+   U3/suspend with frozen SOFFN (>=8s), paused during Stage 7D sleep quiet mode.
+---
+ bsd/dev/sm8845_usbcon.c | 166 +++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 156 insertions(+), 10 deletions(-)
+
+diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -26,6 +26,8 @@
+ #include <vm/vm_kern.h>
+ #include <vm/vm_kern_xnu.h>
+ #include <pexpert/pexpert.h>
++#include <sys/errno.h>
++#include <sys/sysctl.h>
+ #include <sys/systm.h>
+ #include <stdarg.h>
+ 
+@@ -227,7 +229,7 @@
+ 	uint8_t line_coding[7];
+ 	uint16_t line_state;
+ 	uint64_t ep0_since;
+-	uint32_t events, resets, connects, disconnects, setups, stalls, cmd_errors, stale;
++	uint32_t events, resets, connects, disconnects, reconnects, setups, stalls, cmd_errors, stale;
+ 	uint64_t in_bytes, out_bytes;
+ 	char mon[128];
+ 	char mon_line[128];
+@@ -1042,9 +1044,9 @@
+ 	}
+ 	u.mon_cmd = 0;
+ 	if (c == 1) {
+-		note("\r\n[usbcon] status: %s addr=%u dtr=%u ev=%u rst=%u cfg_in=%lluB out=%lluB pending=%uB dsts=%08x\r\n",
++		note("\r\n[usbcon] status: %s addr=%u dtr=%u ev=%u rst=%u reconn=%u cfg_in=%lluB out=%lluB pending=%uB dsts=%08x\r\n",
+ 		    u.configured ? "configured" : "unconfigured", u.address, u.line_state & 1,
+-		    u.events, u.resets, u.in_bytes, u.out_bytes, ring_pending(), rd(DWC(DSTS)));
++		    u.events, u.resets, u.reconnects, u.in_bytes, u.out_bytes, ring_pending(), rd(DWC(DSTS)));
+ 		note("[usbcon] smp: req=%u sec_run=%u conduit=%u psci=%#x ipi_tx=%llu ipi_rx=%llu\r\n",
+ 		    armcpu_smp_requested, armcpu_smp_running, armcpu_smp_conduit,
+ 		    (unsigned)armcpu_psci[1], armcpu_ipi_sent, armcpu_ipi_interrupts);
+@@ -1743,6 +1745,7 @@
+ }
+ 
+ static uint64_t usbcon_quiet_until;
++static uint32_t usbcon_sysctl_req; /* 1=reboot gbl, 2=reboot plain, 3=soft reconnect */
+ 
+ void
+ sm8845_usbcon_set_quiet(uint32_t sec)
+@@ -1762,8 +1765,126 @@
+ }
+ 
+ static void
++usbcon_soft_reconnect(const char *why)
++{
++	if (u.state != S_RUN || u.busy_wait || u.dwc == 0 || u.qs == 0) {
++		return;
++	}
++	u.reconnects++;
++	note("\r\n[usbcon] soft-reconnect #%u (%s, cfg=%u dsts=%08x)\r\n",
++	    u.reconnects, why, u.configured, rd(DWC(DSTS)));
++
++	os_atomic_store(&in_op, 1, release);
++	bus_reset(false);
++	if (rd(DWC(DCTL)) & RUN_STOP) {
++		set_bits(DWC(DCTL), RUN_STOP, 0);
++		(void)wait_bits(DWC(DSTS), DEVCTRLHLT, DEVCTRLHLT, 100000, 100);
++	}
++	/* Briefly drop QSCRATCH VBUS/session-valid so host/hub sees a clean detach. */
++	set_bits(QS(QS_HS_PHY), (1u << 20) | (1u << 28), 0);
++	set_bits(QS(QS_SS_PHY), 1u << 24, 0);
++	dsb();
++	os_atomic_store(&in_op, 0, release);
++
++	delay_for_interval(60, NSEC_PER_MSEC);
++
++	os_atomic_store(&in_op, 1, release);
++	set_bits(QS(QS_SS_PHY), 0, 1u << 24);
++	set_bits(QS(QS_HS_PHY), 0, (1u << 20) | (1u << 28));
++	dsb();
++	for (uint32_t pass = 0; pass < 4u; pass++) {
++		uint32_t evc = rd(DWC(GEVNTCOUNT)) & 0xfffcu;
++		if (evc == 0) {
++			break;
++		}
++		if (evc > EV_BYTES) {
++			evc = EV_BYTES;
++		}
++		u.ev_pos = (u.ev_pos + evc) % EV_BYTES;
++		wr(DWC(GEVNTCOUNT), evc);
++	}
++	u.mps = 64;
++	u.high_speed = 1;
++	(void)ep_config(0, E_CONTROL, 64, true, 0);
++	(void)ep_config(1, E_CONTROL, 64, true, 0);
++	wr(DWC(DALEPENA), 3);
++	wr(DWC(DEVTEN), (1u << 0) | (1u << 1) | (1u << 2) | (1u << 9));
++	arm_setup();
++	set_bits(DWC(DCTL), (0xfu << 1) | (0xfu << 5) | (0xfu << 9), RUN_STOP);
++	(void)wait_bits(DWC(DSTS), DEVCTRLHLT, 0, 100000, 100);
++	os_atomic_store(&in_op, 0, release);
++}
++
++static int
++sysctl_opd2515_reboot_gbl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int val = (u.sdam_probed && !u.sdam_wr_ok) ? -1 : 0;
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err != 0 || req->newptr == USER_ADDR_NULL || val == 0) {
++		return err;
++	}
++	if (val != 1 && val != 2) {
++		return EINVAL;
++	}
++	if (val == 1) {
++		if (!u.sdam_probed) {
++			sdam71_probe_ro();
++		}
++		if (!u.sdam_wr_ok || u.sdam_apid < 0 || !u.sdam_obs || !u.sdam_chn) {
++			return ENODEV;
++		}
++	}
++	if (u.state == S_RUN) {
++		os_atomic_store(&usbcon_quiet_until, 0ull, release);
++		os_atomic_store(&usbcon_sysctl_req, (uint32_t)val, release);
++		return 0;
++	}
++	delay_for_interval(80, NSEC_PER_MSEC);
++	if (val == 1) {
++		reboot_with_sdam_reason(REBOOT_REASON_GBL, "gbl");
++	} else {
++		psci_system_reset();
++	}
++	return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, opd2515_reboot_gbl,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, sysctl_opd2515_reboot_gbl, "I",
++    "OPD2515 one-shot GBL reboot (1=GBL 0x3d, 2=PSCI reset)");
++
++static int
++sysctl_opd2515_usbcon_reconnect SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int val = (int)u.reconnects;
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err != 0 || req->newptr == USER_ADDR_NULL || val == 0) {
++		return err;
++	}
++	if (val != 1) {
++		return EINVAL;
++	}
++	if (u.state != S_RUN) {
++		return ENODEV;
++	}
++	os_atomic_store(&usbcon_quiet_until, 0ull, release);
++	os_atomic_store(&usbcon_sysctl_req, 3u, release);
++	return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, opd2515_usbcon_reconnect,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, sysctl_opd2515_usbcon_reconnect, "I",
++    "OPD2515 DWC3 USB console soft-reconnect trigger (1=reconnect)");
++
++static void
+ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+ {
++	uint64_t uncfg_since = 0;
++	uint64_t susp_since = 0;
++	uint64_t last_reconn_us = 0;
++	uint32_t last_soffn = 0;
++
+ 	while (u.state == S_RUN) {
+ 		os_atomic_store(&in_op, 1, release);
+ 		uint32_t n = poll_events();
+@@ -1771,16 +1892,25 @@
+ 		uint32_t moved = pump();
+ 		os_atomic_store(&in_op, 0, release);
+ 		run_monitor_cmd();
+-		uint32_t ms = (n || moved) ? 1u : 4u;
+-		/* Self-heal QSCRATCH VBUS session valid if PMIC INPUT_SUSPEND briefly drops Type-C VBUS */
+-		if (!u.configured) {
+-			static uint32_t uncfg_ticks = 0;
+-			if (++uncfg_ticks >= 750u) {
+-				uncfg_ticks = 0;
+-				set_bits(QS(QS_SS_PHY), 0, 1u << 24);
+-				set_bits(QS(QS_HS_PHY), 0, (1u << 20) | (1u << 28));
+-			}
++
++		uint32_t sreq = os_atomic_xchg(&usbcon_sysctl_req, 0u, acq_rel);
++		if (sreq == 1u) {
++			/* Give SSH/userspace time to receive sysctl exit status before SoC reset. */
++			delay_for_interval(80, NSEC_PER_MSEC);
++			reboot_with_sdam_reason(REBOOT_REASON_GBL, "gbl");
++		} else if (sreq == 2u) {
++			delay_for_interval(80, NSEC_PER_MSEC);
++			note("\r\n[usbcon] sysctl reboot: resetting via PSCI SYSTEM_RESET...\r\n");
++			flush_tx_before_reset();
++			psci_system_reset();
++		} else if (sreq == 3u) {
++			uncfg_since = 0;
++			susp_since = 0;
++			last_reconn_us = now_us();
++			usbcon_soft_reconnect("sysctl");
+ 		}
++
++		uint32_t ms = (n || moved) ? 1u : 4u;
+ 		if (n || moved) {
+ 			if (os_atomic_load(&usbcon_quiet_until, relaxed) != 0) {
+ 				os_atomic_store(&usbcon_quiet_until, 0ull, release);
+@@ -1795,6 +1925,43 @@
+ 				}
+ 			}
+ 		}
++
++		/* Auto soft-reconnect on sustained disconnect or host U3 suspend (disabled during sleep quiet). */
++		if (os_atomic_load(&usbcon_quiet_until, acquire) != 0) {
++			uncfg_since = 0;
++			susp_since = 0;
++		} else {
++			uint64_t now = now_us();
++			uint32_t dsts = rd(DWC(DSTS));
++			uint32_t lnkst = (dsts >> 18) & 0xfu;
++			uint32_t soffn = (dsts >> 3) & 0x3fffu;
++			if (!u.configured) {
++				susp_since = 0;
++				if (uncfg_since == 0) {
++					uncfg_since = now;
++				} else if (now - uncfg_since >= 6000000ULL &&
++				    (last_reconn_us == 0 || now - last_reconn_us >= 8000000ULL)) {
++					uncfg_since = now;
++					last_reconn_us = now;
++					usbcon_soft_reconnect("unconfigured-timeout");
++				}
++			} else {
++				uncfg_since = 0;
++				if ((lnkst == 3u || lnkst == 4u) && soffn == last_soffn) {
++					if (susp_since == 0) {
++						susp_since = now;
++					} else if (now - susp_since >= 8000000ULL &&
++					    (last_reconn_us == 0 || now - last_reconn_us >= 10000000ULL)) {
++						susp_since = 0;
++						last_reconn_us = now;
++						usbcon_soft_reconnect("link-suspended");
++					}
++				} else {
++					susp_since = 0;
++					last_soffn = soffn;
++				}
++			}
++		}
+ 		delay_for_interval(ms, NSEC_PER_MSEC);
+ 	}
+ 	thread_terminate(current_thread());

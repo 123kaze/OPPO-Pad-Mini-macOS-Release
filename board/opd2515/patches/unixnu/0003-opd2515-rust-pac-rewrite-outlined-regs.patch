@@ -1,0 +1,19 @@
+# OPD2515: Allow Rust outlined tail-call PAC rewrite for registers x0..x28
+# (needed by newer LLVM 23 outliner / corecrypto / AdrenoMetal builds).
+#
+# Apply inside work/UniXNU (base commit 46e7331):
+#   git apply board/opd2515/patches/unixnu/0003-opd2515-rust-pac-rewrite-outlined-regs.patch
+
+diff --git a/scripts/rust-pac-rewrite.py b/scripts/rust-pac-rewrite.py
+index 04ab243..9e8cc8f 100755
+--- a/scripts/rust-pac-rewrite.py
++++ b/scripts/rust-pac-rewrite.py
+@@ -441,7 +441,7 @@ def verify_tail_call_br(
+     if cur < sym_start:
+         if 0 <= tracked <= 7:
+             return 'leaf_arg'
+-        if 'OUTLINED_FUNCTION_' in sym_name and 0 <= tracked <= 17:
++        if 'OUTLINED_FUNCTION_' in sym_name and 0 <= tracked <= 28:
+             return 'outlined_tail_call'
+     return None
+ 

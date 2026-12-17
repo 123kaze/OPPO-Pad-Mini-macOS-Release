@@ -1,0 +1,11 @@
+# WCN7750 SNOC Wi-Fi Board Data File (BDF) and Regulatory DB SHA-256 pins for OPPO Pad Mini (OPD2515).
+# Zero proprietary blobs are committed to Git; local builds supply them from
+# inputs/wifi-bdf/ (gitignored). build-opd2515-drivers.py verifies SHA-256 and exact
+# byte sizes against this file before generating the local gitignored BDF object.
+#
+# Pulled read-only from OPD2515 ColorOS /odm/etc/wifi/wcn7750/:
+#   bdwlan.elf  OPD2515 PCB/FEM/LNA/antenna BDF (Board version 8 0 0 0 1, ELF32)
+#   regdb.bin   OPD2515 regulatory database (magic 14 ba 14 00)
+
+0c9ba425cf0fdc86dec94f23768d1c6d1674e87d7c883eacf00c6050de4eccb7 125396 bdwlan.elf
+0f7694c257c15496546798277fbf960ca72a0d134197b85c7bd26d9e952062b5 24278 regdb.bin

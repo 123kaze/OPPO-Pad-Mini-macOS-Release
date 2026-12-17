@@ -1,0 +1,18 @@
+# Ordered OPD2515 board-specific XNU patches (applied after arch, soc, and os).
+0006-sm8845-dwc3-usb-cdc-console.patch
+0007-sm8845-ufs-readonly-probe.patch
+0008-user-pmap-47bit-t0sz.patch
+0009-darwin26-4k-dyld-pager-and-abi.patch
+0010-sm8845-ufs-data-window-store.patch
+0011-sm8845-ufs-multilun-readonly.patch
+0012-wifi-kev-cluster-mbuf.patch
+0013-opd2515-cpu-idle-helper.patch
+0014-opd2515-psci-cpu-idle.patch
+0015-opd2515-awdl-allow-wifip2pd.patch
+0016-opd2515-usbcon-sysctl-gbl-and-reconnect.patch
+0017-opd2515-arm-crypto-isar0.patch
+0018-opd2515-ufs-fast-probe-and-diag.patch
+0019-opd2515-ufs-multislot-irq.patch
+0020-opd2515-pe-halt-restart-psci.patch
+0021-opd2515-vm-align-64bit-user-va-16k.patch
+0022-opd2515-system-data-flag-and-bindfs-root-name.patch

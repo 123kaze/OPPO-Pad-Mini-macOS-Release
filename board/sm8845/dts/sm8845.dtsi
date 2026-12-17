@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+//
+// Qualcomm SM8845P ("Alor" / Molokai / canoe, soc_id 727) SoC description.
+// Hardware values verified against live OPD2515 device tree (capture/live.dts).
+
+/ {
+    interrupt-parent = <&intc>;
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    cpus {
+        #address-cells = <2>;
+        #size-cells = <0>;
+        timebase-frequency = <0x124f800>; // 19.2 MHz
+
+        // Cluster 0: 6 Oryon M cores (MPIDR Aff1 = 0..5, Aff2 = 0)
+        cpu0: cpu@0 {
+            device_type = "cpu";
+            compatible = "arm,armv8";
+            reg = <0x0 0x0>;
+            enable-method = "psci";
+            unixnu,cluster-type = "E";
+        };
+
+        cpu1: cpu@100 {
+            device_type = "cpu";
+            compatible = "arm,armv8";
+            reg = <0x0 0x100>;
+            enable-method = "psci";
+            unixnu,cluster-type = "E";
+        };
+
+        cpu2: cpu@200 {
+            device_type = "cpu";
+            compatible = "arm,armv8";
+            reg = <0x0 0x200>;
+            enable-method = "psci";
+            unixnu,cluster-type = "E";
+        };
+
+        cpu3: cpu@300 {
+            device_type = "cpu";
+            compatible = "arm,armv8";
+            reg = <0x0 0x300>;
+            enable-method = "psci";
+            unixnu,cluster-type = "E";
+        };
+
+        cpu4: cpu@400 {
+            device_type = "cpu";
+            compatible = "arm,armv8";
+            reg = <0x0 0x400>;
+            enable-method = "psci";
+            unixnu,cluster-type = "E";
+        };
+
+        cpu5: cpu@500 {
+            device_type = "cpu";
+            compatible = "arm,armv8";
+            reg = <0x0 0x500>;
+            enable-method = "psci";
+            unixnu,cluster-type = "E";
+        };
+
+        // Cluster 1: 2 Oryon P cores (MPIDR Aff2 = 1, Aff1 = 0..1)
+        cpu6: cpu@10000 {
+            device_type = "cpu";
+            compatible = "arm,armv8";
+            reg = <0x0 0x10000>;
+            enable-method = "psci";
+            unixnu,cluster-type = "P";
+        };
+
+        cpu7: cpu@10100 {
+            device_type = "cpu";
+            compatible = "arm,armv8";
+            reg = <0x0 0x10100>;
+            enable-method = "psci";
+            unixnu,cluster-type = "P";
+        };
+    };
+
+    psci {
+        compatible = "arm,psci-1.0";
+        method = "smc";
+    };
+
+    timer {
+        compatible = "arm,armv8-timer";
+        interrupt-parent = <&intc>;
+        interrupts = <0x1 0xd 0xff08>,
+                     <0x1 0xe 0xff08>,
+                     <0x1 0xb 0xff08>,
+                     <0x1 0xa 0xff08>;
+        clock-frequency = <0x124f800>;
+    };
+
+    soc: soc {
+        compatible = "simple-bus";
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        // ArmCpu looks up /arm-io/intc and expects exact 11-byte "arm,gic-v3",
+        // 2 reg pairs (GICD + GICR), and u64 redistributor-stride.
+        intc: interrupt-controller@17000000 {
+            unixnu,adt-name = "intc";
+            compatible = "arm,gic-v3";
+            #interrupt-cells = <3>;
+            interrupt-controller;
+            redistributor-stride = <0x0 0x40000>;
+            reg = <0x0 0x17000000 0x0 0x10000>,
+                  <0x0 0x17080000 0x0 0x200000>;
+        };
+    };
+};

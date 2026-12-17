@@ -1,0 +1,9 @@
+schema_version = 2
+
+[soc]
+name = "SM8845"
+description = "Qualcomm SM8845 / SM8845P (Alor / Molokai / canoe, soc_id 727)"
+source = "OPPO Pad Mini (OPD2515) live device tree capture (capture/live.dts)"
+
+[components]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink"]

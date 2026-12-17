@@ -1,0 +1,15 @@
+# Adreno 829 (gen80900, SM8845P Alor) GPU firmware SHA-256 pins for OPPO Pad Mini (OPD2515).
+#
+# Firmware binaries are proprietary and NEVER committed to Git; they stay locally under
+# inputs/gpu-firmware/ (gitignored). build-opd2515-drivers.py verifies SHA-256 and exact
+# byte sizes against this file before generating the local gitignored firmware object.
+#
+# Pulled read-only from OPD2515 ColorOS /vendor/firmware/:
+#   gen80900_gmu.bin  GMU CM3 firmware (version 0x50030019 = 5.3.25)
+#   gen80900_sqe.fw   3D CP SQE microcode
+#   gen80900_zap.mbn  TrustZone PAS 13 ZAP shader (ELF32 QDSP6)
+#
+# <sha256>                                                          <bytes>  <filename>
+13c46730ff4a0e1e5ce9afe5e98c3600854d151caef81dc7c9cc38ce47b5bdcf    111686   gen80900_gmu.bin
+c5d6aa500f7c1f3b64bbb185dbf61f82fb34d923932e9b754864878abd27d2e5    122452   gen80900_sqe.fw
+2d2219509c766ce6d0a060fa3103005032351d61eba7de9adfd949233f112f0b     12088   gen80900_zap.mbn

@@ -1,0 +1,94 @@
+# SM8845P / OPD2515 (docs/21 Phase B1/B2.2):
+# 1. Trim ufs_probe_thread initial sleep 1500ms -> 50ms and emit `[boot-ms] ufs_ready`.
+# 2. Track read_ops/read_blocks and export read-only `sm8845_ufs_dump_diag()`
+#    for live UFSHC IE/IS/UTRIACR inspection prior to GIC SPI 265 IRQ bring-up.
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -52,6 +52,7 @@ extern uint64_t kvtophys(vm_offset_t va);
+ #define REG_HCE             0x34u
+ #define REG_UECPA           0x38u
+ #define REG_UECDL           0x3cu
++#define REG_UTRIACR         0x4cu
+ #define REG_UTRLBA          0x50u
+ #define REG_UTRLBAU         0x54u
+ #define REG_UTRLDBR         0x58u
+@@ -126,6 +127,8 @@ static uint64_t g_data_win_last;
+ static uint64_t g_write_ops;
+ static uint64_t g_write_blocks;
+ static uint64_t g_sync_ops;
++static uint64_t g_read_ops;
++static uint64_t g_read_blocks;
+ 
+ static inline uint32_t
+ rd32(vm_offset_t a)
+@@ -669,7 +672,7 @@ ufs_probe_thread(__unused void *arg, __unused wait_result_t wr_)
+ 	const char *err = NULL;
+ 	uint64_t lun0_blocks = 0;
+ 
+-	delay_for_interval(1500, NSEC_PER_MSEC);
++	delay_for_interval(50, NSEC_PER_MSEC);
+ 
+ 	uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
+ 	g_dline = 4u << ((ctr >> 16) & 0xfu);
+@@ -842,6 +845,7 @@ ufs_probe_thread(__unused void *arg, __unused wait_result_t wr_)
+ 		g_lun0_blocks = lun0_blocks;
+ 		g_lun_blocks[0] = lun0_blocks;
+ 		__atomic_store_n(&g_ready, 1u, __ATOMIC_RELEASE);
++		printf("[boot-ms] ufs_ready t=%llu lun0_mib=%llu\n", now_us() / 1000ULL, (lun0_blocks * BLOCK_SIZE) >> 20);
+ 	}
+ 	lck_mtx_unlock(&ufs_mtx);
+ 	thread_terminate(current_thread());
+@@ -857,6 +861,7 @@ int sm8845_ufs_set_data_window(uint64_t first_lba, uint64_t blocks, int rw);
+ int sm8845_ufs_write_blocks(uint64_t lba, uint32_t count, const void *src, int fua);
+ int sm8845_ufs_sync(void);
+ void sm8845_ufs_store_stats(uint64_t *writes, uint64_t *blocks, uint64_t *syncs);
++void sm8845_ufs_dump_diag(void);
+ 
+ int
+ sm8845_ufs_wait_ready(uint32_t timeout_ms, uint64_t *out_blocks, uint32_t *out_block_size)
+@@ -894,6 +899,8 @@ sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst)
+ 		}
+ 		memcpy(out + (size_t)done * BLOCK_SIZE, (const void *)g_buf, (size_t)chunk * BLOCK_SIZE);
+ 		done += chunk;
++		g_read_ops++;
++		g_read_blocks += chunk;
+ 	}
+ 	lck_mtx_unlock(&ufs_mtx);
+ 	return 0;
+@@ -1054,6 +1061,8 @@ sm8845_ufs_read_blocks_lun(uint32_t lun, uint64_t lba, uint32_t count, void *dst
+ 		}
+ 		memcpy(out + (size_t)done * BLOCK_SIZE, (const void *)g_buf, (size_t)chunk * BLOCK_SIZE);
+ 		done += chunk;
++		g_read_ops++;
++		g_read_blocks += chunk;
+ 	}
+ 	lck_mtx_unlock(&ufs_mtx);
+ 	return 0;
+@@ -1139,6 +1148,26 @@ sm8845_ufs_store_stats(uint64_t *writes, uint64_t *blocks, uint64_t *syncs)
+ 	if (syncs) *syncs = g_sync_ops;
+ }
+ 
++void
++sm8845_ufs_dump_diag(void)
++{
++	extern void sm8845_usbcon_printf(const char *fmt, ...);
++	if (!g_hc) {
++		sm8845_usbcon_printf("\r\n[ufs] hc not mapped\r\n");
++		return;
++	}
++	uint32_t cap = rd32(g_hc + REG_CAP);
++	uint32_t ver = rd32(g_hc + REG_VER);
++	uint32_t hcs = rd32(g_hc + REG_HCS);
++	uint32_t ie = rd32(g_hc + REG_IE);
++	uint32_t is = rd32(g_hc + REG_IS);
++	uint32_t dbr = rd32(g_hc + REG_UTRLDBR);
++	uint32_t rsr = rd32(g_hc + REG_UTRLRSR);
++	uint32_t iacr = rd32(g_hc + REG_UTRIACR);
++	sm8845_usbcon_printf("\r\n[ufs] diag: CAP=%#x(nutrs=%u) VER=%#x HCS=%#x IE=%#x IS=%#x DBR=%#x RSR=%#x UTRIACR=%#x qd=1 irq=0 rd=%llu(%llu blks) wr=%llu(%llu blks) sync=%llu\r\n",
++	    cap, (cap & 0x1fu) + 1u, ver, hcs, ie, is, dbr, rsr, iacr, g_read_ops, g_read_blocks, g_write_ops, g_write_blocks, g_sync_ops);
++}
++
+ void
+ sm8845_ufs_init(void)
+ {

@@ -1,0 +1,20 @@
+# SM8845P / Alor has two Oryon clusters (Aff2=0: 0x000..0x500, Aff2=1: 0x10000..0x10100)
+# with Aff0=0 on every core. Preserve Aff2:Aff1:Aff0 (0xFFFFFF) in LowResetVectorBase
+# when matching MPIDR_EL1 against CPU_PHYS_ID so secondary CPUs woken by PSCI CPU_ON
+# find their own cpu_data_t instead of aliasing CPU 0.
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -145,11 +145,7 @@
+ 	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
+ 	add		x19, x19, EXT(ResetHandlerData)@pageoff
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+-#if HAS_CLUSTER
+-	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1
+-#else
+-	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
+-#endif
++	and		x0, x15, #0xFFFFFF					// Preserve Aff2:Aff1:Aff0 (dual-cluster SM8845P)
+ 	ldr		x1, [x19, CPU_DATA_ENTRIES]			// Load start of data entries
+ 	add		x3, x1, MAX_CPUS * 16				// end addr of data entries = start + (16 * MAX_CPUS)
+ Lcheck_cpu_data_entry:

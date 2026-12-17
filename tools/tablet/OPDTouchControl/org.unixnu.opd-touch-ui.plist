@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.unixnu.opd-touch-ui</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/OPDTouchControl.app/Contents/MacOS/OPDTouchControl</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>StandardOutPath</key>
+    <string>/tmp/opd-touch-ui.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/opd-touch-ui.log</string>
+</dict>
+</plist>

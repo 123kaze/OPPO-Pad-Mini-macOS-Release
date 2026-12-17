@@ -1,0 +1,5 @@
+# Local SM8845 SoC profile inside this repository (board/sm8845).
+[[source]]
+name = "sm8845"
+kind = "soc"
+local = "../sm8845"

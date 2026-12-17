@@ -1,0 +1,11 @@
+# Example local machine build configuration for work/UniXNU/unixnu.local.toml.
+# Copy to work/UniXNU/unixnu.local.toml (gitignored) and adjust paths for your Mac.
+[build]
+device = "../../board/opd2515"
+# Point to your LLVM 23 bin directory (e.g. Homebrew `/opt/homebrew/opt/llvm/bin`
+# or a portable tarball under `../toolchain/LLVM-23.1.5-macOS-ARM64/bin`).
+clang_bin = "/opt/homebrew/opt/llvm/bin"
+unique_chip_id = "0000060525150001"
+owner_trust_cache = "out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime/opd2515-owner-trust-gpu.bundle"
+gpu_addon = "out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime/opd2515-gpu-addon.bin"
+data_ramdisk = "out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime/data-306g.dbr"

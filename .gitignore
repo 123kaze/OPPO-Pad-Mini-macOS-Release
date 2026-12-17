@@ -1,6 +1,9 @@
-# Decompressed local working images (re-generated from releases/*.zst)
+# Decompressed local working images & custom Data seeds
 releases/*.img
 releases/*.raw
+releases/seeds/
+*.dbr
+*.dbr.zst
 esp-stage/
 esp-backup/
 vendor-fw-out/

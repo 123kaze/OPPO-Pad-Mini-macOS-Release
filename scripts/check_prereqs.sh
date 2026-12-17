@@ -9,6 +9,61 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PASS_CNT=0
 WARN_CNT=0
 FAIL_CNT=0
+DATA_GIB=306
+DATA_GIB_EXPLICIT=0
+SEED_FILE=""
+
+usage() {
+    cat <<'EOF'
+Usage: bash scripts/check_prereqs.sh [options]
+
+Options:
+  --data-gib N   Check p16 unixnu capacity against a custom N GiB Data seed
+                 (3..1024, e.g. 96 or 128 for 256 GB models; default: 306).
+  --seed FILE    Auto-read Data seed size & verify UUID from a DBRDISK1 .dbr
+                 (or .dbr.zst) file.
+  -h, --help     Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --data-gib)
+            [[ $# -ge 2 ]] || { echo "ERROR: --data-gib requires an integer" >&2; exit 2; }
+            DATA_GIB="$2"; DATA_GIB_EXPLICIT=1; shift 2 ;;
+        --seed)
+            [[ $# -ge 2 ]] || { echo "ERROR: --seed requires a file path" >&2; exit 2; }
+            SEED_FILE="$2"; DATA_GIB_EXPLICIT=1; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "ERROR: unknown option: $1" >&2; usage; exit 2 ;;
+    esac
+done
+
+if [[ -n "$SEED_FILE" ]]; then
+    if [[ ! -f "$SEED_FILE" ]]; then
+        echo "ERROR: Seed file not found: $SEED_FILE" >&2
+        exit 2
+    fi
+    DATA_GIB=$(python3 - "$SEED_FILE" <<'PY'
+import pathlib, shutil, struct, subprocess, sys
+p = pathlib.Path(sys.argv[1])
+if p.suffix == ".zst" or p.read_bytes()[:4] == b"\x28\xb5\x2f\xfd":
+    if not shutil.which("zstd"):
+        sys.exit("ERROR: zstd is required to inspect .dbr.zst")
+    data = subprocess.run(["zstd", "-d", "-c", "-q", str(p)], capture_output=True).stdout[:32]
+else:
+    data = p.read_bytes()[:32]
+if len(data) < 32 or data[:8] != b"DBRDISK1":
+    sys.exit("ERROR: invalid DBRDISK1 seed header")
+print(struct.unpack_from("<Q", data, 16)[0] // (1024**3))
+PY
+    )
+fi
+
+if ! [[ "$DATA_GIB" =~ ^[0-9]+$ ]] || [[ "$DATA_GIB" -lt 3 || "$DATA_GIB" -gt 1024 ]]; then
+    echo "ERROR: --data-gib must be an integer between 3 and 1024 (got: $DATA_GIB)" >&2
+    exit 2
+fi
 
 ok()   { printf "  \033[1;32m[PASS]\033[0m %s\n" "$1"; PASS_CNT=$((PASS_CNT + 1)); }
 warn() { printf "  \033[1;33m[WARN]\033[0m %s\n" "$1"; WARN_CNT=$((WARN_CNT + 1)); }
@@ -70,6 +125,24 @@ else
     fail "缺少 releases/SHA256SUMS.txt"
 fi
 
+if [[ -n "$SEED_FILE" ]]; then
+    if python3 - "$SEED_FILE" "${REPO_DIR}/scripts" <<'PY' >/dev/null 2>&1
+import pathlib, sys, tempfile
+sys.path.insert(0, sys.argv[2])
+import patch_bootimg_args as p
+with tempfile.TemporaryDirectory() as td:
+    plain = p.materialize_seed(pathlib.Path(sys.argv[1]), pathlib.Path(td))
+    p.inspect_dbr(plain)
+PY
+    then
+        ok "自定义种子校验通过: $(basename "$SEED_FILE") (${DATA_GIB} GiB, UUID 匹配)"
+    else
+        fail "自定义种子校验失败: $SEED_FILE（请确认是合法 DBRDISK1 且 UUID 为 5D3CFD95-EC1B-400C-9CB9-58D9ADC72197）"
+    fi
+elif [[ "$DATA_GIB_EXPLICIT" -eq 1 ]]; then
+    info "已指定自定义目标 Data 容量: ${DATA_GIB} GiB"
+fi
+
 echo ""
 echo "[2/3] 实机连接状态探测（只读，不阻塞）"
 DETECTED_MODE="none"
@@ -114,6 +187,8 @@ if [[ "$DETECTED_MODE" == "none" ]] && command -v adb >/dev/null 2>&1; then
 
         if [[ "$MODEL" == *"OPD2515"* || "$DEVICE" == *"OP6548L1"* || "$DEVICE" == *"OPD2515"* ]]; then
             ok "机型核验通过：确认为 OPPO Pad Mini (OPD2515 / OP6548L1)"
+        elif [[ "$MODEL" == *"OPD2516"* || "$DEVICE" == *"OPD2516"* ]]; then
+            fail "检测到 OPPO Pad Mini 柔光版/衍生型号 '${MODEL:-?}' (${DEVICE:-?})！当前镜像仅实机验证 OPD2515，暂未确认 OPD2516 面板/硬件差异，请勿盲目引导并欢迎在 GitHub Issue 回传 getprop 以便补充适配。"
         else
             fail "机型不匹配（当前: model=${MODEL:-?} device=${DEVICE:-?}）！本镜像仅实机适配 OPPO Pad Mini (OPD2515)，严禁在其他机型上盲目引导！"
         fi
@@ -140,17 +215,45 @@ if [[ "$DETECTED_MODE" == "none" ]] && command -v adb >/dev/null 2>&1; then
                 warn "未在 /mnt/vendor/persist/efisp/ 检测到 GBL/SuperFb BOOTENTRIES，请先确认 GBL 引导环境已就绪"
             fi
 
+            SDA_BYTES=$(adb shell su -c "blockdev --getsize64 /dev/block/sda 2>/dev/null" 2>/dev/null | tr -d '\r' || true)
+            if [[ "$SDA_BYTES" =~ ^[0-9]+$ ]]; then
+                SDA_GIB=$(python3 -c "print(f'{int(${SDA_BYTES}) / (1024**3):.1f}')" 2>/dev/null || echo "?")
+                info "UFS LUN0 (/dev/block/sda) 总容量: ${SDA_GIB} GiB（当前目标 Data 种子: ${DATA_GIB} GiB）"
+            fi
+
             P16=$(adb shell su -c "ls -l /dev/block/by-name/unixnu 2>/dev/null" 2>/dev/null | tr -d '\r' || true)
             if [[ -n "$P16" ]]; then
                 ok "检测到 macOS 系统分区 unixnu: ${P16}"
                 P16_BYTES=$(adb shell su -c "blockdev --getsize64 /dev/block/by-name/unixnu 2>/dev/null" 2>/dev/null | tr -d '\r' || true)
                 if [[ "$P16_BYTES" =~ ^[0-9]+$ ]]; then
-                    P16_GIB=$(python3 -c "print(f'{int(${P16_BYTES}) / (1024**3):.2f}')" 2>/dev/null || echo "?")
-                    # 20 GiB front root guard + 306.01 GiB SHNGDATA + 1 GiB tail guard = 351,124,025,344 B (~327.01 GiB)
-                    if [[ "$P16_BYTES" -ge 351124025344 ]]; then
-                        ok "unixnu 容量充足: ${P16_GIB} GiB（满足 20 GiB 根区 + 306 GiB 持久化 Data + 1 GiB 尾部护栏）"
+                    read -r P16_GIB MIN_BYTES MIN_GIB MAX_FIT_GIB <<< "$(python3 - "$P16_BYTES" "$DATA_GIB" <<'PY'
+import sys
+p16 = int(sys.argv[1])
+d = int(sys.argv[2])
+GIB = 1024**3
+def need(gib):
+    pages = gib * GIB // 4096
+    bb = (pages + 32767) // 32768
+    return 20 * GIB + (1 + bb + pages) * 4096 + 1 * GIB
+min_b = 351124025344 if d == 306 else need(d)
+fit = 0
+for g in range(1024, 2, -1):
+    if need(g) <= p16:
+        fit = g
+        break
+print(f"{p16 / GIB:.2f} {min_b} {min_b / GIB:.3f} {fit}")
+PY
+                    )"
+                    if [[ "$P16_BYTES" -ge "$MIN_BYTES" ]]; then
+                        ok "unixnu 容量充足: ${P16_GIB} GiB（满足 20 GiB 根区 + ${DATA_GIB} GiB 持久化 Data + 1 GiB 尾部护栏）"
+                    elif [[ "$DATA_GIB_EXPLICIT" -eq 0 && "$MAX_FIT_GIB" -ge 3 ]]; then
+                        fail "unixnu 容量为 ${P16_GIB} GiB，不足以容纳默认 306 GiB 种子（需 >= 327.01 GiB）"
+                        info "若你使用的是 256 GB 机型或自定义分区，当前 unixnu 最大可容纳约 ${MAX_FIT_GIB} GiB Data 种子："
+                        info "  体检: bash scripts/check_prereqs.sh --data-gib ${MAX_FIT_GIB}  (或 --seed data-${MAX_FIT_GIB}g.dbr.zst)"
+                        info "  启动: bash scripts/boot_macos.sh --seed data-<N>g.dbr.zst [--init-data]"
+                        info "  详见: docs/FIRST_TIME_INSTALL.md（256 GB 机型说明）"
                     else
-                        fail "unixnu 容量仅 ${P16_GIB} GiB（默认 306 GiB 持久化种子要求 >= 327.01 GiB / 建议 328 GiB，需 512 GB 机型；详见 docs/FIRST_TIME_INSTALL.md）"
+                        fail "unixnu 容量仅 ${P16_GIB} GiB（${DATA_GIB} GiB 种子要求 >= ${MIN_GIB} GiB / 建议 $((DATA_GIB + 22)) GiB；详见 docs/FIRST_TIME_INSTALL.md）"
                     fi
                 fi
                 ROOT_MAGIC=$(adb shell su -c "dd if=/dev/block/by-name/unixnu bs=8 count=1 2>/dev/null | tr -cd 'A-Za-z0-9'" 2>/dev/null | tr -d '\r' || true)
@@ -162,9 +265,17 @@ if [[ "$DETECTED_MODE" == "none" ]] && command -v adb >/dev/null 2>&1; then
                 # Offset 20 GiB = 5,242,880 * 4096 B blocks
                 DATA_MAGIC=$(adb shell su -c "dd if=/dev/block/by-name/unixnu bs=4096 skip=5242880 count=1 2>/dev/null | head -c 8 | tr -cd 'A-Za-z0-9'" 2>/dev/null | tr -d '\r' || true)
                 if [[ "$DATA_MAGIC" == "SHNGDATA" ]]; then
-                    ok "unixnu 中段 306 GiB 持久化 Data 卷 (SHNGDATA) 已初始化，日常可直接运行 bash scripts/boot_macos.sh"
+                    if [[ "$DATA_GIB_EXPLICIT" -eq 1 ]]; then
+                        ok "unixnu 中段持久化 Data 卷 (SHNGDATA) 已初始化，日常请运行 bash scripts/boot_macos.sh --seed <你的${DATA_GIB}G种子>"
+                    else
+                        ok "unixnu 中段 306 GiB 持久化 Data 卷 (SHNGDATA) 已初始化，日常可直接运行 bash scripts/boot_macos.sh"
+                    fi
                 else
-                    warn "unixnu 中段 SHNGDATA 尚未初始化（首次全新装机正常现象）：首次进入 GBL Fastboot 时请运行一次 bash scripts/boot_macos.sh --init-data"
+                    if [[ "$DATA_GIB_EXPLICIT" -eq 1 ]]; then
+                        warn "unixnu 中段 SHNGDATA 尚未初始化（首次全新装机正常现象）：首次进入 GBL Fastboot 时请运行一次 bash scripts/boot_macos.sh --seed <你的${DATA_GIB}G种子> --init-data"
+                    else
+                        warn "unixnu 中段 SHNGDATA 尚未初始化（首次全新装机正常现象）：首次进入 GBL Fastboot 时请运行一次 bash scripts/boot_macos.sh --init-data"
+                    fi
                 fi
             else
                 fail "未检测到 /dev/block/by-name/unixnu 分区！单靠 184 MiB boot.img 无法启动 macOS，请先按 docs/FIRST_TIME_INSTALL.md 完成分区与 16.4 GiB SHNGROOT 写入"
@@ -209,7 +320,11 @@ if [[ "$FAIL_CNT" -gt 0 ]]; then
     echo "  结论：存在未满足的硬性前置条件（FAIL），请先解决上述 [FAIL] 项后再执行引导！"
     exit 1
 elif [[ "$DETECTED_MODE" == "fastboot" ]]; then
-    echo "  结论：前置条件已满足！可直接运行：bash scripts/boot_macos.sh"
+    if [[ -n "$SEED_FILE" ]]; then
+        echo "  结论：前置条件已满足！可直接运行：bash scripts/boot_macos.sh --seed \"$SEED_FILE\""
+    else
+        echo "  结论：前置条件已满足！可直接运行：bash scripts/boot_macos.sh"
+    fi
     exit 0
 elif [[ "$DETECTED_MODE" == "macos" ]]; then
     echo "  结论：平板已在运行 macOS 27.3，无需重复引导。"

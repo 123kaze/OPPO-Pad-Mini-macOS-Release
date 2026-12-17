@@ -39,7 +39,7 @@
 | 项目 | 要求 |
 |---|---|
 | **机型** | **OPPO Pad Mini（`OPD2515` / `OP6548L1`，骁龙 8 Gen 5 `SM8845P`）** |
-| **存储容量（重要）** | 本发布包内置的持久化 `scratch-data.img` 种子为 **`306 GiB`**，要求 `p16 unixnu` 分区容量 **`>= 327.01 GiB`**（推荐 **`328.00 GiB`**，以便后续再从尾部切 `512 MiB` 做脱线双系统 `p17 unixnu_esp`），因此直接开箱适配 **512 GB 版本**（Android `userdata` 保留 `129.59 GiB`）。<br>注：256 GB 机型无法直接容纳 `306 GiB` 种子，需另行基于 UniXNU `seed-data-grow.py` 生成较小容量的 `scratch-data.img` 并替换进镜像。 |
+| **存储容量（重要）** | 本发布包内置的持久化 `scratch-data.img` 种子为 **`306 GiB`**，要求 `p16 unixnu` 分区容量 **`>= 327.01 GiB`**（推荐 **`328.00 GiB`**，以便后续再从尾部切 `512 MiB` 做脱线双系统 `p17 unixnu_esp`），因此直接开箱适配 **512 GB 版本**（Android `userdata` 保留 `129.59 GiB`）。<br>**256 GB 机型与自定义容量**：无需重编内核！请下载附带的 `data-128g.dbr.zst` / `data-96g.dbr.zst`（或基于 `data-ram2g.dbr.zst` 用 `scripts/grow_data_seed.py` 自行扩容），并配合 `boot_macos.sh --seed` 与 `check_prereqs.sh --seed` 完成安装，详见文末 **[附录：256 GB 存储与 8 GB 运存配置说明](#附录256-gb-存储与-8-gb-运存配置说明)**。 |
 | **参考基线固件** | `OPD2515_16.0.8.310(CN01)`——**该版本是 OPPO 官方 ColorOS 助手支持直接降级回退的版本**（我们实机正是从 ColorOS 17 `17.0.1.201` 降级到此版本完成 BL 解锁、GBL 部署与永久 KernelSU Root，完整教程见 **[docs/UNLOCK_AND_ROOT_GUIDE.md](UNLOCK_AND_ROOT_GUIDE.md)**）。<br>若机器已在其他同代 ColorOS 16 小版本且 `abl` 支持 GBL (`product=canoe`) 通常也可直接兼容；仅当跨大版本 OTA 导致 GBL 失效、保留内存/SMMU 报错或固件不兼容时再对齐回 `.310` 基线；另建议保持在 `_a` 槽位以与蓝牙固件分区 `bluetooth_a` 一致。 |
 | **宿主机环境** | **第 4 步构建 `SHNGROOT v2` 必须使用 macOS 宿主机（Apple Silicon 或 Intel）**——实测 Apple 官方 `26C5035r` IPSW 中的 `OS` (`141-22233-021.dmg.aea`) 与 `SystemOS` (`141-22145-021.dmg.aea`) 均为 Apple AEA 加密镜像，解密需要 macOS 原生 `/usr/bin/aea` 与 `blacktop/tap/ipsw`。日常启动（`boot_macos.sh`）支持 macOS / Linux。宿主机需预留至少 **40 GiB** 临时磁盘空间（构建并写入完成后可删除缓存）。 |
 
@@ -243,3 +243,68 @@ scp -r /tmp/opd-unlock macos@<TABLET_IP>:/tmp/opd-unlock
 ## 下一步：拔掉电脑线，升级为无损双系统
 
 确认上述全部功能运行稳定后，如需彻底脱离电脑线、开机直接选 Android 或 macOS，请继续阅读 **[docs/DUALBOOT_GUIDE.md](DUALBOOT_GUIDE.md)**（耗时约 5 分钟，仅从 `p16` 尾部收缩 `512 MiB` 建 `p17 unixnu_esp`，不动任何已有数据）。
+
+---
+
+## 附录：256 GB 存储与 8 GB 运存配置说明
+
+> [!NOTE]
+> **对 512 GB 存量用户零影响**：默认发布镜像（`opd2515-macos-27.3-boot.img.zst`）、内置 `306 GiB` 种子、内核与不带额外参数的 `boot_macos.sh` / `check_prereqs.sh` 均保持 100% 不变。  
+> **实机验证状态**：目前作者仅在 **`12 GB + 512 GB`（`OPD2515`）** 实机上完成全量验证；`12 GB + 256 GB` 与 `8 GB + 256 GB` 的适配方案已通过宿主机脚本与代码核验，但属于**社区实验性支持**，欢迎在 GitHub Issue 反馈实机日志。
+
+### A.1 256 GB 机型分区容量公式与推荐档位
+
+内核不硬编码 `306 GiB`，而是按 `p16 unixnu` 实际大小动态计算 Data 窗口；唯一硬性约束是：
+
+```text
+unixnu_min = 20 GiB (前部 SHNGROOT 护栏)
+           + (1 + ceil(pages / 32768) + pages) × 4096 B   (SHNGDATA 头 + 位图 + 数据页)
+           + 1 GiB  (尾部护栏)
+```
+
+256 GB OPD2515 的 LUN0（`/dev/block/sda`）预计约 `~235.9 GiB`，扣除原厂 `p1..p14`（约 `16.71 GiB`）后 `userdata` 约 **`~219 GiB`**（实际请以 `blockdev --getsize64 /dev/block/by-name/userdata` 为准）：
+
+| 档位 | Data 种子大小 | `unixnu` 严格下限 | 推荐 `unixnu`（含 `512 MiB` ESP 余量） | 预计 Android 剩余 |
+| :--- | :---: | :---: | :---: | :---: |
+| 轻量尝鲜 | `64 GiB` | `85.002 GiB` | **`86 GiB`** | `~133 GiB` |
+| 均衡双系统 | `96 GiB` | `117.003 GiB` | **`118 GiB`** | `~101 GiB` |
+| **macOS 优先（推荐）** | **`128 GiB`** | **`149.004 GiB`** | **`150 GiB`** | **`~69 GiB`** |
+| 重度 macOS | `150 GiB` | `171.005 GiB` | **`172 GiB`** | `~47 GiB` |
+
+> [!IMPORTANT]
+> `SHNGDATA` 头绑定了种子的**逻辑大小与 SHA-256**。选定档位并首次 `--init-data` 后，**无法直接无损扩容或更换其他大小的种子**（更换会被视为新盘，需先备份数据再重新 `--init-data`），因此请在分区前一次性选好容量。
+
+### A.2 获取或生成小容量种子（无需重编内核）
+
+- **方式一（直接下载预置种子，推荐）**：从 GitHub Release Assets 下载与目标档位对应的 **`data-128g.dbr.zst`** 或 **`data-96g.dbr.zst`**（各约 `9.0 MiB`），无需手动解压。
+- **方式二（macOS 自定义任意 `3..1024 GiB` 容量）**：从 GitHub Release Assets 下载 **`data-ram2g.dbr.zst`**（`2 GiB` 基础种子；**注意 APFS 只能扩容不能缩小，不能从 `306 GiB` 种子反向缩小**），在 macOS 上运行：
+  ```bash
+  python3 scripts/grow_data_seed.py --gib 150 data-ram2g.dbr.zst data-150g.dbr
+  ```
+  脚本会自动保留并校验内核所需的固定 APFS Data 卷 UUID（`5D3CFD95-EC1B-400C-9CB9-58D9ADC72197`），无需 `sudo` 与完整 `UniXNU` 源码。
+
+### A.3 256 GB 机型体检、首次初始化与日常启动
+
+1. **第 3 步分区**：按上表将 `p16 unixnu` 设为对应推荐大小（例如 `150 GiB` 对应 `128 GiB` 种子），其余第 1、2、4、5 步与 512 GB 完全一致。
+2. **第 6.1 步只读体检**：传入 `--seed`（或 `--data-gib`）：
+   ```bash
+   bash scripts/check_prereqs.sh --seed ./data-128g.dbr.zst
+   ```
+3. **第 6.2 步首次初始化（仅执行一次）**：
+   ```bash
+   bash scripts/boot_macos.sh --seed ./data-128g.dbr.zst --init-data
+   ```
+   `boot_macos.sh` 会在临时目录中基于已校验的官方 `boot.img` 自动替换 `scratch-data.img` 并附加 `data-reset=1`，**绝不改动仓库原始发布镜像**。
+4. **日常联机启动**：每次启动只需带上同一份 `--seed`（即使未来升级到新版 `boot.img` 也无需重打镜像）：
+   ```bash
+   bash scripts/boot_macos.sh --seed ./data-128g.dbr.zst
+   ```
+   （如需生成一份独立固化好的 `.img` 文件，也可直接运行 `python3 scripts/patch_bootimg_args.py releases/opd2515-macos-27.3-boot.img ./boot-128g.img --replace-seed ./data-128g.dbr.zst`，随后用 `bash scripts/boot_macos.sh --image ./boot-128g.img` 启动。）
+5. **脱线双系统（`p17 unixnu_esp`）**：将解压后的自定义 `.dbr` 覆盖复制到 `p17` 的 `/EFI/UniXNU/Payloads/scratch-data.img`。后续使用 `scripts/prepare_esp_upgrade.py` 升级内核时**不会覆盖** `scratch-data.img`，可安心升级。
+
+### A.4 8 GB 运存（`8 GB + 256 GB`）说明
+
+- `DarwinBoot` 默认启用 `DarwinDynamicHighWindowSize`，会按 UEFI Memory Map 动态适配 `4 GiB` 以上高位 DDR，与 12 GB 版本共用同一份内核与 `boot.img`。
+- 8 GB 机型扣除固件与低位保留区后，XNU 实际可用内存预计约 `~6.2–6.5 GiB`（对比 12 GB 约 `10.32 GiB`），多开 Electron/Chromium 应用时更易触发内存压缩或 Jetsam。
+- 可选省内存参数：内核默认将全量 `.vroot` 哈希表常驻内存（约 `136 MiB`），8 GB 机型可通过 `patch_bootimg_args.py` 添加 `--add-arg vroot-cache-mb=16`（或 `32`）立省约 `104–120 MiB` 常驻内存。
+- 若你是 8 GB 机型（或 `OPD2516` 柔光版）用户，欢迎在 GitHub Issue 回传 `getprop`、Android 侧 `live.dts` 及串口 `OPD2515-EFIMAP` / `DARWINBOOT` 日志以便我们完成实机签收。

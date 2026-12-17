@@ -5,8 +5,11 @@
 #   - Verifies SHA-256 of both compressed (.zst) and decompressed (.img) images.
 #   - Probes `fastboot devices` & `fastboot getvar product == canoe` before sending anything.
 #   - Strictly runs `fastboot boot` (RAM-only). NEVER flashes/erases any partition!
+#   - Optional `--seed <file.dbr[.zst]>` swaps the built-in 306 GiB scratch-data.img
+#     in a temporary copy (e.g. 96 GiB / 128 GiB seed for 256 GB models).
+#   - Optional `--image <file.img>` boots a custom uncompressed boot.img directly.
 #   - Optional `--init-data` creates a temporary patched copy with `data-reset=1` for
-#     FIRST-TIME initialization of a blank 306 GiB SHNGDATA persistent volume on p16 unixnu.
+#     FIRST-TIME initialization of a blank SHNGDATA persistent volume on p16 unixnu.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -18,6 +21,8 @@ DECOMPRESS_ONLY=0
 DRY_RUN=0
 INIT_DATA=0
 ASSUME_YES=0
+CUSTOM_SEED=""
+CUSTOM_IMAGE=""
 
 usage() {
     cat <<'EOF'
@@ -26,9 +31,14 @@ Usage: bash scripts/boot_macos.sh [options]
 Options:
   --decompress-only   Only decompress & verify SHA-256 (do not invoke fastboot)
   --dry-run           Verify image & fastboot readiness without booting
+  --seed FILE         Use a custom DBRDISK1 Data seed (.dbr or .dbr.zst, e.g. 96 GiB
+                      or 128 GiB for 256 GB models) by patching a temporary copy of
+                      the verified release boot image. Never modifies the release image.
+  --image FILE        Boot a custom uncompressed boot.img directly (skips SHA256SUMS.txt
+                      check of the default release image; cannot combine with --seed).
   --init-data         FIRST-TIME ONLY: append `data-reset=1` in a temporary boot image copy
-                      to initialize (or wipe & recreate) the 306 GiB SHNGDATA persistent
-                      Data volume on p16 unixnu. Never use on normal daily boots!
+                      to initialize (or wipe & recreate) the SHNGDATA persistent Data
+                      volume on p16 unixnu. Never use on normal daily boots!
   --yes               Skip interactive confirmation for --init-data
   -h, --help          Show this help
 EOF
@@ -38,12 +48,23 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --decompress-only) DECOMPRESS_ONLY=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
+        --seed)
+            [[ $# -ge 2 ]] || { echo "ERROR: --seed requires a file path" >&2; exit 2; }
+            CUSTOM_SEED="$2"; shift 2 ;;
+        --image)
+            [[ $# -ge 2 ]] || { echo "ERROR: --image requires a file path" >&2; exit 2; }
+            CUSTOM_IMAGE="$2"; shift 2 ;;
         --init-data) INIT_DATA=1; shift ;;
         --yes) ASSUME_YES=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "ERROR: unknown option: $1" >&2; usage; exit 2 ;;
     esac
 done
+
+if [[ -n "$CUSTOM_SEED" && -n "$CUSTOM_IMAGE" ]]; then
+    echo "ERROR: --seed and --image cannot be used together" >&2
+    exit 2
+fi
 
 sha256_file() {
     if command -v shasum >/dev/null 2>&1; then
@@ -53,43 +74,55 @@ sha256_file() {
     fi
 }
 
-if [[ ! -f "$ZST_IMG" ]]; then
-    echo "ERROR: Missing release archive: $ZST_IMG" >&2
-    exit 1
-fi
-
-echo "[1/4] Verifying compressed archive SHA-256..."
-EXPECTED_ZST=$(awk '$2 == "opd2515-macos-27.3-boot.img.zst" {print $1}' "$SUMS_FILE")
-ACTUAL_ZST=$(sha256_file "$ZST_IMG")
-if [[ -n "$EXPECTED_ZST" && "$ACTUAL_ZST" != "$EXPECTED_ZST" ]]; then
-    echo "ERROR: SHA-256 mismatch for $ZST_IMG" >&2
-    echo "  expected: $EXPECTED_ZST" >&2
-    echo "  actual:   $ACTUAL_ZST" >&2
-    exit 1
-fi
-echo "  OK: $ACTUAL_ZST"
-
-EXPECTED_RAW=$(awk '/opd2515-macos-27\.3-boot\.img$/ && /^#/ {print $2}' "$SUMS_FILE")
-if [[ ! -f "$RAW_IMG" ]] || [[ -n "$EXPECTED_RAW" && "$(sha256_file "$RAW_IMG")" != "$EXPECTED_RAW" ]]; then
-    if ! command -v zstd >/dev/null 2>&1; then
-        echo "ERROR: zstd is required. Install via: brew install zstd (macOS) or apt install zstd (Linux)" >&2
+if [[ -n "$CUSTOM_IMAGE" ]]; then
+    if [[ ! -f "$CUSTOM_IMAGE" ]]; then
+        echo "ERROR: Custom boot image not found: $CUSTOM_IMAGE" >&2
         exit 1
     fi
-    echo "[2/4] Decompressing $ZST_IMG -> $RAW_IMG..."
-    zstd -d -f "$ZST_IMG" -o "$RAW_IMG"
+    echo "[1/4] Using custom boot image (skipping default SHA256SUMS.txt check)..."
+    echo "  file:   $CUSTOM_IMAGE ($(wc -c < "$CUSTOM_IMAGE" | tr -d ' ') bytes)"
+    echo "  sha256: $(sha256_file "$CUSTOM_IMAGE")"
+    BASE_IMG="$CUSTOM_IMAGE"
+else
+    if [[ ! -f "$ZST_IMG" ]]; then
+        echo "ERROR: Missing release archive: $ZST_IMG" >&2
+        exit 1
+    fi
+
+    echo "[1/4] Verifying compressed archive SHA-256..."
+    EXPECTED_ZST=$(awk '$2 == "opd2515-macos-27.3-boot.img.zst" {print $1}' "$SUMS_FILE")
+    ACTUAL_ZST=$(sha256_file "$ZST_IMG")
+    if [[ -n "$EXPECTED_ZST" && "$ACTUAL_ZST" != "$EXPECTED_ZST" ]]; then
+        echo "ERROR: SHA-256 mismatch for $ZST_IMG" >&2
+        echo "  expected: $EXPECTED_ZST" >&2
+        echo "  actual:   $ACTUAL_ZST" >&2
+        exit 1
+    fi
+    echo "  OK: $ACTUAL_ZST"
+
+    EXPECTED_RAW=$(awk '/opd2515-macos-27\.3-boot\.img$/ && /^#/ {print $2}' "$SUMS_FILE")
+    if [[ ! -f "$RAW_IMG" ]] || [[ -n "$EXPECTED_RAW" && "$(sha256_file "$RAW_IMG")" != "$EXPECTED_RAW" ]]; then
+        if ! command -v zstd >/dev/null 2>&1; then
+            echo "ERROR: zstd is required. Install via: brew install zstd (macOS) or apt install zstd (Linux)" >&2
+            exit 1
+        fi
+        echo "[2/4] Decompressing $ZST_IMG -> $RAW_IMG..."
+        zstd -d -f "$ZST_IMG" -o "$RAW_IMG"
+    fi
+
+    echo "[2/4] Verifying uncompressed boot image SHA-256..."
+    ACTUAL_RAW=$(sha256_file "$RAW_IMG")
+    if [[ -n "$EXPECTED_RAW" && "$ACTUAL_RAW" != "$EXPECTED_RAW" ]]; then
+        echo "ERROR: Uncompressed image SHA-256 mismatch!" >&2
+        echo "  expected: $EXPECTED_RAW" >&2
+        echo "  actual:   $ACTUAL_RAW" >&2
+        exit 1
+    fi
+    echo "  OK: $ACTUAL_RAW ($(wc -c < "$RAW_IMG" | tr -d ' ') bytes)"
+    BASE_IMG="$RAW_IMG"
 fi
 
-echo "[2/4] Verifying uncompressed boot image SHA-256..."
-ACTUAL_RAW=$(sha256_file "$RAW_IMG")
-if [[ -n "$EXPECTED_RAW" && "$ACTUAL_RAW" != "$EXPECTED_RAW" ]]; then
-    echo "ERROR: Uncompressed image SHA-256 mismatch!" >&2
-    echo "  expected: $EXPECTED_RAW" >&2
-    echo "  actual:   $ACTUAL_RAW" >&2
-    exit 1
-fi
-echo "  OK: $ACTUAL_RAW ($(wc -c < "$RAW_IMG" | tr -d ' ') bytes)"
-
-BOOT_IMG="$RAW_IMG"
+BOOT_IMG="$BASE_IMG"
 TMP_DIR=""
 cleanup() {
     if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
@@ -98,13 +131,40 @@ cleanup() {
 }
 trap cleanup EXIT
 
+SEED_LABEL="306 GiB"
+if [[ -n "$CUSTOM_SEED" ]]; then
+    if [[ ! -f "$CUSTOM_SEED" ]]; then
+        echo "ERROR: Custom seed file not found: $CUSTOM_SEED" >&2
+        exit 1
+    fi
+    SEED_GIB=$(python3 - "$CUSTOM_SEED" <<'PY'
+import pathlib, shutil, struct, subprocess, sys
+p = pathlib.Path(sys.argv[1])
+hdr = p.read_bytes()[:4]
+if p.suffix == ".zst" or hdr == b"\x28\xb5\x2f\xfd":
+    if not shutil.which("zstd"):
+        sys.exit("ERROR: zstd required to inspect .dbr.zst")
+    proc = subprocess.run(["zstd", "-d", "-c", "-q", str(p)], capture_output=True)
+    data = proc.stdout[:32]
+else:
+    data = p.read_bytes()[:32]
+if len(data) < 32 or data[:8] != b"DBRDISK1":
+    sys.exit("ERROR: invalid DBRDISK1 seed")
+logical = struct.unpack_from("<Q", data, 16)[0]
+print(logical // (1024**3))
+PY
+    )
+    SEED_LABEL="${SEED_GIB} GiB (custom seed: $(basename "$CUSTOM_SEED"))"
+    echo "  Custom Data seed: ${SEED_LABEL}"
+fi
+
 if [[ "$INIT_DATA" -eq 1 ]]; then
     echo ""
     echo "========================================================================"
     echo "  WARNING: --init-data (data-reset=1) MODE"
-    echo "  This initializes the 306 GiB SHNGDATA persistent APFS Data volume on"
-    echo "  p16 unixnu (offset 20 GiB..326 GiB). If macOS Data already exists on"
-    echo "  this tablet, ALL macOS user files/apps inside SHNGDATA will be WIPED."
+    echo "  This initializes the ${SEED_LABEL} SHNGDATA persistent APFS Data volume"
+    echo "  on p16 unixnu (starting at offset 20 GiB). If macOS Data already exists"
+    echo "  on this tablet, ALL macOS user files/apps inside SHNGDATA will be WIPED."
     echo "  (Android userdata and the 16.4 GiB SHNGROOT OS image are untouched.)"
     echo "========================================================================"
     if [[ "$DRY_RUN" -eq 0 && "$ASSUME_YES" -eq 0 ]]; then
@@ -115,10 +175,20 @@ if [[ "$INIT_DATA" -eq 1 ]]; then
             exit 1
         fi
     fi
+fi
+
+if [[ "$INIT_DATA" -eq 1 || -n "$CUSTOM_SEED" ]]; then
     TMP_DIR="$(mktemp -d)"
-    BOOT_IMG="${TMP_DIR}/opd2515-macos-27.3-boot-initdata.img"
-    echo "Preparing temporary boot image with data-reset=1..."
-    python3 "${REPO_DIR}/scripts/patch_bootimg_args.py" "$RAW_IMG" "$BOOT_IMG" --add-arg "data-reset=1"
+    BOOT_IMG="${TMP_DIR}/opd2515-macos-27.3-boot-patched.img"
+    PATCH_ARGS=()
+    if [[ -n "$CUSTOM_SEED" ]]; then
+        PATCH_ARGS+=(--replace-seed "$CUSTOM_SEED")
+    fi
+    if [[ "$INIT_DATA" -eq 1 ]]; then
+        PATCH_ARGS+=(--add-arg "data-reset=1")
+    fi
+    echo "Preparing temporary patched boot image..."
+    python3 "${REPO_DIR}/scripts/patch_bootimg_args.py" "$BASE_IMG" "$BOOT_IMG" "${PATCH_ARGS[@]}"
 fi
 
 if [[ "$DECOMPRESS_ONLY" -eq 1 ]]; then
@@ -159,8 +229,12 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 fi
 
 if [[ "$INIT_DATA" -eq 1 ]]; then
-    echo "[4/4] Booting macOS 27.3 with data-reset=1 (first-time SHNGDATA init)..."
-    echo "  After macOS reaches desktop, reboot once and use normal 'bash scripts/boot_macos.sh' from now on."
+    echo "[4/4] Booting macOS 27.3 with data-reset=1 (first-time ${SEED_LABEL} SHNGDATA init)..."
+    if [[ -n "$CUSTOM_SEED" ]]; then
+        echo "  After macOS reaches desktop, reboot once and run: bash scripts/boot_macos.sh --seed \"$CUSTOM_SEED\""
+    else
+        echo "  After macOS reaches desktop, reboot once and use normal 'bash scripts/boot_macos.sh' from now on."
+    fi
 else
     echo "[4/4] Booting macOS 27.3 in RAM (zero writes to boot_a/efisp/GPT)..."
 fi

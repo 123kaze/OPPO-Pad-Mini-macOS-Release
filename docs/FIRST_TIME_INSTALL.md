@@ -40,36 +40,28 @@
 |---|---|
 | **机型** | **OPPO Pad Mini（`OPD2515` / `OP6548L1`，骁龙 8 Gen 5 `SM8845P`）** |
 | **存储容量（重要）** | 本发布包内置的持久化 `scratch-data.img` 种子为 **`306 GiB`**，要求 `p16 unixnu` 分区容量 **`>= 327.01 GiB`**（推荐 **`328.00 GiB`**，以便后续再从尾部切 `512 MiB` 做脱线双系统 `p17 unixnu_esp`），因此直接开箱适配 **512 GB 版本**（Android `userdata` 保留 `129.59 GiB`）。<br>注：256 GB 机型无法直接容纳 `306 GiB` 种子，需另行基于 UniXNU `seed-data-grow.py` 生成较小容量的 `scratch-data.img` 并替换进镜像。 |
-| **参考基线固件** | `OPD2515_16.0.8.310(CN01)`（**无需强制严格锁死同一小版本**——只要同属 ColorOS 16 且 `abl` 仍支持 GBL `product=canoe` 通常可直接兼容；仅当跨大版本 OTA 导致 GBL 失效、保留内存/SMMU 报错或 Wi-Fi/蓝牙/音频/视频固件不兼容时，再对齐回 `.310` 基线；另建议保持在 `_a` 槽位以与蓝牙固件分区 `bluetooth_a` 一致） |
+| **参考基线固件** | `OPD2515_16.0.8.310(CN01)`——**该版本是 OPPO 官方 ColorOS 助手支持直接降级回退的版本**（我们实机正是从 ColorOS 17 `17.0.1.201` 降级到此版本完成 BL 解锁、GBL 部署与永久 KernelSU Root，完整教程见 **[docs/UNLOCK_AND_ROOT_GUIDE.md](UNLOCK_AND_ROOT_GUIDE.md)**）。<br>若机器已在其他同代 ColorOS 16 小版本且 `abl` 支持 GBL (`product=canoe`) 通常也可直接兼容；仅当跨大版本 OTA 导致 GBL 失效、保留内存/SMMU 报错或固件不兼容时再对齐回 `.310` 基线；另建议保持在 `_a` 槽位以与蓝牙固件分区 `bluetooth_a` 一致。 |
 | **宿主机环境** | **第 4 步构建 `SHNGROOT v2` 必须使用 macOS 宿主机（Apple Silicon 或 Intel）**——实测 Apple 官方 `26C5035r` IPSW 中的 `OS` (`141-22233-021.dmg.aea`) 与 `SystemOS` (`141-22145-021.dmg.aea`) 均为 Apple AEA 加密镜像，解密需要 macOS 原生 `/usr/bin/aea` 与 `blacktop/tap/ipsw`。日常启动（`boot_macos.sh`）支持 macOS / Linux。宿主机需预留至少 **40 GiB** 临时磁盘空间（构建并写入完成后可删除缓存）。 |
 
 ---
 
-## 第 1 步：解锁 Bootloader 并获取 Root（KernelSU）
+## 第 1 & 2 步：官方降级至 `16.0.8.310(CN01)`、部署 GBL、解锁 BL 与获取永久 Root
 
-1. 在原厂 ColorOS 下完成 Bootloader 解锁（验证 `adb shell getprop ro.boot.flash.locked` 返回 `0`）。
-2. 为当前槽位部署 **KernelSU / Magisk** 获取 Root 权限，并确保 `adb shell su -c id` 返回 `uid=0(root)`。
-3. **强烈建议先备份重要个人数据**至电脑或云端再继续第 2、3 步。
+> **完整实机验证教程**：如果你的 OPPO Pad Mini 目前还在高版本 ColorOS 17（如 `17.0.1.201`）且未解锁 BL、未 Root，请直接按我们整理的完整实测手册操作：  
+> **[docs/UNLOCK_AND_ROOT_GUIDE.md · OPPO Pad Mini 官方降级 16.0.8.310 → GBL 部署 → 解锁 BL → KernelSU 3.3.0 LKM 永久 Root 教程](UNLOCK_AND_ROOT_GUIDE.md)**
 
----
-
-## 第 2 步：部署 GBL / SuperFb 引导环境（`gbl_root_canoe`）
-
-> **我们仅支持 GBL Fastboot（`product=canoe`），不支持 Android 原厂 ABL Fastboot！**
-
-OPPO Pad Mini 原厂 ABL 无法直接引导 AArch64 `UniXNU.efi`，必须先为本机部署支持骁龙 8 Gen 5 (`canoe`) 平台的 **GBL / SuperFb**（参考开源项目 [superturtlee/gbl_root_canoe](https://github.com/superturtlee/gbl_root_canoe) 及其 Wiki）：
-
-1. 确认当前槽位 `abl` 包含 GBL 支持，按 `gbl_root_canoe` 指南将 `BDS.efi` 部署至 `efisp`，并将原厂引导项 `ABL_normal.efi` 与 `BOOTENTRIES` 部署至 `/mnt/vendor/persist/efisp/`（保留 `Normal Boot:ABL_normal.efi` 确保正常开机默认进 Android）。
-2. **验证 GBL Fastboot 是否就绪**：
-   - 将平板完全关机；
-   - **先按住「音量上键（Vol+）」不放，再按「电源键」开机**，待屏幕黑底白字出现 **`Entering Boot Menu`** 立即松手并等待约 3 秒；
-   - 在 **`Boot Menu`** 中用音量键选择 **`Enter Fastboot`**，按电源键确认，屏幕显示 **`FASTBOOT MODE`**；
-   - 插上 USB-C 线并在电脑执行：
+要点速览：
+1. **官方降级**：`OPD2515_16.0.8.310(CN01)` 是官方 **ColorOS 助手**支持直接降级回退的版本（内核 `6.12.58-android16-6`，底层 12 项固件 ARB 全 0），降级会清空数据，请提前完整备份。
+2. **部署 GBL 并真实解锁 BL**：通过临时提权（`preload_310.so`）先全量备份 12 个底层分区，再按序写入 `/mnt/vendor/persist/efisp/`（含 `310` 专用 `ABL_normal.efi`、`BOOTENTRIES`、`BLTools.efi`）、裸分区 `efisp` 前部（`BDS.efi`，带 `conv=notrunc`）与活动槽 `abl_<SLOT>`（旧签名 1 MiB ABL），随后在 GBL 的 `BL Tools → Unlock Device` 完成真实解锁（**切勿触碰 `Unlock Critical`/`Lock Device`/`ARB Tools`**）。
+3. **刷入永久 KernelSU 3.3.0 LKM Root**：仅修补原厂 `init_boot_<SLOT>` 并刷入当前活动槽，重启正常进入系统后再安装同版 `KernelSU-v3.3.0.apk` 并授权 `Shell`，并立即关闭系统自动 OTA 更新。
+4. **验收状态**（进入下一步前必须同时满足）：
+   - `adb shell getprop ro.boot.flash.locked` 返回 `0` 且 `adb shell su -c id` 返回 `uid=0(root)`；
+   - 关机后按住「音量上键（Vol+）」+「电源键」→ 看到 **`Entering Boot Menu`** 松手等 3 秒 → 选 **`Enter Fastboot`** 按电源键 → 显示 **`FASTBOOT MODE`**，电脑端执行：
      ```bash
      fastboot devices
-     fastboot getvar product    # 必须返回 canoe！
+     fastboot getvar product    # 必须返回 canoe！（不支持原厂 Android ABL Fastboot）
      ```
-   只有返回 `canoe` 才说明 GBL 部署成功。验证完成后选重启回原厂 Android 继续第 3 步。
+   验证通过后重启回原厂 Android，继续第 3 步。
 
 ---
 

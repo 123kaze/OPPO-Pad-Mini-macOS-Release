@@ -31,7 +31,8 @@
 
 > 务必明确告知用户：单靠 `184 MiB` `boot.img` 无法开机，必须先准备好 GBL、`328 GiB p16 unixnu` 与 `16.395 GiB SHNGROOT v2` 根盘！
 
-1. 先运行 `bash scripts/check_prereqs.sh` 只读判定设备缺少哪些环节（GBL、`p16 unixnu` 分区及容量、`SHNGROOT` 根盘、还是 `SHNGDATA` 首次初始化）。
+1. 先运行 `bash scripts/check_prereqs.sh` 只读判定设备缺少哪些环节（是否尚未解锁 BL / 未 Root / 未装 GBL、`p16 unixnu` 分区及容量、`SHNGROOT` 根盘、还是 `SHNGDATA` 首次初始化）。
+   - 若设备仍未解锁 BL、未部署 GBL 或处于 ColorOS 17：引导用户先阅读并按 **[docs/UNLOCK_AND_ROOT_GUIDE.md](docs/UNLOCK_AND_ROOT_GUIDE.md)** 通过官方 ColorOS 助手降级至 `OPD2515_16.0.8.310(CN01)` 完成 GBL 部署、BL 真实解锁与 KernelSU 3.3.0 LKM 永久 Root（严禁盲目替用户执行底层 `abl`/`efisp` 写盘，必须由用户逐项核对槽位与 SHA-256）。
 2. 严格按 [docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md) 逐项补齐：
    - **构建并校验 `16.395 GiB` 根盘（纯宿主机操作，0 写盘）**：运行 `python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img`，必须看到 6 项 `kernel.macho.vroot` SHA-256 全部通过；
    - **缩小 `userdata` / 建 `p16` / 写入 `SHNGROOT`**：任何涉及改写 GPT 或写入 `unixnu` 分区的操作，必须先完成 `backup-gpt-orig/` 主备 GPT 备份并向用户展示精确 LBA 与命令，**征得用户明确书面同意后**再执行；

@@ -32,7 +32,7 @@
 > **不是远程桌面，不是 VNC，不是模拟器，不是套壳。**  
 > 这是直接裸金属运行在高通 **骁龙 8 Gen 5（SM8845P / 8 核 Oryon）+ Adreno 829 Metal GPU + 306 GiB UFS 4.0** 上的**原生 ARM64e macOS 27.3（Golden Gate `26C5035r`）**——支持 **60/90/120/144Hz OLED 真高刷**、**原生 AirDrop 隔空投送**、**AV1 10-bit 600fps 硬件解码**、**全套类 iPadOS 液态玻璃触控/软键盘/自动旋屏/PIN 手势锁屏**，以及**脱离电脑线的无损 Android ↔ macOS 真双系统**！
 
-[AI 一句话自动引导](#ai-agent-一句话自动引导启动) · [从零装机教程 (0→1)](docs/FIRST_TIME_INSTALL.md) · [适配机型与前置检查](#实机适配机型与引导前置条件) · [日常启动](docs/BOOT_GUIDE.md) · [无损双系统](docs/DUALBOOT_GUIDE.md) · [风险说明](#风险说明与免责声明) · [校验清单](releases/SHA256SUMS.txt)
+[AI 一句话自动引导](#ai-agent-一句话自动引导启动) · [降级解锁与 Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [从零装机教程 (0→1)](docs/FIRST_TIME_INSTALL.md) · [日常启动](docs/BOOT_GUIDE.md) · [无损双系统](docs/DUALBOOT_GUIDE.md) · [风险说明](#风险说明与免责声明) · [校验清单](releases/SHA256SUMS.txt)
 
 </div>
 
@@ -226,7 +226,7 @@
 | **处理器平台** | 高通骁龙 8 Gen 5（`SM8845P` / `alor` / `canoe`，8 核 Oryon） | 依赖实机 `canoe` 设备树与 SMMU 上下文布局 |
 | **内存与存储规格** | **12 GB LPDDR5X + 512 GB UFS 4.0** | 其他存储/内存版本（如 256 GB / 16 GB）的 DDR 窗口或 LUN0 分区偏移可能存在差异，操作前请先只读核对 |
 | **屏幕面板** | BOE XN254 8.8" `1680×2520 @ 60–144 Hz` OLED | 144Hz 切频、DCI-P3 与 DSI PHY v7.2 ULPS 针对该面板实测签收 |
-| **实机基线固件** | `OPD2515_16.0.8.310(CN01)` | 建议相近原厂固件版本，保留原厂 Gunyah EL2 |
+| **实机基线固件** | `OPD2515_16.0.8.310(CN01)` | **官方 ColorOS 助手支持直接降级回退的版本**（实机正是由 ColorOS 17 降级至此版本完成 BL 解锁、GBL 部署与永久 KernelSU Root，详见 [降级解锁与 Root 教程](docs/UNLOCK_AND_ROOT_GUIDE.md)） |
 
 > **重要须知：单靠 `184 MiB` 启动镜像无法直接开机！**  
 > 本仓库发布的 `opd2515-macos-27.3-boot.img`（`184 MiB`）仅包含引导器、XNU 内核、硬件驱动、Turnip GPU 插件与空白 `306 GiB` Data 稀疏种子，**不含 Apple 版权所有的 `16.395 GiB` macOS 27.3 操作系统本体**。  

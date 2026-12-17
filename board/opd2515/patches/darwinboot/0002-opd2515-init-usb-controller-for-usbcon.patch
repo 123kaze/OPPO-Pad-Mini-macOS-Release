@@ -1,0 +1,197 @@
+From: OPD2515 Bringup <opd2515@local>
+Subject: [PATCH] opd2515: initialize Qualcomm UEFI USB controller before ExitBootServices when usbcon=1
+
+On SM8845P (OPD2515), Qualcomm UsbConfigDxe lazy-initializes DWC3,
+gcc_usb30_prim_gdsc/clocks, and the eUSB2 PHY only when gInitUsbControllerGuid
+is signaled and UsbfnIo/UsbDevice is started (normally by FastbootUsbDeviceStart).
+Direct UFS boot from SuperFb skips Fastboot, leaving DWC3 unclocked so XNU
+sm8845_usbcon fails into S_FAIL and kern.opd2515_usbcon_reconnect returns ENODEV.
+
+Unconditionally signal gInitUsbControllerGuid, call UsbfnIo->StartController(),
+and if not already started call UsbDeviceProtocol->Start() with minimal USB 2.0
+descriptors so DWC3/PHY are brought up identically to Fastboot without touching
+efisp or persist. Also append a compact `usbinit=...` status token to boot-args
+so `sysctl kern.bootargs` exposes the exact UEFI status codes even when USB is down.
+---
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index 82d66cf..f9aa77e 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -66,6 +66,167 @@ VOID EFIAPI DarwinFlush (UINT64 Memory, UINT64 Size);
+ STATIC UINT32 U32 (CONST VOID *P) { return ReadUnaligned32 ((CONST UINT32 *)P); }
+ STATIC UINT64 U64 (CONST VOID *P) { return ReadUnaligned64 ((CONST UINT64 *)P); }
+ 
++STATIC
++VOID
++EFIAPI
++QcomUsbInitDummyNotify (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  (VOID)Event;
++  (VOID)Context;
++}
++
++typedef struct _DARWIN_USBFN_IO_PROTOCOL DARWIN_USBFN_IO_PROTOCOL;
++typedef EFI_STATUS (EFIAPI *DARWIN_USBFN_START_CONTROLLER)(IN DARWIN_USBFN_IO_PROTOCOL *This);
++
++struct _DARWIN_USBFN_IO_PROTOCOL {
++  UINT32                        Revision;
++  VOID                          *Reserved[13];
++  DARWIN_USBFN_START_CONTROLLER StartController;
++};
++
++STATIC_ASSERT (OFFSET_OF (DARWIN_USBFN_IO_PROTOCOL, StartController) == 0x70, "EFI_USBFN_IO_PROTOCOL ABI");
++
++typedef struct _DARWIN_USB_DEVICE_PROTOCOL DARWIN_USB_DEVICE_PROTOCOL;
++typedef EFI_STATUS (EFIAPI *DARWIN_USB_DEV_START)(
++  IN VOID   *DeviceDescriptor,
++  IN VOID   **Descriptors,
++  IN VOID   *DeviceQualifierDescriptor,
++  IN VOID   *BinaryDeviceObjectStore,
++  IN UINT8  StringDescriptorCount,
++  IN VOID   **StringDescriptors
++  );
++
++struct _DARWIN_USB_DEVICE_PROTOCOL {
++  UINTN                 Revision;
++  DARWIN_USB_DEV_START  Start;
++};
++
++STATIC_ASSERT (OFFSET_OF (DARWIN_USB_DEVICE_PROTOCOL, Start) == 0x08, "EFI_USB_DEVICE_PROTOCOL ABI");
++
++STATIC UINT8  mDummyDevDesc[18] = {
++  18, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 64,
++  0x09, 0x12, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 1
++};
++STATIC UINT8  mDummyCfgDesc[32] = {
++  9, 0x02, 32, 0, 1, 1, 0, 0x80, 0x32,
++  9, 0x04, 0, 0, 2, 0xFF, 0x42, 0x03, 0,
++  7, 0x05, 0x81, 0x02, 0x00, 0x02, 0,
++  7, 0x05, 0x01, 0x02, 0x00, 0x02, 0
++};
++STATIC UINT8  mDummyQualDesc[10] = {
++  10, 0x06, 0x00, 0x02, 0x00, 0x00, 0x00, 64, 1, 0
++};
++
++//
++// On Qualcomm UEFI (SM8845P / OPD2515), UsbConfigDxe lazy-initializes DWC3,
++// GCC_USB30_PRIM_GDSC/clocks, and the eUSB2 PHY only when gInitUsbControllerGuid
++// is signaled and UsbfnIo/UsbDevice is started (normally by FastbootUsbDeviceStart).
++// Direct UFS boot from SuperFb skips Fastboot, leaving DWC3 unclocked so XNU
++// sm8845_usbcon fails into S_FAIL.
++//
++// Appends a compact `usbinit=...` diagnostic token to CommandLine (readable via
++// `sysctl kern.bootargs` even if USB does not enumerate).
++//
++STATIC
++VOID
++EnsureQcomUsbControllerReady (
++  IN OUT CHAR8  *CommandLine,
++  IN     UINTN  CommandLineSize
++  )
++{
++  STATIC CONST EFI_GUID       UsbDeviceGuid = {
++    0xd9d9ce48, 0x44b8, 0x4f49, { 0x8e, 0x3e, 0x2a, 0x3b, 0x92, 0x7d, 0xc6, 0xc1 }
++  };
++  STATIC CONST EFI_GUID       InitUsbCtrlGuid = {
++    0x1c0cffce, 0xfc8d, 0x4e44, { 0x8c, 0x78, 0x9c, 0x9e, 0x5b, 0x53, 0x0d, 0x36 }
++  };
++  STATIC CONST EFI_GUID       UsbfnIoGuid = {
++    0x32d2963a, 0xfe5d, 0x4f30, { 0xb6, 0x33, 0x6e, 0x5d, 0xc5, 0x58, 0x03, 0xcc }
++  };
++  VOID                        *Proto;
++  EFI_EVENT                   Evt;
++  DARWIN_USBFN_IO_PROTOCOL    *Usbfn;
++  DARWIN_USB_DEVICE_PROTOCOL  *UsbDev;
++  EFI_STATUS                  StPreDev;
++  EFI_STATUS                  StPreFn;
++  EFI_STATUS                  StSig;
++  EFI_STATUS                  StFn;
++  EFI_STATUS                  StStart;
++  EFI_STATUS                  StDevStart;
++  UINT32                      FnRev;
++  CHAR8                       Tag[96];
++  UINTN                       CurLen;
++  UINTN                       TagLen;
++
++  Proto = NULL;
++  StPreDev = gBS->LocateProtocol ((EFI_GUID *)&UsbDeviceGuid, NULL, &Proto);
++  Proto = NULL;
++  StPreFn = gBS->LocateProtocol ((EFI_GUID *)&UsbfnIoGuid, NULL, &Proto);
++  StSig = EFI_NOT_STARTED;
++  StFn = StPreFn;
++  StStart = EFI_NOT_STARTED;
++  StDevStart = EFI_NOT_STARTED;
++  FnRev = 0;
++
++  Evt = NULL;
++  StSig = gBS->CreateEventEx (
++                 EVT_NOTIFY_SIGNAL,
++                 TPL_CALLBACK,
++                 QcomUsbInitDummyNotify,
++                 NULL,
++                 &InitUsbCtrlGuid,
++                 &Evt
++                 );
++  if (!EFI_ERROR (StSig)) {
++    gBS->SignalEvent (Evt);
++    gBS->CloseEvent (Evt);
++  }
++
++  Usbfn = NULL;
++  StFn = gBS->LocateProtocol ((EFI_GUID *)&UsbfnIoGuid, NULL, (VOID **)&Usbfn);
++  if (!EFI_ERROR (StFn) && (Usbfn != NULL) && (Usbfn->Revision >= 0x00010002U) && (Usbfn->StartController != NULL)) {
++    FnRev = Usbfn->Revision;
++    StStart = Usbfn->StartController (Usbfn);
++    if (!EFI_ERROR (StStart)) {
++      gBS->Stall (10000);
++    }
++  }
++
++  UsbDev = NULL;
++  if ((StStart != EFI_ALREADY_STARTED) &&
++      !EFI_ERROR (gBS->LocateProtocol ((EFI_GUID *)&UsbDeviceGuid, NULL, (VOID **)&UsbDev)) &&
++      (UsbDev != NULL) && (UsbDev->Start != NULL))
++  {
++    VOID  *Cfgs[1];
++    Cfgs[0] = mDummyCfgDesc;
++    StDevStart = UsbDev->Start (mDummyDevDesc, Cfgs, mDummyQualDesc, NULL, 0, NULL);
++    if (!EFI_ERROR (StDevStart)) {
++      gBS->Stall (20000);
++    }
++  }
++
++  TagLen = AsciiSPrint (
++             Tag,
++             sizeof (Tag),
++             " usbinit=pd%x,pf%x,sg%x,fn%x,rv%x,sc%x,ds%x",
++             (UINT32)(StPreDev & 0xFF),
++             (UINT32)(StPreFn & 0xFF),
++             (UINT32)(StSig & 0xFF),
++             (UINT32)(StFn & 0xFF),
++             FnRev & 0xFFFF,
++             (UINT32)(StStart & 0xFF),
++             (UINT32)(StDevStart & 0xFF)
++             );
++  Print (L"DARWINBOOT:%a\n", Tag);
++  CurLen = AsciiStrLen (CommandLine);
++  if ((CurLen + TagLen + 1) < CommandLineSize) {
++    CopyMem (CommandLine + CurLen, Tag, TagLen + 1);
++  }
++}
++
+ STATIC
+ EFI_STATUS
+ ReadBootVideo (UINT64 Video[6])
+@@ -1095,6 +1256,9 @@ Boot (
+     }
+   }
+   mDarwinReclaimHighBootServices = DarwinBootArgDisabled (CommandLine, "reclaim-bs=1");
++  if (DarwinBootArgDisabled (CommandLine, "usbcon=1") && !DarwinBootArgDisabled (CommandLine, "usbcon=0")) {
++    EnsureQcomUsbControllerReady (CommandLine, sizeof (CommandLine));
++  }
+   Root = NULL;
+   Image = NULL;
+   Tree = NULL;

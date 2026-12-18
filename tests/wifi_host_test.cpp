@@ -775,6 +775,88 @@ static void testHttAddbaAndReoCmd() {
     assert(foundVhtCap);
 }
 
+// Independent checks: a loopback with the same implementation on both ends
+// cannot detect a mutually consistent but non-interoperable SAE derivation or MIC.
+static void testWpa3Interop() {
+    // RFC 4493 section 4, including zero, exact-block and partial-block endings.
+    const uint8_t key[] = {0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c};
+    const uint8_t msg[] = {
+        0x6b,0xc1,0xbe,0xe2,0x2e,0x40,0x9f,0x96,0xe9,0x3d,0x7e,0x11,0x73,0x93,0x17,0x2a,
+        0xae,0x2d,0x8a,0x57,0x1e,0x03,0xac,0x9c,0x9e,0xb7,0x6f,0xac,0x45,0xaf,0x8e,0x51,
+        0x30,0xc8,0x1c,0x46,0xa3,0x5c,0xe4,0x11,0xe5,0xfb,0xc1,0x19,0x1a,0x0a,0x52,0xef,
+        0xf6,0x9f,0x24,0x45,0xdf,0x4f,0x9b,0x17,0xad,0x2b,0x41,0x7b,0xe6,0x6c,0x37,0x10
+    };
+    uint8_t mac[16];
+    aes128Cmac(key, nullptr, 0, mac);
+    assert(hexEq(mac, "bb1d6929e95937287fa37d129b756746", 16));
+    aes128Cmac(key, msg, 16, mac);
+    assert(hexEq(mac, "070a16b46b4d4144f79bdd9dd04a287c", 16));
+    aes128Cmac(key, msg, 40, mac);
+    assert(hexEq(mac, "dfa66747de9ae63030ca32611497c827", 16));
+    aes128Cmac(key, msg, 64, mac);
+    assert(hexEq(mac, "51f0bebf7e3b9d92fc49741779363cfe", 16));
+
+    // AOSP wpa_supplicant_8, common_module_tests.c, sae_tests(), group 19.
+    // The test password and identifier are concatenated at the seed input.
+    const uint8_t sta[] = {0x00,0x09,0x5b,0x66,0xec,0x1e}, ap[] = {0x00,0x0b,0x6b,0xd9,0x02,0x46};
+    const uint8_t ssid[] = "byteme", seedInput[] = "mekmitasdigoat" "psk4internet";
+    opd2515_sae::EcPoint pwe{};
+    assert(opd2515_sae::derivePweH2e(ssid, sizeof(ssid)-1, sta, ap, seedInput, sizeof(seedInput)-1, &pwe));
+    uint8_t xy[64];
+    opd2515_sae::u256ToBe(pwe.x, xy);
+    opd2515_sae::u256ToBe(pwe.y, xy + 32);
+    assert(hexEq(xy, "c93049b9e64000f848201649e999f2b5c22dea69b5632c9df4d633b8aa1f6c1e"
+                     "73634e94b53d82e7383a8d258199d9dc1a5ee8269d060382ccbf33e614ff59a0", 64));
+
+    // Synthetic M1 with a PMKID KDE. Expected M2 MICs independently calculated
+    // with Python hmac and OpenSSL AES-CMAC, not the driver's MIC helper.
+    uint8_t pmk[32], sn[32], m1[135] = {};
+    for (unsigned i = 0; i < 32; ++i) {
+        pmk[i] = uint8_t(i); sn[i] = uint8_t(0x70+i); m1[31+i] = uint8_t(0x30+i);
+    }
+    memcpy(m1, sta, 6); memcpy(m1+6, ap, 6); wrBe16(m1+12, 0x888e);
+    m1[14] = 2; m1[15] = 3; wrBe16(m1+16, 117); m1[18] = 2; wrBe16(m1+21, 16); m1[30] = 1;
+    wrBe16(m1+111, 22);
+    const uint8_t kde[] = {0xdd,20,0,0x0f,0xac,4};
+    memcpy(m1+113, kde, sizeof(kde));
+    const struct { uint8_t akm; bool h2e; uint16_t info; uint32_t len; const char *mic; } cases[] = {
+        {kRsnAkmSae,       false, 0x0088, 141, "c55228aed7aa5b4e6b365987f5dca5a9"},
+        {kRsnAkmSae,       true,  0x0088, 144, "f20803947cb53a3a5c081f5724fe8f62"},
+        {kRsnAkmPskSha256, false, 0x008b, 141, "f31a5531de18f0322f19b9d7d916f499"},
+        {kRsnAkmPsk,       false, 0x008a, 135, "2b04071e9f0eb4c3e060beaf0f511f6e"}
+    };
+    for (const auto &v : cases) {
+        Wpa2Session s{};
+        uint8_t reply[256] = {}, scratch[512] = {};
+        wpa2InitSession(&s, sta, ap, pmk, sn, kRsnCipherCcmp, v.akm, v.akm != kRsnAkmPsk, v.h2e);
+        wrBe16(m1+19, v.info);
+        auto a = wpa2ProcessEapol(&s, m1, sizeof(m1), reply, sizeof(reply), scratch);
+        assert(a.sendReply && a.replyLen == v.len && hexEq(reply+95, v.mic, 16));
+        if (v.akm == kRsnAkmSae) {
+            // Independent M3/M4 fixture. AES key wrap of GTK 00..0f, replay counter 2.
+            const uint8_t m3Body[] = {
+                0x02,0x03,0x00,0x7f,0x02,0x13,0xc8,0x00,0x10,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x02,0x30,0x31,0x32,0x33,0x34,0x35,0x36,
+                0x37,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f,0x40,0x41,0x42,
+                0x43,0x44,0x45,0x46,0x47,0x48,0x49,0x4a,0x4b,0x4c,0x4d,0x4e,
+                0x4f,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x93,0x55,0xef,
+                0x04,0xb3,0x1a,0xdf,0x35,0x6c,0xf9,0x00,0x6a,0x60,0xfc,0xad,
+                0x6c,0x00,0x20,0x78,0x1a,0x1f,0x76,0x23,0x84,0xa5,0x2f,0xe8,
+                0x45,0xd8,0x2b,0xd5,0x58,0xaa,0xc2,0xe3,0x88,0x7a,0xb0,0x08,
+                0x0c,0xa8,0x08,0x36,0x54,0x3f,0x82,0xd9,0x1a,0xb0,0x9d
+            };
+            uint8_t m3[14 + sizeof(m3Body)] = {};
+            memcpy(m3, m1, 14);
+            memcpy(m3+14, m3Body, sizeof(m3Body));
+            auto ok = wpa2ProcessEapol(&s, m3, sizeof(m3), reply, sizeof(reply), scratch);
+            assert(ok.completed && ok.sendReply && ok.installPtk && ok.installGtk && !ok.micFailed);
+            assert(ok.replyLen == 113 && hexEq(reply+95, "3323d94f7dacbbc6ed171e59625fce04", 16));
+        }
+    }
+}
+
 static void testWpa3SaePmfAndHe160() {
     using namespace opd2515_sae;
 
@@ -876,12 +958,12 @@ static void testWpa3SaePmfAndHe160() {
         assert(saeProcessPeerConfirm(&badSta, apConfirm, apConfLen) == kSaeRxFailed);
 
         // 5. Full WPA3-SAE SHA-256 4-Way Handshake + GTK + IGTK (BIP-CMAC-128) extraction + WMI key install
-        if (useH2e) {
+        {
             uint8_t anonce[32], snonce[32];
             for (int i = 0; i < 32; ++i) { anonce[i] = uint8_t(0x30 + i); snonce[i] = uint8_t(0x70 + i); }
             Wpa2Session w3;
-            wpa2InitSession(&w3, staMac, apMac, sta.pmk, snonce, kRsnCipherCcmp, kRsnAkmSae, true, true);
-            assert(w3.useSha256 && w3.pmfEnabled && w3.h2eEnabled);
+            wpa2InitSession(&w3, staMac, apMac, sta.pmk, snonce, kRsnCipherCcmp, kRsnAkmSae, true, useH2e);
+            assert(w3.useSha256 && w3.pmfEnabled && w3.h2eEnabled == useH2e);
 
             uint8_t m1[113] = {};
             memcpy(m1, staMac, 6u); memcpy(m1 + 6u, apMac, 6u); wrBe16(m1 + 12u, 0x888eu);
@@ -891,8 +973,8 @@ static void testWpa3SaePmfAndHe160() {
 
             uint8_t reply[256] = {}, scratch[512] = {};
             EapolAction a1 = wpa2ProcessEapol(&w3, m1, sizeof(m1), reply, sizeof(reply), scratch);
-            // M2 carries 28B PMF RSN IE + 3B RSNXE = 31B -> 113 + 31 = 144B
-            assert(a1.sendReply && a1.replyLen == 144u && !a1.micFailed);
+            // M2 carries the 28-byte PMF RSN IE and, for H2E, a 3-byte RSNXE.
+            assert(a1.sendReply && a1.replyLen == (useH2e ? 144u : 141u) && !a1.micFailed);
 
             uint8_t apPtk[48] = {};
             deriveWpa3Ptk(ap.pmk, apMac, staMac, anonce, snonce, apPtk);
@@ -916,9 +998,13 @@ static void testWpa3SaePmfAndHe160() {
             memcpy(m3 + 31u, anonce, 32u);
             wrBe16(m3 + 111u, 64u);
             assert(aesKeyWrap(apPtk + 16u, plain, sizeof(plain), m3 + 113u));
-            uint8_t mic3[32];
-            hmacSha256(apPtk, 16u, m3 + 14u, 4u + 95u + 64u, nullptr, 0u, mic3);
-            memcpy(m3 + 14u + 81u, mic3, 16u);
+            uint8_t mic3[16];
+            aes128Cmac(apPtk, m3 + 14u, sizeof(m3) - 14u, mic3);
+            memcpy(m3 + 95u, mic3, 16u);
+            m3[95] ^= 1u;
+            auto bad = wpa2ProcessEapol(&w3, m3, sizeof(m3), reply, sizeof(reply), scratch);
+            assert(bad.micFailed && !bad.sendReply && !bad.installPtk && !bad.installGtk && !bad.installIgtk);
+            m3[95] ^= 1u;
 
             EapolAction a3 = wpa2ProcessEapol(&w3, m3, sizeof(m3), reply, sizeof(reply), scratch);
             assert(a3.sendReply && a3.replyLen == 113u && a3.installPtk && a3.installGtk && a3.installIgtk && a3.completed);
@@ -1084,6 +1170,7 @@ int main() {
     testWpa2And80211Loopback();
     testApple80211Abi();
     testHttAddbaAndReoCmd();
+    testWpa3Interop();
     testWpa3SaePmfAndHe160();
     testWifiDiagAndVrmAgg();
     std::printf("PASS: real-source Mac host suite (CE/HTC/WMI 13 cmds + DP/HTT + REO-ADDBA + WPA2/WPA3-SAE/PMF + HE160 + Apple80211 26C5035r) 100%% GREEN!\n");

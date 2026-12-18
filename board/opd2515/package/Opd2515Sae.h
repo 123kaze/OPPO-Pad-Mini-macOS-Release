@@ -625,6 +625,27 @@ inline bool derivePweHp(const uint8_t macA[6], const uint8_t macB[6],
     return false;
 }
 
+// Keep address derivation separate from the two SSWU points on the kernel stack.
+__attribute__((noinline))
+inline U256 saeH2eAddressScalar(const uint8_t macA[6], const uint8_t macB[6]) {
+    // Group 19: the address-dependent scalar uses the 32-byte extract
+    // directly. Only the two field elements in derivePweH2e use HKDF-Expand.
+    uint8_t addrs[12], zero32[32] = {}, prk[32];
+    if (memcmp(macA, macB, 6u) >= 0) {
+        memcpy(addrs, macA, 6u); memcpy(addrs + 6u, macB, 6u);
+    } else {
+        memcpy(addrs, macB, 6u); memcpy(addrs + 6u, macA, 6u);
+    }
+    hmacSha256(zero32, 32u, addrs, 12u, nullptr, 0u, prk);
+    static constexpr U256 kQm1 = {{ 0xf3b9cac2fc632550ULL, 0xbce6faada7179e84ULL, 0xffffffffffffffffULL, 0xffffffff00000000ULL }};
+    static constexpr U256 kOne = {{ 1ULL, 0, 0, 0 }};
+    // A 256-bit value is less than twice (q - 1) for P-256.
+    U256 val = u256FromBe(prk);
+    if (u256Cmp(val, kQm1) >= 0) u256SubRaw(val, kQm1, &val);
+    u256AddRaw(val, kOne, &val);
+    return val;
+}
+
 // Derive PWE via Hash-to-Element (H2E, IEEE 802.11-2020 §12.4.4.3.2)
 __attribute__((noinline))
 inline bool derivePweH2e(const uint8_t *ssid, size_t ssidLen,
@@ -646,20 +667,7 @@ inline bool derivePweH2e(const uint8_t *ssid, size_t ssidLen,
     ecAdd(p1, p2, &pt);
     if (pt.inf) return false;
 
-    // PWE = val * PT where val = (HKDF-Expand(HKDF-Extract(0, maxMAC||minMAC), "SAE-H2E PWE", 48) mod (q-1)) + 1
-    uint8_t addrs[12], zero32[32] = {}, prk[32];
-    if (memcmp(macA, macB, 6u) >= 0) {
-        memcpy(addrs, macA, 6u); memcpy(addrs + 6u, macB, 6u);
-    } else {
-        memcpy(addrs, macB, 6u); memcpy(addrs + 6u, macA, 6u);
-    }
-    hmacSha256(zero32, 32u, addrs, 12u, nullptr, 0u, prk);
-    static const uint8_t kInfoPwe[] = "SAE-H2E PWE";
-    hkdfExpandSha256(prk, kInfoPwe, sizeof(kInfoPwe) - 1u, buf48, 48u);
-    static constexpr U256 kQm1 = {{ 0xf3b9cac2fc632550ULL, 0xbce6faada7179e84ULL, 0xffffffffffffffffULL, 0xffffffff00000000ULL }};
-    static constexpr U256 kOne = {{ 1ULL, 0, 0, 0 }};
-    U256 val = u384Mod(buf48, kQm1);
-    u256AddRaw(val, kOne, &val);
+    const U256 val = saeH2eAddressScalar(macA, macB);
     ecMul(val, pt, pweOut);
     return ecIsOnCurve(*pweOut);
 }

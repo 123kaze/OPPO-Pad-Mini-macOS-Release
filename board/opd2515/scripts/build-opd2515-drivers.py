@@ -40,6 +40,7 @@ ABI_PATH = Path(__file__).resolve().with_name(f'legacy-display-{BUILD}.json')
 AES_ABI_PATH = Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')
 ETH_ABI_PATH = Path(__file__).resolve().with_name(f'net-ether-{BUILD}.json')
 HID_ABI_PATH = Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json')
+XHCI_ABI_PATH = Path(__file__).resolve().with_name(f'usb-xhci-{BUILD}.json')
 abi = json.loads(ABI_PATH.read_text())
 BASE = abi.get('base_slots', 168)
 slide = int(abi['collection_slide'], 16)
@@ -1098,6 +1099,7 @@ buttons_src = KITS / 'Opd2515Buttons.cpp'
 rtc_src = KITS / 'Opd2515Rtc.cpp'
 fastchg_src = KITS / 'Opd2515FastChg.cpp'
 penchg_src = KITS / 'Opd2515PenChg.cpp'
+usb_src = KITS / 'Opd2515Usb.cpp'
 
 # 4c2. Stage 5C Wave P4: Remoteproc (SOCCP / ADSP / WPSS) + GLINK + PMIC-GLINK Battery + LUN4 RO Firmware
 QCOM_DIR = KITS / 'qcom'
@@ -1119,6 +1121,7 @@ board_tasks = [
     (compile_cpp, rtc_src, BOARD_OUT / 'Opd2515Rtc.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, fastchg_src, BOARD_OUT / 'Opd2515FastChg.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, penchg_src, BOARD_OUT / 'Opd2515PenChg.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, usb_src, BOARD_OUT / 'Opd2515Usb.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
 ]
 for qname in qcom_c_names:
     qsrc = QCOM_DIR / qname
@@ -1321,6 +1324,69 @@ touch_hid_late = HID_OUT / 'Opd2515TouchHid.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_Opd2515TouchHid.cpp', HID_OUT / 'Opd2515TouchHid.o', touch_hid_late])
 print(f'TouchHID: {len(hid_used)} original IOHIDDevice bindings, {hid_vt} matches {len(hid_slots)} diversities')
+
+# 4e. Phase A1.2 macOS 27.3 AppleUSBXHCI Host (Opd2515XhciHost, verified against usb-xhci-26C5035r.json)
+XHCI_OUT = ROOT / 'build/opd2515-xhci'
+XHCI_OUT.mkdir(parents=True, exist_ok=True)
+xhci_abi = json.loads(XHCI_ABI_PATH.read_text())
+require(xhci_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'XHCI ABI matches kernelcache')
+xhci_src = KITS / 'Opd2515XhciHost.cpp'
+compile_cpp(xhci_src, XHCI_OUT / 'Opd2515XhciHost.o',
+            ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), werror=True)
+xhci_raw = (XHCI_OUT / 'Opd2515XhciHost.o').read_bytes()
+xhci_found = object_symbols(xhci_raw)
+xhci_slots = [(int(t, 16), int(d, 16)) for t, d in xhci_abi['slots']]
+xhci_pure = int(xhci_abi['pure_target'], 16)
+xhci_bindings = {n: int(v, 16) + slide for n, v in xhci_abi['bindings'].items()}
+xhci_family = ('12AppleUSBXHCI',)
+xhci_used = {n for n, _, k in xhci_found if k == 1 and any(c in n for c in xhci_family)}
+xhci_vt = '__ZTV15Opd2515XhciHost'
+xhci_own = ('__ZN15Opd2515XhciHost', '__ZNK15Opd2515XhciHost')
+xhci_entries = object_vtable(xhci_raw, xhci_found, xhci_vt, len(xhci_slots) + 1)
+require(all(xhci_entries[:len(xhci_slots)]) and xhci_entries[len(xhci_slots)] is None,
+        f'{xhci_vt}: exactly the {len(xhci_slots)} AppleUSBXHCI entries')
+xhci_by_div = {}
+for idx, (_, div) in enumerate(xhci_slots):
+    xhci_by_div.setdefault(div, []).append(idx)
+xhci_override_slot = {}
+for i, (name, word) in enumerate(xhci_entries[:len(xhci_slots)]):
+    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == xhci_slots[i][1],
+            f'{xhci_vt} slot {i} ({name}) signed with original diversity {xhci_slots[i][1]:#x}')
+    if name.startswith(xhci_own):
+        xhci_override_slot[name[len(xhci_own[0]) if name.startswith(xhci_own[0]) else len(xhci_own[1]):]] = i
+    elif any(c in name for c in xhci_family):
+        require(xhci_slots[i][0] != xhci_pure, f'{xhci_vt} slot {i}: abstract original slot is implemented')
+        require(xhci_bindings.setdefault(name, xhci_slots[i][0] + slide) == xhci_slots[i][0] + slide,
+                f'{xhci_vt} slot {i} ({name}) is the original entry')
+    else:
+        require(i < BASE, f'{xhci_vt} slot {i} ({name}) is a kernel method within IOService slots')
+for name in sorted(xhci_used - set(xhci_bindings)):
+    tail = next((name[len(q):] for q in ('__ZN12AppleUSBXHCI', '__ZNK12AppleUSBXHCI') if name.startswith(q)), None)
+    if tail in xhci_override_slot:
+        xhci_bindings[name] = xhci_slots[xhci_override_slot[tail]][0] + slide
+    else:
+        matches = xhci_by_div.get(discriminator(name[1:]), [])
+        if len(matches) == 1:
+            xhci_bindings[name] = xhci_slots[matches[0]][0] + slide
+xhci_used.update(e[0] for e in xhci_entries[:len(xhci_slots)]
+                 if not e[0].startswith(xhci_own) and any(c in e[0] for c in xhci_family))
+require(not (xhci_used - set(xhci_bindings)), f'XHCI imports bound: {sorted(xhci_used - set(xhci_bindings))}')
+xhci_text, xhci_addresses = '.text\n.p2align 2\n', ''
+for name in sorted(xhci_used):
+    va = xhci_bindings[name]
+    if name.endswith('10gMetaClassE') or name.startswith('__ZTV'):
+        xhci_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        xhci_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        xhci_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+write_if_changed(XHCI_OUT / 'xhci-bindings.S', xhci_text)
+write_if_changed(XHCI_OUT / 'xhci-addresses.S', xhci_addresses)
+for stem in ('xhci-bindings', 'xhci-addresses'):
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', XHCI_OUT / f'{stem}.S', '-o', XHCI_OUT / f'{stem}.o'])
+xhci_late = XHCI_OUT / 'Opd2515XhciHost.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_Opd2515XhciHost.cpp', XHCI_OUT / 'Opd2515XhciHost.o', xhci_late])
+print(f'XHCI: {len(xhci_used)} original AppleUSBXHCI bindings, {xhci_vt} matches {len(xhci_slots)} diversities')
 
 board_dir = KITS.resolve().parent
 repo_root = board_dir.parents[1] if len(board_dir.parents) > 1 else ROOT
@@ -1628,6 +1694,7 @@ objects = [
     BOARD_OUT / 'Opd2515Rtc.o',
     BOARD_OUT / 'Opd2515FastChg.o',
     BOARD_OUT / 'Opd2515PenChg.o',
+    BOARD_OUT / 'Opd2515Usb.o',
     *qcom_objs,
     BOARD_OUT / 'Opd2515Firmware.o',
     BOARD_OUT / 'Opd2515Rproc.o',
@@ -1654,6 +1721,9 @@ objects = [
     touch_hid_late,
     HID_OUT / 'hid-bindings.o',
     HID_OUT / 'hid-addresses.o',
+    xhci_late,
+    XHCI_OUT / 'xhci-bindings.o',
+    XHCI_OUT / 'xhci-addresses.o',
     *([gpu_fw_obj] if gpu_fw_obj is not None else []),
     *([wifi_bdf_obj] if wifi_bdf_obj is not None else []),
     base_late,

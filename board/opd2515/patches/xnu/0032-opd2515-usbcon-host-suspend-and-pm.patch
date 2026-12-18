@@ -1,0 +1,363 @@
+From: OPD2515 Bring-Up <noreply@opd2515.local>
+Subject: [PATCH 32] opd2515: usbcon S_HOST suspend/resume and USB host IOServicePM D8/PORTON
+
+---
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -167,5 +167,5 @@
+ 
+-enum { S_OFF = 0, S_UP, S_RUN, S_FAIL };
++enum { S_OFF = 0, S_UP, S_RUN, S_FAIL, S_HOST };
+ enum { PH_IDLE = 0, PH_SETUP, PH_DATA, PH_WAIT_STATUS, PH_STATUS };
+ enum { R_STALL = 0, R_NONE, R_IN, R_OUT };
+ 
+@@ -775,7 +775,7 @@
+ 	/* Clean USB soft-disconnect and QSCRATCH restore so macOS xHCI cleanly
+ 	 * detaches AppleUSBCDC and BDS Fastboot starts with pristine PHY/VBUS state. */
+ 	u.busy_wait = true;
+-	if (u.dwc != 0) {
++	if (u.dwc != 0 && u.state != S_HOST) {
+ 		set_bits(DWC(DCTL), RUN_STOP, 0);
+ 		(void)wait_bits(DWC(DSTS), DEVCTRLHLT, DEVCTRLHLT, 100000, 100);
+ 		wr(DWC(DEVTEN), 0);
+@@ -1749,58 +1749,9 @@
+ }
+ 
+ static bool
+-bring_up(void)
+-{
+-	uint64_t midr = __builtin_arm_rsr64("MIDR_EL1");
+-	uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
+-	vm_offset_t va = 0;
+-	uint32_t id, waited = 0, v, nump, ram;
+-	bool dwc31;
+-
+-	if (((midr >> 24) & 0xff) != 0x51) {
+-		note("usbcon: non-Qualcomm MIDR %llx, skipped\n", midr);
+-		return false;
+-	}
+-	u.dwc = ml_io_map_unmappable((vm_offset_t)DWC_PA, 0x1000, VM_WIMG_IO);
+-	u.qs  = ml_io_map_unmappable((vm_offset_t)QS_PA, 0x1000, VM_WIMG_IO);
+-	if (!u.dwc || !u.qs) {
+-		note("usbcon: failed to map DWC3/QSCRATCH\n");
+-		return false;
+-	}
+-	u.snpsid = rd(DWC(GSNPSID));
+-	id = u.snpsid >> 16;
+-	if (id != 0x5533 && id != 0x3331 && id != 0x3332) {
+-		note("usbcon: unexpected GSNPSID %08x (core off?)\n", u.snpsid);
+-		return false;
+-	}
+-	u.line = 4u << ((ctr >> 16) & 0xf);
+-	if (kmem_alloc_contig(kernel_map, &va, DMA_BYTES, 0, 0, 0,
+-	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+-		note("usbcon: DMA alloc failed\n");
+-		return false;
+-	}
+-	u.dma = (uint8_t *)va;
+-	u.dma_pa = kvtophys(va);
+-	if (u.dma_pa == 0 || kvtophys(va + DMA_BYTES - 1) != u.dma_pa + DMA_BYTES - 1) {
+-		note("usbcon: DMA not contiguous\n");
+-		return false;
+-	}
+-	bzero(u.dma, DMA_BYTES);
+-	dma_sync(0, DMA_BYTES);
+-
+-	dwc31 = (id != 0x5533);
+-	if (rd(DWC(DCTL)) & RUN_STOP) {
+-		set_bits(DWC(DCTL), RUN_STOP, 0);
+-		wait_bits(DWC(DSTS), DEVCTRLHLT, DEVCTRLHLT, 100000, 100);
+-	}
+-	wr(DWC(DEVTEN), 0);
+-	wr(DWC(GEVNTSIZ), 1u << 31);
+-
+-	/* Save BDS/UEFI QSCRATCH state before modifying clock/VBUS overrides. */
+-	u.saved_qs_general = rd(QS(QS_GENERAL));
+-	u.saved_qs_hs_phy  = rd(QS(QS_HS_PHY));
+-	u.saved_qs_ss_phy  = rd(QS(QS_SS_PHY));
+-	u.saved_qs = true;
++device_core_init(bool dwc31)
++{
++	uint32_t waited = 0, v, nump, ram;
+ 
+ 	/* Route UTMI clock as PIPE clock (high-speed USB2 CDC-ACM, no QMP PHY needed). */
+ 	set_bits(QS(QS_GENERAL), 0, 1u << 8);
+@@ -1875,6 +1826,67 @@
+ 	set_bits(DWC(DCTL), (0xfu << 1) | (0xfu << 5) | (0xfu << 9), RUN_STOP);
+ 	(void)wait_bits(DWC(DSTS), DEVCTRLHLT, 0, 100000, 100);
+ 
++	return true;
++}
++
++static bool
++bring_up(void)
++{
++	uint64_t midr = __builtin_arm_rsr64("MIDR_EL1");
++	uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
++	vm_offset_t va = 0;
++	uint32_t id;
++	bool dwc31;
++
++	if (((midr >> 24) & 0xff) != 0x51) {
++		note("usbcon: non-Qualcomm MIDR %llx, skipped\n", midr);
++		return false;
++	}
++	u.dwc = ml_io_map_unmappable((vm_offset_t)DWC_PA, 0x1000, VM_WIMG_IO);
++	u.qs  = ml_io_map_unmappable((vm_offset_t)QS_PA, 0x1000, VM_WIMG_IO);
++	if (!u.dwc || !u.qs) {
++		note("usbcon: failed to map DWC3/QSCRATCH\n");
++		return false;
++	}
++	u.snpsid = rd(DWC(GSNPSID));
++	id = u.snpsid >> 16;
++	if (id != 0x5533 && id != 0x3331 && id != 0x3332) {
++		note("usbcon: unexpected GSNPSID %08x (core off?)\n", u.snpsid);
++		return false;
++	}
++	u.line = 4u << ((ctr >> 16) & 0xf);
++	if (kmem_alloc_contig(kernel_map, &va, DMA_BYTES, 0, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		note("usbcon: DMA alloc failed\n");
++		return false;
++	}
++	u.dma = (uint8_t *)va;
++	u.dma_pa = kvtophys(va);
++	if (u.dma_pa == 0 || kvtophys(va + DMA_BYTES - 1) != u.dma_pa + DMA_BYTES - 1) {
++		note("usbcon: DMA not contiguous\n");
++		return false;
++	}
++	bzero(u.dma, DMA_BYTES);
++	dma_sync(0, DMA_BYTES);
++
++	dwc31 = (id != 0x5533);
++	if (rd(DWC(DCTL)) & RUN_STOP) {
++		set_bits(DWC(DCTL), RUN_STOP, 0);
++		wait_bits(DWC(DSTS), DEVCTRLHLT, DEVCTRLHLT, 100000, 100);
++	}
++	wr(DWC(DEVTEN), 0);
++	wr(DWC(GEVNTSIZ), 1u << 31);
++
++	/* Save BDS/UEFI QSCRATCH state before modifying clock/VBUS overrides. */
++	u.saved_qs_general = rd(QS(QS_GENERAL));
++	u.saved_qs_hs_phy  = rd(QS(QS_HS_PHY));
++	u.saved_qs_ss_phy  = rd(QS(QS_SS_PHY));
++	u.saved_qs = true;
++
++	if (!device_core_init(dwc31)) {
++		return false;
++	}
++
+ 	sdam71_probe_ro();
+ 	note("usbcon: DWC3 %08x up (dma=%#llx, dsts=%08x), CDC-ACM 1209:0001 ready\n",
+ 	    u.snpsid, u.dma_pa, rd(DWC(DSTS)));
+@@ -1899,6 +1911,68 @@
+ 	nanoseconds_to_absolutetime((uint64_t)sec * NSEC_PER_SEC, &dur);
+ 	os_atomic_store(&usbcon_quiet_until, mach_absolute_time() + dur, release);
+ 	note("\r\n[usbcon] quiet ON for %us (poll=250ms, auto-restore on timeout or RX)\r\n", sec);
++}
++
++int sm8845_usbcon_is_configured(void);
++int sm8845_usbcon_suspend_for_host(void);
++int sm8845_usbcon_resume_from_host(void);
++
++int
++sm8845_usbcon_is_configured(void)
++{
++	return (os_atomic_load(&u.state, acquire) == S_RUN && u.configured) ? 1 : 0;
++}
++
++int
++sm8845_usbcon_suspend_for_host(void)
++{
++	uint32_t st = os_atomic_load(&u.state, acquire);
++	if (st == S_HOST) {
++		return 0;
++	}
++	if (st != S_RUN || u.dwc == 0) {
++		return -19;
++	}
++	if (os_atomic_cmpxchg(&in_op, 0u, 1u, acq_rel)) {
++		flush_tx_before_reset();
++		os_atomic_store(&in_op, 0u, release);
++	}
++	os_atomic_store(&u.state, S_HOST, release);
++	for (uint32_t i = 0; i < 100u && os_atomic_load(&in_op, acquire) != 0u; i++) {
++		delay_for_interval(1, NSEC_PER_MSEC);
++	}
++	if (os_atomic_load(&in_op, acquire) != 0u) {
++		os_atomic_store(&u.state, S_RUN, release);
++		return -16;
++	}
++	set_bits(DWC(DCTL), RUN_STOP, 0);
++	(void)wait_bits(DWC(DSTS), DEVCTRLHLT, DEVCTRLHLT, 100000, 100);
++	wr(DWC(DEVTEN), 0);
++	u.configured = 0;
++	dsb();
++	return 0;
++}
++
++int
++sm8845_usbcon_resume_from_host(void)
++{
++	if (os_atomic_load(&u.state, acquire) != S_HOST) {
++		return 0;
++	}
++	if (u.dwc == 0 || u.qs == 0 || u.dma == NULL) {
++		return -19;
++	}
++	bzero(u.ep, sizeof(u.ep));
++	u.phase = PH_IDLE;
++	u.configured = 0;
++	u.pend_addr = 0;
++	u.pend_cfg = 0;
++	u.ev_pos = 0;
++	bzero(u.dma, DMA_BYTES);
++	dma_sync(0, DMA_BYTES);
++	bool ok = device_core_init((u.snpsid >> 16) != 0x5533);
++	os_atomic_store(&u.state, ok ? S_RUN : S_FAIL, release);
++	return ok ? 0 : -5;
+ }
+ 
+ static void
+@@ -2022,7 +2096,22 @@
+ 	uint64_t last_reconn_us = 0;
+ 	uint32_t last_soffn = 0;
+ 
+-	while (u.state == S_RUN) {
++	while (os_atomic_load(&u.state, acquire) == S_RUN ||
++	    os_atomic_load(&u.state, acquire) == S_HOST) {
++		if (os_atomic_load(&u.state, acquire) == S_HOST) {
++			uint32_t sreq = os_atomic_xchg(&usbcon_sysctl_req, 0u, acq_rel);
++			if (sreq == 1u) {
++				delay_for_interval(80, NSEC_PER_MSEC);
++				reboot_with_sdam_reason(REBOOT_REASON_GBL, "gbl");
++			} else if (sreq == 2u) {
++				delay_for_interval(80, NSEC_PER_MSEC);
++				psci_system_reset();
++			}
++			uncfg_since = 0;
++			susp_since = 0;
++			delay_for_interval(20, NSEC_PER_MSEC);
++			continue;
++		}
+ 		os_atomic_store(&in_op, 1, release);
+ 		uint32_t n = poll_events();
+ 		ep0_watchdog();
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -61,6 +61,85 @@
+ #include "IOServicePrivate.h"
+ #include "IOServicePMPrivate.h"
+ #include "IOKitKernelInternal.h"
++
++#if __has_feature(ptrauth_calls)
++#include <ptrauth.h>
++#endif
++
++/* OPD2515 Phase A1.2: arm64e OSMemberFunctionCast override check (D8) + PORTON for USB host stack. */
++extern "C" const uintptr_t opd_pm_iosvt[] __asm__("__ZTV9IOService");
++extern "C" void opd_pm_pcd(void) __asm__("__ZN9IOService15powerChangeDoneEm");
++extern "C" void opd_pm_did(void) __asm__("__ZN9IOService21powerStateDidChangeToEmmPS_");
++extern "C" void opd_pm_will(void) __asm__("__ZN9IOService22powerStateWillChangeToEmmPS_");
++
++static volatile uint32_t gOpdUsbPmActive = 0;
++static int gOpdPmSlot[3] = { -1, -1, -1 };
++
++extern "C" void opd2515_pm_set_usb_host_active(int active);
++
++extern "C" void
++opd2515_pm_set_usb_host_active(int active)
++{
++	os_atomic_store(&gOpdUsbPmActive, active ? 1u : 0u, release);
++}
++
++static bool
++opd_pm_is_usb_host_svc(const IOService *service)
++{
++	if (!os_atomic_load(&gOpdUsbPmActive, acquire) || !service) {
++		return false;
++	}
++	for (const OSMetaClass *m = service->getMetaClass(); m; m = m->getSuperClass()) {
++		const OSSymbol *kmod = m->getKmodName();
++		const char *k = kmod ? kmod->getCStringNoCopy() : NULL;
++		if (k && (!strncmp(k, "com.apple.driver.usb.", 21) ||
++		    !strcmp(k, "com.apple.iokit.IOUSBHostFamily") ||
++		    !strcmp(k, "com.apple.iokit.IOUSBMassStorageDriver"))) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static uintptr_t
++opd_pm_strip_fn(const void *p)
++{
++#if __has_feature(ptrauth_calls)
++	return (uintptr_t)ptrauth_strip((void *)(uintptr_t)p, ptrauth_key_function_pointer);
++#else
++	return (uintptr_t)p;
++#endif
++}
++
++static bool
++opd_pm_overrides(const IOService *service, int which)
++{
++	static void (*const kTarget[3])(void) = { opd_pm_pcd, opd_pm_did, opd_pm_will };
++	if (which < 0 || which >= 3 || !opd_pm_is_usb_host_svc(service)) {
++		return false;
++	}
++	const uintptr_t target = opd_pm_strip_fn((const void *)kTarget[which]);
++	if (gOpdPmSlot[which] == -1) {
++		int found = -2, hits = 0;
++		for (int i = 2; i < 2 + 400; i++) {
++			if (opd_pm_strip_fn((const void *)opd_pm_iosvt[i]) == target) {
++				found = i;
++				hits++;
++			}
++		}
++		gOpdPmSlot[which] = (hits == 1) ? found : -2;
++	}
++	if (gOpdPmSlot[which] < 0) {
++		return false;
++	}
++	const void *vt_raw = *(void * const *)service;
++#if __has_feature(ptrauth_calls)
++	const uintptr_t *vt = (const uintptr_t *)ptrauth_strip((void *)(uintptr_t)vt_raw, ptrauth_key_cxx_vtable_pointer);
++#else
++	const uintptr_t *vt = (const uintptr_t *)vt_raw;
++#endif
++	return opd_pm_strip_fn((const void *)vt[gOpdPmSlot[which] - 2]) != target;
++}
+ 
+ #if USE_SETTLE_TIMER
+ static void settle_timer_expired(thread_call_param_t, thread_call_param_t);
+@@ -512,6 +591,8 @@
+ 		    OSMemberFunctionCast(void (*)(void),
+ 		    this, &IOService::powerChangeDone)) {
+ 			fPCDFunctionOverride = true;
++		} else if (opd_pm_overrides(this, 0)) {
++			fPCDFunctionOverride = true;
+ 		}
+ 
+ #if PM_VARS_SUPPORT
+@@ -1346,7 +1427,8 @@
+ 		    ((OSMemberFunctionCast(void (*)(void),
+ 		    root, &IOService::powerStateWillChangeTo)) !=
+ 		    ((OSMemberFunctionCast(void (*)(void),
+-		    this, &IOService::powerStateWillChangeTo))))) {
++		    this, &IOService::powerStateWillChangeTo)))) ||
++		    opd_pm_overrides(this, 1) || opd_pm_overrides(this, 2)) {
+ 			if (fInterestedDrivers->findItem(powerDriver) == NULL) {
+ 				PM_LOCK();
+ 				fInterestedDrivers->appendNewInformee(powerDriver);
+@@ -2913,6 +2995,10 @@
+ 
+ 	newPowerState = StateMax(newPowerState, localClamp);
+ 	newPowerState = StateMax(newPowerState, fTempClampPowerState);
++
++	if (newPowerState != fHighestPowerState && metaCast("AppleUSBHostPort") && opd_pm_is_usb_host_svc(this)) {
++		newPowerState = fHighestPowerState;
++	}
+ 
+ 	// Limit check against max power override.
+ 

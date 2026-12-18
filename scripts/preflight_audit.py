@@ -58,6 +58,7 @@ FASTCHG_HOST_TEST_CPP = ROOT / "tests/fastchg_host_test.cpp"
 PENCHG_HOST_TEST_CPP = ROOT / "tests/penchg_host_test.cpp"
 STYLUS_HOST_TEST_CPP = ROOT / "tests/stylus_host_test.cpp"
 TELEMETRY_HOST_TEST_CPP = ROOT / "tests/telemetry_host_test.cpp"
+USB_HOST_TEST_CPP = ROOT / "tests/usb_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
@@ -485,6 +486,7 @@ def gate_c_host_unit_test(
         ("penchg_host_test", PENCHG_HOST_TEST_CPP),
         ("stylus_host_test", STYLUS_HOST_TEST_CPP),
         ("telemetry_host_test", TELEMETRY_HOST_TEST_CPP),
+        ("usb_host_test", USB_HOST_TEST_CPP),
     ]
 
     # Each task returns (label, status, line_or_err, cached)

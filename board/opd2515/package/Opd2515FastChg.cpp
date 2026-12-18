@@ -29,6 +29,7 @@
 
 extern "C" {
 #include "Opd2515FastChg.h"
+#include "Opd2515Usb.h"
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
@@ -933,7 +934,8 @@ void svoocWorkerEntry(void *, wait_result_t) {
             const bool curveOk = gateOk && (svoocCurveMaxLevel(t.socPct, effTemp, vbat > 0u ? vbat : 4000u) > 0u);
             // Note: op=0x32 prop=6 stays 1 even on OPPO 67W wall chargers (verified live), so rely on
             // OEM prop7/prop8 (isConfirmedWallCharger) plus kMaxNoHandshakeRetries to stop stale retries.
-            if (gateOk && curveOk && gFc.noHsStreak < kMaxNoHandshakeRetries) {
+            if (gateOk && curveOk && gFc.noHsStreak < kMaxNoHandshakeRetries &&
+                !opd2515_usb_is_host_active() && !opd2515_usb_is_own_bus()) {
                 int32_t p7 = 0, p8 = 0;
                 const bool ok7 = fetchSoccpPropRo(kPropChgType, &p7);
                 const bool ok8 = fetchSoccpPropRo(kPropChgSubType, &p8);
@@ -1182,6 +1184,10 @@ void setFixedPdSafe(uint32_t mv) {
     const bool ok8 = fetchSoccpPropRo(kPropChgSubType, &p8);
     const uint32_t ctype = mapChargerType(ok7 ? static_cast<uint32_t>(p7) : 0u,
                                           ok8 ? static_cast<uint32_t>(p8) : 0u);
+    if (opd2515_usb_is_host_active() || opd2515_usb_is_own_bus()) {
+        sm8845_usbcon_printf("[chg] pd: REFUSED while USB host/own-bus active\r\n");
+        return;
+    }
     if (mv > 5000u && !isConfirmedWallCharger(ok7, ctype)) {
         sm8845_usbcon_printf("[chg] pd: REFUSED >5V on USB data host (ok7=%u type=%u)\r\n",
                              ok7 ? 1u : 0u, ctype);

@@ -78,6 +78,12 @@ static inline uint32_t mmioRd32(volatile uint8_t *base, uint64_t off) {
 static inline void mmioWr32(volatile uint8_t *base, uint64_t off, uint32_t v) {
     __asm__ volatile("str %w0, [%1]\n\tdsb sy" :: "r"(v), "r"(base + off) : "memory");
 }
+// Strict Gunyah EL2 ISV=1 single-instruction 64-bit MMIO store (SAS=3, no writeback).
+// Required for SMMU_CB_S1_TLBIVAL (+0x620), which is a 64-bit write-only register carrying
+// ASID in bits [63:48] — splitting into two 32-bit writes drops the ASID on invalidation.
+static inline void mmioWr64(volatile uint8_t *base, uint64_t off, uint64_t v) {
+    __asm__ volatile("str %0, [%1]" :: "r"(v), "r"(base + off) : "memory");
+}
 static inline void mmioRmw32(volatile uint8_t *base, uint64_t off, uint32_t mask, uint32_t val) {
     uint32_t cur = mmioRd32(base, off);
     mmioWr32(base, off, (cur & ~mask) | (val & mask));
@@ -291,7 +297,7 @@ static uint32_t vpuReadCb(void *, uint32_t off) { return mmioRd32(gV.vpu.va, off
 static void vpuWriteCb(void *, uint32_t off, uint32_t val) { mmioWr32(gV.vpu.va, off, val); }
 static void delayUsCb(void *, unsigned us) { IODelay(us); }
 
-// Strict ISV=1 ArmSmmu4K MMIO callbacks (64-bit split into two 32-bit ldr/str!)
+// Strict ISV=1 ArmSmmu4K MMIO callbacks (single ldr/str without writeback)
 static int kitRead32(void *, size_t at, uint32_t *val) {
     if (at + 4u > gV.smmu.size) return 1;
     *val = mmioRd32(gV.smmu.va, at);
@@ -311,8 +317,7 @@ static int kitWrite32(void *, size_t at, uint32_t val) {
 }
 static int kitWrite64(void *, size_t at, uint64_t val) {
     if (at + 8u > gV.smmu.size || (at & 7u)) return 1;
-    mmioWr32(gV.smmu.va, at,      static_cast<uint32_t>(val));
-    mmioWr32(gV.smmu.va, at + 4u, static_cast<uint32_t>(val >> 32));
+    mmioWr64(gV.smmu.va, at, val);
     return 0;
 }
 static int kitBarrier(void *) {

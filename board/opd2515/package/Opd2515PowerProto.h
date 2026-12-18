@@ -591,6 +591,15 @@ struct CpuGovConfig {
     int32_t  boostMaxTempDeciC;// max die temp for Prime boost (750 = 75.0 C)
 };
 
+// A locked display must not boost for compositor swaps. Keep enough headroom
+// for audio, networking and wake, and respect lower thermal ceilings.
+inline uint32_t screenOffCeiling(const ScmiPerfLevel *levels, uint32_t count,
+                                 uint32_t ceiling, bool off) {
+    if (!off) return ceiling;
+    const uint32_t cap = scmiLevelAtMostKhz(levels, count, 1200000u);
+    return cap < ceiling ? cap : ceiling;
+}
+
 struct CpuGovDomainState {
     uint32_t curIdx;
     uint32_t lastLimIdx;

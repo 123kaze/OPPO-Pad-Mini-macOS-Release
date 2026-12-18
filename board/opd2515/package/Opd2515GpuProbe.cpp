@@ -41,6 +41,7 @@ void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 uint8_t opd2515_thermal_get_pressure(void);
 int32_t opd2515_thermal_get_gpu_deci(void);
+extern "C" int opd2515_buttons_is_screen_off(void);
 extern volatile uint64_t opd2515_ui_swap_abs;
 extern volatile uint64_t opd2515_ui_touch_abs;
 extern volatile uint64_t opd2515_ui_hid_abs;
@@ -1606,6 +1607,7 @@ uint64_t          gIfpcIdleSinceNs = 0ULL;
 uint32_t          gIfpcLastFence   = 0u;
 
 static bool gpuIsUiActive(uint64_t nowAbs) {
+    if (opd2515_buttons_is_screen_off()) return false;
     const uint64_t swapAbs  = __atomic_load_n(&opd2515_ui_swap_abs, __ATOMIC_ACQUIRE);
     const uint64_t touchAbs = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
     const uint64_t hidAbs   = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
@@ -1737,6 +1739,7 @@ void gpuDcvsTick() {
         if (uiNs < 200ULL * NSEC_PER_MSEC) uiActive = true;
     }
 
+    if (opd2515_buttons_is_screen_off()) uiActive = false;
     const bool checkTherm = (++gDcvsThermCnt >= 6u);
     if (checkTherm) gDcvsThermCnt = 0u;
     const int32_t gpuDeci = checkTherm ? opd2515_thermal_get_gpu_deci() : opd2515_power::kTsensInvalidDeciC;

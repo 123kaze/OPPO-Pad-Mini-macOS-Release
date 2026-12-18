@@ -48,6 +48,7 @@ extern "C" void opd2515_buttons_init(void);
 extern "C" void opd2515_rproc_init(void);
 extern "C" void opd2515_audio_init(void);
 extern "C" void opd2515_kbd_send_wake(void);
+extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" int opd2515_dump_ws_crash(int force);
 extern "C" volatile int opd2515_ethernet_state;
 extern "C" uint32_t cs_text_fixup_parsed;
@@ -190,7 +191,7 @@ volatile uint32_t opd2515_fb_blank_suppressed = 0;
 static uint64_t opd2515_last_wake_abs = 0;
 
 void opd2515_fb_notify_blank_suppressed(void) {
-    if (!opd2515_fb_auto_wake) return;
+    if (!opd2515_fb_auto_wake || opd2515_buttons_is_screen_off()) return;
     uint64_t now = mach_absolute_time();
     uint64_t dt_ns = 0;
     if (opd2515_last_wake_abs && now > opd2515_last_wake_abs) {
@@ -280,11 +281,15 @@ void native_legacy_vsync_observed(unsigned event, unsigned hz) {
 void native_legacy_swap_validation_observed(bool accepted, unsigned reason, const void *request, const void *surface) {
     if (accepted) {
         native_legacy_swap_accepted_count = native_legacy_swap_accepted_count + 1;
-        const uint64_t nowAbs = mach_absolute_time();
-        __atomic_store_n(&opd2515_ui_swap_abs, nowAbs, __ATOMIC_RELEASE);
-        uint64_t uiHold = 0ULL;
-        nanoseconds_to_absolutetime(120ULL * NSEC_PER_MSEC, &uiHold);
-        opd2515_psci_idle_set_ui_until(nowAbs + uiHold);
+        // Lock-screen animations are not user activity. A 50 ms stream of
+        // off-screen swaps otherwise keeps renewing the 120 ms C4 veto.
+        if (!opd2515_buttons_is_screen_off()) {
+            const uint64_t nowAbs = mach_absolute_time();
+            __atomic_store_n(&opd2515_ui_swap_abs, nowAbs, __ATOMIC_RELEASE);
+            uint64_t uiHold = 0ULL;
+            nanoseconds_to_absolutetime(120ULL * NSEC_PER_MSEC, &uiHold);
+            opd2515_psci_idle_set_ui_until(nowAbs + uiHold);
+        }
     } else {
         native_legacy_swap_rejected_count = native_legacy_swap_rejected_count + 1;
         native_legacy_rej_reason = reason;

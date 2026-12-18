@@ -18,6 +18,7 @@
 //     via existing Opd2515TouchHid Consumer Control HID Report ID 4.
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
@@ -31,7 +32,8 @@ void opd2515_kbd_send_wake(void);
 void opd2515_kbd_set_keepalive(uint32_t sec);
 uint32_t opd2515_kbd_get_keepalive(void);
 void opd2515_dpu_step_backlight(int deltaPct);
-void opd2515_dpu_set_backlight_off(int off);
+void opd2515_dpu_set_panel_sleep(int sleep);
+void opd2515_touch_set_sleep(int sleep);
 void opd2515_touch_post_lock_action(void);
 int  opd2515_touch_ctrl_active(void);
 }
@@ -76,6 +78,7 @@ enum PwrMode : uint32_t {
     kPwrBl     = 4, // Cycle OLED brightness
 };
 volatile uint32_t gScreenOff = 0;
+IOLock *gScreenLock = nullptr;
 volatile uint32_t gSavedKeepalive = 45u;
 
 // Gunyah EL2 ISV=1 compliant non-writeback 32-bit MMIO primitives.
@@ -246,8 +249,12 @@ extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern "C" int  opd2515_buttons_is_screen_off(void);
 
 void applyScreenOffState(bool wantOff, const char *reason) {
+    // Hall and power events come from different threads. Complete one DSI
+    // transition before starting another, including the post-lock delay.
+    if (!gScreenLock) return;
+    IOLockLock(gScreenLock);
     const bool wasOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
-    if (wantOff == wasOff) return;
+    if (wantOff == wasOff) { IOLockUnlock(gScreenLock); return; }
     const char *src = reason ? reason : "btn";
     if (wantOff) {
         uint32_t ka = opd2515_kbd_get_keepalive();
@@ -263,18 +270,20 @@ void applyScreenOffState(bool wantOff, const char *reason) {
         } else {
             opd2515_hid_key_tap(0x09u, 0x14u); // Fallback Ctrl+Cmd+Q lock screen
         }
-        opd2515_dpu_set_backlight_off(1);  // BOE XN254 DCS 0x51 = 0 (true OLED off)
+        opd2515_touch_set_sleep(1);
+        opd2515_dpu_set_panel_sleep(1);
         opd2515_sensors_set_sleep(1);      // Pause continuous IMU/ALS streams while screen is off (Hall stays active)
         opd2515_penchg_set_screen_on(0);   // Switch MT5806 to slow scan while screen is off
         if (gBtn.logEdges) {
-            sm8845_usbcon_printf("\r\n[%s] SCREEN OFF (%s + OLED DCS 0x51=0 + IMU paused)\r\n",
+            sm8845_usbcon_printf("\r\n[%s] SCREEN OFF (%s + panel sleep requested + touch/IMU paused)\r\n",
                                  src, usedUnlockAction ? "OPDUnlock Path2B" : "Ctrl+Cmd+Q");
         }
     } else {
         uint32_t ka = __atomic_load_n(&gSavedKeepalive, __ATOMIC_ACQUIRE);
+        opd2515_dpu_set_panel_sleep(0);
         __atomic_store_n(&gScreenOff, 0u, __ATOMIC_RELEASE);
         opd2515_kbd_set_keepalive(ka ? ka : 45u);
-        opd2515_dpu_set_backlight_off(0);  // Restore saved OLED brightness
+        opd2515_touch_set_sleep(0);
         opd2515_sensors_set_sleep(0);      // Resume IMU/ALS streams on screen wake
         opd2515_penchg_set_screen_on(1);   // Switch MT5806 back to fast scan while screen is on
         opd2515_kbd_send_wake();           // Full macOS display wake
@@ -282,6 +291,7 @@ void applyScreenOffState(bool wantOff, const char *reason) {
             sm8845_usbcon_printf("\r\n[%s] SCREEN ON (OLED restored + IMU resumed + full wake)\r\n", src);
         }
     }
+    IOLockUnlock(gScreenLock);
 }
 
 void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed) {
@@ -330,9 +340,8 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed) {
                 bool wasOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0);
                 applyScreenOffState(!wasOff, "btn");
             } else if (pm == kPwrWake) {
-                __atomic_store_n(&gScreenOff, 0u, __ATOMIC_RELEASE);
-                opd2515_kbd_send_wake();
-                opd2515_dpu_set_backlight_off(0);
+                if (opd2515_buttons_is_screen_off()) applyScreenOffState(false, "btn");
+                else opd2515_kbd_send_wake();
                 if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> full display wake (PM+F19+nudge+BL)\r\n");
             } else if (pm == kPwrLock) {
                 opd2515_hid_key_tap(0x09u, 0x14u); // Ctrl+Cmd+Q
@@ -344,7 +353,7 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed) {
                 if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> HID Power (0x0030)\r\n");
             } else if (pm == kPwrBl) {
                 static int32_t stepDir = 25;
-                __atomic_store_n(&gScreenOff, 0u, __ATOMIC_RELEASE);
+                if (opd2515_buttons_is_screen_off()) applyScreenOffState(false, "btn");
                 opd2515_dpu_step_backlight(stepDir);
                 stepDir = (stepDir > 0) ? -25 : 25;
                 if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> toggle OLED brightness\r\n");
@@ -660,6 +669,7 @@ extern "C" void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVo
 }
 
 extern "C" void opd2515_buttons_init(void) {
+    if (!gScreenLock) gScreenLock = IOLockAlloc();
     sm8845_usbcon_register_cmd(opd2515BtnUsbconCmd);
     thread_t th = nullptr;
     if (kernel_thread_start(btnAutoInitThread, nullptr, &th) == KERN_SUCCESS) {

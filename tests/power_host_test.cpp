@@ -322,6 +322,10 @@ static void testChgSuspendGuardrails() {
 }
 
 int main() {
+    ScmiPerfLevel opp[4] = {};
+    opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;
+    assert(screenOffCeiling(opp,4,3,true)==2 && screenOffCeiling(opp,4,1,true)==1);
+    assert(screenOffCeiling(opp,4,3,false)==3 && screenOffCeiling(opp,4,0,true)==0);
     testTsensV2();
     testScmiPerf();
     testBatteryAndFbPerf();

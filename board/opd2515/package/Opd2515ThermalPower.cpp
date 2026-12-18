@@ -29,6 +29,7 @@
 #include "Opd2515HwMon.h"
 
 using namespace opd2515_power;
+extern "C" int opd2515_buttons_is_screen_off(void);
 
 typedef struct processor *processor_t;
 #define OPD_PROCESSOR_NULL ((processor_t)0)
@@ -730,9 +731,10 @@ static void govTickOnce() {
         const uint64_t swapAbs  = __atomic_load_n(&opd2515_ui_swap_abs, __ATOMIC_ACQUIRE);
         const uint64_t touchAbs = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
         const uint64_t hidAbs   = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
-        const bool uiActive = (swapAbs  != 0ULL && absDeltaMs(nowAbs, swapAbs)  < 250ULL) ||
+        const bool off = opd2515_buttons_is_screen_off() != 0;
+        const bool uiActive = !off && ((swapAbs  != 0ULL && absDeltaMs(nowAbs, swapAbs)  < 250ULL) ||
                               (touchAbs != 0ULL && absDeltaMs(nowAbs, touchAbs) < 900ULL) ||
-                              (hidAbs   != 0ULL && absDeltaMs(nowAbs, hidAbs)   < 900ULL);
+                              (hidAbs   != 0ULL && absDeltaMs(nowAbs, hidAbs)   < 900ULL));
         if (uiActive) {
             uint64_t uiHold = 0ULL;
             nanoseconds_to_absolutetime(120ULL * NSEC_PER_MSEC, &uiHold);
@@ -742,8 +744,9 @@ static void govTickOnce() {
         const bool turbo = (__atomic_load_n(&gGov.turboOn, __ATOMIC_ACQUIRE) != 0u);
 
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
-            gGov.cfg[d].allowBoost = (d == 1u) && turbo;
-            const uint32_t tceil = thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx;
+            gGov.cfg[d].allowBoost = !off && (d == 1u) && turbo;
+            const uint32_t tceil = screenOffCeiling(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
+                thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx, off);
             const uint32_t prev  = gGov.dom[d].curIdx;
             const uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                                               gGov.cfg[d], gGov.dom[d],

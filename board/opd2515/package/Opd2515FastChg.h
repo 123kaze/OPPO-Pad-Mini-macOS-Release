@@ -28,6 +28,7 @@ int  opd2515_battery_get_pdo_cache(uint32_t outPdos[7], uint32_t *outCount,
                                    uint32_t *outVmax, uint32_t *outImax);
 void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t vbusMv, uint32_t ibusMa);
 uint32_t opd2515_battery_get_chg_limit_paused(void);
+int  opd2515_battery_get_soccp_temp(int32_t *outCentiC);
 
 #ifdef __cplusplus
 }

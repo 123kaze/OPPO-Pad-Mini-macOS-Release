@@ -71,6 +71,7 @@ constexpr uint32_t kPropPpsAuth       = 37u;   // 0x25
 constexpr uint32_t kPropInputPresent  = 45u;   // 0x2d
 constexpr uint32_t kPropAiclRerun     = 62u;   // 0x3e
 constexpr uint32_t kPropFcc           = 66u;   // 0x42 (uA)
+constexpr uint32_t kPropBattTempOem   = 67u;   // 0x43 (centi-C, oplus_sm8350_get_batt_temp)
 constexpr uint32_t kPropOutputSusp    = 70u;   // 0x46 (0=pause, 1=resume)
 constexpr uint32_t kPropFixedPdMv     = 71u;   // 0x47 (mV: 5000/9000/12000 only)
 constexpr uint32_t kPropQcMv          = 72u;   // 0x48 (mV: 5000/9000/12000 only)
@@ -529,6 +530,10 @@ struct SvoocFsm {
     uint8_t  targetCurrLevel;  // 100 mA/unit (10..61)
     uint8_t  sentCurrLevel;
     uint8_t  currChangeReq;
+    uint8_t  adjustState;      // 0=idle, 1=0x7f_sent, 2=cmd03_replied (matches oplus_chg_v2 chip+0x161)
+    uint8_t  adjustFailCnt;    // retries exhausted / TX_FAIL count (chip+0x162, max 3)
+    uint8_t  overCurrStreak;   // consecutive slow ticks where actual/sent > target
+    uint8_t  lastCmdHandled;   // previous adapter cmd (for TX_FAIL retry on cmd 0x03)
     uint8_t  errCount;
     uint8_t  replyHead;        // [0x163]: starts 0x1 (SVOOC), falls back 0x6 (VOOC30) -> 0x5 (VOOC20)
     uint8_t  headRetry;        // [0xa1]: starts 3; keeps replyHead across 3 head=5 frames before fallback
@@ -562,15 +567,74 @@ static inline void svoocFsmInit(SvoocFsm &s, uint8_t targetLevel100mA) {
                       : (targetLevel100mA > 61u) ? 61u : targetLevel100mA;
 }
 
+constexpr uint8_t  kSvoocCurrChangeRetries = 5u;   // oplus_voocphy_set_fastchg_current @ 0x201e18
+constexpr uint8_t  kSvoocMaxAdjustFails    = 3u;   // oplus_voocphy_svooc_commu_with_voocphy chip+0x162
+constexpr uint32_t kSvoocOverCurrMarginMa  = 300u; // expect*100 + 300 mA watchdog @ 0x1ff7a8
+
 static inline void svoocFsmSetTargetCurr(SvoocFsm &s, uint8_t targetLevel100mA) {
     const uint8_t c = (targetLevel100mA < 10u) ? 10u
                     : (targetLevel100mA > 61u) ? 61u : targetLevel100mA;
     if (c != s.targetCurrLevel) {
         s.targetCurrLevel = c;
+        s.adjustFailCnt = 0u;
+        s.overCurrStreak = 0u;
         if (s.sentCurrLevel != 0u && s.sentCurrLevel != c) {
-            s.currChangeReq = 3u; // trigger 0x7f on next cmd 0x01
+            s.currChangeReq = kSvoocCurrChangeRetries;
+            s.adjustState = 0u;
         }
     }
+}
+
+// Called when SC8547D VOOC_FLAG reports TX_FAIL (0x08). Mirrors oplus_voocphy_interrupt_handler
+// (0x1fcae8..0x1fcb9c): re-arm 0x7f if the failed TX was our cmd 0x03 reply.
+static inline bool svoocFsmOnTxFail(SvoocFsm &s) {
+    if (s.lastCmdHandled == 0x03u && s.adjustState == 2u) {
+        s.adjustState = 0u;
+        if (s.adjustFailCnt <= kSvoocMaxAdjustFails) {
+            s.adjustFailCnt++;
+            if (s.adjustFailCnt <= kSvoocMaxAdjustFails) {
+                s.currChangeReq = kSvoocCurrChangeRetries;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Closed-loop current-change watchdog (call on 400 ms slow tick while masterCpOn).
+// Re-arms 0x7f if the adapter ignored previous retries or measured IBUS stays > target + 300 mA.
+// Returns true when 0x7f was re-armed; sets *outStuck=true if retries are exhausted while
+// trying to taper DOWN (caller should safely teardown to prevent overheating).
+static inline bool svoocFsmPollCurrWatchdog(SvoocFsm &s, uint32_t totalIbusMa, bool *outStuck = nullptr) {
+    if (outStuck) *outStuck = false;
+    if (s.sentCurrLevel == 0u) return false;
+    if (s.currChangeReq > 0u) {
+        s.overCurrStreak = 0u;
+        return false;
+    }
+    const bool levelMismatch = (s.sentCurrLevel != s.targetCurrLevel);
+    const uint32_t maxAllowedMa = static_cast<uint32_t>(s.targetCurrLevel) * 100u + kSvoocOverCurrMarginMa;
+    const bool overCurr = (totalIbusMa > maxAllowedMa);
+    if (!levelMismatch && !overCurr) {
+        s.overCurrStreak = 0u;
+        if (s.adjustState == 1u) s.adjustState = 0u;
+        return false;
+    }
+    if (s.overCurrStreak < 255u) s.overCurrStreak++;
+    if (s.overCurrStreak < 3u) return false;
+    s.overCurrStreak = 0u;
+    if (s.adjustState == 1u || overCurr) {
+        if (s.adjustFailCnt <= kSvoocMaxAdjustFails) s.adjustFailCnt++;
+    }
+    if (s.adjustFailCnt <= kSvoocMaxAdjustFails) {
+        s.currChangeReq = kSvoocCurrChangeRetries;
+        s.adjustState = 0u;
+        return true;
+    }
+    if (outStuck && (s.sentCurrLevel > s.targetCurrLevel || overCurr)) {
+        *outStuck = true;
+    }
+    return false;
 }
 
 static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16,
@@ -621,6 +685,11 @@ static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16
     }
     const uint8_t mesg = static_cast<uint8_t>((rx >> (moveHead ? 0u : 1u)) & 0x0fu);
     s.rxFrames++;
+    if (s.lastCmdHandled == 0x03u && s.adjustState == 2u) {
+        // Adapter answered next frame without TX_FAIL after cmd 0x03: adjustment succeeded.
+        s.adjustState = 0u;
+        s.adjustFailCnt = 0u;
+    }
 
     if (s.askCmd != 0xf1u && s.askCmd != 0xf2u && s.askCmd != 0xf3u) {
         s.askCmd = mesg;
@@ -717,10 +786,12 @@ static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16
     } else if (cmd == 0x03u) { // ASK_CURRENT_LEVEL
         s.sentCurrLevel = s.targetCurrLevel;
         s.currChangeReq = 0u;
+        if (s.adjustState == 1u) s.adjustState = 2u;
         payload7 = svoocEncodeCurrPayload(s.targetCurrLevel);
     } else if (cmd == 0x01u) { // GET_BATT_VOL (heartbeat)
-        if (s.currChangeReq > 0u) {
+        if (s.currChangeReq > 0u && s.adjustFailCnt <= kSvoocMaxAdjustFails) {
             s.currChangeReq--;
+            s.adjustState = 1u;
             payload7 = 0x7fu; // request adapter to re-send cmd 0x03
         } else {
             const int32_t comp = (cpVbusMv > 0u && cpVsysMv > 0u)
@@ -746,6 +817,7 @@ static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16
     else if (s.modelStep > 0u) s.modelStep--;
     else if (s.curveStep > 0u) s.curveStep--;
 
+    s.lastCmdHandled = cmd;
     if (doSend) {
         out.sendTx = true;
         // SC8547D + OPPO 67W (model=0x24) wire-verified: even when SC8547D RX is shifted
@@ -784,11 +856,47 @@ static inline bool evalSlaveCpHyst(DualCpState &st, uint32_t totalIbusMa,
 }
 
 // Conservative hard safety envelope for high-power fast charging on OPD2515 (1S cell).
-constexpr int32_t  kSafeMinTempCentiC = 500;   //  5.00 C
-constexpr int32_t  kSafeMaxTempCentiC = 4500;  // 45.00 C
-constexpr uint32_t kSafeMinVbatMv     = 3200u;
-constexpr uint32_t kSafeMaxVbatMv     = 4560u;
-constexpr uint32_t kSafeMaxSocPct     = 90u;
+constexpr int32_t  kSafeMinTempCentiC        = 500;   //  5.00 C
+constexpr int32_t  kSafeMaxTempCentiC        = 4500;  // 45.00 C
+constexpr int32_t  kSafeReenterMinTempCentiC = 700;   //  7.00 C (2.0 C hysteresis)
+constexpr int32_t  kSafeReenterMaxTempCentiC = 4000;  // 40.00 C (5.0 C hysteresis)
+constexpr uint32_t kSafeMinVbatMv            = 3200u;
+constexpr uint32_t kSafeMaxVbatMv            = 4560u;
+constexpr uint32_t kSafeMaxSocPct            = 90u;
+constexpr uint8_t  kMaxNoHandshakeRetries    = 3u;
+
+// Compensates for the live-observed SOCCP BATTMGR NTC step drop (38.0 -> 30.0 C, -8 C) while
+// external SC8547D charge pumps are actively switching. A real 8152 mAh cell cannot cool by
+// >= 3.0 C in a single poll while charging; track raw + latched offset and reset when CP stops
+// or raw jumps back up.
+struct SvoocTempFilter {
+    int32_t lastRaw;
+    int32_t offset;
+    bool    hasLast;
+};
+
+static inline int32_t svoocFilterTemp(SvoocTempFilter &f, int32_t rawCentiC, bool cpActive) {
+    if (!cpActive) {
+        f.offset = 0;
+        f.lastRaw = rawCentiC;
+        f.hasLast = true;
+        return rawCentiC;
+    }
+    if (!f.hasLast) {
+        f.lastRaw = rawCentiC;
+        f.offset = 0;
+        f.hasLast = true;
+        return rawCentiC;
+    }
+    const int32_t delta = rawCentiC - f.lastRaw;
+    if (delta <= -300) {
+        f.offset += -delta;
+    } else if (delta >= 300 && f.offset > 0) {
+        f.offset = (delta >= f.offset) ? 0 : (f.offset - delta);
+    }
+    f.lastRaw = rawCentiC;
+    return rawCentiC + f.offset;
+}
 
 enum SafetyReject : uint8_t {
     kSafeOk = 0,
@@ -801,11 +909,154 @@ enum SafetyReject : uint8_t {
     kSafeRejectLimitPaused,
 };
 
-// Stock OPD2515 svooc_charge_strategy (capture/live.dts:24445-24506).
+// Re-entry hysteresis gate: prevents 3s bounce loop after over/under-temp shutdown.
+struct SvoocThermalGate {
+    bool overTempLocked;
+    bool underTempLocked;
+};
+
+static inline void thermalGateOnTrip(SvoocThermalGate &g, int32_t batCentiC) {
+    if (batCentiC >= kSafeMaxTempCentiC) g.overTempLocked = true;
+    else if (batCentiC <= kSafeMinTempCentiC) g.underTempLocked = true;
+}
+
+static inline bool thermalGateAllows(SvoocThermalGate &g, bool tempValid, int32_t batCentiC) {
+    if (!tempValid) return false;
+    if (g.overTempLocked) {
+        if (batCentiC <= kSafeReenterMaxTempCentiC) g.overTempLocked = false;
+        else return false;
+    }
+    if (g.underTempLocked) {
+        if (batCentiC >= kSafeReenterMinTempCentiC) g.underTempLocked = false;
+        else return false;
+    }
+    return batCentiC >= kSafeMinTempCentiC && batCentiC <= kSafeMaxTempCentiC;
+}
+
+// Stock OPD2515 oplus,vooc "cgcl" shell-temp throttling table (capture/live.dts:38368).
+// Verified against oplus_chg_v2.ko cgcl_strategy_get_data (0x194de0) & cp_curr_table (2:1 IBUS = IBAT/2).
+struct CgclEntry {
+    int16_t minDeciC;
+    int16_t maxDeciC;
+    uint8_t ibusLevel; // 100 mA/unit (clamped to 61)
+    uint8_t upIdx;
+    uint8_t downIdx;
+};
+
+constexpr uint8_t kCgclCount = 5u;
+static constexpr CgclEntry kSvoocCgclTable[kCgclCount] = {
+    {   0, 380, 61u, 1u, 0u }, // [0] 0.0..38.0 C -> lvl 19 (12600/2=6300 mA, capped 6.1A)
+    { 370, 400, 35u, 2u, 0u }, // [1] 37.0..40.0 C -> lvl 12 (7000/2=3500 mA)
+    { 390, 420, 25u, 3u, 1u }, // [2] 39.0..42.0 C -> lvl  8 (5000/2=2500 mA)
+    { 410, 430, 20u, 4u, 2u }, // [3] 41.0..43.0 C -> lvl  6 (4000/2=2000 mA)
+    { 420, 440, 15u, 4u, 3u }, // [4] 42.0..44.0 C -> lvl  4 (3000/2=1500 mA)
+};
+
+struct CgclState {
+    uint8_t idx;
+};
+
+// Matches Opd2515ThermalPower.cpp:694 shell estimate (battery + 2.0 C bias).
+static inline int32_t estimateShellDeciC(int32_t batCentiC) {
+    return (batCentiC / 10) + 20;
+}
+
+static inline uint8_t evalSvoocCgcl(CgclState &st, int32_t shellDeciC) {
+    if (st.idx >= kCgclCount) st.idx = 0u;
+    for (uint8_t step = 0u; step < kCgclCount; ++step) {
+        const CgclEntry &e = kSvoocCgclTable[st.idx];
+        if (shellDeciC > e.maxDeciC && e.upIdx != st.idx) {
+            st.idx = e.upIdx;
+        } else if (shellDeciC < e.minDeciC && e.downIdx != st.idx) {
+            st.idx = e.downIdx;
+        } else {
+            break;
+        }
+    }
+    return kSvoocCgclTable[st.idx].ibusLevel;
+}
+
+// Cap SuperVOOC current under elevated SoC/shell thermal pressure (0..3 from Opd2515ThermalPower).
+// Aligns with oplus_spec,cool_down_vooc_curr_ma (live.dts:38272: 1200..3000 mA).
+static inline uint8_t thermalPressureMaxLevel(uint8_t pressure) {
+    if (pressure >= 3u) return 15u;
+    if (pressure == 2u) return 20u;
+    if (pressure == 1u) return 30u;
+    return 61u;
+}
+
+// Stock OPD2515 svooc_charge_strategy 5-tuple table (capture/live.dts:24452-24453, normal_low/high).
+// Captures time-limited peak burst tiers (60/60/120/240s) and duplicate-voltage monotonic step-downs.
+struct SvoocCurveRow {
+    uint16_t vbatMv;
+    uint8_t  ibusLevel; // 100 mA/unit
+    uint8_t  exitFlag;
+    uint16_t timeSec;   // 0 = unlimited (step by voltage only)
+};
+
+constexpr uint8_t kSvoocCurveRows = 14u;
+static constexpr SvoocCurveRow kSvoocNormalCurve[kSvoocCurveRows] = {
+    { 4150u, 61u, 0u,  60u }, // 0x1036, 0x3d, 60s
+    { 4150u, 60u, 0u,  60u }, // 0x1036, 0x3c, 60s
+    { 4230u, 56u, 0u, 120u }, // 0x1086, 0x38, 120s
+    { 4230u, 55u, 0u, 240u }, // 0x1086, 0x37, 240s
+    { 4230u, 50u, 0u,   0u }, // 0x1086, 0x32
+    { 4510u, 45u, 0u,   0u }, // 0x119e, 0x2d
+    { 4510u, 40u, 0u,   0u }, // 0x119e, 0x28
+    { 4510u, 35u, 0u,   0u }, // 0x119e, 0x23
+    { 4510u, 30u, 0u,   0u }, // 0x119e, 0x1e
+    { 4540u, 29u, 0u,   0u }, // 0x11bc, 0x1d
+    { 4540u, 25u, 0u,   0u }, // 0x11bc, 0x19
+    { 4540u, 20u, 0u,   0u }, // 0x11bc, 0x14
+    { 4540u, 15u, 0u,   0u }, // 0x11bc, 0x0f
+    { 4550u, 10u, 1u,   0u }, // 0x11c6, 0x0a (exit)
+};
+
+struct SvoocCurveState {
+    uint8_t  idx;
+    uint8_t  trigStreak; // 4 consecutive triggers before stepping down (oplus_chg_v2 @ 0x202228)
+    uint32_t rowElapsedMs;
+};
+
+static inline void svoocCurveInit(SvoocCurveState &st, uint8_t initMaxLevel) {
+    st = {};
+    while (st.idx + 1u < kSvoocCurveRows && kSvoocNormalCurve[st.idx].ibusLevel > initMaxLevel) {
+        st.idx++;
+    }
+}
+
+// Advance monotonic cell voltage/time curve. Returns current limit (100 mA/unit), or 0 on exit.
+static inline uint8_t svoocCurveStep(SvoocCurveState &st, uint32_t vbatMv,
+                                     uint32_t dtMs, bool normalHigh) {
+    const uint8_t lastIdx = normalHigh ? (kSvoocCurveRows - 2u) : (kSvoocCurveRows - 1u);
+    if (st.idx > lastIdx) st.idx = lastIdx;
+    const SvoocCurveRow &r = kSvoocNormalCurve[st.idx];
+    if (r.timeSec > 0u) {
+        st.rowElapsedMs += dtMs;
+    }
+    const uint16_t cutoffVbat = (st.idx == lastIdx) ? 4550u : r.vbatMv;
+    const bool voltHit = (vbatMv > cutoffVbat);
+    const bool timeHit = (r.timeSec > 0u && st.rowElapsedMs >= static_cast<uint32_t>(r.timeSec) * 1000u);
+    if (voltHit || timeHit) {
+        if (st.trigStreak < 255u) st.trigStreak++;
+        if (st.trigStreak >= 4u) {
+            st.trigStreak = 0u;
+            st.rowElapsedMs = 0u;
+            if (st.idx >= lastIdx) return 0u;
+            st.idx++;
+        }
+    } else {
+        st.trigStreak = 0u;
+    }
+    return kSvoocNormalCurve[st.idx].ibusLevel;
+}
+
+// Stock OPD2515 svooc_charge_strategy (capture/live.dts:24402-24506).
 // Returns max SuperVOOC input current level (100 mA/unit, 10..61), or 0 if out of envelope.
-// SOC bands: <55, 55..74, 75..84, 85..89 (oplus_spec,soc_range = 0,20,35,55,75,85,90).
-// Temp bands (centi-C): [500,1200) little_cold, [1200,1600) cool, [1600,2100) little_cool,
-//   [2100,3500) normal_low, [3500,4100) normal_high, [4100,4500] warm.
+// SOC bands: <35, 35..54, 55..74, 75..84, 85..89 (oplus_spec,soc_range = 0,20,35,55,75,85,90).
+// Temp bands (centi-C, exclusive upper bounds verified in oplus_voocphy_get_soc_and_temp @ 0x1fc768):
+//   [500,1200) cool, [1200,1600) little_cool, [1600,2100) little_cool_high,
+//   [2100,3500) normal_low, [3500,4400) normal_high, [4400,4500] warm (capped at kSafeMaxTempCentiC).
 static inline uint8_t svoocCurveMaxLevel(uint32_t socPct, int32_t batCentiC, uint32_t vbatMv) {
     if (socPct >= kSafeMaxSocPct) return 0u;
     if (batCentiC < kSafeMinTempCentiC || batCentiC > kSafeMaxTempCentiC) return 0u;
@@ -813,23 +1064,23 @@ static inline uint8_t svoocCurveMaxLevel(uint32_t socPct, int32_t batCentiC, uin
 
     // 1. Base ceiling from SOC x temperature band (live.dts strategy_soc_*_to_*)
     uint8_t lvl = 10u;
-    if (batCentiC < 1200) { // little_cold
-        lvl = (socPct < 55u) ? 17u : (socPct < 75u) ? 15u : 10u;
-    } else if (batCentiC < 1600) { // cool
-        lvl = (socPct < 55u) ? 29u : (socPct < 85u) ? 15u : 10u;
-    } else if (batCentiC < 2100) { // little_cool
+    if (batCentiC < 1200) { // cool (5..12 C)
+        lvl = (socPct < 35u) ? 29u : (socPct < 55u) ? 25u : (socPct < 85u) ? 15u : 10u;
+    } else if (batCentiC < 1600) { // little_cool (12..16 C)
         lvl = (socPct < 55u) ? 37u : (socPct < 75u) ? 25u : (socPct < 85u) ? 20u : 15u;
+    } else if (batCentiC < 2100) { // little_cool_high (16..21 C)
+        lvl = (socPct < 35u) ? 61u : (socPct < 55u) ? 40u : (socPct < 75u) ? 30u : (socPct < 85u) ? 25u : 20u;
     } else if (batCentiC < 3500) { // normal_low (21..35 C)
         lvl = (socPct < 55u) ? 61u : (socPct < 85u) ? 30u : 20u;
-    } else if (batCentiC < 4100) { // normal_high (35..41 C)
+    } else if (batCentiC < 4400) { // normal_high (35..44 C; thermal throttling handled by cgcl above 38 C shell)
         lvl = (socPct < 55u) ? 61u : (socPct < 75u) ? 35u : (socPct < 85u) ? 30u : 25u;
-    } else { // warm (41..45 C)
+    } else { // warm (44..45 C)
         lvl = (socPct < 55u) ? 20u : 10u;
     }
 
     // 2. Voltage taper thresholds (0x1036=4150, 0x1086=4230, 0x119e=4510, 0x11bc=4540, 0x11c6=4550 mV)
     uint8_t vCap = 61u;
-    if (batCentiC >= 4100) {
+    if (batCentiC >= 4400) {
         if (vbatMv > 4130u) return 0u;       // 0x1022
         if (vbatMv > 4120u) vCap = 10u;      // 0x1018
     } else if (vbatMv > 4550u) {
@@ -844,6 +1095,46 @@ static inline uint8_t svoocCurveMaxLevel(uint32_t socPct, int32_t batCentiC, uin
         vCap = 56u;                          // 0x1036..0x1086 (0x38 = 5.6A)
     }
     return (lvl < vCap) ? lvl : vCap;
+}
+
+// Main PMIC buck thermal cap (capture/live.dts:38265-38291, oplus,wired & oplus,comm).
+// Only engages when warm (>=41.0 C) or extreme cold (<0 C), and restores once cooled to <=39.0 C,
+// so cool normal charging (including USB host SDP) is left untouched.
+struct BuckThermalLimit {
+    bool    apply; // true = send fccUa & fvMv to SOCCP
+    bool    capped;
+    int32_t fccUa;
+    int32_t fvMv;
+};
+
+static inline BuckThermalLimit computeBuckThermalLimit(int32_t batCentiC, bool screenOn,
+                                                       bool currentlyCapped) {
+    BuckThermalLimit lim = {};
+    if (batCentiC < 0 || batCentiC >= 5300) {
+        lim.apply = true; lim.capped = true; lim.fccUa = 0; lim.fvMv = 4130;
+    } else if (batCentiC >= 4500) {
+        // Warm (45..53 C): fv-mv=4130 (0x1022), led_on-fccmax-ma=1000 (0x3e8)
+        lim.apply = true; lim.capped = true;
+        lim.fccUa = screenOn ? 1000000 : 2000000;
+        lim.fvMv = 4130;
+    } else if (batCentiC >= 4300) {
+        lim.apply = true; lim.capped = true;
+        lim.fccUa = screenOn ? 1500000 : 2000000;
+        lim.fvMv = 4470;
+    } else if (batCentiC >= 4100) {
+        lim.apply = true; lim.capped = true;
+        lim.fccUa = screenOn ? 2000000 : 2500000;
+        lim.fvMv = 4470;
+    } else if (currentlyCapped && batCentiC <= 3900) {
+        // Cooled back down with 2.0 C hysteresis -> restore stock defaults
+        lim.apply = true; lim.capped = false;
+        lim.fccUa = 3300000;
+        lim.fvMv = 4490;
+    } else if (currentlyCapped) {
+        // Hold current cap inside 39..41 C hysteresis band
+        lim.apply = false; lim.capped = true;
+    }
+    return lim;
 }
 
 static inline SafetyReject checkFastChgSafety(bool usbOnline, uint32_t chgType,

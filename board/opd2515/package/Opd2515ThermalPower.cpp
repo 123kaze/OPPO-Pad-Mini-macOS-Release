@@ -690,7 +690,7 @@ static void govTickOnce() {
             if (gGov.ticks == 8u || (gGov.ticks % 400u) == 0u) {
                 Opd2515BatteryTelemetry bt = {};
                 opd2515_battery_get_telemetry(&bt);
-                if (bt.valid) {
+                if (bt.valid && bt.tempValid) {
                     const int32_t shellDeci = (bt.batCentiC / 10) + 20; // battery + 2.0 C bias
                     gGov.lastShellDeciC = shellDeci;
                     gGov.shellGear = static_cast<int8_t>(shellGearStep(gGov.shellGear, shellDeci));

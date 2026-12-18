@@ -254,16 +254,45 @@ static void testSuperVoocCodecAndIdent(void) {
     o = svoocFsmOnRx(fsm, mkSvooc(0x03u), 0, 8150, 4000, 4000, 0, true);
     assert(o.reg2c == 0x02u && o.reg2d == 0x3du);
 
-    // Dynamic current change triggers 0x7f on cmd 0x01
+    // Dynamic current change triggers 0x7f on cmd 0x01 (5 retries, stock @ 0x201e18)
     svoocFsmSetTargetCurr(fsm, 35u);
+    assert(fsm.currChangeReq == 5u);
     o = svoocFsmOnRx(fsm, mkSvooc(0x01u), 0, 8150, 4000, 4000, 0, true);
-    assert(o.reg2c == 0x02u && o.reg2d == 0x7fu && o.writePredataSame);
+    assert(o.reg2c == 0x02u && o.reg2d == 0x7fu && o.writePredataSame && fsm.adjustState == 1u);
     o = svoocFsmOnRx(fsm, mkSvooc(0x03u), 0, 8150, 4000, 4000, 0, true);
-    assert(o.reg2c == 0x02u && o.reg2d == 35u);
+    assert(o.reg2c == 0x02u && o.reg2d == 35u && fsm.adjustState == 2u);
+    // TX_FAIL on cmd 0x03 re-arms 0x7f with 5 retries and increments adjustFailCnt
+    assert(svoocFsmOnTxFail(fsm));
+    assert(fsm.currChangeReq == 5u && fsm.adjustFailCnt == 1u && fsm.adjustState == 0u);
+    o = svoocFsmOnRx(fsm, mkSvooc(0x01u), 0, 8150, 4000, 4000, 0, true);
+    assert(o.reg2d == 0x7fu);
+    o = svoocFsmOnRx(fsm, mkSvooc(0x03u), 0, 8150, 4000, 4000, 0, true);
+    assert(o.reg2d == 35u && fsm.adjustState == 2u);
 
-    // Normal cmd 0x01 heartbeat with compensated vbat
+    // Normal cmd 0x01 heartbeat with compensated vbat clears adjustState & adjustFailCnt
     o = svoocFsmOnRx(fsm, mkSvooc(0x01u), 0, 8150, 4020, 4000, 2000, true);
     assert(o.reg2c == 0x02u && o.writePredataSame && o.reg2d < 126u);
+    assert(fsm.adjustState == 0u && fsm.adjustFailCnt == 0u);
+
+    // Watchdog re-arms when adapter ignores all 5 0x7f replies, and flags stuck when exhausted
+    svoocFsmSetTargetCurr(fsm, 20u);
+    for (int i = 0; i < 5; ++i) {
+        o = svoocFsmOnRx(fsm, mkSvooc(0x01u), 0, 8150, 4020, 4000, 3500, true);
+        assert(o.reg2d == 0x7fu);
+    }
+    assert(fsm.currChangeReq == 0u && fsm.sentCurrLevel == 35u);
+    bool stuck = false;
+    assert(!svoocFsmPollCurrWatchdog(fsm, 3500u, &stuck) && !stuck); // 1/3
+    assert(!svoocFsmPollCurrWatchdog(fsm, 3500u, &stuck) && !stuck); // 2/3
+    assert(svoocFsmPollCurrWatchdog(fsm, 3500u, &stuck) && !stuck);  // 3/3 -> re-arm
+    assert(fsm.currChangeReq == 5u && fsm.adjustFailCnt == 1u);
+    // Exhaust remaining retry cycles while adapter ignores 0x7f -> stuck=true
+    for (int cyc = 0; cyc < 3; ++cyc) {
+        fsm.currChangeReq = 0u;
+        fsm.adjustState = 1u;
+        for (int t = 0; t < 3; ++t) (void)svoocFsmPollCurrWatchdog(fsm, 3500u, &stuck);
+    }
+    assert(stuck);
 }
 
 static void testDualCpAndSafety(void) {
@@ -298,14 +327,87 @@ static void testDualCpAndSafety(void) {
     assert(svoocCurveMaxLevel(80u, 3000, 4100u) == 30u); // 75-85% -> 3.0A
     assert(svoocCurveMaxLevel(88u, 3000, 4100u) == 20u); // 85-90%, normal_low -> 2.0A
     assert(svoocCurveMaxLevel(88u, 3600, 4100u) == 25u); // 85-90%, normal_high -> 2.5A
-    assert(svoocCurveMaxLevel(30u, 4200, 4000u) == 20u); // warm (41-45C) -> 2.0A
-    assert(svoocCurveMaxLevel(60u, 4200, 4000u) == 10u); // warm 55-90% -> 1.0A
-    assert(svoocCurveMaxLevel(30u, 800,  3900u) == 17u); // little_cold (5-12C) -> 1.7A
-    assert(svoocCurveMaxLevel(30u, 1400, 3900u) == 29u); // cool (12-16C) -> 2.9A
-    assert(svoocCurveMaxLevel(30u, 1800, 3900u) == 37u); // little_cool (16-21C) -> 3.7A
+    assert(svoocCurveMaxLevel(30u, 4200, 4000u) == 61u); // normal_high (35-44C; cgcl caps above 38C shell)
+    assert(svoocCurveMaxLevel(30u, 4450, 4000u) == 20u); // warm (44-45C) -> 2.0A
+    assert(svoocCurveMaxLevel(60u, 4450, 4000u) == 10u); // warm 55-90% -> 1.0A
+    assert(svoocCurveMaxLevel(30u, 4450, 4135u) == 0u);  // warm >4130mV cutoff
+    assert(svoocCurveMaxLevel(30u, 800,  3900u) == 29u); // cool (5-12C) -> 2.9A
+    assert(svoocCurveMaxLevel(30u, 1400, 3900u) == 37u); // little_cool (12-16C) -> 3.7A
+    assert(svoocCurveMaxLevel(30u, 1800, 3900u) == 61u); // little_cool_high (16-21C, <35%) -> 6.1A
+    assert(svoocCurveMaxLevel(45u, 1800, 3900u) == 40u); // little_cool_high (16-21C, 35-55%) -> 4.0A
     assert(svoocCurveMaxLevel(90u, 3000, 4000u) == 0u);  // >=90% SOC cutoff
     assert(checkFastChgSafety(true, 2u, 3000, 3950u, 50u, kScFaultWdt, false, true) == kSafeRejectCpFault);
     assert(checkFastChgSafety(true, 2u, 3000, 3950u, 50u, 0u, true, true) == kSafeRejectLimitPaused);
+}
+
+static void testThermalCgclTimeCurveAndBuck(void) {
+    // Stock cgcl shell-temp table (live.dts:38368) with 1 C hysteresis
+    CgclState cg = {};
+    assert(evalSvoocCgcl(cg, 380) == 61u && cg.idx == 0u); // <=38.0 C stays 61
+    assert(evalSvoocCgcl(cg, 381) == 35u && cg.idx == 1u); // >38.0 C -> 35
+    assert(evalSvoocCgcl(cg, 375) == 35u && cg.idx == 1u); // 37.5 C holds inside 37..40 hyst
+    assert(evalSvoocCgcl(cg, 401) == 25u && cg.idx == 2u); // >40.0 C -> 25
+    assert(evalSvoocCgcl(cg, 421) == 20u && cg.idx == 3u); // >42.0 C -> 20
+    assert(evalSvoocCgcl(cg, 431) == 15u && cg.idx == 4u); // >43.0 C -> 15
+    assert(evalSvoocCgcl(cg, 420) == 15u && cg.idx == 4u); // holds at 42.0 C
+    assert(evalSvoocCgcl(cg, 419) == 20u && cg.idx == 3u); // <42.0 C -> 20
+    assert(evalSvoocCgcl(cg, 369) == 61u && cg.idx == 0u); // <37.0 C -> 61
+    // Direct jump on hot start
+    cg.idx = 0u;
+    assert(evalSvoocCgcl(cg, estimateShellDeciC(4200)) == 15u && cg.idx == 4u); // 42C bat -> 44C shell
+
+    assert(thermalPressureMaxLevel(0u) == 61u);
+    assert(thermalPressureMaxLevel(1u) == 30u);
+    assert(thermalPressureMaxLevel(2u) == 20u);
+    assert(thermalPressureMaxLevel(3u) == 15u);
+
+    // Time-limited peak burst tiers (60s @ 61 -> 60s @ 60 -> 56) & duplicate-voltage 4-tick step-down
+    SvoocCurveState cs;
+    svoocCurveInit(cs, 61u);
+    assert(cs.idx == 0u);
+    for (int i = 0; i < 60; ++i) assert(svoocCurveStep(cs, 3900u, 1000u, false) == 61u); // 60s elapsed -> 1/4 streak
+    assert(svoocCurveStep(cs, 3900u, 1000u, false) == 61u); // 2/4
+    assert(svoocCurveStep(cs, 3900u, 1000u, false) == 61u); // 3/4
+    assert(svoocCurveStep(cs, 3900u, 1000u, false) == 60u && cs.idx == 1u); // 4/4 -> stepped to 60
+    // Duplicate voltage 4510 mV steps 45 -> 40 -> 35 -> 30 (4 ticks each)
+    svoocCurveInit(cs, 45u);
+    assert(cs.idx == 5u);
+    for (int t = 0; t < 4; ++t) (void)svoocCurveStep(cs, 4515u, 400u, false);
+    assert(kSvoocNormalCurve[cs.idx].ibusLevel == 40u);
+    for (int t = 0; t < 4; ++t) (void)svoocCurveStep(cs, 4515u, 400u, false);
+    assert(kSvoocNormalCurve[cs.idx].ibusLevel == 35u);
+
+    // Re-entry hysteresis gate
+    SvoocThermalGate g = {};
+    assert(!thermalGateAllows(g, false, 3000)); // invalid temp fail-closed
+    assert(thermalGateAllows(g, true, 3000));
+    thermalGateOnTrip(g, 4550);
+    assert(g.overTempLocked);
+    assert(!thermalGateAllows(g, true, 4100)); // still locked above 40.0 C
+    assert(thermalGateAllows(g, true, 4000) && !g.overTempLocked); // unlocked at 40.0 C
+
+    // Main buck thermal cap
+    auto b0 = computeBuckThermalLimit(3500, true, false);
+    assert(!b0.apply && !b0.capped); // cool untouched
+    auto b1 = computeBuckThermalLimit(4600, true, false);
+    assert(b1.apply && b1.capped && b1.fvMv == 4130 && b1.fccUa == 1000000);
+    auto b2 = computeBuckThermalLimit(4600, false, true);
+    assert(b2.apply && b2.capped && b2.fvMv == 4130 && b2.fccUa == 2000000);
+    auto b3 = computeBuckThermalLimit(4000, true, true);
+    assert(!b3.apply && b3.capped); // 39..41 C hold hysteresis
+    auto b4 = computeBuckThermalLimit(3900, true, true);
+    assert(b4.apply && !b4.capped && b4.fvMv == 4490 && b4.fccUa == 3300000);
+    auto b5 = computeBuckThermalLimit(5300, true, true);
+    assert(b5.apply && b5.capped && b5.fccUa == 0 && b5.fvMv == 4130);
+
+    // CP-on NTC step-drop filter (live Boot finding: 38.0 -> 30.0 C on CHG_EN=1, 30.0 -> 37.0 C on CHG_EN=0)
+    SvoocTempFilter tf = {};
+    assert(svoocFilterTemp(tf, 3800, false) == 3800 && tf.offset == 0);
+    assert(svoocFilterTemp(tf, 3000, true)  == 3800 && tf.offset == 800); // latches -8 C shift
+    assert(svoocFilterTemp(tf, 3100, true)  == 3900 && tf.offset == 800); // tracks +1 C real warming
+    assert(svoocFilterTemp(tf, 3200, true)  == 4000 && tf.offset == 800); // tracks +2 C real warming
+    assert(svoocFilterTemp(tf, 3700, true)  == 4000 && tf.offset == 300); // partial snap-back reduces offset
+    assert(svoocFilterTemp(tf, 3700, false) == 3700 && tf.offset == 0);   // CP off resets offset
 }
 
 int main(void) {
@@ -313,6 +415,7 @@ int main(void) {
     testWas4783AndSc8547();
     testSuperVoocCodecAndIdent();
     testDualCpAndSafety();
+    testThermalCgclTimeCurveAndBuck();
     printf("fastchg_host_test: ALL PASSED\n");
     return 0;
 }

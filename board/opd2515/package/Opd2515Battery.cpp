@@ -132,13 +132,17 @@ class Opd2515Battery : public IOPMPowerSource {
     volatile uint32_t chgSuspReqSec = 0, chgResumeReq = 0, chgSuspActive = 0;
     volatile uint32_t chgLimitSetReq = 0, chgLimitReqEn = 0, chgLimitReqPct = 80u, chgLimitPaused = 0;
     volatile uint32_t oemGetReq = 0, oemGetProp = 0;
-    volatile uint32_t oemSetReq = 0, oemSetProp = 0;
-    volatile int32_t  oemSetVal = 0;
+    struct OemSetItem { uint32_t prop; int32_t val; };
+    static constexpr uint32_t kOemSetQCap = 8u;
+    OemSetItem oemSetQ[kOemSetQCap];
+    uint32_t oemSetHead = 0, oemSetCount = 0;
     volatile uint32_t pdoReq = 0;
     uint32_t pdoCache[opd2515_fastchg::kPpsMaxPdos];
     uint32_t pdoCount = 0, pdoVmax = 0, pdoImax = 0, pdoValid = 0;
     uint32_t lastSoccpProp = 0xffffffffu;
     int32_t  lastSoccpVal = 0, lastSoccpRes = -1;
+    int32_t  oemTempCentiC = 0;
+    volatile uint32_t oemTempValid = 0;
     volatile uint32_t fcActive = 0, fcVbusMv = 0, fcIbusMa = 0;
     opd2515_aux::ChargeLimitState chgLimit = {};
     bool wasUp = false;
@@ -320,9 +324,20 @@ class Opd2515Battery : public IOPMPowerSource {
             opd2515_fastchg::buildSoccpPropGetPkt(pkt, prop);
             (void)opd2515_glink_send(chan, pkt, sizeof(pkt));
         }
-        if (__atomic_exchange_n(&oemSetReq, 0u, __ATOMIC_ACQ_REL)) {
-            const uint32_t prop = __atomic_load_n(&oemSetProp, __ATOMIC_ACQUIRE);
-            const int32_t val = __atomic_load_n(&oemSetVal, __ATOMIC_ACQUIRE);
+        for (uint32_t i = 0u; i < kOemSetQCap; ++i) {
+            uint32_t prop = 0u;
+            int32_t val = 0;
+            bool have = false;
+            if (ringLock) IOSimpleLockLock(ringLock);
+            if (oemSetCount > 0u) {
+                prop = oemSetQ[oemSetHead].prop;
+                val  = oemSetQ[oemSetHead].val;
+                oemSetHead = (oemSetHead + 1u) % kOemSetQCap;
+                oemSetCount--;
+                have = true;
+            }
+            if (ringLock) IOSimpleLockUnlock(ringLock);
+            if (!have) break;
             uint8_t pkt[24] = {};
             opd2515_fastchg::buildSoccpPropSetPkt(pkt, prop, val);
             (void)opd2515_glink_send(chan, pkt, sizeof(pkt));
@@ -455,7 +470,11 @@ class Opd2515Battery : public IOPMPowerSource {
             lastSoccpProp = prop;
             lastSoccpVal  = val;
             lastSoccpRes  = res;
-            if (res != 0 || (prop != 7u && prop != 8u)) {
+            if (prop == 67u && res == 0 && val > -2000 && val < 8000) {
+                __atomic_store_n(&oemTempCentiC, val, __ATOMIC_RELEASE);
+                __atomic_store_n(&oemTempValid, 1u, __ATOMIC_RELEASE);
+            }
+            if (res != 0 || (prop != 7u && prop != 8u && prop != 67u)) {
                 sm8845_usbcon_printf("[bat] RO reply op=0x301 prop=%u res=%d val=%d (0x%x) len=%u\r\n",
                                      prop, res, val, static_cast<uint32_t>(val), len);
             }
@@ -615,6 +634,12 @@ class Opd2515Battery : public IOPMPowerSource {
         }
         updateStatus();
         evalChargeLimitLocked(has(2), ext, static_cast<uint32_t>(pct));
+        if (wasUp && chan) {
+            // Also refresh stock OPPO OEM battery temp (op=0x301 prop=67 = 0x43, oplus_sm8350_get_batt_temp)
+            uint8_t pkt[24] = {};
+            opd2515_fastchg::buildSoccpPropGetPkt(pkt, 67u);
+            (void)opd2515_glink_send(chan, pkt, sizeof(pkt));
+        }
     }
 
 public:
@@ -683,10 +708,14 @@ public:
         } else if (has(3)) {
             out->vbatMv = vals[3] / 1000;
         }
-        if (has(5))  out->batCentiC = vals[5];
+        if (has(5)) {
+            out->tempValid = 1u;
+            out->batCentiC = vals[5];
+        }
         if (has(10)) out->usbOnline = (vals[10] != 0) ? 1u : 0u;
         if (has(11)) out->vbusMv    = vals[11] / 1000;
         if (has(12)) out->ibusMa    = vals[12] / 1000;
+        if (has(13)) out->usbType   = static_cast<uint8_t>(vals[13] & 0xff);
         out->chgSusp = __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
     }
 
@@ -777,6 +806,12 @@ public:
         return __atomic_load_n(&chgLimitPaused, __ATOMIC_ACQUIRE);
     }
 
+    int getSoccpTemp(int32_t *outCentiC) const {
+        if (!__atomic_load_n(&oemTempValid, __ATOMIC_ACQUIRE)) return -1;
+        if (outCentiC) *outCentiC = __atomic_load_n(&oemTempCentiC, __ATOMIC_ACQUIRE);
+        return 0;
+    }
+
     int requestSoccpGetRo(uint32_t prop) {
         if (!wasUp) return -19;
         __atomic_store_n(&oemGetProp, prop, __ATOMIC_RELEASE);
@@ -786,10 +821,26 @@ public:
     }
 
     int requestSoccpSet(uint32_t prop, int32_t val) {
-        if (!wasUp) return -19;
-        __atomic_store_n(&oemSetProp, prop, __ATOMIC_RELEASE);
-        __atomic_store_n(&oemSetVal, val, __ATOMIC_RELEASE);
-        __atomic_store_n(&oemSetReq, 1u, __ATOMIC_RELEASE);
+        if (!wasUp || !ringLock) return -19;
+        bool queued = false;
+        IOSimpleLockLock(ringLock);
+        for (uint32_t i = 0u; i < oemSetCount; ++i) {
+            uint32_t slot = (oemSetHead + i) % kOemSetQCap;
+            if (oemSetQ[slot].prop == prop) {
+                oemSetQ[slot].val = val;
+                queued = true;
+                break;
+            }
+        }
+        if (!queued && oemSetCount < kOemSetQCap) {
+            uint32_t slot = (oemSetHead + oemSetCount) % kOemSetQCap;
+            oemSetQ[slot].prop = prop;
+            oemSetQ[slot].val  = val;
+            oemSetCount++;
+            queued = true;
+        }
+        IOSimpleLockUnlock(ringLock);
+        if (!queued) return -16; // EBUSY
         if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
         return 0;
     }
@@ -985,6 +1036,10 @@ extern "C" void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t vbusM
 
 extern "C" uint32_t opd2515_battery_get_chg_limit_paused(void) {
     return gBattery ? gBattery->getChgLimitPaused() : 0u;
+}
+
+extern "C" int opd2515_battery_get_soccp_temp(int32_t *outCentiC) {
+    return gBattery ? gBattery->getSoccpTemp(outCentiC) : -1;
 }
 
 extern "C" void opd2515_battery_get_charge_limit(uint8_t *outOn, uint8_t *outPct, uint8_t *outPaused) {

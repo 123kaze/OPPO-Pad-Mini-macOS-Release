@@ -3,7 +3,7 @@
 完成本教程后，你的 OPPO Pad Mini 将彻底告别电脑数据线：
 - **平时按电源键直接启动默认系统**（自动记住你上次选择的 Android 或 macOS）；
 - **开机按住「音量上键」1 秒**弹出 SuperFb 引导菜单，自由切换 **`macOS 27.3`** 与 **`Normal Boot`（原厂 Android）**；
-- **内置双内核保底槽位（`Stable` + `Next / Canary`）**：未来升级新内核测试翻车也能秒切回 `Stable`，永不失联（已部署双系统的用户升级至 `v0.2.1` 请直接查看 **[安全升级指南](UPGRADE_GUIDE.md)**）；
+- **内置双内核保底槽位（`Stable` + `Next / Canary`）**：未来升级新内核测试翻车也能秒切回 `Stable`，永不失联（已部署双系统的用户升级至 `v0.2.2` 请直接查看 **[安全升级指南](UPGRADE_GUIDE.md)**）；
 - **零破坏原厂系统**：全程 **0 字节改写** `boot_a`、`abl_*`、`xbl_*`、`sde88`（`efisp`）与 Android `userdata`！
 
 ---

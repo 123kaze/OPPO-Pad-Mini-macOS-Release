@@ -1,27 +1,31 @@
-# 从 v0.1.0 / v0.2.0 安全升级至 v0.2.1 完整指南
+# 从 v0.1.0 / v0.2.0 / v0.2.1 安全升级至 v0.2.2 完整指南
 
 > **好消息：这是一次 100% 无损平滑升级！**  
-> 本次 `v0.2.1` 的 `kernel.macho.vroot`（`51a95d311f3d`）与 `scratch-data.img`（`adc71c25f5f3`）以及 `UniXNU.efi` / `DarwinBoot.efi` 与 `v0.1.0` / `v0.2.0` **逐字节一致**。你**不需要**重建 `16.395 GiB` macOS 根盘，**不需要**清空 `306 GiB` 个人数据卷，也**不需要**重提外置固件或改写 `BOOTENTRIES` / GPT / `sde88`。  
-> 如果你当前已是 **`v0.2.0`**，`kernel.macho.gpuaddon`、`kernel.macho.trustcache`、`unixnu.toml` `args`、`OPDTouchControl.app`（`v3.0`）与 `opd-hw-check` 也**全部无需重复改动**，只需更新内核镜像即可（使用 `OPPO Pencil 3` 的用户再选装 `OPDPenBridge-kit.tar.zst`）。
+> 本次 `v0.2.2` 的 `kernel.macho.vroot`（`51a95d311f3d`）、`scratch-data.img`（`adc71c25f5f3`）与 `UniXNU.efi`（`765ef1b57ee5`）与所有旧版（`v0.1.0` / `v0.2.0` / `v0.2.1`）**逐字节一致**。你**不需要**重建 `16.395 GiB` macOS 根盘，**不需要**清空 `306 GiB` 个人数据卷，也**不需要**重提外置固件或改写 `BOOTENTRIES` / GPT / `sde88`。  
+> 如果你当前已是 **`v0.2.0` / `v0.2.1`**，`kernel.macho.gpuaddon`、`kernel.macho.trustcache`、`unixnu.toml` `args`、`opd-hw-check` 与 `OPDPenBridge-kit` 也**全部无需重复改动**；只需更新内核镜像，脱线双系统用户请同步替换 `EFI/UniXNU/Drivers/DarwinBoot.efi`（修复纯 UFS 冷启无 USB-C 串口/网卡），进桌面后按需更新 `OPDTouchControl.app`、`OPDUnlock-kit` 与可选的 `OPDInputMethod.app`（雾凇拼音）。
 
 ---
 
-## 一、升级兼容性对照表（`v0.1.0` / `v0.2.0` → `v0.2.1`）
+## 一、升级兼容性对照表（`v0.1.0` / `v0.2.0` / `v0.2.1` → `v0.2.2`）
 
-| 组件 | 从 `v0.2.0` 升级 | 从 `v0.1.0` 跨版升级 | 说明 |
-|---|:-:|:-:|---|
-| `16.395 GiB SHNGROOT v2` 系统根盘 | **无需改动** | **无需改动** | `kernel.macho.vroot` SHA-256 与前版完全一致 |
-| `306 GiB SHNGDATA` 持久化数据卷 | **无需改动** | **无需改动** | **严禁**在升级时运行 `boot_macos.sh --init-data`（会清空 macOS 数据卷！） |
-| 本机外置固件（`vpu40_1v.mbn` / `sensors_registry.bin`） | **无需改动** | **无需改动** | `/Users/macos/Library/Firmware/` 原样保留即可 |
-| `UniXNU.efi` / `DarwinBoot.efi` / `BOOTENTRIES` / `sde88` / GPT | **无需改动** | **无需改动** | 引导器与引导菜单 0 字节变化，无需碰任何底层分区 |
-| `OPDUnlock-kit.tar.zst`（锁屏插件） | **无需改动** | **无需改动** | 与 `v0.1.0` / `v0.2.0` 逐字节一致 |
-| **启动镜像 / ESP 内核套件** | **必须更新** | **必须更新** | `v0.2.1` 更新 `kernel.macho`（SHA-256 `4e179469…`，含 16 KiB VA 对齐、`OPPO Pencil 3` + `MT5806` 无线笔充、BLE `0x2001` 修复与触控板/多指注入）；`v0.1.0` 跨版用户还会一并更新 `.gpuaddon`、`.trustcache` 与 `unixnu.toml` `args` |
-| `unixnu.toml` 启动参数 `args` | **无需改动** | **必须更新** | `v0.2.0 → v0.2.1` 逐字节一致；`v0.1.0 → v0.2.1` 移除 `diag=1` 并新增 `opd-fastchg=61` |
-| `OPDTouchControl.app`（`v3.0`） | **无需改动** | **强烈建议更新** | 与 `v0.2.0` 逐字节一致（`Developer ID` 签名 `NCZGHKR266` 保留 TCC 授权） |
-| `opd-hw-check`（CLI） | **无需改动** | **建议安装** | 与 `v0.2.0` 逐字节一致（`opd-hw-check --doctor` / `--json`） |
-| **`OPDPenBridge-kit.tar.zst`（新增）** | **可选安装** | **可选安装** | 仅 `OPPO Pencil 3` 用户需要：含已签名 `OPDPenBridge.app` + LaunchAgent（液态玻璃灵动岛 HUD、BLE 电量/磁吸态与双击侧键） |
+| 组件 | 从 `v0.2.1` 升级 | 从 `v0.2.0` 升级 | 从 `v0.1.0` 升级 | 说明 |
+|---|:-:|:-:|:-:|---|
+| `16.395 GiB SHNGROOT v2` 系统根盘 | **无需改动** | **无需改动** | **无需改动** | `kernel.macho.vroot` SHA-256 与前版完全一致 |
+| `306 GiB SHNGDATA` 持久化数据卷 | **无需改动** | **无需改动** | **无需改动** | **严禁**在升级时运行 `boot_macos.sh --init-data`（会清空 macOS 数据卷！） |
+| 本机外置固件（`vpu40_1v.mbn` / `sensors_registry.bin`） | **无需改动** | **无需改动** | **无需改动** | `/Users/macos/Library/Firmware/` 原样保留即可 |
+| `UniXNU.efi` / `BOOTENTRIES` / `sde88` / GPT | **无需改动** | **无需改动** | **无需改动** | 引导器本体与引导菜单 0 字节变化，无需碰任何底层分区 |
+| **`DarwinBoot.efi`（脱线双系统）** | **强烈建议更新** | **强烈建议更新** | **强烈建议更新** | `v0.2.2` 更新至 `51,200 B`（SHA-256 `b2a49511…`），合入补丁 `0002`：纯 UFS 直接冷启时自动初始化高通 UEFI USB 控制器，修复无 USB-C 串口/网卡问题（联机 `fastboot boot` 已自动内嵌） |
+| **启动镜像 / ESP 内核套件** | **必须更新** | **必须更新** | **必须更新** | `v0.2.2` 更新 `kernel.macho`（SHA-256 `ee94942e…`，新增 `0022` 跨容器 ROSV 配对卷组 / 不相交 inode / `bindfs` 根名修复，根治启动台缺失第三方应用与 Safari）与 `.adt`；包含 `v0.2.1` 全部特性（16 KiB VA 对齐、OPPO Pencil 3 + `MT5806`、BLE `0x2001`） |
+| `unixnu.toml` 启动参数 `args` | **无需改动** | **无需改动** | **必须更新** | `v0.2.0 / v0.2.1 → v0.2.2` 逐字节一致；`v0.1.0 → v0.2.2` 移除 `diag=1` 并新增 `opd-fastchg=61` |
+| **`OPDTouchControl.app`** | **强烈建议更新** | **强烈建议更新** | **强烈建议更新** | 含全新 Apple HI 虚拟键盘、Rime IPC 候选栏、`OPDInteractionCore` 旋屏窗口适配、U13 锁屏交接零重入锁存与 LoginWindow 轻量路径（沿用同一 `Developer ID` 签名 `NCZGHKR266` 保留 TCC 授权） |
+| **`OPDUnlock-kit.tar.zst`（锁屏插件）** | **建议更新** | **建议更新** | **建议更新** | PIN/密码键盘新增 `#+=` 二级符号层 |
+| **`OPDInputMethod.app.tar.zst`（新增，GitHub Release）** | **可选安装** | **可选安装** | **可选安装** | 自包含 `InputMethodKit` + `librime` + 预编译 `rime-ice`（雾凇拼音），与新版虚拟键盘联动（因词库约 `43.2 MiB`，仅托管在 GitHub Release Assets） |
+| `opd-hw-check`（CLI） | **无需改动** | **无需改动** | **建议安装** | 与 `v0.2.0` / `v0.2.1` 逐字节一致 |
+| `OPDPenBridge-kit.tar.zst` | **无需改动** | **可选安装** | **可选安装** | 仅 `OPPO Pencil 3` 用户需要；与 `v0.2.1` 逐字节一致 |
 
-> **关键提醒（脱线双系统用户必看）**：从 **`v0.1.0`** 跨版升级 `p17 unixnu_esp` 时，**不要只拷贝 `kernel.macho*` 而忽略 `unixnu.toml`**！请统一使用本仓库的 `scripts/prepare_esp_upgrade.py` 自动拆包并仅更新目标槽位的 `args`（从 `v0.2.0` 升级时脚本会显示 `args` 无差异，安全跳过变更）。
+> **关键提醒（脱线双系统用户必看）**：
+> - 升级 `p17 unixnu_esp` 时，请同时替换 `EFI/UniXNU/Drivers/DarwinBoot.efi`（`prepare_esp_upgrade.py` 仅处理 5 个内核组件与 `unixnu.toml`，下方步骤 B.4 已包含替换命令）。
+> - 从 **`v0.1.0`** 跨版升级时，请务必保留 `--existing-toml` 以同步更新 `unixnu.toml` 的 `args`（从 `v0.2.0` / `v0.2.1` 升级时脚本会显示 `args` 无差异）。
 
 ---
 
@@ -35,7 +39,7 @@ git pull --ff-only origin main
 bash scripts/boot_macos.sh --decompress-only
 ```
 
-核对解压后 `releases/opd2515-macos-27.3-boot.img` 的 SHA-256 与 `releases/SHA256SUMS.txt` 一致（`ad84107c664d7ca946ac81d72b383d01f4ebc6658422abe1483559c47c742f14`）。
+核对解压后 `releases/opd2515-macos-27.3-boot.img` 的 SHA-256 与 `releases/SHA256SUMS.txt` 一致（`7e501f891cbc79e60801f5ca1d7328871ec011e8e50be50d8d5a68c4bb4c8bad`）。
 
 ---
 
@@ -47,7 +51,7 @@ bash scripts/boot_macos.sh --decompress-only
    bash scripts/check_prereqs.sh
    bash scripts/boot_macos.sh
    ```
-3. 进入桌面后，继续执行下方 **[第五节：更新随行套件](#五更新随行套件opdtouchcontrolapp--opd-hw-check--可选-opdpenbridge)** 即可完成全部升级！
+3. 进入桌面后，继续执行下方 **[第五节：更新随行套件](#五更新随行套件opdtouchcontrolapp--opdunlock--可选-opdinputmethod)** 即可完成全部升级！
 
 ---
 
@@ -60,7 +64,7 @@ bash scripts/boot_macos.sh --decompress-only
 
 ### B.1 零写盘 RAM 试跑（强烈建议，30 秒验证兼容性）
 
-得益于 `UniXNU.efi` 的 RAMDisk 优先补丁，直接从 GBL Fastboot 执行 `bash scripts/boot_macos.sh` 即可在不修改 `p17 unixnu_esp` 的前提下试跑 `v0.2.1`：
+得益于 `UniXNU.efi` 的 RAMDisk 优先补丁，直接从 GBL Fastboot 执行 `bash scripts/boot_macos.sh` 即可在不修改 `p17 unixnu_esp` 的前提下试跑 `v0.2.2`：
 
 ```bash
 bash scripts/boot_macos.sh
@@ -106,12 +110,13 @@ python3 scripts/prepare_esp_upgrade.py releases/opd2515-macos-27.3-boot.img \
 - 生成 `esp-stage/next/Payloads/SHA256SUMS-next.txt`；
 - 生成 `esp-stage/next/unixnu.toml`，**仅修改 `id = "macos-next"` 的 `args`**，并在终端打印启动参数 diff（从 `v0.2.0` 升级时无 diff；从 `v0.1.0` 升级时预期 `removed: diag=1`、`added: opd-fastchg=61`），`macos-stable` 保持 100% 不变。
 
-### B.4 写入 `next` 槽位并校验 SHA-256
+### B.4 写入 `next` 槽位与 `DarwinBoot.efi` 并校验 SHA-256
 
 ```bash
 adb shell 'rm -rf /data/local/tmp/opd_next && mkdir -p /data/local/tmp/opd_next'
 adb push esp-stage/next/Payloads /data/local/tmp/opd_next/
 adb push esp-stage/next/unixnu.toml /data/local/tmp/opd_next/unixnu.toml
+adb push releases/efi/DarwinBoot.efi /data/local/tmp/opd_next/DarwinBoot.efi
 
 adb shell su -c '
   set -e
@@ -126,6 +131,11 @@ adb shell su -c '
 
   (cd "$DST/Payloads" && sha256sum -c /data/local/tmp/opd_next/Payloads/SHA256SUMS-next.txt)
 
+  mkdir -p "$DST/Drivers"
+  cp /data/local/tmp/opd_next/DarwinBoot.efi "$DST/Drivers/DarwinBoot.efi.tmp"
+  mv -f "$DST/Drivers/DarwinBoot.efi.tmp" "$DST/Drivers/DarwinBoot.efi"
+  echo "b2a49511b51f080c26dda32628b208265d3178e487d7ef9153bfdf5709dae45f  $DST/Drivers/DarwinBoot.efi" | sha256sum -c -
+
   cp /data/local/tmp/opd_next/unixnu.toml "$DST/unixnu.toml.tmp"
   mv -f "$DST/unixnu.toml.tmp" "$DST/unixnu.toml"
 
@@ -135,15 +145,15 @@ adb shell su -c '
 '
 ```
 
-确认终端打印 `NEXT_SLOT_OK` 且 5 个文件全部 `OK`！
+确认终端打印 `NEXT_SLOT_OK` 且 5 个内核组件与 `DarwinBoot.efi` 全部 `OK`！
 
 ### B.5 拔线验证 `next` 槽位启动
 
 1. 拔掉 USB-C 线，重启平板并在开机时按住 **音量上键（Vol+）** → 在 SuperFb 菜单选择 **`macOS 27.3`**。
 2. 在 UniXNU 3 秒菜单内用音量键选中 **`OPPO Pad Mini (OPD2515) - macOS 27.3 (Next / Canary)`** 按电源键启动。
-3. 进入桌面后，先完成下方 **[第五节](#五更新随行套件opdtouchcontrolapp--opd-hw-check--可选-opdpenbridge)** 与 **[第六节：升级后验收](#六升级后验收清单)**。
+3. 进入桌面后，先完成下方 **[第五节](#五更新随行套件opdtouchcontrolapp--opdunlock--可选-opdinputmethod)** 与 **[第六节：升级后验收](#六升级后验收清单)**。
 
-### B.6 确认无误后，将 `v0.2.1` 升格至默认 `stable` 槽位
+### B.6 确认无误后，将 `v0.2.2` 升格至默认 `stable` 槽位
 
 确认 `next` 槽位日常使用稳定后，重启回原厂 Android（Root ADB），执行：
 
@@ -188,29 +198,29 @@ adb shell su -c '
 '
 ```
 
-至此，`stable` 与 `next` 双槽位均已同步至 `v0.2.1`，平时直接按电源键即可脱线启动最新版 macOS！
+至此，`stable` 与 `next` 双槽位均已同步至 `v0.2.2`，平时直接按电源键即可脱线启动最新版 macOS！
 
 ---
 
-## 五、更新随行套件（`OPDTouchControl.app` + `opd-hw-check` + 可选 `OPDPenBridge`）
+## 五、更新随行套件（`OPDTouchControl.app` + `OPDUnlock` + 可选 `OPDInputMethod`）
 
-> 若你从 **`v0.2.0`** 升级：`OPDTouchControl.app`（`v3.0`）与 `opd-hw-check` 与 `v0.2.1` 逐字节一致，可直接跳至下方 **「可选：安装 `OPDPenBridge`」**（无 OPPO Pencil 3 可直接跳到第六节）。
-
-进入 `v0.2.1` macOS 桌面后，通过 Wi-Fi SSH 或 USB-C `en1` IPv6 SSH 在宿主机执行：
+进入 `v0.2.2` macOS 桌面后，通过 Wi-Fi SSH 或 USB-C `en1` IPv6 SSH 在宿主机执行：
 
 ```bash
 TABLET="macos@<TABLET_IP>"   # 或 USB-C IPv6：macos@fe80::...%enX
 
-# 1. 解压新版 OPDTouchControl.app (v3.0) 与 opd-hw-check
-rm -rf /tmp/opd-v020 && mkdir -p /tmp/opd-v020
-zstd -dc releases/companion/OPDTouchControl.app.tar.zst | tar -xf - -C /tmp/opd-v020
-zstd -dc releases/companion/opd-hw-check.tar.zst | tar -xf - -C /tmp/opd-v020
+# 1. 解压新版 OPDTouchControl.app（沿用 Developer ID 签名 NCZGHKR266 保留 TCC 授权）
+rm -rf /tmp/opd-v022 && mkdir -p /tmp/opd-v022
+zstd -dc releases/companion/OPDTouchControl.app.tar.zst | tar -xf - -C /tmp/opd-v022
+
+# 若从 v0.1.0 跨版升级，一并解压 opd-hw-check：
+zstd -dc releases/companion/opd-hw-check.tar.zst | tar -xf - -C /tmp/opd-v022
 
 # 2. 推送至平板临时目录
-scp -r /tmp/opd-v020/OPDTouchControl.app "$TABLET:/tmp/OPDTouchControl.app.new"
-scp /tmp/opd-v020/opd-hw-check "$TABLET:/tmp/opd-hw-check.new"
+scp -r /tmp/opd-v022/OPDTouchControl.app "$TABLET:/tmp/OPDTouchControl.app.new"
+scp /tmp/opd-v022/opd-hw-check "$TABLET:/tmp/opd-hw-check.new"
 
-# 3. 原子替换并重启控制中心（沿用同一 Developer ID 签名，保留辅助功能 TCC 授权）
+# 3. 原子替换并重启控制中心
 ssh "$TABLET" '
   set -e
   pkill -x OPDTouchControl 2>/dev/null || true
@@ -229,7 +239,52 @@ ssh "$TABLET" '
 '
 ```
 
-> 提示：你也可以在菜单栏点击 `OPDTouchControl` 图标 → 打开 **硬件监控 / 设置** 独立窗口，或在系统控制中心编辑界面添加 6 枚原生控制磁贴（触控模式 / 虚拟键盘 / 方向锁定 / 自动旋转 / 自动亮度 / 80% 护电池）。
+> 提示：如需 `LoginWindow` 锁屏交接自动弹起（U13），同步将仓库内的 `tools/tablet/OPDTouchControl/org.unixnu.opd-touch-ui.plist` 更新到平板（已新增 `LoginWindow` 会话类型）。
+
+### 更新 `OPDUnlock`（新增 `#+=` 二级符号层）
+
+```bash
+rm -rf /tmp/opd-unlock && mkdir -p /tmp/opd-unlock
+zstd -dc releases/companion/OPDUnlock-kit.tar.zst | tar -xf - -C /tmp/opd-unlock
+scp -r /tmp/opd-unlock/OPDUnlockPlugin.bundle /tmp/opd-unlock/opd-unlockd /tmp/opd-unlock/opd-unlock-ctl "$TABLET:/tmp/"
+
+ssh -t "$TABLET" '
+  set -e
+  sudo rm -rf /Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle
+  sudo mv /tmp/OPDUnlockPlugin.bundle /Library/Security/SecurityAgentPlugins/
+  sudo chown -R root:wheel /Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle
+  sudo chmod -R 755 /Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle
+  sudo mv -f /tmp/opd-unlock-ctl /usr/local/bin/opd-unlock-ctl
+  sudo chmod 755 /usr/local/bin/opd-unlock-ctl
+  sudo mkdir -p "/Library/Application Support/org.unixnu.OPDUnlock"
+  sudo mv -f /tmp/opd-unlockd "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd"
+  sudo chmod 755 "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd"
+  sudo launchctl kickstart -k system/org.unixnu.opd-unlockd 2>/dev/null || true
+  echo "UNLOCK_UPGRADE_OK"
+'
+```
+
+### 可选：安装 `OPDInputMethod`（`librime` + 预编译雾凇拼音 `rime-ice`）
+
+> 从 GitHub Release `v0.2.2` Assets 下载 **`OPDInputMethod.app.tar.zst`**（`43.2 MiB`，SHA-256 `e138b431c1e7aaa56a50f8bf592babb713498bcdebc09cd142b9cd4251abb103`）：
+
+```bash
+rm -rf /tmp/opd-ime && mkdir -p /tmp/opd-ime
+zstd -dc OPDInputMethod.app.tar.zst | tar -xf - -C /tmp/opd-ime
+scp -r /tmp/opd-ime/OPDInputMethod.app "$TABLET:/tmp/OPDInputMethod.app.new"
+
+ssh "$TABLET" '
+  set -e
+  pkill -x OPDInputMethod 2>/dev/null || true
+  sleep 0.3
+  mkdir -p "$HOME/Library/Input Methods"
+  rm -rf "$HOME/Library/Input Methods/OPDInputMethod.app"
+  mv /tmp/OPDInputMethod.app.new "$HOME/Library/Input Methods/OPDInputMethod.app"
+  echo "IME_INSTALL_OK"
+'
+```
+
+安装后注销或重启一次，在 **系统设置 → 键盘 → 输入法** 中添加 **「OPD 拼音（雾凇）」**，即可与新版 `OPDTouchControl` 虚拟键盘的顶部候选栏零延迟联动。
 
 ### 可选：安装 `OPDPenBridge`（OPPO Pencil 3 伴侣 HUD）
 
@@ -272,10 +327,14 @@ sysctl kern.opd2515.fb_perf
 # 3. 核验内核启动参数（应包含 opd-fastchg=61 且不含 diag=1）
 sysctl -n kern.bootargs | tr ' ' '\n' | grep -E '^(diag=|opd-fastchg=|opd-stage7=)'
 
-# 4. 核验 v0.2.1 无线笔充驱动就绪（预期 id=0x5806 fw=0x20006 err=0）
+# 4. 核验 v0.2.2 跨容器 ROSV 配对卷组生效（预期包含 `root data` 且 osascript 返回 2）
+mount | grep '/System/Volumes/Data'
+osascript -e '1+1'
+
+# 5. 核验无线笔充驱动就绪（预期 id=0x5806 fw=0x20006 err=0）
 sysctl kern.opd2515_penchg_status
 
-# 5. （可选）核验 Electron 35+ / Chromium 应用（VS Code / Chrome / WorkBuddy）渲染进程正常启动
+# 6. （脱线双系统）核验纯 UFS 直接冷启后，插上 USB-C 线宿主机可自动枚举 `/dev/cu.usbmodemOPD25151` 与 ECM 网卡
 ```
 
 （可选）若已连接 USB-C 串口，也可运行 `python3 scripts/usb_console.py` 输入 `sys health` 核验 `fault_mask=0x0 smmu_err=0`。
@@ -296,8 +355,8 @@ sudo "/Applications/Shader Cache.app/Contents/MacOS/ShaderCacheWorker" --run
 
 ## 八、快速无损回滚方案
 
-- **仅写入了 `next` 槽位（`stable` 未动）**：开机按住音量上键 → `macOS 27.3` → 直接等待 3 秒或选中 **`macOS 27.3 (Stable)`** 即可秒回 `v0.1.0`。
-- **已升格 `stable` 后想回退 `v0.1.0`**：回到原厂 Android（Root ADB），恢复 B.2 中备份的 `esp-backup/unixnu_esp-backup.img`：
+- **仅写入了 `next` 槽位（`stable` 未动）**：开机按住音量上键 → `macOS 27.3` → 直接等待 3 秒或选中 **`macOS 27.3 (Stable)`** 即可秒回旧版。
+- **已升格 `stable` 后想回退旧版**：回到原厂 Android（Root ADB），恢复 B.2 中备份的 `esp-backup/unixnu_esp-backup.img`：
   ```bash
   adb push esp-backup/unixnu_esp-backup.img /data/local/tmp/
   adb shell su -c '

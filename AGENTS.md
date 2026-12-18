@@ -66,13 +66,13 @@
 3. 执行只读备份（导出 `sda-gpt-primary.bin`、`sda-gpt-backup.bin`、`efisp-sde88.bin`、`BOOTENTRIES.orig` 并校验 SHA-256），同时运行 `python3 scripts/extract_esp_kit.py releases/opd2515-macos-27.3-boot.img --out esp-stage` 在本地准备好双内核 ESP 文件树。
 4. **向用户展示精确分区规划与 1 分钟回滚方案，获得用户明确同意后**，再按 `docs/DUALBOOT_GUIDE.md` 创建 `0700` FAT32 `p17 unixnu_esp`、拷贝 `/EFI/`、追加 `/mnt/vendor/persist/efisp/BOOTENTRIES` 并验证重启。
 
-### 模式 C：从旧版（`v0.1.0` / `v0.2.0`）安全升级至新版（`v0.2.1`）
+### 模式 C：从旧版（`v0.1.0` / `v0.2.0` / `v0.2.1`）安全升级至新版（`v0.2.2`）
 
-1. **严禁使用 `--init-data`**：`v0.2.1` 的 `kernel.macho.vroot`、`scratch-data.img`、`UniXNU.efi`、`DarwinBoot.efi` 与 `OPDUnlock` 均与 `v0.1.0` / `v0.2.0` 逐字节一致（`v0.2.0` 用户的 `gpuaddon`、`trustcache` 与 `unixnu.toml` `args` 也完全一致），**绝不能**在升级时执行 `boot_macos.sh --init-data`（会清空 `306 GiB SHNGDATA`）。
+1. **严禁使用 `--init-data`**：`v0.2.2` 的 `kernel.macho.vroot`、`scratch-data.img` 与 `UniXNU.efi` 与所有旧版逐字节一致（`v0.2.0` / `v0.2.1` 用户的 `gpuaddon`、`trustcache`、`unixnu.toml` `args` 与 `opd-hw-check` 也完全一致），**绝不能**在升级时执行 `boot_macos.sh --init-data`（会清空 `306 GiB SHNGDATA`）。
 2. 完整通读 [docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)，先执行 `bash scripts/boot_macos.sh --decompress-only` 与 `bash scripts/check_prereqs.sh`。
-3. 强制先走 **零写盘 RAM 试跑**（`bash scripts/boot_macos.sh`）；若用户已部署 `p17 unixnu_esp` 脱线双系统，先整分区备份 `unixnu_esp`（512 MiB）与 `unixnu.toml`，再用 `scripts/prepare_esp_upgrade.py --slot next --existing-toml ...` 仅更新 `next` 槽位与对应 `unixnu.toml` `args`（保持 `stable` 不动，且**写入前须征得用户明确确认**）。
+3. 强制先走 **零写盘 RAM 试跑**（`bash scripts/boot_macos.sh`）；若用户已部署 `p17 unixnu_esp` 脱线双系统，先整分区备份 `unixnu_esp`（512 MiB）与 `unixnu.toml`，再用 `scripts/prepare_esp_upgrade.py --slot next --existing-toml ...` 仅更新 `next` 槽位与对应 `unixnu.toml` `args`（保持 `stable` 不动），**并同步替换 `EFI/UniXNU/Drivers/DarwinBoot.efi`**（以修复纯 UFS 冷启无 USB-C 串口/网卡；**写入前须征得用户明确确认**）。
 4. 实机验证 `next` 启动无误后，再征得用户确认升格至 `stable`（`--slot stable --promote-stable`）。
-5. 进入桌面后按来源版本更新随行套件：从 `v0.2.0` 升级时 `OPDTouchControl.app`（`v3.0`）与 `opd-hw-check` 无需重复安装，如有 `OPPO Pencil 3` 可选装 `OPDPenBridge-kit.tar.zst`；从 `v0.1.0` 跨版升级时一并原子更新 `OPDTouchControl.app`（`v3.0`，沿用同一 `Developer ID` 签名保留 TCC 授权）与 `opd-hw-check`。最后运行 `opd-hw-check --doctor` 确认 `HEALTHY`。
+5. 进入桌面后按来源版本更新随行套件：推荐更新 `OPDTouchControl.app`（沿用同一 `Developer ID` 签名保留 TCC 授权，含新版 Apple HI 虚拟键盘、旋屏窗口适配与 U13 锁屏交接修复）与 `OPDUnlock-kit`（新增 `#+=` 符号层）；如需新版虚拟键盘的 Rime 中文候选栏，可从 GitHub Release Assets 下载安装可选的 `OPDInputMethod.app.tar.zst`；如有 `OPPO Pencil 3` 可选装 `OPDPenBridge-kit.tar.zst`；从 `v0.1.0` 跨版升级时一并更新 `opd-hw-check`。最后运行 `opd-hw-check --doctor` 确认 `HEALTHY`。
 
 ---
 

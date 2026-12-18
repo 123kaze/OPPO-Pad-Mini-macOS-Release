@@ -16,3 +16,4 @@
 0020-opd2515-pe-halt-restart-psci.patch
 0021-opd2515-vm-align-64bit-user-va-16k.patch
 0022-opd2515-system-data-flag-and-bindfs-root-name.patch
+0023-opd2515-upl-abort-needed-and-decmpfs-4k-verify.patch

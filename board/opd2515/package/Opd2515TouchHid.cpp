@@ -2320,10 +2320,19 @@ void opd2515_touch_hid_print_status(void) {
     Opd2515TouchHid *tp = __atomic_load_n(&gTrackpadDev, __ATOMIC_ACQUIRE);
     Opd2515TouchHid *k = __atomic_load_n(&gKbdDev, __ATOMIC_ACQUIRE);
     Opd2515TouchHid *s = __atomic_load_n(&gStylusDev, __ATOMIC_ACQUIRE);
+    const char *drvName = gMatchedDriverName;
+    if (t) {
+        if (IORegistryEntry *liveDrv = findEventDriver(t, 4)) {
+            strlcpy(gMatchedDriverName, liveDrv->getMetaClass()->getClassName(), sizeof(gMatchedDriverName));
+            drvName = gMatchedDriverName;
+        } else if (__atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) {
+            drvName = "(detached)";
+        }
+    }
     sm8845_usbcon_printf(
         "[hid] touchDev=%u(sent=%u err=%u rc=0x%x drv=%s) mouseDev=%u(sent=%u err=%u) tpDev=%u(sent=%u err=%u rc=0x%x btn=%u rel=%u) kbdDev=%u(sent=%u err=%u) stylusDev=%u(sent=%u err=%u rc=0x%x fl=0x%x tip=%u/%u palmDrop=%u pclk=%u ppalm=%u) uuid=%s\r\n",
         t ? 1u : 0u, t ? t->getSent() : 0u, t ? t->getErrors() : 0u, t ? static_cast<unsigned>(t->getLastRc()) : 0u,
-        gMatchedDriverName,
+        drvName,
         m ? 1u : 0u, m ? m->getSent() : 0u, m ? m->getErrors() : 0u,
         tp ? 1u : 0u, tp ? tp->getSent() : 0u, tp ? tp->getErrors() : 0u, tp ? static_cast<unsigned>(tp->getLastRc()) : 0u,
         tp ? static_cast<unsigned>(tp->getLastTpButtons()) : 0u,

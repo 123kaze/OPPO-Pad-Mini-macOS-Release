@@ -1,0 +1,286 @@
+# OPD2515 root-cause fix for 4 KiB-on-16 KiB APFS verified compressed pagein
+# (EBADMSG 94 killing AppleUserHIDDrivers.dext at dyld_shared_cache_arm64e+0xfe8000):
+#
+# 1. PRIMARY ROOT CAUSE -- timebase-user=1 (ml_timebase_user_fixup) vs APFS/CS:
+#    timebase-user-scaled-read.patch patches 3 ARM64 words (12 bytes, 10 diff)
+#    in place inside resident 4 KiB pages of libsystem_kernel (both OS and
+#    DriverKit dyld_shared_cache_arm64e, e.g. 0xfe869c..0xfe86a7) after code-
+#    signing validation to insert `add x0, x0, x0, lsr #2` (5/4 scale for
+#    19.2 -> 24 MHz). Unlike cs_text_fixup_page(), it never hooked:
+#    - cs_text_fixup_signed_copy() (used by decmpfs_pagein_compressed -> VNOP_VERIFY)
+#    - cs_text_fixup_hash() (used by cs_native4k_* / cs_validate_hash)
+#    So whenever a sibling 4 KiB page in the same 16 KiB sealed APFS verify
+#    block (e.g. 0xfea000 while 0xfe8000 stayed resident) was faulted in,
+#    APFS hashed the patched instructions (0ff46af7...) instead of the sealed
+#    bytes (d8403755...) and returned EBADMSG (94) -> SIGBUS.
+#    Additionally, decmpfs_read_compressed() (read()/dd) overwrites resident
+#    UPL pages with freshly decompressed unpatched bytes when a 16 KiB block
+#    is partially resident, silently stripping live cs_text_fixup / timebase
+#    patches until eviction.
+#
+#    Fix:
+#    - Revert the exact 10-word patched mach_absolute_time sequence back to its
+#      original signed 3 words inside cs_text_fixup_hash() and
+#      cs_text_fixup_signed_copy() (only when ml_timebase_user_fixups != 0;
+#      live pages stay patched and unrelated bytes still fail SHA-256).
+#    - In decmpfs_read_compressed(), after VNOP_VERIFY succeeds, re-apply
+#      cs_text_fixup_page() + ml_timebase_user_fixup() + cache_sync_page() on
+#      any page with cs_validated && !cs_tainted.
+#
+# 2. SECONDARY BUG -- UPL abort ghost-page promotion on 4 KiB-on-16 KiB pagein:
+#    apfs_pagein_with_verification() calls ubc_create_upl(..., UPL_FILE_IO |
+#    UPL_SET_LITE) WITHOUT UPL_RET_ONLY_ABSENT, then ubc_upl_range_needed() for
+#    the single faulting 4 KiB page. On EAGAIN or EBADMSG, APFS aborts with
+#    UPL_ABORT_RESTART (0x9) or UPL_ABORT_ERROR (0xc). Because vmp_clustered is
+#    FALSE, upl_abort_range() did not free the un-needed absent neighbor pages;
+#    it left them with vmp_absent=FALSE and vmp_restart/vmp_error=TRUE, and
+#    vm_object_upl_request() then cleared vmp_restart and reported them valid.
+#
+#    Fix:
+#    - Set UPL_HAS_NEEDED in upl_range_needed() and free non-needed absent
+#      pages in upl_abort_range() even when vmp_clustered is FALSE.
+#    - In vm_object_upl_request(), free and re-allocate any unwired non-busy
+#      page that still carries vmp_restart or vmp_error.
+diff --git a/osfmk/vm/vm_pageout_xnu.h b/osfmk/vm/vm_pageout_xnu.h
+--- a/osfmk/vm/vm_pageout_xnu.h
++++ b/osfmk/vm/vm_pageout_xnu.h
+@@ -275,6 +275,7 @@
+ #define UPL_MAP_EXCLUSIVE_WAIT  0x00200000
+ #define UPL_HAS_FS_VERIFY_INFO  0x00400000
+ #define UPL_HAS_WIRED           0x00800000
++#define UPL_HAS_NEEDED          0x01000000
+ 
+ /* flags for upl_create flags parameter */
+ #define UPL_CREATE_EXTERNAL     0
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -7335,6 +7335,15 @@
+ 				if (dst_page->vmp_laundry) {
+ 					vm_pageout_steal_laundry(dst_page, FALSE);
+ 				}
++				if ((dst_page->vmp_restart || VMP_ERROR_GET(dst_page)) &&
++				    !VM_PAGE_WIRED(dst_page)) {
++					/*
++					 * Never promote a previously aborted (restart/error) page
++					 * into a valid UPL entry; discard it so a fresh page is read.
++					 */
++					VM_PAGE_FREE(dst_page);
++					continue;
++				}
+ 			} else {
+ 				if (object->private) {
+ 					/*
+@@ -9904,6 +9913,7 @@
+ 
+ 	size_in_pages = upl_adjusted_size(upl, PAGE_MASK) / PAGE_SIZE;
+ 
++	upl->flags |= UPL_HAS_NEEDED;
+ 	while (count-- && index < size_in_pages) {
+ 		upl->page_list[index++].needed = TRUE;
+ 	}
+diff --git a/osfmk/vm/vm_upl.c b/osfmk/vm/vm_upl.c
+--- a/osfmk/vm/vm_upl.c
++++ b/osfmk/vm/vm_upl.c
+@@ -364,7 +364,7 @@
+ 					m->vmp_unusual = TRUE;
+ 					must_free = FALSE;
+ 				}
+-				if (m->vmp_clustered && needed == FALSE) {
++				if ((m->vmp_clustered || (upl->flags & UPL_HAS_NEEDED)) && needed == FALSE) {
+ 					/*
+ 					 * This page was a part of a speculative
+ 					 * read-ahead initiated by the kernel
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -7144,16 +7144,55 @@
+ /*
+  * Hash the signed bytes of a resident page without undoing its executable fixups. The same vnode pages can be
+  * fetched again for a 16 KiB authentication or a 4 KiB revalidation. Only exact, configured replacement bytes
+  * are substituted; every other byte still has to match the original signature. No allocation or vnode I/O is
+  * permitted here: page validation holds VM object locks. The small snapshot also bounds kernel stack use.
+  */
++#if __arm64__
++extern volatile uint32_t ml_timebase_user_fixups;
++static const uint32_t cs_tb_patched[10] = {
++	0xd5033fdf, 0xf9400061, 0xd53be040, 0xf9400062, 0xeb02003f, 0x54ffff81,
++	0x8b400800, 0x8b010000, 0xd65f03c0, 0xd53be0c0
++};
++static const uint32_t cs_tb_original[3] = {
++	0x8b010000, 0xd65f03c0, 0xf9400061
++};
++#define CS_TB_PATCH_OFF (6 * sizeof(uint32_t))
++#define CS_TB_PATCH_LEN (3 * sizeof(uint32_t))
++#define CS_TB_MAX_HITS  8
++
++static uint32_t
++cs_timebase_find_hits(const uint8_t *source, size_t length, size_t hits[CS_TB_MAX_HITS])
++{
++	uint32_t count = 0;
++	if (os_atomic_load(&ml_timebase_user_fixups, relaxed) == 0 ||
++	    source == NULL || length < sizeof(cs_tb_patched)) {
++		return 0;
++	}
++	for (size_t off = 0; off + sizeof(cs_tb_patched) <= length && count < CS_TB_MAX_HITS; off += sizeof(uint32_t)) {
++		uint32_t w0;
++		memcpy(&w0, source + off, sizeof(w0));
++		if (w0 == cs_tb_patched[0] && memcmp(source + off, cs_tb_patched, sizeof(cs_tb_patched)) == 0) {
++			hits[count++] = off + CS_TB_PATCH_OFF;
++			off += sizeof(cs_tb_patched) - sizeof(uint32_t);
++		}
++	}
++	return count;
++}
++#endif
+ static void
+ cs_text_fixup_hash(struct vnode *vp, memory_object_offset_t offset, const void *data,
+     size_t length, const struct cs_hash *md, union cs_hash_union *ctx)
+ {
+ 	const uint8_t *source = data;
+ 	uint8_t snapshot[256];
+ 	bool affected = false;
++#if __arm64__
++	size_t tb_hits[CS_TB_MAX_HITS];
++	uint32_t tb_count = cs_timebase_find_hits(source, length, tb_hits);
++	if (tb_count > 0) {
++		affected = true;
++	}
++#endif
+ 
+ 	for (uint32_t i = 0; i < cs_text_fixup_count; i++) {
+ 		const struct cs_text_fixup *f = &cs_text_fixups[i];
+@@ -7175,7 +7204,7 @@
+ 		memcpy(snapshot, source + start, part);
+ 		for (uint32_t i = 0; i < cs_text_fixup_count; i++) {
+ 			const struct cs_text_fixup *f = &cs_text_fixups[i];
+-			if (strcmp(vp->v_name, f->name) != 0 || f->offset < offset ||
++			if (vp == NULLVP || vp->v_name == NULL || strcmp(vp->v_name, f->name) != 0 || f->offset < offset ||
+ 			    f->offset - offset > length || f->length > length - (f->offset - offset)) {
+ 				continue;
+ 			}
+@@ -7187,6 +7216,17 @@
+ 			const size_t first = MAX(at, start), last = MIN(at + f->length, start + part);
+ 			memcpy(snapshot + (first - start), f->original + (first - at), last - first);
+ 		}
++#if __arm64__
++		for (uint32_t t = 0; t < tb_count; t++) {
++			const size_t at = tb_hits[t];
++			if (at >= start + part || at + CS_TB_PATCH_LEN <= start) {
++				continue;
++			}
++			const size_t first = MAX(at, start), last = MIN(at + CS_TB_PATCH_LEN, start + part);
++			memcpy(snapshot + (first - start),
++			    (const uint8_t *)cs_tb_original + (first - at), last - first);
++		}
++#endif
+ 		md->cs_update(ctx, snapshot, part);
+ 		start += part;
+ 	}
+@@ -7197,31 +7238,49 @@
+ void *
+ cs_text_fixup_signed_copy(struct vnode *vp, off_t offset, const void *data, size_t length)
+ {
+-	if (vp == NULLVP || vp->v_name == NULL || offset < 0) {
+-		return NULL;
+-	}
+ 	uint8_t *snapshot = NULL;
+-	for (uint32_t i = 0; i < cs_text_fixup_count; i++) {
+-		const struct cs_text_fixup *f = &cs_text_fixups[i];
+-		if (strcmp(vp->v_name, f->name) != 0 || f->offset < (uint64_t)offset ||
+-		    f->offset - (uint64_t)offset > length ||
+-		    f->length > length - (f->offset - (uint64_t)offset)) {
+-			continue;
+-		}
+-		const size_t at = (size_t)(f->offset - (uint64_t)offset);
+-		const uint8_t *source = snapshot ? snapshot : data;
+-		if (memcmp(source + at, f->replacement, f->length) != 0) {
+-			continue;
+-		}
+-		if (snapshot == NULL) {
+-			snapshot = kalloc_data(length, Z_WAITOK);
+-			if (snapshot == NULL) {
+-				return NULL;
++	if (vp != NULLVP && vp->v_name != NULL && offset >= 0) {
++		for (uint32_t i = 0; i < cs_text_fixup_count; i++) {
++			const struct cs_text_fixup *f = &cs_text_fixups[i];
++			if (strcmp(vp->v_name, f->name) != 0 || f->offset < (uint64_t)offset ||
++			    f->offset - (uint64_t)offset > length ||
++			    f->length > length - (f->offset - (uint64_t)offset)) {
++				continue;
++			}
++			const size_t at = (size_t)(f->offset - (uint64_t)offset);
++			const uint8_t *source = snapshot ? snapshot : data;
++			if (memcmp(source + at, f->replacement, f->length) != 0) {
++				continue;
++			}
++			if (snapshot == NULL) {
++				snapshot = kalloc_data(length, Z_WAITOK);
++				if (snapshot == NULL) {
++					return NULL;
++				}
++				memcpy(snapshot, data, length);
+ 			}
+-			memcpy(snapshot, data, length);
++			memcpy(snapshot + at, f->original, f->length);
+ 		}
+-		memcpy(snapshot + at, f->original, f->length);
+ 	}
++#if __arm64__
++	{
++		size_t tb_hits[CS_TB_MAX_HITS];
++		const uint8_t *source = snapshot ? snapshot : (const uint8_t *)data;
++		uint32_t tb_count = cs_timebase_find_hits(source, length, tb_hits);
++		if (tb_count > 0) {
++			if (snapshot == NULL) {
++				snapshot = kalloc_data(length, Z_WAITOK);
++				if (snapshot == NULL) {
++					return NULL;
++				}
++				memcpy(snapshot, data, length);
++			}
++			for (uint32_t t = 0; t < tb_count; t++) {
++				memcpy(snapshot + tb_hits[t], cs_tb_original, CS_TB_PATCH_LEN);
++			}
++		}
++	}
++#endif
+ 	return snapshot;
+ }
+ 
+diff --git a/bsd/kern/decmpfs.c b/bsd/kern/decmpfs.c
+--- a/bsd/kern/decmpfs.c
++++ b/bsd/kern/decmpfs.c
+@@ -1870,6 +1870,32 @@
+ 			}
+ 			/* XXX : If the verify block size changes, redo the read */
+ 		}
++#if __arm64__
++		if (!err && !abort_read && pli != NULL) {
++			/*
++			 * Preserve live in-place executable fixups (cs_text_fixup and
++			 * ml_timebase_user_fixup) when a read() re-decompresses a
++			 * partially resident 16 KiB block over a cs_validated page.
++			 */
++			extern uint32_t cs_text_fixup_page(struct vnode *, uint64_t, void *);
++			extern unsigned int ml_timebase_user_fixup(void *);
++			extern void cache_sync_page(ppnum_t);
++			int npg = (int)(curUplSize / PAGE_SIZE);
++			for (int p = 0; p < npg; p++) {
++				if (pli[p].cs_validated && !pli[p].cs_tainted) {
++					uint8_t *pg = (uint8_t *)data + (size_t)p * PAGE_SIZE;
++					uint32_t w = cs_text_fixup_page(vp, (uint64_t)(curUplPos + (off_t)p * PAGE_SIZE), pg);
++					w += ml_timebase_user_fixup(pg);
++					if (w != 0) {
++						ppnum_t pp = upl_phys_page(pli, p);
++						if (pp != 0) {
++							cache_sync_page(pp);
++						}
++					}
++				}
++			}
++		}
++#endif
+ 
+ 		kr = ubc_upl_unmap(upl);
+ 		if (kr != KERN_SUCCESS) {

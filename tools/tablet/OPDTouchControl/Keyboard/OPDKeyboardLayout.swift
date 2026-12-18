@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// 1:1 iPadOS 26/27 5-Row Full Keyboard + Floating Mini Layout + Key Flicks +
-// Paged Desktop/Terminal/Function Shortcut Bar.
+// Apple HI-Aligned 4-Row Virtual Keyboard Layout Builder for OPD2515 (8.8" OLED).
 //
-// STRICT VISUAL RULE: ZERO Emoji characters anywhere. Every single icon is a
-// macOS native SF Symbol rendered as a crisp vector template.
+// Orientation & Mode Separation:
+//   - Portrait Docked (handheld 2-thumb): minimal 4-row layout — NO left Tab/CapsLock,
+//     NO bottom 4 arrow keys, wide spacebar (~45%), spacious letter keys (>= 52 pt @ 2.5x).
+//   - Landscape Comfort (default): removes redundant right Cmd and 4 arrow keys.
+//   - Landscape Pro (desk/terminal): retains Tab, CapsLock, Ctrl/Opt/Cmd, and arrow cluster.
+//   - Floating Mini: compact 4-row layout with prominent bottom Grabber capsule.
+//   - Split Thumb: symmetric 40.5% / 19% / 40.5% dual wings.
+//
+// STRICT VISUAL RULE: ZERO Emoji characters anywhere. Every icon is a native SF Symbol.
 
+import CoreGraphics
 import Foundation
 
 enum OPDKeyboardLayer: Int {
@@ -13,29 +20,23 @@ enum OPDKeyboardLayer: Int {
     case symbols = 2
 }
 
+enum OPDLandscapeLayoutStyle: Int, CaseIterable {
+    case comfort = 0
+    case pro = 1
+
+    var label: String {
+        switch self {
+        case .comfort: return "舒适"
+        case .pro:     return "Pro（含方向键）"
+        }
+    }
+}
+
 enum OPDShortcutBarPage: Int, CaseIterable {
     case quickType = 0
     case daily = 1
     case terminal = 2
     case functionKeys = 3
-
-    var title: String {
-        switch self {
-        case .quickType: return "预测"
-        case .daily: return "日常"
-        case .terminal: return "终端"
-        case .functionKeys: return "F1–12"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .quickType: return "text.bubble"
-        case .daily: return "command"
-        case .terminal: return "terminal"
-        case .functionKeys: return "fn"
-        }
-    }
 }
 
 struct OPDKeyVariant: Equatable {
@@ -125,22 +126,18 @@ struct OPDCustomShortcut: Codable, Equatable, Identifiable {
     var usage: UInt8
 
     static let presets: [OPDCustomShortcut] = [
-        OPDCustomShortcut(id: "newtab",    label: "新标签",  symbol: "plus.square",      mods: OPDHidMod.cmd,                    usage: 0x17), // Cmd+T
-        OPDCustomShortcut(id: "cmdpal",    label: "命令板",  symbol: "command.square",   mods: OPDHidMod.cmd | OPDHidMod.shift,  usage: 0x13), // Shift+Cmd+P
-        OPDCustomShortcut(id: "termback",  label: "终端切换", symbol: "apple.terminal",   mods: OPDHidMod.ctrl,                   usage: 0x35), // Ctrl+`
-        OPDCustomShortcut(id: "reload",    label: "刷新",    symbol: "arrow.clockwise",  mods: OPDHidMod.cmd,                    usage: 0x15), // Cmd+R
-        OPDCustomShortcut(id: "back",      label: "返回",    symbol: "chevron.left",     mods: OPDHidMod.cmd,                    usage: 0x2F), // Cmd+[
-        OPDCustomShortcut(id: "forward",   label: "前进",    symbol: "chevron.right",    mods: OPDHidMod.cmd,                    usage: 0x30), // Cmd+]
-        OPDCustomShortcut(id: "quit",      label: "退出",    symbol: "power",            mods: OPDHidMod.cmd,                    usage: 0x14), // Cmd+Q
-        OPDCustomShortcut(id: "shot4",     label: "截屏",    symbol: "camera.viewfinder",mods: OPDHidMod.cmd | OPDHidMod.shift,  usage: 0x21), // Shift+Cmd+4
-        OPDCustomShortcut(id: "forcequit", label: "强制退出", symbol: "xmark.octagon",    mods: OPDHidMod.cmd | OPDHidMod.opt,    usage: 0x29), // Opt+Cmd+Esc
+        OPDCustomShortcut(id: "newtab",    label: "新标签",  symbol: "plus.square",      mods: OPDHidMod.cmd,                    usage: 0x17),
+        OPDCustomShortcut(id: "cmdpal",    label: "命令板",  symbol: "command.square",   mods: OPDHidMod.cmd | OPDHidMod.shift,  usage: 0x13),
+        OPDCustomShortcut(id: "termback",  label: "终端切换", symbol: "apple.terminal",   mods: OPDHidMod.ctrl,                   usage: 0x35),
+        OPDCustomShortcut(id: "reload",    label: "刷新",    symbol: "arrow.clockwise",  mods: OPDHidMod.cmd,                    usage: 0x15),
+        OPDCustomShortcut(id: "back",      label: "返回",    symbol: "chevron.left",     mods: OPDHidMod.cmd,                    usage: 0x2F),
+        OPDCustomShortcut(id: "forward",   label: "前进",    symbol: "chevron.right",    mods: OPDHidMod.cmd,                    usage: 0x30),
+        OPDCustomShortcut(id: "quit",      label: "退出",    symbol: "power",            mods: OPDHidMod.cmd,                    usage: 0x14),
+        OPDCustomShortcut(id: "shot4",     label: "截屏",    symbol: "camera.viewfinder",mods: OPDHidMod.cmd | OPDHidMod.shift,  usage: 0x21),
+        OPDCustomShortcut(id: "forcequit", label: "强制退出", symbol: "xmark.octagon",    mods: OPDHidMod.cmd | OPDHidMod.opt,    usage: 0x29),
     ]
 
-    static let defaultSlots: [OPDCustomShortcut] = [
-        presets[0], // Cmd+T
-        presets[1], // Shift+Cmd+P
-        presets[2], // Ctrl+`
-    ]
+    static let defaultSlots: [OPDCustomShortcut] = [presets[0], presets[1], presets[2]]
 }
 
 // Standard USB HID Usage Page 0x07 modifier bits & key codes
@@ -213,176 +210,163 @@ enum OPDHidKey {
     static let upArrow: UInt8 = 0x52
 }
 
+// MARK: - Top Bar Action Model (Context-Pruned, 3–6 items for normal text)
+
+enum OPDTopBarAction: Equatable {
+    case combo(mods: UInt8, usage: UInt8)
+    case literal(String)
+    case pasteAndGo
+    case clearField
+    case quickType(index: Int, text: String)
+    case openMoreMenu
+    case spacer
+}
+
+struct OPDTopBarItem: Identifiable, Equatable {
+    let id: String
+    let label: String
+    let symbol: String?
+    let action: OPDTopBarAction
+    let isEmphasized: Bool
+    let isFlexible: Bool
+    let minWidth: CGFloat
+
+    init(
+        id: String,
+        label: String = "",
+        symbol: String? = nil,
+        action: OPDTopBarAction,
+        isEmphasized: Bool = false,
+        isFlexible: Bool = false,
+        minWidth: CGFloat = 44.0
+    ) {
+        self.id = id
+        self.label = label
+        self.symbol = symbol
+        self.action = action
+        self.isEmphasized = isEmphasized
+        self.isFlexible = isFlexible
+        self.minWidth = minWidth
+    }
+}
+
 enum OPDKeyboardLayoutBuilder {
-    static func shortcutBarKeys(
-        page: OPDShortcutBarPage,
-        customSlots: [OPDCustomShortcut],
+    /// Context-pruned top bar items (rendered independently by OPDTopBarView).
+    static func topBarItems(
+        context: OPDInputContextKind,
+        isChinese: Bool,
+        quickTypeCandidates: [String],
         compact: Bool,
-        quickTypeCandidates: [String] = [],
-        isSplit: Bool = false
-    ) -> [OPDKeySpec] {
-        var keys: [OPDKeySpec] = []
-        // Compact page switcher pills on the left
-        for p in OPDShortcutBarPage.allCases {
-            keys.append(OPDKeySpec(
-                id: "sp_\(p.rawValue)",
-                role: .shortcutPage(p),
-                style: .shortcut,
-                weight: compact ? 0.78 : 0.78,
-                sfSymbol: p.symbol,
-                secondaryHint: p.title
-            ))
-        }
+        highlightUndo: Bool = false
+    ) -> [OPDTopBarItem] {
+        switch context {
+        case .password:
+            // Strictly hide ALL predictions & candidates in password fields!
+            return [
+                OPDTopBarItem(id: "pw_spacer_l", action: .spacer, isFlexible: true, minWidth: 8),
+                OPDTopBarItem(id: "pw_paste", label: "粘贴", symbol: "doc.on.clipboard", action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.v), minWidth: 64),
+                OPDTopBarItem(id: "pw_clear", label: "清空", symbol: "xmark.circle", action: .clearField, minWidth: 64),
+                OPDTopBarItem(id: "pw_spacer_r", action: .spacer, isFlexible: true, minWidth: 8),
+            ]
 
-        switch page {
-        case .quickType:
-            // Smart Hybrid iPadOS 27 QuickType + macOS Desktop Remote-Control Combo Strip:
-            // - Actively typing words -> live 3-slot QuickType candidates + Undo/Copy/Paste + Combo Deck
-            // - Idle / Desktop use    -> zero wasted empty dashes; instant one-tap macOS desktop combos!
-            if !quickTypeCandidates.isEmpty {
-                if !compact {
-                    keys += [
-                        combo("qt_undo",  OPDHidMod.cmd, OPDHidKey.z, "arrow.uturn.backward", "撤销", 0.72),
-                        combo("qt_copy",  OPDHidMod.cmd, OPDHidKey.c, "doc.on.doc",           "复制", 0.72),
-                        combo("qt_paste", OPDHidMod.cmd, OPDHidKey.v, "doc.on.clipboard",     "粘贴", 0.72),
-                    ]
-                }
-                for idx in 0..<3 {
-                    let text = idx < quickTypeCandidates.count ? quickTypeCandidates[idx] : ""
-                    let label = text.isEmpty ? "—" : (idx == 0 && quickTypeCandidates.count > 1 ? "\"\(text)\"" : text)
-                    keys.append(OPDKeySpec(
-                        id: "qt_cand_\(idx)",
-                        role: .quickTypeCandidate(index: idx, text: text),
-                        style: .shortcut,
-                        weight: compact ? 1.55 : 2.10,
-                        secondaryHint: label
-                    ))
-                }
-            } else if compact {
-                keys += [
-                    combo("qd_esc",   0,             OPDHidKey.escape, nil,                     "Esc",  0.84),
-                    combo("qd_copy",  OPDHidMod.cmd, OPDHidKey.c,      nil,                     "⌘C",   0.84),
-                    combo("qd_paste", OPDHidMod.cmd, OPDHidKey.v,      nil,                     "⌘V",   0.84),
-                    combo("qd_undo",  OPDHidMod.cmd, OPDHidKey.z,      nil,                     "⌘Z",   0.84),
-                    combo("qd_tab",   OPDHidMod.cmd, OPDHidKey.tab,    nil,                     "⌘Tab", 0.96),
-                    combo("qd_spot",  OPDHidMod.cmd, OPDHidKey.space,  "magnifyingglass",       "聚焦", 0.88),
-                ]
-            } else {
-                keys += [
-                    combo("qd_esc",   0,                                 OPDHidKey.escape, nil,               "Esc",   0.78),
-                    combo("qd_copy",  OPDHidMod.cmd,                     OPDHidKey.c,      nil,               "⌘C",    0.78),
-                    combo("qd_paste", OPDHidMod.cmd,                     OPDHidKey.v,      nil,               "⌘V",    0.78),
-                    combo("qd_all",   OPDHidMod.cmd,                     OPDHidKey.a,      nil,               "⌘A",    0.76),
-                    combo("qd_undo",  OPDHidMod.cmd,                     OPDHidKey.z,      nil,               "⌘Z",    0.76),
-                    combo("qd_save",  OPDHidMod.cmd,                     OPDHidKey.s,      nil,               "⌘S",    0.76),
-                    combo("qd_close", OPDHidMod.cmd,                     OPDHidKey.w,      nil,               "⌘W",    0.76),
-                    combo("qd_quit",  OPDHidMod.cmd,                     OPDHidKey.q,      nil,               "⌘Q",    0.76),
-                    combo("qd_tab",   OPDHidMod.cmd,                     OPDHidKey.tab,    nil,               "⌘Tab",  0.94),
-                    combo("qd_spot",  OPDHidMod.cmd,                     OPDHidKey.space,  "magnifyingglass", "聚焦",  0.86),
-                    combo("qd_shot",  OPDHidMod.shift | OPDHidMod.cmd,   OPDHidKey.num4,   "camera.viewfinder","⇧⌘4",  0.90),
-                    combo("qd_fq",    OPDHidMod.opt | OPDHidMod.cmd,     OPDHidKey.escape, nil,               "⌥⌘Esc", 1.02),
-                ]
+        case .url:
+            // Suppress Chinese/QuickType suggestions in URL bars; surface URL helpers
+            var items: [OPDTopBarItem] = [
+                OPDTopBarItem(id: "url_com", label: ".com", action: .literal(".com"), minWidth: 48),
+                OPDTopBarItem(id: "url_sl",  label: "/",    action: .literal("/"),    minWidth: 44),
+                OPDTopBarItem(id: "url_col", label: ":",    action: .literal(":"),    minWidth: 44),
+                OPDTopBarItem(id: "url_sp",  action: .spacer, isFlexible: true, minWidth: 8),
+                OPDTopBarItem(id: "url_pg",  label: compact ? "前往" : "粘贴并前往", symbol: "arrow.right.circle", action: .pasteAndGo, isEmphasized: true, minWidth: compact ? 58 : 96),
+            ]
+            if !compact {
+                items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: 44))
             }
-            keys.append(OPDKeySpec(
-                id: "qt_combo_deck",
-                role: .comboDeck,
-                style: .accent,
-                weight: compact ? 0.95 : 1.08,
-                sfSymbol: "command.square.fill",
-                secondaryHint: "组合键"
-            ))
+            return items
 
-        case .daily:
-            if compact {
-                keys += [
-                    combo("sc_esc",  0,                OPDHidKey.escape, "escape",               "Esc",  0.82),
-                    combo("sc_undo", OPDHidMod.cmd,    OPDHidKey.z,      "arrow.uturn.backward", "撤销",  0.82),
-                    combo("sc_copy", OPDHidMod.cmd,    OPDHidKey.c,      "doc.on.doc",           "复制",  0.82),
-                    combo("sc_paste",OPDHidMod.cmd,    OPDHidKey.v,      "doc.on.clipboard",     "粘贴",  0.82),
-                    combo("sc_all",  OPDHidMod.cmd,    OPDHidKey.a,      nil,                    "⌘A",   0.78),
-                    combo("sc_tab",  OPDHidMod.cmd,    OPDHidKey.tab,    "square.on.square",     "⌘Tab", 0.88),
-                ]
-            } else {
-                keys += [
-                    combo("sc_esc",   0,                                 OPDHidKey.escape, "escape",               "Esc",   0.76),
-                    combo("sc_undo",  OPDHidMod.cmd,                     OPDHidKey.z,      "arrow.uturn.backward", "撤销",  0.76),
-                    combo("sc_redo",  OPDHidMod.cmd | OPDHidMod.shift,   OPDHidKey.z,      "arrow.uturn.forward",  "重做",  0.76),
-                    combo("sc_cut",   OPDHidMod.cmd,                     OPDHidKey.x,      "scissors",             "剪切",  0.76),
-                    combo("sc_copy",  OPDHidMod.cmd,                     OPDHidKey.c,      "doc.on.doc",           "复制",  0.76),
-                    combo("sc_paste", OPDHidMod.cmd,                     OPDHidKey.v,      "doc.on.clipboard",     "粘贴",  0.76),
-                    combo("sc_all",   OPDHidMod.cmd,                     OPDHidKey.a,      nil,                    "⌘A",    0.70),
-                    combo("sc_find",  OPDHidMod.cmd,                     OPDHidKey.f,      "magnifyingglass",      "查找",  0.76),
-                    combo("sc_spot",  OPDHidMod.cmd,                     OPDHidKey.space,  "sparkle.magnifyingglass","聚焦", 0.76),
-                    combo("sc_swapp", OPDHidMod.cmd,                     OPDHidKey.tab,    "square.on.square",     "⌘Tab",  0.84),
-                    combo("sc_full",  OPDHidMod.ctrl | OPDHidMod.cmd,    OPDHidKey.f,      nil,                    "⌃⌘F",   0.78),
-                    combo("sc_quit",  OPDHidMod.cmd,                     OPDHidKey.q,      nil,                    "⌘Q",    0.70),
-                    combo("sc_close", OPDHidMod.cmd,                     OPDHidKey.w,      "xmark",                "⌘W",    0.72),
-                ]
-                for (idx, c) in customSlots.prefix(2).enumerated() {
-                    keys.append(combo("sc_custom_\(idx)", c.mods, c.usage, c.symbol, c.label, 0.80))
-                }
+        case .email:
+            var items: [OPDTopBarItem] = [
+                OPDTopBarItem(id: "em_at",  label: "@",    action: .literal("@"),    minWidth: 44),
+                OPDTopBarItem(id: "em_com", label: ".com", action: .literal(".com"), minWidth: 48),
+                OPDTopBarItem(id: "em_dot", label: ".",    action: .literal("."),    minWidth: 44),
+                OPDTopBarItem(id: "em_sp",  action: .spacer, isFlexible: true, minWidth: 8),
+                OPDTopBarItem(id: "em_paste", label: "粘贴", symbol: "doc.on.clipboard", action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.v), minWidth: 56),
+            ]
+            if !compact {
+                items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: 44))
             }
-            keys.append(OPDKeySpec(
-                id: "sc_combo_deck",
-                role: .comboDeck,
-                style: .accent,
-                weight: compact ? 0.92 : 0.96,
-                sfSymbol: "command.square.fill",
-                secondaryHint: "组合键"
-            ))
+            return items
 
         case .terminal:
-            if compact {
-                keys += [
-                    combo("tm_cc",   OPDHidMod.ctrl, OPDHidKey.c, nil, "⌃C", 0.80),
-                    combo("tm_cd",   OPDHidMod.ctrl, OPDHidKey.d, nil, "⌃D", 0.80),
-                    combo("tm_cl",   OPDHidMod.ctrl, OPDHidKey.l, nil, "⌃L", 0.80),
-                    combo("tm_cr",   OPDHidMod.ctrl, OPDHidKey.r, nil, "⌃R", 0.80),
-                    OPDKeySpec(id: "tm_fdel", role: .forwardDelete, style: .shortcut, weight: 0.86, sfSymbol: "delete.right"),
-                    combo("tm_home", 0, OPDHidKey.home, nil, "Home", 0.86),
-                    combo("tm_end",  0, OPDHidKey.end,  nil, "End",  0.80),
+            // Terminal / code editor strip (zero autocorrect)
+            var items: [OPDTopBarItem] = [
+                OPDTopBarItem(id: "tm_esc", label: "Esc", action: .combo(mods: 0, usage: OPDHidKey.escape), minWidth: compact ? 38 : 44),
+                OPDTopBarItem(id: "tm_tab", label: "Tab", action: .combo(mods: 0, usage: OPDHidKey.tab),    minWidth: compact ? 38 : 44),
+                OPDTopBarItem(id: "tm_cc",  label: "⌃C",  action: .combo(mods: OPDHidMod.ctrl, usage: OPDHidKey.c), minWidth: compact ? 36 : 44),
+                OPDTopBarItem(id: "tm_cd",  label: "⌃D",  action: .combo(mods: OPDHidMod.ctrl, usage: OPDHidKey.d), minWidth: compact ? 36 : 44),
+                OPDTopBarItem(id: "tm_cr",  label: "⌃R",  action: .combo(mods: OPDHidMod.ctrl, usage: OPDHidKey.r), minWidth: compact ? 36 : 44),
+            ]
+            if !compact {
+                items += [
+                    OPDTopBarItem(id: "tm_pipe",  label: "|", action: .literal("|"), minWidth: 44),
+                    OPDTopBarItem(id: "tm_minus", label: "-", action: .literal("-"), minWidth: 44),
+                    OPDTopBarItem(id: "tm_tilde", label: "~", action: .literal("~"), minWidth: 44),
+                    OPDTopBarItem(id: "tm_sp", action: .spacer, isFlexible: true, minWidth: 4),
                 ]
-            } else {
-                keys += [
-                    combo("tm_cc",   OPDHidMod.ctrl, OPDHidKey.c, nil, "⌃C", 0.72),
-                    combo("tm_cd",   OPDHidMod.ctrl, OPDHidKey.d, nil, "⌃D", 0.72),
-                    combo("tm_cz",   OPDHidMod.ctrl, OPDHidKey.z, nil, "⌃Z", 0.72),
-                    combo("tm_cl",   OPDHidMod.ctrl, OPDHidKey.l, nil, "⌃L", 0.72),
-                    combo("tm_ca",   OPDHidMod.ctrl, OPDHidKey.a, nil, "⌃A", 0.72),
-                    combo("tm_ce",   OPDHidMod.ctrl, OPDHidKey.e, nil, "⌃E", 0.72),
-                    combo("tm_cr",   OPDHidMod.ctrl, OPDHidKey.r, nil, "⌃R", 0.72),
-                    combo("tm_ck",   OPDHidMod.cmd,  OPDHidKey.k, nil, "⌘K", 0.72),
-                    OPDKeySpec(id: "tm_fdel", role: .forwardDelete, style: .shortcut, weight: 0.84, sfSymbol: "delete.right"),
-                    combo("tm_home", 0, OPDHidKey.home,     nil, "Home", 0.82),
-                    combo("tm_end",  0, OPDHidKey.end,      nil, "End",  0.74),
-                    combo("tm_pgup", 0, OPDHidKey.pageUp,   nil, "PgUp", 0.82),
-                    combo("tm_pgdn", 0, OPDHidKey.pageDown, nil, "PgDn", 0.82),
-                    combo("tm_fq",   OPDHidMod.opt | OPDHidMod.cmd,   OPDHidKey.escape, "xmark.octagon",     "⌥⌘Esc", 0.90),
-                    combo("tm_shot", OPDHidMod.shift | OPDHidMod.cmd, OPDHidKey.num4,   "camera.viewfinder", "⇧⌘4",   0.84),
-                    combo("tm_lock", OPDHidMod.ctrl | OPDHidMod.cmd,  OPDHidKey.q,      "lock.fill",         "锁屏",  0.80),
-                ]
+            }
+            items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: compact ? 36 : 44))
+            return items
+
+        case .normal, .messaging, .search:
+            var items: [OPDTopBarItem] = [
+                OPDTopBarItem(
+                    id: "tb_undo",
+                    label: (highlightUndo && !compact) ? "撤销" : "",
+                    symbol: "arrow.uturn.backward",
+                    action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.z),
+                    isEmphasized: highlightUndo,
+                    minWidth: highlightUndo ? (compact ? 44 : 66) : 44
+                ),
+            ]
+            if !compact {
+                items.append(OPDTopBarItem(
+                    id: "tb_redo",
+                    symbol: "arrow.uturn.forward",
+                    action: .combo(mods: OPDHidMod.cmd | OPDHidMod.shift, usage: OPDHidKey.z),
+                    minWidth: 44
+                ))
             }
 
-        case .functionKeys:
-            let count = compact ? 8 : 12
-            for i in 0..<count {
-                let usage = OPDHidKey.f1 + UInt8(i)
-                keys.append(combo("fn_f\(i+1)", 0, usage, nil, "F\(i+1)", 0.78))
+            let showQT = !isChinese && !quickTypeCandidates.isEmpty
+            if showQT {
+                for (idx, cand) in quickTypeCandidates.prefix(3).enumerated() {
+                    let display = (idx == 0 && quickTypeCandidates.count > 1) ? "\"\(cand)\"" : cand
+                    items.append(OPDTopBarItem(
+                        id: "qt_\(idx)",
+                        label: display,
+                        action: .quickType(index: idx, text: cand),
+                        isFlexible: true,
+                        minWidth: 48
+                    ))
+                }
+            } else {
+                items.append(OPDTopBarItem(id: "tb_sp", action: .spacer, isFlexible: true, minWidth: 16))
             }
+
+            if context == .search && !compact {
+                items.append(OPDTopBarItem(id: "tb_clear", symbol: "xmark.circle", action: .clearField, minWidth: 44))
+            }
+            items.append(OPDTopBarItem(
+                id: "tb_paste",
+                label: compact ? "" : "粘贴",
+                symbol: "doc.on.clipboard",
+                action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.v),
+                minWidth: compact ? 44 : 62
+            ))
+            items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: 44))
+            return items
         }
-        if isSplit && !compact {
-            let splitIdx = max(1, (keys.count + 1) / 2)
-            return normalizeSplitRow(
-                left: Array(keys.prefix(splitIdx)),
-                right: Array(keys.suffix(keys.count - splitIdx)),
-                gapID: "split_gap_sc"
-            )
-        }
-        return keys
     }
 
-    /// Normalize left & right wings of a split thumb keyboard row to exact 40.5% / 19.0% / 40.5% proportions
-    /// so every single row (including the QuickType bar) aligns cleanly inside the dual Liquid Glass cards.
     private static func normalizeSplitRow(left: [OPDKeySpec], right: [OPDKeySpec], gapID: String) -> [OPDKeySpec] {
         let targetWing: CGFloat = 40.5
         let gapWeight: CGFloat = 19.0
@@ -398,45 +382,68 @@ enum OPDKeyboardLayoutBuilder {
         return scaledLeft + [gap] + scaledRight
     }
 
-    /// Build the 4 main keyboard rows (below the Shortcut Bar) matching iPadOS 26/27 5-row keyboard.
+    /// Build the 4 main keyboard rows (below the independent OPDTopBarView).
     static func mainRows(
         layer: OPDKeyboardLayer,
         isChinese: Bool,
         compact: Bool,
         isSplit: Bool = false,
+        isPortrait: Bool = true,
+        landscapeStyle: OPDLandscapeLayoutStyle = .comfort,
         contextKind: OPDInputContextKind = .normal
     ) -> [[OPDKeySpec]] {
+        let showDesktopSideKeys = !compact && !isPortrait && !isSplit && (landscapeStyle == .pro)
+        let showArrowCluster = !compact && !isPortrait && !isSplit && (landscapeStyle == .pro)
         let baseRows: [[OPDKeySpec]]
         switch layer {
         case .letters:
-            baseRows = letterRows(isChinese: isChinese, compact: compact, contextKind: contextKind)
+            baseRows = letterRows(isChinese: isChinese, compact: compact, showSideKeys: showDesktopSideKeys, showArrows: showArrowCluster, isPortrait: isPortrait, contextKind: contextKind)
         case .numbers:
-            baseRows = numberRows(isChinese: isChinese, compact: compact, contextKind: contextKind)
+            baseRows = numberRows(isChinese: isChinese, compact: compact, showSideKeys: showDesktopSideKeys, showArrows: showArrowCluster, isPortrait: isPortrait, contextKind: contextKind)
         case .symbols:
-            baseRows = symbolRows(isChinese: isChinese, compact: compact, contextKind: contextKind)
+            baseRows = symbolRows(isChinese: isChinese, compact: compact, showSideKeys: showDesktopSideKeys, showArrows: showArrowCluster, isPortrait: isPortrait, contextKind: contextKind)
         }
         guard isSplit && !compact else { return baseRows }
         return baseRows.enumerated().map { (rIdx, row) in
+            let filtered = row.filter { $0.role != .spacer }
             var left: [OPDKeySpec] = []
             var right: [OPDKeySpec] = []
             if rIdx == 3 {
-                // Keep .?123 / Globe / Emoji / Mic / Space on left wing, Space / Arrows / Dismiss on right wing
-                let spaceIdx = row.firstIndex(where: { $0.role == .space }) ?? (row.count / 2)
-                left = Array(row.prefix(spaceIdx)) + [OPDKeySpec(id: "space_l", role: .space, style: .spacebar, weight: 2.1)]
-                right = [OPDKeySpec(id: "space_r", role: .space, style: .spacebar, weight: 2.1)] + Array(row.suffix(from: min(row.count, spaceIdx + 1)))
+                let spaceIdx = filtered.firstIndex(where: { $0.role == .space }) ?? (filtered.count / 2)
+                left = Array(filtered.prefix(spaceIdx)) + [OPDKeySpec(id: "space_l", role: .space, style: .spacebar, weight: 2.3)]
+                right = [OPDKeySpec(id: "space_r", role: .space, style: .spacebar, weight: 2.3)] + Array(filtered.suffix(from: min(filtered.count, spaceIdx + 1)))
             } else {
-                let splitIdx = max(1, (row.count + 1) / 2)
-                left = Array(row.prefix(splitIdx))
-                right = Array(row.suffix(row.count - splitIdx))
+                let splitIdx = max(1, (filtered.count + 1) / 2)
+                left = Array(filtered.prefix(splitIdx))
+                right = Array(filtered.suffix(filtered.count - splitIdx))
             }
             return normalizeSplitRow(left: left, right: right, gapID: "split_gap_\(rIdx)")
         }
     }
 
-    private static func letterRows(isChinese: Bool, compact: Bool, contextKind: OPDInputContextKind = .normal) -> [[OPDKeySpec]] {
-        let r1: [OPDKeySpec] = (compact ? [] : [
+    private static func returnKey(contextKind: OPDInputContextKind, compact: Bool, weight: CGFloat) -> OPDKeySpec {
+        let label = compact ? nil : contextKind.returnKeyLabel
+        return OPDKeySpec(
+            id: "ret",
+            role: .enter,
+            style: .accent,
+            weight: weight,
+            sfSymbol: contextKind.returnKeySymbol,
+            secondaryHint: label
+        )
+    }
+
+    private static func letterRows(
+        isChinese: Bool,
+        compact: Bool,
+        showSideKeys: Bool,
+        showArrows: Bool,
+        isPortrait: Bool,
+        contextKind: OPDInputContextKind
+    ) -> [[OPDKeySpec]] {
+        let r1: [OPDKeySpec] = (showSideKeys ? [
             OPDKeySpec(id: "tab", role: .tab, style: .function, weight: 1.25, sfSymbol: "arrow.right.to.line"),
-        ]) + [
+        ] : []) + [
             flick("q", 0x14, "q", "Q", "1", OPDHidKey.num1, false, [v("1", OPDHidKey.num1, 0), v("`", OPDHidKey.grave, 0)]),
             flick("w", 0x1A, "w", "W", "2", OPDHidKey.num2, false),
             flick("e", 0x08, "e", "E", "3", OPDHidKey.num3, false, [v("3", OPDHidKey.num3, 0), v("=", OPDHidKey.equal, 0)]),
@@ -448,12 +455,19 @@ enum OPDKeyboardLayoutBuilder {
             flick("o", 0x12, "o", "O", "9", OPDHidKey.num9, false),
             flick("p", 0x13, "p", "P", "0", OPDHidKey.num0, false),
         ] + [
-            OPDKeySpec(id: "bs", role: .backspace, style: .function, weight: compact ? 1.35 : 1.45, sfSymbol: "delete.left"),
+            OPDKeySpec(id: "bs", role: .backspace, style: .function, weight: compact ? 1.35 : (showSideKeys ? 1.45 : 1.30), sfSymbol: "delete.left"),
         ]
 
-        let r2: [OPDKeySpec] = (compact ? [] : [
-            OPDKeySpec(id: "caps", role: .capsLock, style: .function, weight: 1.55, sfSymbol: "capslock"),
-        ]) + [
+        let r2Lead: [OPDKeySpec]
+        if showSideKeys {
+            r2Lead = [OPDKeySpec(id: "caps", role: .capsLock, style: .function, weight: 1.55, sfSymbol: "capslock")]
+        } else if !compact {
+            // Subtle iPadOS stagger indent on home row without wasting a full CapsLock column
+            r2Lead = [OPDKeySpec(id: "r2_pad", role: .spacer, style: .standard, weight: 0.42)]
+        } else {
+            r2Lead = [OPDKeySpec(id: "r2_pad", role: .spacer, style: .standard, weight: 0.30)]
+        }
+        let r2: [OPDKeySpec] = r2Lead + [
             flick("a", 0x04, "a", "A", "@", OPDHidKey.num2, true),
             flick("s", 0x16, "s", "S", "#", OPDHidKey.num3, true),
             flick("d", 0x07, "d", "D", "$", OPDHidKey.num4, true),
@@ -464,22 +478,21 @@ enum OPDKeyboardLayoutBuilder {
             flick("k", 0x0E, "k", "K", "'", OPDHidKey.quote, false),
             flick("l", 0x0F, "l", "L", isChinese ? "“" : "\"", OPDHidKey.quote, true),
         ] + [
-            OPDKeySpec(id: "ret", role: .enter, style: .accent, weight: compact ? 1.45 : 1.65, sfSymbol: contextKind == .search ? "magnifyingglass" : "return", secondaryHint: contextKind == .search ? "搜索" : nil),
+            returnKey(contextKind: contextKind, compact: compact, weight: compact ? 1.45 : (showSideKeys ? 1.65 : 1.72)),
         ]
 
         let commaLbl = isChinese ? "，" : ","
         let dotLbl   = isChinese ? "。" : "."
-        let slashLbl = isChinese ? "、" : "/"
         let exclamLbl = isChinese ? "！" : "!"
         let questLbl  = isChinese ? "？" : "?"
 
         var r3: [OPDKeySpec] = [
-            OPDKeySpec(id: "lshift", role: .modifier(bit: OPDHidMod.shift, symbol: "shift", compactLabel: "⇧"), style: .function, weight: compact ? 1.30 : 1.45, sfSymbol: "shift"),
+            OPDKeySpec(id: "lshift", role: .modifier(bit: OPDHidMod.shift, symbol: "shift", compactLabel: "⇧"), style: .function, weight: compact ? 1.30 : (showSideKeys ? 1.45 : 1.25), sfSymbol: "shift"),
             flick("z", 0x1D, "z", "Z", "%", OPDHidKey.num5, true),
             flick("x", 0x1B, "x", "X", "-", OPDHidKey.minus, false),
             flick("c", 0x06, "c", "C", "+", OPDHidKey.equal, true),
             flick("v", 0x19, "v", "V", "=", OPDHidKey.equal, false),
-            flick("b", 0x05, "b", "B", slashLbl, OPDHidKey.slash, false),
+            flick("b", 0x05, "b", "B", isChinese ? "、" : "/", OPDHidKey.slash, false),
             flick("n", 0x11, "n", "N", isChinese ? "；" : ";", OPDHidKey.semicolon, false),
             flick("m", 0x10, "m", "M", isChinese ? "：" : ":", OPDHidKey.semicolon, true),
         ]
@@ -490,31 +503,32 @@ enum OPDKeyboardLayoutBuilder {
                     v(isChinese ? "《" : "<", OPDHidKey.comma, OPDHidMod.shift),
                     v(exclamLbl, OPDHidKey.num1, OPDHidMod.shift),
                     v(isChinese ? "；" : ";", OPDHidKey.semicolon, 0),
-                ])),
+                ]), weight: 0.92),
                 OPDKeySpec(id: "dot", role: .character(usage: OPDHidKey.period, primaryShift: false, label: dotLbl, shiftedLabel: isChinese ? "》" : ">", flickLabel: questLbl, flickUsage: OPDHidKey.slash, flickShift: true, variants: [
                     v(dotLbl, OPDHidKey.period, 0),
                     v(isChinese ? "》" : ">", OPDHidKey.period, OPDHidMod.shift),
                     v(questLbl, OPDHidKey.slash, OPDHidMod.shift),
                     v(isChinese ? "：" : ":", OPDHidKey.semicolon, OPDHidMod.shift),
-                ])),
-                OPDKeySpec(id: "slash", role: .character(usage: OPDHidKey.slash, primaryShift: false, label: slashLbl, shiftedLabel: questLbl, flickLabel: "\\", flickUsage: OPDHidKey.backslash, flickShift: false, variants: [
-                    v(slashLbl, OPDHidKey.slash, 0),
-                    v(questLbl, OPDHidKey.slash, OPDHidMod.shift),
-                    v("\\", OPDHidKey.backslash, 0),
-                    v("|", OPDHidKey.backslash, OPDHidMod.shift),
-                ])),
+                ]), weight: 0.92),
             ]
         }
-        r3.append(OPDKeySpec(id: "rshift", role: .modifier(bit: OPDHidMod.shift, symbol: "shift", compactLabel: "⇧"), style: .function, weight: compact ? 1.30 : 1.45, sfSymbol: "shift"))
+        r3.append(OPDKeySpec(id: "rshift", role: .modifier(bit: OPDHidMod.shift, symbol: "shift", compactLabel: "⇧"), style: .function, weight: compact ? 1.30 : (showSideKeys ? 1.45 : 1.25), sfSymbol: "shift"))
 
-        let r4 = bottomRow(layer: .letters, compact: compact, contextKind: contextKind)
+        let r4 = bottomRow(layer: .letters, compact: compact, isPortrait: isPortrait, showArrows: showArrows, showDesktopMods: !isPortrait && !compact, contextKind: contextKind)
         return [r1, r2, r3, r4]
     }
 
-    private static func numberRows(isChinese: Bool, compact: Bool, contextKind: OPDInputContextKind = .normal) -> [[OPDKeySpec]] {
-        let r1: [OPDKeySpec] = (compact ? [] : [
+    private static func numberRows(
+        isChinese: Bool,
+        compact: Bool,
+        showSideKeys: Bool,
+        showArrows: Bool,
+        isPortrait: Bool,
+        contextKind: OPDInputContextKind
+    ) -> [[OPDKeySpec]] {
+        let r1: [OPDKeySpec] = (showSideKeys ? [
             OPDKeySpec(id: "tab", role: .tab, style: .function, weight: 1.25, sfSymbol: "arrow.right.to.line"),
-        ]) + [
+        ] : []) + [
             sym("1", OPDHidKey.num1, false, "1", "!"),
             sym("2", OPDHidKey.num2, false, "2", "@"),
             sym("3", OPDHidKey.num3, false, "3", "#"),
@@ -526,12 +540,12 @@ enum OPDKeyboardLayoutBuilder {
             sym("9", OPDHidKey.num9, false, "9", "("),
             sym("0", OPDHidKey.num0, false, "0", ")"),
         ] + [
-            OPDKeySpec(id: "bs", role: .backspace, style: .function, weight: compact ? 1.35 : 1.45, sfSymbol: "delete.left"),
+            OPDKeySpec(id: "bs", role: .backspace, style: .function, weight: compact ? 1.35 : 1.35, sfSymbol: "delete.left"),
         ]
 
-        let r2: [OPDKeySpec] = (compact ? [] : [
+        let r2: [OPDKeySpec] = (showSideKeys ? [
             OPDKeySpec(id: "sym_sw1", role: .layerSwitch(target: .symbols, label: "#+="), style: .function, weight: 1.55),
-        ]) + [
+        ] : []) + [
             sym("at",     OPDHidKey.num2,      true,  "@"),
             sym("hash",   OPDHidKey.num3,      true,  "#"),
             sym("dollar", OPDHidKey.num4,      true,  isChinese ? "¥" : "$"),
@@ -542,11 +556,11 @@ enum OPDKeyboardLayoutBuilder {
             sym("quote",  OPDHidKey.quote,     false, "'"),
             sym("dquote", OPDHidKey.quote,     true,  isChinese ? "“”" : "\""),
         ] + [
-            OPDKeySpec(id: "ret", role: .enter, style: .accent, weight: compact ? 1.45 : 1.65, sfSymbol: "return"),
+            returnKey(contextKind: contextKind, compact: compact, weight: compact ? 1.45 : 1.65),
         ]
 
         var r3: [OPDKeySpec] = [
-            OPDKeySpec(id: "sym_sw2", role: .layerSwitch(target: .symbols, label: "#+="), style: .function, weight: compact ? 1.30 : 1.45),
+            OPDKeySpec(id: "sym_sw2", role: .layerSwitch(target: .symbols, label: "#+="), style: .function, weight: compact ? 1.30 : 1.30),
             sym("pct",   OPDHidKey.num5,      true,  "%"),
             sym("minus", OPDHidKey.minus,     false, "-"),
             sym("plus",  OPDHidKey.equal,     true,  "+"),
@@ -559,18 +573,24 @@ enum OPDKeyboardLayoutBuilder {
             r3 += [
                 sym("bang",  OPDHidKey.num1,   true,  isChinese ? "！" : "!"),
                 sym("quest", OPDHidKey.slash,  true,  isChinese ? "？" : "?"),
-                sym("comma", OPDHidKey.comma,  false, isChinese ? "，" : ","),
             ]
         }
-        r3.append(OPDKeySpec(id: "sym_sw3", role: .layerSwitch(target: .symbols, label: "#+="), style: .function, weight: compact ? 1.30 : 1.45))
+        r3.append(OPDKeySpec(id: "sym_sw3", role: .layerSwitch(target: .symbols, label: "#+="), style: .function, weight: compact ? 1.30 : 1.30))
 
-        return [r1, r2, r3, bottomRow(layer: .numbers, compact: compact, contextKind: contextKind)]
+        return [r1, r2, r3, bottomRow(layer: .numbers, compact: compact, isPortrait: isPortrait, showArrows: showArrows, showDesktopMods: !isPortrait && !compact, contextKind: contextKind)]
     }
 
-    private static func symbolRows(isChinese: Bool, compact: Bool, contextKind: OPDInputContextKind = .normal) -> [[OPDKeySpec]] {
-        let r1: [OPDKeySpec] = (compact ? [] : [
+    private static func symbolRows(
+        isChinese: Bool,
+        compact: Bool,
+        showSideKeys: Bool,
+        showArrows: Bool,
+        isPortrait: Bool,
+        contextKind: OPDInputContextKind
+    ) -> [[OPDKeySpec]] {
+        let r1: [OPDKeySpec] = (showSideKeys ? [
             OPDKeySpec(id: "tab", role: .tab, style: .function, weight: 1.25, sfSymbol: "arrow.right.to.line"),
-        ]) + [
+        ] : []) + [
             sym("lb",    OPDHidKey.lBracket,  false, isChinese ? "【" : "["),
             sym("rb",    OPDHidKey.rBracket,  false, isChinese ? "】" : "]"),
             sym("lbr",   OPDHidKey.lBracket,  true,  "{"),
@@ -582,12 +602,12 @@ enum OPDKeyboardLayoutBuilder {
             sym("plus2", OPDHidKey.equal,     true,  "+"),
             sym("eq2",   OPDHidKey.equal,     false, "="),
         ] + [
-            OPDKeySpec(id: "bs", role: .backspace, style: .function, weight: compact ? 1.35 : 1.45, sfSymbol: "delete.left"),
+            OPDKeySpec(id: "bs", role: .backspace, style: .function, weight: compact ? 1.35 : 1.35, sfSymbol: "delete.left"),
         ]
 
-        let r2: [OPDKeySpec] = (compact ? [] : [
+        let r2: [OPDKeySpec] = (showSideKeys ? [
             OPDKeySpec(id: "num_sw1", role: .layerSwitch(target: .numbers, label: "123"), style: .function, weight: 1.55),
-        ]) + [
+        ] : []) + [
             sym("under", OPDHidKey.minus,     true,  "_"),
             sym("bsl",   OPDHidKey.backslash, false, "\\"),
             sym("pipe",  OPDHidKey.backslash, true,  "|"),
@@ -598,11 +618,11 @@ enum OPDKeyboardLayoutBuilder {
             sym("dot2",  OPDHidKey.period,    false, isChinese ? "。" : "."),
             sym("cma2",  OPDHidKey.comma,     false, isChinese ? "，" : ","),
         ] + [
-            OPDKeySpec(id: "ret", role: .enter, style: .accent, weight: compact ? 1.45 : 1.65, sfSymbol: "return"),
+            returnKey(contextKind: contextKind, compact: compact, weight: compact ? 1.45 : 1.65),
         ]
 
         var r3: [OPDKeySpec] = [
-            OPDKeySpec(id: "num_sw2", role: .layerSwitch(target: .numbers, label: "123"), style: .function, weight: compact ? 1.30 : 1.45),
+            OPDKeySpec(id: "num_sw2", role: .layerSwitch(target: .numbers, label: "123"), style: .function, weight: compact ? 1.30 : 1.30),
             sym("s_bang", OPDHidKey.num1,      true,  isChinese ? "！" : "!"),
             sym("s_qst",  OPDHidKey.slash,     true,  isChinese ? "？" : "?"),
             sym("s_at",   OPDHidKey.num2,      true,  "@"),
@@ -615,55 +635,77 @@ enum OPDKeyboardLayoutBuilder {
             r3 += [
                 sym("s_sl",  OPDHidKey.slash,     false, "/"),
                 sym("s_col", OPDHidKey.semicolon, true,  ":"),
-                sym("s_sem", OPDHidKey.semicolon, false, ";"),
             ]
         }
-        r3.append(OPDKeySpec(id: "num_sw3", role: .layerSwitch(target: .numbers, label: "123"), style: .function, weight: compact ? 1.30 : 1.45))
+        r3.append(OPDKeySpec(id: "num_sw3", role: .layerSwitch(target: .numbers, label: "123"), style: .function, weight: compact ? 1.30 : 1.30))
 
-        return [r1, r2, r3, bottomRow(layer: .symbols, compact: compact, contextKind: contextKind)]
+        return [r1, r2, r3, bottomRow(layer: .symbols, compact: compact, isPortrait: isPortrait, showArrows: showArrows, showDesktopMods: !isPortrait && !compact, contextKind: contextKind)]
     }
 
-    private static func bottomRow(layer: OPDKeyboardLayer, compact: Bool, contextKind: OPDInputContextKind = .normal) -> [OPDKeySpec] {
+    private static func bottomRow(
+        layer: OPDKeyboardLayer,
+        compact: Bool,
+        isPortrait: Bool,
+        showArrows: Bool,
+        showDesktopMods: Bool,
+        contextKind: OPDInputContextKind
+    ) -> [OPDKeySpec] {
         let swTarget: OPDKeyboardLayer = (layer == .letters) ? .numbers : .letters
         let swLabel = (layer == .letters) ? ".?123" : "ABC"
+
         if compact {
             return [
-                OPDKeySpec(id: "layer_l", role: .layerSwitch(target: swTarget, label: swLabel), style: .function, weight: 1.25),
+                OPDKeySpec(id: "layer_l", role: .layerSwitch(target: swTarget, label: swLabel), style: .function, weight: 1.30),
                 OPDKeySpec(id: "globe",   role: .globe, style: .function, weight: 1.0, sfSymbol: "globe"),
-                OPDKeySpec(id: "emoji",   role: .emoji, style: .function, weight: 0.90, sfSymbol: "face.smiling"),
-                OPDKeySpec(id: "space",   role: .space, style: .spacebar, weight: 3.95),
-                OPDKeySpec(id: "arr_l",   role: .arrow(usage: OPDHidKey.leftArrow, symbol: "arrow.left"), style: .function, weight: 0.85, sfSymbol: "arrow.left"),
-                OPDKeySpec(id: "arr_r",   role: .arrow(usage: OPDHidKey.rightArrow, symbol: "arrow.right"), style: .function, weight: 0.85, sfSymbol: "arrow.right"),
-                OPDKeySpec(id: "dismiss", role: .dismiss, style: .function, weight: 1.15, sfSymbol: "keyboard.chevron.compact.down"),
+                OPDKeySpec(id: "cmd_l",   role: .modifier(bit: OPDHidMod.cmd, symbol: "command", compactLabel: "⌘"), style: .function, weight: 0.95, sfSymbol: "command"),
+                OPDKeySpec(id: "space",   role: .space, style: .spacebar, weight: 4.50),
+                OPDKeySpec(id: "dismiss", role: .dismiss, style: .function, weight: 1.20, sfSymbol: "keyboard.chevron.compact.down"),
             ]
         }
-        var row: [OPDKeySpec] = [
-            OPDKeySpec(id: "layer_l", role: .layerSwitch(target: swTarget, label: swLabel), style: .function, weight: 1.12),
-            OPDKeySpec(id: "globe",   role: .globe, style: .function, weight: 0.95, sfSymbol: "globe"),
-            OPDKeySpec(id: "emoji",   role: .emoji, style: .function, weight: 0.88, sfSymbol: "face.smiling"),
-            OPDKeySpec(id: "dict",    role: .dictation, style: .function, weight: 0.86, sfSymbol: "mic"),
-            OPDKeySpec(id: "ctrl_l",  role: .modifier(bit: OPDHidMod.ctrl, symbol: "control", compactLabel: "⌃"), style: .function, weight: 0.84, sfSymbol: "control"),
-            OPDKeySpec(id: "opt_l",   role: .modifier(bit: OPDHidMod.opt,  symbol: "option",  compactLabel: "⌥"), style: .function, weight: 0.84, sfSymbol: "option"),
-            OPDKeySpec(id: "cmd_l",   role: .modifier(bit: OPDHidMod.cmd,  symbol: "command", compactLabel: "⌘"), style: .function, weight: 0.92, sfSymbol: "command"),
-        ]
-        if contextKind == .url {
-            row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: 3.0))
-            row.append(OPDKeySpec(id: "url_sl", role: .literalText("/"), style: .function, weight: 0.82))
-            row.append(OPDKeySpec(id: "url_com", role: .literalText(".com"), style: .function, weight: 1.18))
-        } else if contextKind == .email {
-            row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: 3.1))
-            row.append(OPDKeySpec(id: "em_at", role: .literalText("@"), style: .function, weight: 0.90))
-            row.append(OPDKeySpec(id: "em_dot", role: .literalText("."), style: .function, weight: 0.90))
-        } else {
-            row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: 4.15))
+
+        if isPortrait {
+            // Portrait handheld 2-thumb: minimal 6-key bottom row, wide spacebar (~49% width!)
+            var row: [OPDKeySpec] = [
+                OPDKeySpec(id: "layer_l", role: .layerSwitch(target: swTarget, label: swLabel), style: .function, weight: 1.28),
+                OPDKeySpec(id: "globe",   role: .globe, style: .function, weight: 1.00, sfSymbol: "globe"),
+                OPDKeySpec(id: "emoji",   role: .emoji, style: .function, weight: 0.96, sfSymbol: "face.smiling"),
+            ]
+            if contextKind == .url {
+                row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: 3.90))
+                row.append(OPDKeySpec(id: "url_sl", role: .literalText("/"), style: .function, weight: 0.95))
+            } else {
+                row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: 5.20))
+            }
+            row += [
+                OPDKeySpec(id: "cmd_l",   role: .modifier(bit: OPDHidMod.cmd, symbol: "command", compactLabel: "⌘"), style: .function, weight: 1.00, sfSymbol: "command"),
+                OPDKeySpec(id: "dismiss", role: .dismiss, style: .function, weight: 1.18, sfSymbol: "keyboard.chevron.compact.down"),
+            ]
+            return row
         }
-        row += [
-            OPDKeySpec(id: "arr_l",   role: .arrow(usage: OPDHidKey.leftArrow,  symbol: "arrow.left"),  style: .function, weight: 0.80, sfSymbol: "arrow.left"),
-            OPDKeySpec(id: "arr_u",   role: .arrow(usage: OPDHidKey.upArrow,    symbol: "arrow.up"),    style: .function, weight: 0.80, sfSymbol: "arrow.up"),
-            OPDKeySpec(id: "arr_d",   role: .arrow(usage: OPDHidKey.downArrow,  symbol: "arrow.down"),  style: .function, weight: 0.80, sfSymbol: "arrow.down"),
-            OPDKeySpec(id: "arr_r",   role: .arrow(usage: OPDHidKey.rightArrow, symbol: "arrow.right"), style: .function, weight: 0.80, sfSymbol: "arrow.right"),
-            OPDKeySpec(id: "dismiss", role: .dismiss, style: .function, weight: 1.10, sfSymbol: "keyboard.chevron.compact.down"),
+
+        // Landscape (Comfort vs Pro)
+        var row: [OPDKeySpec] = [
+            OPDKeySpec(id: "layer_l", role: .layerSwitch(target: swTarget, label: swLabel), style: .function, weight: 1.18),
+            OPDKeySpec(id: "globe",   role: .globe, style: .function, weight: 0.98, sfSymbol: "globe"),
+            OPDKeySpec(id: "emoji",   role: .emoji, style: .function, weight: 0.92, sfSymbol: "face.smiling"),
         ]
+        if showDesktopMods {
+            row += [
+                OPDKeySpec(id: "ctrl_l", role: .modifier(bit: OPDHidMod.ctrl, symbol: "control", compactLabel: "⌃"), style: .function, weight: 0.88, sfSymbol: "control"),
+                OPDKeySpec(id: "opt_l",  role: .modifier(bit: OPDHidMod.opt,  symbol: "option",  compactLabel: "⌥"), style: .function, weight: 0.88, sfSymbol: "option"),
+                OPDKeySpec(id: "cmd_l",  role: .modifier(bit: OPDHidMod.cmd,  symbol: "command", compactLabel: "⌘"), style: .function, weight: 0.96, sfSymbol: "command"),
+            ]
+        }
+        row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: showArrows ? 4.40 : 6.20))
+        if showArrows {
+            row += [
+                OPDKeySpec(id: "arr_l", role: .arrow(usage: OPDHidKey.leftArrow,  symbol: "arrow.left"),  style: .function, weight: 0.82, sfSymbol: "arrow.left"),
+                OPDKeySpec(id: "arr_u", role: .arrow(usage: OPDHidKey.upArrow,    symbol: "arrow.up"),    style: .function, weight: 0.82, sfSymbol: "arrow.up"),
+                OPDKeySpec(id: "arr_d", role: .arrow(usage: OPDHidKey.downArrow,  symbol: "arrow.down"),  style: .function, weight: 0.82, sfSymbol: "arrow.down"),
+                OPDKeySpec(id: "arr_r", role: .arrow(usage: OPDHidKey.rightArrow, symbol: "arrow.right"), style: .function, weight: 0.82, sfSymbol: "arrow.right"),
+            ]
+        }
+        row.append(OPDKeySpec(id: "dismiss", role: .dismiss, style: .function, weight: 1.15, sfSymbol: "keyboard.chevron.compact.down"))
         return row
     }
 
@@ -727,23 +769,6 @@ enum OPDKeyboardLayoutBuilder {
             ),
             style: .standard,
             weight: 1.0
-        )
-    }
-
-    private static func combo(
-        _ id: String,
-        _ mods: UInt8,
-        _ usage: UInt8,
-        _ symbol: String?,
-        _ label: String,
-        _ weight: CGFloat
-    ) -> OPDKeySpec {
-        OPDKeySpec(
-            id: id,
-            role: .combo(mods: mods, usage: usage, symbol: symbol, label: label),
-            style: .shortcut,
-            weight: weight,
-            sfSymbol: symbol
         )
     }
 

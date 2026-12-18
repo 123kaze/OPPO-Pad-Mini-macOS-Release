@@ -1,0 +1,7 @@
+# OPDInputMethod default configuration (rime-ice / 雾凇拼音)
+patch:
+  schema_list:
+    - schema: rime_ice
+  menu/page_size: 16
+  switcher/hotkeys:
+    - "F4"

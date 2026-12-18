@@ -40,10 +40,17 @@ final class OPDQuickTypeEngine {
     }
 
     /// Update QuickType suggestions asynchronously from the text preceding the caret.
-    /// Zero blocking on @MainActor — uses Apple's native NSSpellChecker inline predictions + completions.
-    func updateContext(_ textBeforeCursor: String, isPassword: Bool = false) {
+    /// Strictly disabled for passwords, Chinese IME (handled by OPDInputMethod candidate bar),
+    /// terminal/code editors, and URL bars (per Apple HI spec).
+    func updateContext(
+        _ textBeforeCursor: String,
+        isPassword: Bool = false,
+        isChinese: Bool = false,
+        isTerminal: Bool = false,
+        isURL: Bool = false
+    ) {
         debounceWork?.cancel()
-        guard !isPassword else {
+        guard !isPassword, !isChinese, !isTerminal, !isURL else {
             clear()
             return
         }
@@ -168,6 +175,7 @@ final class OPDKeySoundEngine {
         case letter
         case modifier
         case delete
+        case space
     }
 
     var enabled: Bool = true
@@ -177,17 +185,25 @@ final class OPDKeySoundEngine {
     private var bufLetter: AVAudioPCMBuffer?
     private var bufMod: AVAudioPCMBuffer?
     private var bufDelete: AVAudioPCMBuffer?
+    private var bufSpace: AVAudioPCMBuffer?
     private var isStarted: Bool = false
+
+    /// Pre-warm AVAudioEngine during app/panel startup so the very first keypress has 0 ms audio stall.
+    func warmUp() {
+        guard enabled, !isStarted else { return }
+        ensureStarted()
+    }
 
     func play(_ style: ClickStyle) {
         guard enabled else { return }
-        ensureStarted()
+        if !isStarted { ensureStarted() }
         guard isStarted, let player else { return }
         let buf: AVAudioPCMBuffer?
         switch style {
         case .letter:   buf = bufLetter
         case .modifier: buf = bufMod
         case .delete:   buf = bufDelete
+        case .space:    buf = bufSpace
         }
         guard let buf else { return }
         player.scheduleBuffer(buf, at: nil, options: .interrupts, completionHandler: nil)
@@ -209,6 +225,7 @@ final class OPDKeySoundEngine {
         bufLetter = synthClick(format: fmt, freqHz: 1520.0, durMs: 7.0, gain: 0.42)
         bufMod    = synthClick(format: fmt, freqHz: 1080.0, durMs: 8.5, gain: 0.48)
         bufDelete = synthClick(format: fmt, freqHz: 860.0,  durMs: 9.0, gain: 0.50)
+        bufSpace  = synthClick(format: fmt, freqHz: 1240.0, durMs: 8.0, gain: 0.45)
 
         do {
             try eng.start()

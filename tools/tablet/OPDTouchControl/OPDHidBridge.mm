@@ -166,6 +166,10 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
 
 @implementation OPDTouchBridge {
     IOHIDManagerRef       _hidMgr;
+    IOHIDManagerRef       _touchMgr;
+    uint32_t              _prevTouchMask;
+    double                _lastTouchNormX;
+    double                _lastTouchNormY;
     IOHIDDeviceRef        _ctrlDev;
     IOHIDManagerRef       _extKbdMgr;
     NSMutableSet<NSValue *> *_extKbdSet;
@@ -324,6 +328,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     if (_notifyPort)    { IONotificationPortDestroy(_notifyPort); _notifyPort = NULL; }
     if (_extKbdMgr)     { IOHIDManagerClose(_extKbdMgr, kIOHIDOptionsTypeNone); CFRelease(_extKbdMgr); _extKbdMgr = NULL; }
     [_extKbdSet removeAllObjects];
+    if (_touchMgr)      { IOHIDManagerClose(_touchMgr, kIOHIDOptionsTypeNone); CFRelease(_touchMgr); _touchMgr = NULL; }
     if (_hidMgr)        { IOHIDManagerClose(_hidMgr, kIOHIDOptionsTypeNone); CFRelease(_hidMgr); _hidMgr = NULL; }
 }
 
@@ -665,10 +670,65 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         postNotificationName:notificationName object:obj userInfo:nil deliverImmediately:YES];
 }
 
+static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
+                                IOHIDReportType type, uint32_t reportID,
+                                uint8_t *report, CFIndex length) {
+    (void)result; (void)sender; (void)type;
+    if (reportID != 1u || !report || length < (CFIndex)opd2515_touch::kTouchReportLen) return;
+    OPDTouchBridge *self = (__bridge OPDTouchBridge *)ctx;
+    [self handleRawTouchReport:report length:(size_t)length];
+}
+
 // -----------------------------------------------------------------------------
 // IOKit HID Feature Report (0x27c6:0x9969 Vendor 0xFF00) & Interest Notification
 // -----------------------------------------------------------------------------
+- (void)handleRawTouchReport:(const uint8_t *)report length:(size_t)length {
+    (void)length;
+    uint32_t mask = 0u;
+    int32_t firstX = 0, firstY = 0;
+    BOOL haveFirst = NO;
+    for (uint32_t i = 0u; i < opd2515_touch::kMaxContacts; ++i) {
+        const uint8_t *slot = report + 1u + i * opd2515_touch::kTouchSlotBytes;
+        const uint8_t flags = slot[0];
+        if ((flags & opd2515_touch::kFlagTip) != 0u) {
+            mask |= (1u << i);
+            if (!haveFirst) {
+                firstX = (int32_t)((uint16_t)slot[2] | ((uint16_t)slot[3] << 8));
+                firstY = (int32_t)((uint16_t)slot[4] | ((uint16_t)slot[5] << 8));
+                haveFirst = YES;
+            }
+        }
+    }
+    const uint32_t prev = _prevTouchMask;
+    _prevTouchMask = mask;
+    if (prev == 0u && mask != 0u && (mask & (mask - 1u)) == 0u && haveFirst) {
+        int rotDeg = (int)llround(CGDisplayRotation(CGMainDisplayID()));
+        uint8_t rot = (uint8_t)(((rotDeg / 90) % 4 + 4) % 4);
+        int32_t lx = 0, ly = 0, maxX = opd2515_touch::kPanelMaxX, maxY = opd2515_touch::kPanelMaxY;
+        opd2515_touch::physToLogicalPx(firstX, firstY, rot, lx, ly);
+        opd2515_touch::logicalBoundsForRotation(rot, maxX, maxY);
+        _lastTouchNormX = (maxX > 0) ? ((double)lx / (double)maxX) : 0.0;
+        _lastTouchNormY = (maxY > 0) ? ((double)ly / (double)maxY) : 0.0;
+        void (^cb)(BOOL, double, double) = self.onTouchScreenEdge;
+        if (cb) cb(YES, _lastTouchNormX, _lastTouchNormY);
+    } else if (prev != 0u && mask == 0u) {
+        void (^cb)(BOOL, double, double) = self.onTouchScreenEdge;
+        if (cb) cb(NO, _lastTouchNormX, _lastTouchNormY);
+    }
+}
+
 - (void)setupIOKitBridge {
+    _touchMgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    if (_touchMgr) {
+        NSDictionary *tMatch = @{
+            @(kIOHIDVendorIDKey):  @(0x27c6),
+            @(kIOHIDProductIDKey): @(0x9966),
+        };
+        IOHIDManagerSetDeviceMatching(_touchMgr, (__bridge CFDictionaryRef)tMatch);
+        IOHIDManagerRegisterInputReportCallback(_touchMgr, onTouchScreenReport, (__bridge void *)self);
+        IOHIDManagerScheduleWithRunLoop(_touchMgr, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
+        IOHIDManagerOpen(_touchMgr, kIOHIDOptionsTypeNone);
+    }
     _hidMgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
     if (_hidMgr) {
         NSDictionary *match = @{

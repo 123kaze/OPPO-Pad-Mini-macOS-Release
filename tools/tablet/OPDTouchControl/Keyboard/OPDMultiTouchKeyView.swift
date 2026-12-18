@@ -1,31 +1,24 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Custom Multi-Touch NSView for 1:1 iPadOS 26/27 Virtual Keyboard.
+// Custom Multi-Touch NSView for OPD2515 Apple HI-Aligned Virtual Keyboard.
 //
-// Highlights:
+// Core architectural guarantees (Phase 0):
 //   - Direct multi-touch (NSTouch allowedTouchTypes = [.direct]) + mouse fallback
-//     with proper AnyHashable NSTouch.identity keying
-//   - Zero-delay Touch Down 6KRO emission via OPDTouchBridge (Feature Report ID 7)
-//   - 120 Hz cached SF Symbols, ~68 ms minimum visual press hold, high-contrast
-//     Light/Dark keycap press styling, and elevated iPadOS Key Callout preview
-//   - Authentic iPadOS Key Flicks (swipe down >= 20 pt for top-right secondary glyph,
-//     with live blue callout preview)
-//   - 3-state modifiers (One-Shot tap / Double-tap Lock / Physical 6KRO hold)
-//   - 2D Cursor Trackpad Mode via:
-//       (1) Long-press Spacebar (~300 ms, never inserts unwanted space)
-//       (2) Long-press ANY character key (~280 ms) + horizontal slide (auto-erases
-//           the single initial character via Backspace, then supports full 2D
-//           Left/Right/Up/Down cursor movement with velocity curve & anti-wobble)
-//   - Serialized quick-tap HID queue (zero dropped arrows / zero Backspace races)
-//   - 100% native SF Symbols vector templates — ZERO Emoji characters
+//   - Driven directly by production OPDKeyStrokeStateMachine (Touch-Up + Rollover,
+//     including spacebar -> zero "thec at" key swaps!)
+//   - Driven directly by OPDHidStateComposer (transient quick-tap pulses NEVER
+//     overwrite held 6KRO keys -> zero ghost double-typing!)
+//   - Zero "emit-then-Backspace" hacks for Key Flicks or long-press variants
+//   - Key Flicks: 14-18 pt, ±35°, primary glyph shifts up & fades, secondary glyph centers & enlarges
+//   - Modifier 3-state (One-Shot / Double-Tap Lock / Physical Chord) + Chord Slide (e.g. Cmd -> C)
+//     + subtle corner shortcut hints on C/V/X/Z/A/S when Cmd is engaged
+//   - Spacebar 220 ms long-press -> 2D cursor trackpad + 2nd finger tap text selection
+//   - Backspace hold acceleration (char -> word) + left-swipe batch word delete (notifies Undo highlight)
+//   - Top bar is strictly external (OPDTopBarView); candidate updates cause 0 keyplane rebuilds!
+//   - WCAG 2.1 >= 4.5:1 palette via OPDKeyboardPalette (3 clear visual weight tiers)
+//   - 100% native SF Symbols — ZERO Emoji characters
 
 import AppKit
 import QuartzCore
-
-enum OPDModifierStickyState: Int {
-    case off = 0
-    case oneShot = 1
-    case locked = 2
-}
 
 struct OPDKeyCell {
     let spec: OPDKeySpec
@@ -40,10 +33,9 @@ protocol OPDKeyboardViewDelegate: AnyObject {
     func keyboardViewDidRequestGlobePicker(anchorRectInScreen: NSRect)
     func keyboardViewDidRequestEmoji()
     func keyboardViewDidRequestDictation()
-    func keyboardViewDidRequestComboDeck(anchorRectInScreen: NSRect)
     func keyboardViewDidRequestPinchMorph(shrink: Bool)
-    func keyboardViewDidSelectQuickType(candidate: String)
     func keyboardViewDidUpdateTypedContext(_ text: String)
+    func keyboardViewDidBulkDelete()
     func keyboardViewDidTypeUnicodeText(_ text: String)
     func keyboardViewDidShowVariants(_ variants: [OPDKeyVariant], selectedIndex: Int, anchorRectInScreen: NSRect)
     func keyboardViewDidHideVariants()
@@ -52,10 +44,6 @@ protocol OPDKeyboardViewDelegate: AnyObject {
     func keyboardViewDidDragFloating(deltaScreen: NSPoint, ended: Bool)
 }
 
-// Custom Direct-Touch NSGestureRecognizer (macOS 27 routes touchscreen
-// NSEventTypeDirectTouch events through NSGestureRecognizer with
-// allowedTouchTypes = [.direct] at t = 0 ms, bypassing the 600 ms/lift-up
-// synthetic mouseDown delay and enabling genuine 5-finger simultaneous 6KRO!).
 @MainActor
 private final class OPDDirectTouchGestureRecognizer: NSGestureRecognizer {
     weak var keyView: OPDMultiTouchKeyView?
@@ -67,38 +55,27 @@ private final class OPDDirectTouchGestureRecognizer: NSGestureRecognizer {
         delaysPrimaryMouseButtonEvents = false
     }
 
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) not used")
-    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) not used") }
 
     override func touchesBegan(with event: NSEvent) {
         keyView?.handleDirectTouchEvent(event, phase: .began)
-        if state == .possible {
-            state = .began
-        } else if state == .began || state == .changed {
-            state = .changed
-        }
+        if state == .possible { state = .began }
+        else if state == .began || state == .changed { state = .changed }
     }
 
     override func touchesMoved(with event: NSEvent) {
         keyView?.handleDirectTouchEvent(event, phase: .moved)
-        if state == .began || state == .changed {
-            state = .changed
-        }
+        if state == .began || state == .changed { state = .changed }
     }
 
     override func touchesEnded(with event: NSEvent) {
         keyView?.handleDirectTouchEvent(event, phase: .ended)
-        if keyView?.hasActiveDirectContacts == false {
-            state = .ended
-        }
+        if keyView?.hasActiveDirectContacts == false { state = .ended }
     }
 
     override func touchesCancelled(with event: NSEvent) {
         keyView?.handleDirectTouchEvent(event, phase: .cancelled)
-        if keyView?.hasActiveDirectContacts == false {
-            state = .cancelled
-        }
+        if keyView?.hasActiveDirectContacts == false { state = .cancelled }
     }
 }
 
@@ -107,30 +84,32 @@ final class OPDMultiTouchKeyView: NSView {
     weak var delegate: OPDKeyboardViewDelegate?
     weak var bridge: OPDTouchBridge?
 
-    // Stage 1 (P0): UIKBKeyplaneView-style pre-rendered static keyplane bitmap cache.
-    // Rebuilt ONLY on layout/theme/shift/layer/source changes -> keypress draw is 1 blit + 1-2 active keys (<0.15 ms)!
+    // Telemetry counter for automated tests: verify candidate updates cause 0 keyplane rebuilds!
+    private(set) var keyplaneRebuildCount: Int = 0
+
+    // Pre-rendered static Retina keyplane bitmap cache
     private var cachedKeyplaneImage: CGImage?
     private var cachedKeyplaneSig: String = ""
-    private var cachedKeyplaneOriginFlipped: Bool = true
 
     private func invalidateKeyplaneCache() {
         cachedKeyplaneImage = nil
         cachedKeyplaneSig = ""
     }
 
-    private func currentKeyplaneCacheSignature(shiftEngaged: Bool) -> String {
+    private func currentKeyplaneCacheSignature(shiftEngaged: Bool, cmdEngaged: Bool) -> String {
         let scale = window?.backingScaleFactor ?? 2.0
         var modSig = 0
-        for (bit, st) in stickyMods { modSig ^= (Int(bit) &* 17 &+ st.rawValue) }
-        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shortcutPage.rawValue)|\(shiftEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(inputContextKind.rawValue)|\(currentSourceName)|\(quickTypeCandidates.joined(separator: ","))|\(cells.count)|\(modSig)"
+        for (bit, st) in modifierTracker.states { modSig ^= (Int(bit) &* 17 &+ st.rawValue) }
+        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(inputContextKind.rawValue)|\(currentSourceName)|\(cells.count)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
     }
 
-    private func ensureStaticKeyplaneCache(shiftEngaged: Bool) -> CGImage? {
+    private func ensureStaticKeyplaneCache(shiftEngaged: Bool, cmdEngaged: Bool) -> CGImage? {
         guard bounds.width > 4, bounds.height > 4 else { return nil }
-        let sig = currentKeyplaneCacheSignature(shiftEngaged: shiftEngaged)
+        let sig = currentKeyplaneCacheSignature(shiftEngaged: shiftEngaged, cmdEngaged: cmdEngaged)
         if sig == cachedKeyplaneSig, let img = cachedKeyplaneImage {
             return img
         }
+        keyplaneRebuildCount &+= 1
         let scale = max(1.0, window?.backingScaleFactor ?? 2.0)
         let pxW = max(1, Int(round(bounds.width * scale)))
         let pxH = max(1, Int(round(bounds.height * scale)))
@@ -145,8 +124,6 @@ final class OPDMultiTouchKeyView: NSView {
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
               ) else { return nil }
 
-        // Match flipped NSView coordinate space (points, top-left origin) AND declare flipped: true
-        // so AppKit NSString.draw & NSImage.draw render 100% upright glyphs & SF Symbols!
         ctx.scaleBy(x: scale, y: scale)
         ctx.translateBy(x: 0, y: bounds.height)
         ctx.scaleBy(x: 1.0, y: -1.0)
@@ -158,16 +135,9 @@ final class OPDMultiTouchKeyView: NSView {
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
 
         for cell in cells {
-            drawKeyCell(cell, isPressed: false, isFlicking: false, shiftEngaged: shiftEngaged, in: ctx)
+            drawKeyCell(cell, isPressed: false, isFlicking: false, isChordTarget: false, shiftEngaged: shiftEngaged, cmdEngaged: cmdEngaged, in: ctx)
         }
-        if isCompactFloating && !grabberRect.isEmpty {
-            let gw: CGFloat = 46
-            let gh: CGFloat = 4.5
-            let gr = NSRect(x: (bounds.width - gw) * 0.5, y: grabberRect.midY - gh * 0.5, width: gw, height: gh)
-            let path = NSBezierPath(roundedRect: gr, xRadius: gh * 0.5, yRadius: gh * 0.5)
-            (isDarkAppearance ? NSColor.white.withAlphaComponent(0.38) : NSColor.black.withAlphaComponent(0.24)).setFill()
-            path.fill()
-        }
+        drawGrabberIfNeeded()
         NSGraphicsContext.restoreGraphicsState()
 
         let img = ctx.makeImage()
@@ -175,6 +145,19 @@ final class OPDMultiTouchKeyView: NSView {
         cachedKeyplaneSig = sig
         return img
     }
+
+    private func drawGrabberIfNeeded() {
+        guard isCompactFloating && !grabberRect.isEmpty else { return }
+        let pal = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: true)
+        let gw: CGFloat = 58
+        let gh: CGFloat = 5.0
+        let gr = NSRect(x: round((bounds.width - gw) * 0.5), y: round(grabberRect.midY - gh * 0.5), width: gw, height: gh)
+        let path = NSBezierPath(roundedRect: gr, xRadius: gh * 0.5, yRadius: gh * 0.5)
+        nsColor(pal.grabberFill).setFill()
+        path.fill()
+    }
+
+    // MARK: - Configuration Properties
 
     var isDarkAppearance: Bool = true {
         didSet {
@@ -187,31 +170,86 @@ final class OPDMultiTouchKeyView: NSView {
     }
     var isCompactFloating: Bool = false { didSet { if oldValue != isCompactFloating { rebuildLayout() } } }
     var isSplitLayout: Bool = false { didSet { if oldValue != isSplitLayout { rebuildLayout() } } }
-    var inputContextKind: OPDInputContextKind = .normal { didSet { if oldValue != inputContextKind { rebuildLayout() } } }
-    var quickTypeCandidates: [String] = [] {
+    var isPortrait: Bool = true { didSet { if oldValue != isPortrait { rebuildLayout() } } }
+    var landscapeStyle: OPDLandscapeLayoutStyle = .comfort { didSet { if oldValue != landscapeStyle { rebuildLayout() } } }
+    var inputContextKind: OPDInputContextKind = .normal {
         didSet {
-            if oldValue != quickTypeCandidates {
-                invalidateKeyplaneCache()
-                if shortcutPage == .quickType { rebuildLayout() }
+            if oldValue != inputContextKind {
+                syncEngineFlags()
+                rebuildLayout()
             }
         }
     }
-    var quickPathEnabled: Bool = true
-    var enableDynamicHitBias: Bool = true
-    var enableDoubleSpacePeriod: Bool = true
-    var enableAutoCapitalize: Bool = true
+    /// Default OFF per HI spec — opt-in only!
+    var quickPathEnabled: Bool = false
+    /// Default OFF per HI spec — pure geometric accuracy until opt-in!
+    var enableDynamicHitBias: Bool = false {
+        didSet { stateMachine.config.enableDynamicHitBias = enableDynamicHitBias }
+    }
+    var enableDoubleSpacePeriod: Bool = true {
+        didSet { stateMachine.config.enableDoubleSpacePeriod = enableDoubleSpacePeriod }
+    }
+    var enableAutoCapitalize: Bool = true {
+        didSet { stateMachine.config.enableAutoCapitalize = enableAutoCapitalize }
+    }
     var keySoundEnabled: Bool = true { didSet { soundEngine.enabled = keySoundEnabled } }
-    var currentLayer: OPDKeyboardLayer = .letters { didSet { if oldValue != currentLayer { rebuildLayout() } } }
-    var shortcutPage: OPDShortcutBarPage = .quickType { didSet { if oldValue != shortcutPage { rebuildLayout() } } }
-    var isChineseActive: Bool = false { didSet { if oldValue != isChineseActive { rebuildLayout() } } }
-    var currentSourceName: String = "ABC" { didSet { if oldValue != currentSourceName { needsDisplay = true } } }
-    var isCapsLockOn: Bool = false { didSet { if oldValue != isCapsLockOn { needsDisplay = true } } }
-    var customShortcuts: [OPDCustomShortcut] = OPDCustomShortcut.defaultSlots {
-        didSet { if oldValue != customShortcuts { rebuildLayout() } }
+    var currentLayer: OPDKeyboardLayer = .letters {
+        didSet {
+            if oldValue != currentLayer {
+                stateMachine.setLayerIsNonLetters(currentLayer != .letters)
+                rebuildLayout()
+            }
+        }
+    }
+    var isChineseActive: Bool = false {
+        didSet {
+            if oldValue != isChineseActive {
+                syncEngineFlags()
+                if isChineseActive {
+                    // Never carry an English auto-cap one-shot Shift into Chinese pinyin composing
+                    // (otherwise typing 'n' sends Shift+N and bypasses IME composition -> "Nihao").
+                    _ = modifierTracker.consumeOneShots()
+                    stateMachine.clearContext()
+                    invalidateKeyplaneCache()
+                }
+                rebuildLayout()
+            }
+        }
+    }
+    var currentSourceName: String = "English" {
+        didSet {
+            if oldValue != currentSourceName {
+                invalidateKeyplaneCache()
+                needsDisplay = true
+            }
+        }
+    }
+    var isCapsLockOn: Bool = false {
+        didSet {
+            if oldValue != isCapsLockOn {
+                invalidateKeyplaneCache()
+                needsDisplay = true
+            }
+        }
     }
     var debugTouchLogging: Bool = false
 
-    // Proper value-equality key for NSTouch.identity (AppKit compares via isEqual/hash, NOT pointer address!)
+    private func syncEngineFlags() {
+        stateMachine.isChineseActive = isChineseActive
+        stateMachine.isTerminalOrCode = (inputContextKind == .terminal)
+        stateMachine.isPasswordField = (inputContextKind == .password)
+        stateMachine.contextAllowsAutoCap = (inputContextKind == .normal || inputContextKind == .messaging)
+    }
+
+    // MARK: - Core Engines
+
+    private let stateMachine = OPDKeyStrokeStateMachine(config: OPDEngineConfig(enableDynamicHitBias: false))
+    private var modifierTracker = OPDModifierTracker()
+    private var hidComposer = OPDHidStateComposer()
+    private let soundEngine = OPDKeySoundEngine()
+    private var lastSentReport: OPDHidReport = .empty
+
+    // Proper value-equality key for NSTouch.identity
     private struct TouchContactID: Hashable, @unchecked Sendable {
         let key: AnyHashable
 
@@ -228,97 +266,80 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
 
-    // Computed key hit-test geometry
-    private var cells: [OPDKeyCell] = []
-    private var grabberRect: NSRect = .zero
+    private(set) var cells: [OPDKeyCell] = []
+    private var cellByID: [String: OPDKeyCell] = [:]
+    private var engineKeyRects: [OPDEngineKeyRect] = []
+    private(set) var grabberRect: NSRect = .zero
 
-    // Sticky modifier state (bit -> state)
-    private var stickyMods: [UInt8: OPDModifierStickyState] = [
-        OPDHidMod.shift: .off,
-        OPDHidMod.ctrl:  .off,
-        OPDHidMod.opt:   .off,
-        OPDHidMod.cmd:   .off,
-    ]
-    private var lastModifierTapTime: [UInt8: CFTimeInterval] = [:]
-
-    // Active finger tracking (supports up to 5 simultaneous NSTouch contacts + mouse fallback)
     private struct ActiveContact {
-        let keyID: String
-        let spec: OPDKeySpec
-        let cellFrame: NSRect
+        let numericID: Int
+        var keyID: String
+        var spec: OPDKeySpec
+        var cellFrame: NSRect
         let startPoint: NSPoint
         var currentPoint: NSPoint
         let downTime: CFTimeInterval
-        var hidUsage: UInt8
-        var hidExtraMods: UInt8
-        var emittedPrimaryChar: Bool
+        var heldHidUsage: UInt8
+        var heldModBit: UInt8
         var usedModifierAsChord: Bool
-        var didFlick: Bool
+        var chordSlideTargetID: String?
         var isPreviewingFlick: Bool
+        var didFlick: Bool
         var isCursorDrag: Bool
         var cursorAnchor: NSPoint
         var cursorLastMoveTime: CFTimeInterval
         var cursorAccumX: CGFloat
         var cursorAccumY: CGFloat
-        var cursorEmitReadyAt: CFTimeInterval
         var isShowingVariants: Bool
         var variantIndex: Int
+        var didBulkSwipeDelete: Bool
         var longPressWork: DispatchWorkItem?
-        var charAutoReleaseWork: DispatchWorkItem?
         var repeatTimer: Timer?
     }
 
     private var contacts: [TouchContactID: ActiveContact] = [:]
+    private var nextNumericTouchID: Int = 1
     private let mouseContactToken = NSObject()
     private var lastDirectTouchTime: CFTimeInterval = 0
     private var lastDirectGRTime: CFTimeInterval = 0
+    private var lastCharCommitTime: CFTimeInterval = 0
     private var isDraggingGrabber: Bool = false
     private var grabberLastScreenPt: NSPoint = .zero
 
-    // 2D Cursor Trackpad visual HUD state (Stage 2: supports 2nd-finger Shift text selection!)
-    private var cursorTrackpadActive: Bool = false
+    // 2D Cursor Trackpad state
+    private(set) var cursorTrackpadActive: Bool = false
     private var cursorSelectingText: Bool = false
     private var cursorSelectFingerID: TouchContactID?
-    private var cursorTriggerLabel: String = ""
     private var cursorLastDir: UInt8 = 0
     private var cursorStepsEmitted: Int = 0
 
-    // Stage 2/3: iPadOS typing intelligence, QuickPath ink trail, audio feedback, pinch morph
-    private let soundEngine = OPDKeySoundEngine()
-    private var typedContextBuffer: String = ""
-    private var lastSpaceReleaseTime: CFTimeInterval = 0
-    private var lastTypedWasWordChar: Bool = false
-    private var engineKeyRects: [OPDEngineKeyRect] = []
+    // Opt-in QuickPath state
     private var quickPathPoints: [CGPoint] = []
     private var quickPathContactID: TouchContactID?
     private var quickPathVisitedKeys: Set<String> = []
     private var quickPathActive: Bool = false
     private var lastPinchActionTime: CFTimeInterval = 0
 
-    // Crisp 3-frame (24 ms @ 120 Hz) minimum visual press hold so ultra-fast taps remain
-    // visible without gluing rapid same-key taps into a frozen pressed state.
-    private static let minVisualHoldSec: CFTimeInterval = 0.024
+    // 0 ms press highlight + 68 ms smooth visual hold
+    private static let minVisualHoldSec: CFTimeInterval = 0.068
     private var visualHoldUntil: [String: CFTimeInterval] = [:]
     private var visualHoldFrames: [String: NSRect] = [:]
     private var visualHoldCleanupWork: DispatchWorkItem?
 
-    // Elevated Key Callout tracking
     private var activeCalloutKeyID: String?
     private var calloutHideWork: DispatchWorkItem?
 
-    // Serialized quick-tap HID queue (prevents overlapping asyncAfter clears from dropping rapid arrows/flicks)
+    // Strictly serialized pulse + callback queue (zero Backspace/Unicode race!)
     private struct QueuedTap {
         let mods: UInt8
         let usage: UInt8
         let isCursorStep: Bool
+        let completion: (() -> Void)?
     }
     private var quickTapQueue: [QueuedTap] = []
     private var quickTapDraining: Bool = false
 
-    // Kernel 3000 ms stuck-key watchdog renewal heartbeat (ONLY runs while a finger is held down)
     private var watchdogHeartbeatTimer: Timer?
-
-    // Real SF Symbol tinted bitmap cache (rebuilt only on appearance/size miss -> < 0.5 ms draw!)
     private var symbolCache: [String: NSImage] = [:]
 
     override var isFlipped: Bool { true }
@@ -334,155 +355,94 @@ final class OPDMultiTouchKeyView: NSView {
         addGestureRecognizer(OPDDirectTouchGestureRecognizer(keyView: self))
         let pinch = NSMagnificationGestureRecognizer(target: self, action: #selector(handlePinchGesture(_:)))
         addGestureRecognizer(pinch)
+        syncEngineFlags()
     }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not used") }
 
     @objc private func handlePinchGesture(_ gr: NSMagnificationGestureRecognizer) {
         let now = CACurrentMediaTime()
-        guard now - lastPinchActionTime > 0.45 else { return }
-        if gr.magnification <= -0.18 {
+        guard now - lastPinchActionTime > 0.55 else { return }
+        // Never hijack active rapid 2-thumb typing!
+        guard contacts.count >= 2, (now - lastCharCommitTime) > 0.14, !cursorTrackpadActive else { return }
+        if gr.magnification <= -0.24 {
             lastPinchActionTime = now
+            resetAllInputState(sendClear: false)
             delegate?.keyboardViewDidRequestPinchMorph(shrink: true)
-        } else if gr.magnification >= 0.18 {
+        } else if gr.magnification >= 0.24 {
             lastPinchActionTime = now
+            resetAllInputState(sendClear: false)
             delegate?.keyboardViewDidRequestPinchMorph(shrink: false)
         }
     }
 
+    // MARK: - Public API
+
+    func warmUpAudioAndSymbols() {
+        soundEngine.warmUp()
+        let pal = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: isCompactFloating)
+        let fg = nsColor(pal.primaryFg)
+        let commonSymbols = [
+            "delete.left", "delete.left.fill", "capslock", "capslock.fill",
+            "return", "arrow.right", "magnifyingglass", "paperplane.fill", "checkmark",
+            "shift", "shift.fill", "globe", "face.smiling", "control", "option", "command",
+            "arrow.left", "arrow.up", "arrow.down", "arrow.right",
+            "keyboard.chevron.compact.down", "hand.draw", "arrow.right.to.line",
+        ]
+        for s in commonSymbols {
+            _ = cachedTintedSymbol(name: s, pointSize: 15, weight: .medium, color: fg)
+        }
+    }
+
+    /// Strictly serialized replacement: sends `charsToDelete` Backspaces first, waits for the
+    /// final Backspace to release + 12 ms settle, THEN emits `replacement` (zero ordering race!).
     func replaceTrailingPartialWord(charsToDelete: Int, with replacement: String) {
-        for _ in 0..<max(0, charsToDelete) {
-            enqueueQuickTap(mods: 0, usage: OPDHidKey.backspace)
+        let n = max(0, charsToDelete)
+        stateMachine.replaceTrailingContext(deleteCount: n, replacement: replacement + " ")
+        let payload = replacement + " "
+        if n == 0 {
+            delegate?.keyboardViewDidTypeUnicodeText(payload)
+            delegate?.keyboardViewDidUpdateTypedContext(stateMachine.typedBuffer)
+            return
         }
-        delegate?.keyboardViewDidTypeUnicodeText(replacement + " ")
-        if charsToDelete > 0 && typedContextBuffer.count >= charsToDelete {
-            typedContextBuffer.removeLast(charsToDelete)
+        for i in 0..<n {
+            let isLast = (i == n - 1)
+            enqueueQuickTap(mods: 0, usage: OPDHidKey.backspace, completion: isLast ? { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) { [weak self] in
+                    guard let self else { return }
+                    self.delegate?.keyboardViewDidTypeUnicodeText(payload)
+                    self.delegate?.keyboardViewDidUpdateTypedContext(self.stateMachine.typedBuffer)
+                }
+            } : nil)
         }
-        typedContextBuffer.append(replacement + " ")
-        if typedContextBuffer.count > 64 { typedContextBuffer = String(typedContextBuffer.suffix(64)) }
-        delegate?.keyboardViewDidUpdateTypedContext(typedContextBuffer)
+    }
+
+    func sendComboTap(mods: UInt8, usage: UInt8) {
+        enqueueQuickTap(mods: mods, usage: usage)
+    }
+
+    func clearTypedContext() {
+        stateMachine.clearContext()
     }
 
     func setExternalTypedContext(_ ctx: String) {
-        typedContextBuffer = String(ctx.suffix(64))
+        stateMachine.setExternalContext(ctx)
     }
+
+    var currentTypedContext: String { stateMachine.typedBuffer }
 
     var hasActiveDirectContacts: Bool {
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
         return contacts.keys.contains { $0 != mouseID } || isDraggingGrabber
     }
 
-    private func invalidateKeyRect(_ rect: NSRect) {
-        setNeedsDisplay(rect.insetBy(dx: -3.0, dy: -3.0))
-    }
-
-    private func invalidateKeyID(_ keyID: String) {
-        if let f = visualHoldFrames[keyID] {
-            invalidateKeyRect(f)
-            return
-        }
-        if let c = cells.first(where: { $0.spec.id == keyID }) {
-            invalidateKeyRect(c.frame)
-        } else {
-            needsDisplay = true
-        }
-    }
-
-    func handleDirectTouchEvent(_ event: NSEvent, phase: NSTouch.Phase) {
-        let now = CACurrentMediaTime()
-        lastDirectTouchTime = now
-        lastDirectGRTime = now
-
-        // Reconcile against live touching contacts so rapid GT9966 slot (0..4) reuse can never
-        // leave a stale contact blocking the next rapid tap's press feedback.
-        let mouseID = TouchContactID(mouseToken: mouseContactToken)
-        if phase == .began {
-            let liveTouching = Set(event.touches(matching: .touching, in: self).map { TouchContactID(touch: $0) })
-            let staleIDs = contacts.keys.filter { $0 != mouseID && !liveTouching.contains($0) }
-            for sid in staleIDs {
-                handleContactUp(id: sid, cancelled: false)
-            }
-        }
-
-        let matches = event.touches(matching: phase, in: self)
-        for t in matches {
-            let pt = t.location(in: self)
-            switch phase {
-            case .began:
-                if isCompactFloating && grabberRect.contains(pt) {
-                    isDraggingGrabber = true
-                    grabberLastScreenPt = screenPoint(forLocal: pt)
-                    continue
-                }
-                let tid = TouchContactID(touch: t)
-                if contacts[tid] != nil {
-                    // Same hardware slot re-tapped before previous release drained: close old contact first
-                    handleContactUp(id: tid, cancelled: false)
-                }
-                handleContactDown(id: tid, at: pt, source: "directGR")
-            case .moved:
-                if isDraggingGrabber {
-                    let sp = screenPoint(forLocal: pt)
-                    let delta = NSPoint(x: sp.x - grabberLastScreenPt.x, y: sp.y - grabberLastScreenPt.y)
-                    grabberLastScreenPt = sp
-                    delegate?.keyboardViewDidDragFloating(deltaScreen: delta, ended: false)
-                    continue
-                }
-                let tid = TouchContactID(touch: t)
-                handleContactMove(id: tid, to: pt)
-            case .ended:
-                if isDraggingGrabber {
-                    isDraggingGrabber = false
-                    delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true)
-                    continue
-                }
-                let tid = TouchContactID(touch: t)
-                handleContactUp(id: tid, cancelled: false)
-            case .cancelled:
-                if isDraggingGrabber {
-                    isDraggingGrabber = false
-                    delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true)
-                    continue
-                }
-                let tid = TouchContactID(touch: t)
-                handleContactUp(id: tid, cancelled: true)
-            default:
-                break
-            }
-        }
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) not used")
-    }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        rebuildLayout()
-    }
-
-    func warmSymbolCache() {
-        let dark = isDarkAppearance
-        let fg: NSColor = dark ? NSColor.white.withAlphaComponent(0.96) : NSColor(calibratedWhite: 0.08, alpha: 0.95)
-        let commonSymbols = [
-            "command", "terminal", "fn", "escape", "arrow.uturn.backward", "arrow.uturn.forward",
-            "scissors", "doc.on.doc", "doc.on.clipboard", "magnifyingglass", "sparkle.magnifyingglass",
-            "square.on.square", "xmark", "arrow.right.to.line", "delete.left", "delete.left.fill",
-            "capslock", "capslock.fill", "return", "shift", "shift.fill", "globe",
-            "control", "option", "arrow.left", "arrow.up", "arrow.down", "arrow.right",
-            "keyboard.chevron.compact.down", "hand.draw",
-        ]
-        for s in commonSymbols {
-            _ = cachedTintedSymbol(name: s, pointSize: 15, weight: .medium, color: fg)
-            _ = cachedTintedSymbol(name: s, pointSize: 12.5, weight: .semibold, color: fg)
-        }
-    }
-
     func resetAllInputState(sendClear: Bool) {
         for (_, c) in contacts {
             c.longPressWork?.cancel()
-            c.charAutoReleaseWork?.cancel()
             c.repeatTimer?.invalidate()
         }
         contacts.removeAll()
+        stateMachine.reset()
         visualHoldUntil.removeAll()
         visualHoldFrames.removeAll()
         visualHoldCleanupWork?.cancel()
@@ -496,7 +456,6 @@ final class OPDMultiTouchKeyView: NSView {
         cursorTrackpadActive = false
         cursorSelectingText = false
         cursorSelectFingerID = nil
-        cursorTriggerLabel = ""
         cursorLastDir = 0
         cursorStepsEmitted = 0
         quickPathActive = false
@@ -506,77 +465,82 @@ final class OPDMultiTouchKeyView: NSView {
         isDraggingGrabber = false
         delegate?.keyboardViewDidHideCallout()
         delegate?.keyboardViewDidHideVariants()
-        for k in stickyMods.keys { stickyMods[k] = .off }
+        modifierTracker.clearAll()
+        hidComposer.clearAll()
+        lastSentReport = .empty
         if sendClear {
             bridge?.clearAllKeys()
         }
+        invalidateKeyplaneCache()
         needsDisplay = true
     }
 
+    // MARK: - Layout
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let oldSize = frame.size
+        super.setFrameSize(newSize)
+        if cells.isEmpty || abs(newSize.width - oldSize.width) > 0.25 || abs(newSize.height - oldSize.height) > 0.25 {
+            rebuildLayout()
+        }
+    }
+
     func rebuildLayout() {
-        cells.removeAll()
+        cells.removeAll(keepingCapacity: true)
+        cellByID.removeAll(keepingCapacity: true)
         let b = bounds
         guard b.width > 40, b.height > 40 else { return }
 
-        let padX: CGFloat = isCompactFloating ? 7 : 9
-        let padTop: CGFloat = isCompactFloating ? 6 : 8
-        let grabberH: CGFloat = isCompactFloating ? 16 : 0
-        let padBottom: CGFloat = isCompactFloating ? 3 : 8
+        let padX: CGFloat = isCompactFloating ? 7 : 8
+        let padTop: CGFloat = isCompactFloating ? 5 : 7
+        let grabberH: CGFloat = isCompactFloating ? 22 : 0
+        // Docked safe bottom margin avoids home-bar swipe gesture conflicts!
+        let padBottom: CGFloat = isCompactFloating ? 3 : 12
         let rowGap: CGFloat = isCompactFloating ? 5 : 7
         let keyGap: CGFloat = isCompactFloating ? 4 : 6
 
-        let scKeys = OPDKeyboardLayoutBuilder.shortcutBarKeys(
-            page: shortcutPage,
-            customSlots: customShortcuts,
-            compact: isCompactFloating,
-            quickTypeCandidates: quickTypeCandidates,
-            isSplit: isSplitLayout
-        )
         let rows = OPDKeyboardLayoutBuilder.mainRows(
             layer: currentLayer,
             isChinese: isChineseActive,
             compact: isCompactFloating,
             isSplit: isSplitLayout,
+            isPortrait: isPortrait,
+            landscapeStyle: landscapeStyle,
             contextKind: inputContextKind
         )
 
-        let scH: CGFloat = isCompactFloating ? 28 : 34
-        let usableH = max(b.height - padTop - padBottom - grabberH - scH - rowGap, 80)
+        let usableH = max(b.height - padTop - padBottom - grabberH, 80)
         let rowCount = CGFloat(rows.count)
         let rowH = floor((usableH - rowGap * (rowCount - 1)) / rowCount)
 
-        // Row 0: Shortcut Bar
-        layoutRow(scKeys, y: padTop, height: scH, padX: padX, gap: isCompactFloating ? 3.5 : 4.5, width: b.width)
-
-        // Rows 1..4: Main Keyboard Rows
-        var y = padTop + scH + rowGap
+        var y = padTop
         for row in rows {
             layoutRow(row, y: y, height: rowH, padX: padX, gap: keyGap, width: b.width)
             y += rowH + rowGap
         }
 
         if isCompactFloating {
-            grabberRect = NSRect(x: 0, y: b.height - grabberH - 2, width: b.width, height: grabberH + 2)
+            grabberRect = NSRect(x: 0, y: b.height - grabberH - padBottom, width: b.width, height: grabberH + padBottom)
         } else {
             grabberRect = .zero
         }
-        // Build pure-Swift engine key rects for iPadOS dynamic hit-testing & QuickPath decoding
+
         engineKeyRects = cells.compactMap { cell -> OPDEngineKeyRect? in
             if case .spacer = cell.spec.role { return nil }
             switch cell.spec.role {
             case .character(_, _, let lbl, _, let flickLbl, _, _, _):
                 let isL = lbl.count == 1 && lbl.first?.isLetter == true
-                return OPDEngineKeyRect(id: cell.spec.id, primaryChar: lbl.lowercased(), flickChar: flickLbl, isLetter: isL, hitFrame: cell.frame)
+                return OPDEngineKeyRect(id: cell.spec.id, primaryChar: lbl.lowercased(), flickChar: flickLbl, isLetter: isL, isCharacter: true, hitFrame: cell.frame)
             case .space:
-                return OPDEngineKeyRect(id: cell.spec.id, primaryChar: " ", isSpace: true, hitFrame: cell.frame)
+                return OPDEngineKeyRect(id: cell.spec.id, primaryChar: " ", isSpace: true, isCharacter: false, hitFrame: cell.frame)
             case .backspace:
-                return OPDEngineKeyRect(id: cell.spec.id, primaryChar: "backspace", isBackspace: true, hitFrame: cell.frame)
+                return OPDEngineKeyRect(id: cell.spec.id, primaryChar: "backspace", isBackspace: true, isCharacter: false, hitFrame: cell.frame)
             case .enter:
-                return OPDEngineKeyRect(id: cell.spec.id, primaryChar: "\n", isReturn: true, hitFrame: cell.frame)
-            case .modifier(let bit, _, _) where bit == OPDHidMod.shift:
-                return OPDEngineKeyRect(id: cell.spec.id, primaryChar: "shift", isShift: true, hitFrame: cell.frame)
+                return OPDEngineKeyRect(id: cell.spec.id, primaryChar: "\n", isReturn: true, isCharacter: false, hitFrame: cell.frame)
+            case .modifier(let bit, _, _):
+                return OPDEngineKeyRect(id: cell.spec.id, primaryChar: cell.spec.id, isShift: bit == OPDHidMod.shift, isModifier: true, isCharacter: false, hitFrame: cell.frame)
             default:
-                return OPDEngineKeyRect(id: cell.spec.id, primaryChar: cell.spec.id, hitFrame: cell.frame)
+                return OPDEngineKeyRect(id: cell.spec.id, primaryChar: cell.spec.id, isCharacter: false, hitFrame: cell.frame)
             }
         }
         invalidateKeyplaneCache()
@@ -595,116 +559,77 @@ final class OPDMultiTouchKeyView: NSView {
             } else {
                 w = round(availW * (sp.weight / totalWeight))
             }
-            cells.append(OPDKeyCell(spec: sp, frame: NSRect(x: x, y: y, width: w, height: height)))
+            let cell = OPDKeyCell(spec: sp, frame: NSRect(x: x, y: y, width: w, height: height))
+            cells.append(cell)
+            cellByID[sp.id] = cell
             x += w + gap
         }
     }
 
     private func cellAt(_ pt: NSPoint) -> OPDKeyCell? {
-        // Stage 2 (P1): Use iPadOS 27.0 +2.5 pt centroid Y-bias + dynamic next-letter bigram expansion
-        // on the main key rows while respecting shortcut bar and skipping split spacers cleanly!
-        if enableDynamicHitBias && currentLayer == .letters && !engineKeyRects.isEmpty {
-            var cfg = OPDEngineConfig()
-            cfg.enableDynamicHitBias = true
-            // Only apply centroid Y-bias below the top shortcut bar
-            if pt.y >= (isCompactFloating ? 34.0 : 44.0) {
-                if let hit = OPDDynamicHitTester.hitTest(point: pt, keys: engineKeyRects, recentContext: typedContextBuffer, config: cfg),
-                   let matched = cells.first(where: { $0.spec.id == hit.id }) {
-                    return matched
+        if let hit = OPDDynamicHitTester.hitTest(
+            point: pt,
+            keys: engineKeyRects,
+            recentContext: stateMachine.typedBuffer,
+            config: stateMachine.config
+        ) {
+            return cellByID[hit.id]
+        }
+        return nil
+    }
+
+    // MARK: - Direct Touch & Mouse Routing
+
+    func handleDirectTouchEvent(_ event: NSEvent, phase: NSTouch.Phase) {
+        let now = CACurrentMediaTime()
+        lastDirectTouchTime = now
+        lastDirectGRTime = now
+
+        let mouseID = TouchContactID(mouseToken: mouseContactToken)
+        if phase == .began {
+            let liveTouching = Set(event.touches(matching: .touching, in: self).map { TouchContactID(touch: $0) })
+            let staleIDs = contacts.keys.filter { $0 != mouseID && !liveTouching.contains($0) }
+            for sid in staleIDs {
+                handleContactUp(id: sid, cancelled: false)
+            }
+        }
+
+        for t in event.touches(matching: phase, in: self) {
+            let pt = t.location(in: self)
+            switch phase {
+            case .began:
+                if isCompactFloating && grabberRect.contains(pt) {
+                    isDraggingGrabber = true
+                    grabberLastScreenPt = screenPoint(forLocal: pt)
+                    continue
                 }
-            }
-        }
-        if let exact = cells.first(where: { $0.spec.role != .spacer && $0.frame.contains(pt) }) {
-            return exact
-        }
-        // Forgiving nearest-key hit tolerance (6.5 pt gap forgiveness like iPadOS)
-        var best: OPDKeyCell?
-        var bestDist: CGFloat = 6.5
-        for c in cells where c.spec.role != .spacer {
-            let dx = max(c.frame.minX - pt.x, 0, pt.x - c.frame.maxX)
-            let dy = max(c.frame.minY - pt.y, 0, pt.y - c.frame.maxY)
-            let d = hypot(dx, dy)
-            if d < bestDist {
-                bestDist = d
-                best = c
-            }
-        }
-        return best
-    }
-
-    // -------------------------------------------------------------------------
-    // Direct Multi-Touch (NSTouch) Events — Supports 5-Finger Simultaneous Typing
-    // -------------------------------------------------------------------------
-    override func touchesBegan(with event: NSEvent) {
-        if (CACurrentMediaTime() - lastDirectGRTime) < 0.025 { return }
-        lastDirectTouchTime = CACurrentMediaTime()
-        let began = event.touches(matching: .began, in: self)
-        for t in began {
-            let pt = t.location(in: self)
-            if isCompactFloating && grabberRect.contains(pt) {
-                isDraggingGrabber = true
-                grabberLastScreenPt = screenPoint(forLocal: pt)
-                continue
-            }
-            let tid = TouchContactID(touch: t)
-            if contacts[tid] == nil {
-                handleContactDown(id: tid, at: pt, source: "nstouch")
+                let tid = TouchContactID(touch: t)
+                if contacts[tid] != nil {
+                    handleContactUp(id: tid, cancelled: false)
+                }
+                handleContactDown(id: tid, at: pt, source: "directGR")
+            case .moved:
+                if isDraggingGrabber {
+                    let sp = screenPoint(forLocal: pt)
+                    let delta = NSPoint(x: sp.x - grabberLastScreenPt.x, y: sp.y - grabberLastScreenPt.y)
+                    grabberLastScreenPt = sp
+                    delegate?.keyboardViewDidDragFloating(deltaScreen: delta, ended: false)
+                    continue
+                }
+                handleContactMove(id: TouchContactID(touch: t), to: pt)
+            case .ended, .cancelled:
+                if isDraggingGrabber {
+                    isDraggingGrabber = false
+                    delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true)
+                    continue
+                }
+                handleContactUp(id: TouchContactID(touch: t), cancelled: phase == .cancelled)
+            default:
+                break
             }
         }
     }
 
-    override func touchesMoved(with event: NSEvent) {
-        if (CACurrentMediaTime() - lastDirectGRTime) < 0.025 { return }
-        lastDirectTouchTime = CACurrentMediaTime()
-        let moved = event.touches(matching: .moved, in: self)
-        for t in moved {
-            let pt = t.location(in: self)
-            if isDraggingGrabber {
-                let sp = screenPoint(forLocal: pt)
-                let delta = NSPoint(x: sp.x - grabberLastScreenPt.x, y: sp.y - grabberLastScreenPt.y)
-                grabberLastScreenPt = sp
-                delegate?.keyboardViewDidDragFloating(deltaScreen: delta, ended: false)
-                continue
-            }
-            let tid = TouchContactID(touch: t)
-            handleContactMove(id: tid, to: pt)
-        }
-    }
-
-    override func touchesEnded(with event: NSEvent) {
-        if (CACurrentMediaTime() - lastDirectGRTime) < 0.025 { return }
-        lastDirectTouchTime = CACurrentMediaTime()
-        let ended = event.touches(matching: .ended, in: self)
-        for t in ended {
-            if isDraggingGrabber {
-                isDraggingGrabber = false
-                delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true)
-                continue
-            }
-            let tid = TouchContactID(touch: t)
-            handleContactUp(id: tid, cancelled: false)
-        }
-    }
-
-    override func touchesCancelled(with event: NSEvent) {
-        if (CACurrentMediaTime() - lastDirectGRTime) < 0.025 { return }
-        lastDirectTouchTime = CACurrentMediaTime()
-        let cancelled = event.touches(matching: .cancelled, in: self)
-        for t in cancelled {
-            if isDraggingGrabber {
-                isDraggingGrabber = false
-                delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true)
-                continue
-            }
-            let tid = TouchContactID(touch: t)
-            handleContactUp(id: tid, cancelled: true)
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Mouse Fallback (Trackpad clicks, automated testing, single-finger click)
-    // Deduplicated whenever direct NSTouch is actively driving the same gesture!
-    // -------------------------------------------------------------------------
     override func mouseDown(with event: NSEvent) {
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
         if !contacts.isEmpty && contacts[mouseID] == nil { return }
@@ -728,8 +653,7 @@ final class OPDMultiTouchKeyView: NSView {
         }
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
         if contacts[mouseID] == nil { return }
-        let pt = convert(event.locationInWindow, from: nil)
-        handleContactMove(id: mouseID, to: pt)
+        handleContactMove(id: mouseID, to: convert(event.locationInWindow, from: nil))
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -743,11 +667,9 @@ final class OPDMultiTouchKeyView: NSView {
         handleContactUp(id: mouseID, cancelled: false)
     }
 
-    // -------------------------------------------------------------------------
-    // Core Zero-Delay 6KRO State Machine, Key Feedback & 2D Cursor Trackpad
-    // -------------------------------------------------------------------------
+    // MARK: - Core Contact Lifecycle (Unified Rollover + Zero-Hack Flicks/Variants)
+
     private func handleContactDown(id: TouchContactID, at pt: NSPoint, source: String) {
-        // Stage 2 (P1): 2nd finger touch during active 2D Cursor Trackpad engages Shift Text Selection!
         if cursorTrackpadActive {
             cursorSelectingText = true
             cursorSelectFingerID = id
@@ -760,10 +682,12 @@ final class OPDMultiTouchKeyView: NSView {
         if case .spacer = cell.spec.role { return }
         let now = CACurrentMediaTime()
 
-        // Stage 2 (P1): Zero-latency tactile iPadOS key-click sound on touch-down
+        // 0 ms tactile key-click sound
         switch cell.spec.role {
-        case .character, .space, .literalText, .quickTypeCandidate:
+        case .character, .literalText:
             soundEngine.play(.letter)
+        case .space:
+            soundEngine.play(.space)
         case .backspace, .forwardDelete:
             soundEngine.play(.delete)
         default:
@@ -775,188 +699,165 @@ final class OPDMultiTouchKeyView: NSView {
                                  source, cell.spec.id, pt.x, pt.y, contacts.count + 1))
         }
 
-        // Drop any lingering queued cursor arrow steps so a fresh tap after cursor-mode
-        // exit can never be split into a double keydown by an in-flight arrow pulse.
         quickTapQueue.removeAll { $0.isCursorStep }
 
-        // Register crisp 3-frame visual press hold (~24 ms) so ultra-fast taps are visible
-        // at 120 Hz while rapid same-key taps still show clean release/re-press transitions.
+        // 0 ms visual highlight + 68 ms minimum visual hold
         visualHoldUntil[cell.spec.id] = now + Self.minVisualHoldSec
         visualHoldFrames[cell.spec.id] = cell.frame
         scheduleVisualHoldCleanup()
 
+        // Mark any physically held modifier as used in a physical chord
+        for (otherID, var other) in contacts {
+            if case .modifier = other.spec.role {
+                other.usedModifierAsChord = true
+                other.chordSlideTargetID = nil
+                contacts[otherID] = other
+            }
+        }
+
+        // Sync Shift state into engine before rollover evaluation
+        stateMachine.shiftEngaged = (modifierTracker.state(for: OPDHidMod.shift) != .off) || contacts.values.contains { $0.heldModBit == OPDHidMod.shift }
+
+        let numID = nextNumericTouchID
+        nextNumericTouchID &+= 1
         var contact = ActiveContact(
+            numericID: numID,
             keyID: cell.spec.id,
             spec: cell.spec,
             cellFrame: cell.frame,
             startPoint: pt,
             currentPoint: pt,
             downTime: now,
-            hidUsage: 0,
-            hidExtraMods: 0,
-            emittedPrimaryChar: false,
+            heldHidUsage: 0,
+            heldModBit: 0,
             usedModifierAsChord: false,
-            didFlick: false,
+            chordSlideTargetID: nil,
             isPreviewingFlick: false,
+            didFlick: false,
             isCursorDrag: false,
             cursorAnchor: pt,
             cursorLastMoveTime: now,
             cursorAccumX: 0,
             cursorAccumY: 0,
-            cursorEmitReadyAt: now,
             isShowingVariants: false,
             variantIndex: 0,
+            didBulkSwipeDelete: false,
             longPressWork: nil,
-            charAutoReleaseWork: nil,
             repeatTimer: nil
         )
 
-        // If another finger is physically holding a modifier, mark it as used in a physical chord
-        for (otherID, var other) in contacts {
-            if case .modifier = other.spec.role {
-                other.usedModifierAsChord = true
-                contacts[otherID] = other
-            }
-        }
+        let engineRect = engineKeyRects.first(where: { $0.id == cell.spec.id })
 
         switch cell.spec.role {
         case .character(let usage, let primaryShift, let label, let shiftedLabel, _, _, _, let variants):
             let nonShiftMods = effectiveAllMods() & ~OPDHidMod.shift
-            let shiftNow = isShiftVisuallyEngaged()
-            contact.hidUsage = usage
-            contact.hidExtraMods = primaryShift ? OPDHidMod.shift : 0
-            contact.emittedPrimaryChar = (nonShiftMods == 0)
-            contacts[id] = contact
-            flushHidKeyState()
-            consumeOneShotModifiersAfterKey()
+            if nonShiftMods != 0 {
+                // Physical/sticky shortcut chord (e.g. Cmd+C): fire immediately as a pulse and consume one-shot
+                contacts[id] = contact
+                let mods = effectiveAllMods() | (primaryShift ? OPDHidMod.shift : 0)
+                enqueueQuickTap(mods: mods, usage: usage)
+                consumeOneShotModifiersAfterKey()
+                lastCharCommitTime = now
+            } else {
+                // Normal typing: delegate to OPDKeyStrokeStateMachine (commits earlier overlapping touch via Rollover!)
+                let actions = stateMachine.handleTouchDown(touchID: numID, point: pt, timestamp: now, keys: engineKeyRects, preResolvedKey: engineRect)
+                contacts[id] = contact
+                dispatchEngineActions(actions, now: now)
 
-            // Show elevated iPadOS Key Callout preview above fingertip
-            if !cursorTrackpadActive {
+                let shiftNow = isShiftVisuallyEngaged()
                 let displayGlyph = shiftNow ? (shiftedLabel ?? label.uppercased()) : label
                 showCallout(keyID: cell.spec.id, text: displayGlyph, isFlick: false, cellFrame: cell.frame)
-            }
-            if nonShiftMods == 0 {
-                let chStr = shiftNow ? (shiftedLabel ?? label.uppercased()) : label
-                typedContextBuffer.append(chStr)
-                if typedContextBuffer.count > 64 { typedContextBuffer = String(typedContextBuffer.suffix(64)) }
-                lastTypedWasWordChar = (label.first?.isLetter == true || label.first?.isNumber == true)
-                delegate?.keyboardViewDidUpdateTypedContext(typedContextBuffer)
-                if quickPathEnabled && currentLayer == .letters && contacts.count == 1 && label.count == 1 && label.first?.isLetter == true {
+
+                // Opt-in QuickPath (default OFF, strictly disabled in Chinese!)
+                if quickPathEnabled && !isChineseActive && currentLayer == .letters && contacts.count == 1 && label.count == 1 && label.first?.isLetter == true {
                     quickPathContactID = id
                     quickPathPoints = [pt]
                     quickPathVisitedKeys = [cell.spec.id]
                     quickPathActive = false
                 }
+
+                // Long-press variants (440 ms stationary hold) — ZERO Backspace hack!
+                if !variants.isEmpty {
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self, var c = self.contacts[id], !c.didFlick, !c.isCursorDrag else { return }
+                        // Only open variants if not already rollover-committed
+                        if self.stateMachine.activeTouches[c.numericID]?.committed == true { return }
+                        c.isShowingVariants = true
+                        c.variantIndex = 0
+                        self.contacts[id] = c
+                        self.stateMachine.markCommitted(touchID: c.numericID, cancelledByGesture: true)
+                        self.hideCalloutImmediately()
+                        self.delegate?.keyboardViewDidShowVariants(
+                            variants,
+                            selectedIndex: 0,
+                            anchorRectInScreen: self.screenRect(forLocal: c.cellFrame)
+                        )
+                    }
+                    contacts[id]?.longPressWork = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.44, execute: work)
+                }
             }
 
-            // Auto-release character HID key after 120 ms while still held:
-            //   - Preserves 0 ms Touch Down typing & full 6KRO multi-finger rollover
-            //   - Prevents macOS Key Repeat ('gggg') and PressAndHold popups during long-press
-            //   - Guarantees EXACTLY 1 emitted char so any-key cursor mode backspaces cleanly!
-            if nonShiftMods == 0 {
-                let relWork = DispatchWorkItem { [weak self] in
-                    guard let self, var c = self.contacts[id], c.hidUsage != 0 else { return }
-                    c.hidUsage = 0
-                    c.hidExtraMods = 0
-                    c.charAutoReleaseWork = nil
-                    self.contacts[id] = c
-                    self.flushHidKeyState()
-                }
-                contacts[id]?.charAutoReleaseWork = relWork
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: relWork)
+        case .space:
+            let actions = stateMachine.handleTouchDown(touchID: numID, point: pt, timestamp: now, keys: engineKeyRects, preResolvedKey: engineRect)
+            contacts[id] = contact
+            dispatchEngineActions(actions, now: now)
+            // 220 ms long-press enters 2D cursor trackpad
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, let c = self.contacts[id], !c.isCursorDrag else { return }
+                if self.stateMachine.activeTouches[c.numericID]?.committed == true { return }
+                self.enterCursorTrackpadMode(id: id)
             }
+            contacts[id]?.longPressWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + stateMachine.config.spaceCursorHoldDelaySec, execute: work)
 
-            // Schedule long-press extended character variants bubble (440 ms stationary hold,
-            // leaving 280..440 ms clean window for horizontal-slide 2D cursor trackpad entry)
-            if !variants.isEmpty {
-                let work = DispatchWorkItem { [weak self] in
-                    guard let self, var c = self.contacts[id],
-                          !c.didFlick, !c.isCursorDrag else { return }
-                    c.isShowingVariants = true
-                    c.variantIndex = 0
-                    self.contacts[id] = c
-                    self.hideCalloutImmediately()
-                    self.delegate?.keyboardViewDidShowVariants(
-                        variants,
-                        selectedIndex: 0,
-                        anchorRectInScreen: self.screenRect(forLocal: c.cellFrame)
-                    )
-                }
-                contacts[id]?.longPressWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.44, execute: work)
-            }
+        case .enter:
+            let actions = stateMachine.handleTouchDown(touchID: numID, point: pt, timestamp: now, keys: engineKeyRects, preResolvedKey: engineRect)
+            contacts[id] = contact
+            dispatchEngineActions(actions, now: now)
+
+        case .backspace:
+            let actions = stateMachine.handleTouchDown(touchID: numID, point: pt, timestamp: now, keys: engineKeyRects, preResolvedKey: engineRect)
+            contacts[id] = contact
+            dispatchEngineActions(actions, now: now)
+            scheduleBackspaceRepeat(for: id)
+
+        case .forwardDelete:
+            contacts[id] = contact
+            enqueueQuickTap(mods: effectiveAllMods(), usage: OPDHidKey.forwardDelete)
+            scheduleGenericRepeat(for: id, usage: OPDHidKey.forwardDelete)
+
+        case .tab:
+            contacts[id] = contact
+            enqueueQuickTap(mods: effectiveAllMods(), usage: OPDHidKey.tab)
+            consumeOneShotModifiersAfterKey()
+
+        case .capsLock:
+            contacts[id] = contact
+            enqueueQuickTap(mods: 0, usage: OPDHidKey.capsLock)
+
+        case .arrow(let usage, _):
+            contacts[id] = contact
+            enqueueQuickTap(mods: effectiveAllMods(), usage: usage)
+            consumeOneShotModifiersAfterKey()
+            scheduleGenericRepeat(for: id, usage: usage)
 
         case .modifier(let bit, _, _):
+            contact.heldModBit = bit
             contacts[id] = contact
-            flushHidKeyState()
-            if bit == OPDHidMod.shift {
+            syncHeldHidState()
+            if bit == OPDHidMod.shift || bit == OPDHidMod.cmd {
+                invalidateKeyplaneCache()
                 needsDisplay = true
                 return
             }
-
-        case .capsLock:
-            contact.hidUsage = OPDHidKey.capsLock
-            contacts[id] = contact
-            flushHidKeyState()
-
-        case .backspace:
-            contact.hidUsage = OPDHidKey.backspace
-            contacts[id] = contact
-            flushHidKeyState()
-            scheduleAutoRepeat(for: id, usage: OPDHidKey.backspace)
-
-        case .forwardDelete:
-            contact.hidUsage = OPDHidKey.forwardDelete
-            contacts[id] = contact
-            flushHidKeyState()
-            scheduleAutoRepeat(for: id, usage: OPDHidKey.forwardDelete)
-
-        case .enter:
-            contact.hidUsage = OPDHidKey.enter
-            contacts[id] = contact
-            flushHidKeyState()
-            consumeOneShotModifiersAfterKey()
-            typedContextBuffer.append("\n")
-            lastTypedWasWordChar = false
-            delegate?.keyboardViewDidUpdateTypedContext("")
-            if enableAutoCapitalize && inputContextKind == .normal && currentLayer == .letters {
-                stickyMods[OPDHidMod.shift] = .oneShot
-                invalidateKeyplaneCache()
-                needsDisplay = true
-            }
-
-        case .tab:
-            contact.hidUsage = OPDHidKey.tab
-            contacts[id] = contact
-            flushHidKeyState()
-            consumeOneShotModifiersAfterKey()
-
-        case .arrow(let usage, _):
-            contact.hidUsage = usage
-            contacts[id] = contact
-            flushHidKeyState()
-            consumeOneShotModifiersAfterKey()
-            scheduleAutoRepeat(for: id, usage: usage)
-
-        case .space:
-            // Space emits on Touch Up ONLY if not held for 2D cursor trackpad mode (~300 ms).
-            // Matches iPadOS 1:1 — zero unwanted spaces when entering cursor trackpad mode.
-            contacts[id] = contact
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, let c = self.contacts[id], !c.isCursorDrag else { return }
-                self.enterCursorTrackpadMode(id: id, triggerKind: "space", erasePrimaryChar: false)
-            }
-            contacts[id]?.longPressWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
 
         case .globe:
             contacts[id] = contact
             let work = DispatchWorkItem { [weak self] in
                 guard let self, let c = self.contacts[id] else { return }
-                self.contacts[id]?.didFlick = true // suppress short-tap cycle on release
-                self.delegate?.keyboardViewDidRequestGlobePicker(
-                    anchorRectInScreen: self.screenRect(forLocal: c.cellFrame)
-                )
+                self.contacts[id]?.didFlick = true
+                self.delegate?.keyboardViewDidRequestGlobePicker(anchorRectInScreen: self.screenRect(forLocal: c.cellFrame))
             }
             contacts[id]?.longPressWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.36, execute: work)
@@ -965,10 +866,8 @@ final class OPDMultiTouchKeyView: NSView {
             contacts[id] = contact
             let work = DispatchWorkItem { [weak self] in
                 guard let self, let c = self.contacts[id] else { return }
-                self.contacts[id]?.didFlick = true // suppress dismiss on release
-                self.delegate?.keyboardViewDidRequestModeMenu(
-                    anchorRectInScreen: self.screenRect(forLocal: c.cellFrame)
-                )
+                self.contacts[id]?.didFlick = true
+                self.delegate?.keyboardViewDidRequestModeMenu(anchorRectInScreen: self.screenRect(forLocal: c.cellFrame))
             }
             contacts[id]?.longPressWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.36, execute: work)
@@ -977,86 +876,30 @@ final class OPDMultiTouchKeyView: NSView {
             contacts[id] = contact
             currentLayer = target
 
-        case .shortcutPage(let page):
-            contacts[id] = contact
-            shortcutPage = page
-
         case .emoji:
             contacts[id] = contact
             delegate?.keyboardViewDidRequestEmoji()
-
-        case .comboDeck:
-            contacts[id] = contact
-            delegate?.keyboardViewDidRequestComboDeck(anchorRectInScreen: screenRect(forLocal: cell.frame))
 
         case .dictation:
             contacts[id] = contact
             delegate?.keyboardViewDidRequestDictation()
 
-        case .quickTypeCandidate(_, let text):
-            contacts[id] = contact
-            if !text.isEmpty {
-                delegate?.keyboardViewDidSelectQuickType(candidate: text)
-            }
-
         case .literalText(let str):
             contacts[id] = contact
             delegate?.keyboardViewDidTypeUnicodeText(str)
-            typedContextBuffer.append(str)
-            delegate?.keyboardViewDidUpdateTypedContext(typedContextBuffer)
-
-        case .spacer:
-            return
+            stateMachine.replaceTrailingContext(deleteCount: 0, replacement: str)
+            delegate?.keyboardViewDidUpdateTypedContext(stateMachine.typedBuffer)
 
         case .combo(let mods, let usage, _, _):
-            contact.hidUsage = usage
-            contact.hidExtraMods = mods
             contacts[id] = contact
-            flushHidKeyState()
+            enqueueQuickTap(mods: mods, usage: usage)
             consumeOneShotModifiersAfterKey()
+
+        case .shortcutPage, .quickTypeCandidate, .comboDeck, .spacer:
+            return
         }
 
-        // Localized dirty-rect invalidation (~60x less CPU draw work during rapid tapping!)
         invalidateKeyRect(cell.frame)
-    }
-
-    private func enterCursorTrackpadMode(id: TouchContactID, triggerKind: String, erasePrimaryChar: Bool) {
-        guard var c = contacts[id], !c.isCursorDrag else { return }
-        let now = CACurrentMediaTime()
-
-        c.longPressWork?.cancel()
-        c.longPressWork = nil
-        c.charAutoReleaseWork?.cancel()
-        c.charAutoReleaseWork = nil
-        c.isShowingVariants = false
-        c.isPreviewingFlick = false
-        c.isCursorDrag = true
-        c.cursorAnchor = c.currentPoint
-        c.cursorLastMoveTime = now
-        c.cursorAccumX = 0
-        c.cursorAccumY = 0
-        c.cursorEmitReadyAt = erasePrimaryChar ? (now + 0.024) : now
-
-        hideCalloutImmediately()
-        delegate?.keyboardViewDidHideVariants()
-
-        if erasePrimaryChar {
-            c.hidUsage = 0
-            c.hidExtraMods = 0
-            c.emittedPrimaryChar = false
-            contacts[id] = c
-            flushHidKeyState()
-            enqueueQuickTap(mods: 0, usage: OPDHidKey.backspace)
-        } else {
-            contacts[id] = c
-        }
-
-        cursorTrackpadActive = true
-        cursorTriggerLabel = triggerKind
-        cursorLastDir = 0
-        cursorStepsEmitted = 0
-        opdKbdPerfLog("[kbd-cursor] enter trigger=\(triggerKind) erase=\(erasePrimaryChar ? 1 : 0)")
-        needsDisplay = true
     }
 
     private func handleContactMove(id: TouchContactID, to pt: NSPoint) {
@@ -1064,7 +907,7 @@ final class OPDMultiTouchKeyView: NSView {
         let now = CACurrentMediaTime()
         c.currentPoint = pt
 
-        // 1. Active 2D Cursor Trackpad Mode (Spacebar OR Any-Key Long-Press + Horizontal Slide)
+        // 1. 2D Cursor Trackpad
         if c.isCursorDrag {
             let fdx = pt.x - c.cursorAnchor.x
             var fdy = pt.y - c.cursorAnchor.y
@@ -1072,57 +915,59 @@ final class OPDMultiTouchKeyView: NSView {
             c.cursorAnchor = pt
             c.cursorLastMoveTime = now
 
-            // Gentle horizontal anti-wobble: tiny vertical tremor during horizontal glide doesn't jump lines
-            if abs(fdx) > abs(fdy) * 3.0 {
-                fdy *= 0.25
-            }
-
-            // Smooth velocity curve: 1.0x surgical precision at slow speed, up to 2.2x on fast sweeps
+            if abs(fdx) > abs(fdy) * 3.0 { fdy *= 0.25 }
             let speed = hypot(fdx, fdy) / dt
             let gain = 1.0 + min(max((speed - 180.0) / 520.0, 0.0), 1.2)
             c.cursorAccumX += fdx * gain
             c.cursorAccumY += fdy * gain
 
-            if now >= c.cursorEmitReadyAt {
-                let stepX: CGFloat = 11.0
-                let stepY: CGFloat = 18.0
-                let mods = effectiveStickyMods() | (cursorSelectingText ? OPDHidMod.shift : 0)
-                var emitted = 0
-                var dirChanged = false
+            let stepX: CGFloat = 11.0
+            let stepY: CGFloat = 18.0
+            let mods = modifierTracker.stickyMask() | (cursorSelectingText ? OPDHidMod.shift : 0)
+            var emitted = 0
+            var dirChanged = false
 
-                while abs(c.cursorAccumX) >= stepX && emitted < 4 {
-                    let right = c.cursorAccumX > 0
-                    let usage = right ? OPDHidKey.rightArrow : OPDHidKey.leftArrow
-                    enqueueQuickTap(mods: mods, usage: usage, isCursorStep: true)
-                    c.cursorAccumX += right ? -stepX : stepX
-                    cursorStepsEmitted += 1
-                    if cursorLastDir != usage {
-                        cursorLastDir = usage
-                        dirChanged = true
-                    }
-                    emitted += 1
-                }
-                while abs(c.cursorAccumY) >= stepY && emitted < 4 {
-                    let down = c.cursorAccumY > 0
-                    let usage = down ? OPDHidKey.downArrow : OPDHidKey.upArrow
-                    enqueueQuickTap(mods: mods, usage: usage, isCursorStep: true)
-                    c.cursorAccumY += down ? -stepY : stepY
-                    cursorStepsEmitted += 1
-                    if cursorLastDir != usage {
-                        cursorLastDir = usage
-                        dirChanged = true
-                    }
-                    emitted += 1
-                }
-                if dirChanged {
-                    needsDisplay = true
-                }
+            while abs(c.cursorAccumX) >= stepX && emitted < 4 {
+                let right = c.cursorAccumX > 0
+                let usage = right ? OPDHidKey.rightArrow : OPDHidKey.leftArrow
+                enqueueQuickTap(mods: mods, usage: usage, isCursorStep: true)
+                c.cursorAccumX += right ? -stepX : stepX
+                cursorStepsEmitted += 1
+                if cursorLastDir != usage { cursorLastDir = usage; dirChanged = true }
+                emitted += 1
             }
+            while abs(c.cursorAccumY) >= stepY && emitted < 4 {
+                let down = c.cursorAccumY > 0
+                let usage = down ? OPDHidKey.downArrow : OPDHidKey.upArrow
+                enqueueQuickTap(mods: mods, usage: usage, isCursorStep: true)
+                c.cursorAccumY += down ? -stepY : stepY
+                cursorStepsEmitted += 1
+                if cursorLastDir != usage { cursorLastDir = usage; dirChanged = true }
+                emitted += 1
+            }
+            if dirChanged { needsDisplay = true }
             contacts[id] = c
             return
         }
 
-        // 2. Long-press Extended Variants selection scrub
+        // 2. Modifier Chord Slide (hold Cmd/Opt/Ctrl -> slide onto target letter key!)
+        if c.heldModBit != 0 && !c.usedModifierAsChord {
+            let prevTarget = c.chordSlideTargetID
+            if let hovered = cellAt(pt), hovered.spec.id != c.keyID,
+               case .character = hovered.spec.role {
+                c.chordSlideTargetID = hovered.spec.id
+            } else {
+                c.chordSlideTargetID = nil
+            }
+            contacts[id] = c
+            if prevTarget != c.chordSlideTargetID {
+                if let p = prevTarget, let pc = cellByID[p] { invalidateKeyRect(pc.frame) }
+                if let n = c.chordSlideTargetID, let nc = cellByID[n] { invalidateKeyRect(nc.frame) }
+            }
+            return
+        }
+
+        // 3. Long-press variants scrub
         if c.isShowingVariants,
            case .character(_, _, _, _, _, _, _, let variants) = c.spec.role,
            !variants.isEmpty {
@@ -1131,11 +976,7 @@ final class OPDMultiTouchKeyView: NSView {
             if idx != c.variantIndex {
                 c.variantIndex = idx
                 contacts[id] = c
-                delegate?.keyboardViewDidShowVariants(
-                    variants,
-                    selectedIndex: idx,
-                    anchorRectInScreen: screenRect(forLocal: c.cellFrame)
-                )
+                delegate?.keyboardViewDidShowVariants(variants, selectedIndex: idx, anchorRectInScreen: screenRect(forLocal: c.cellFrame))
             } else {
                 contacts[id] = c
             }
@@ -1144,22 +985,20 @@ final class OPDMultiTouchKeyView: NSView {
 
         let rawDx = pt.x - c.startPoint.x
         let rawDy = pt.y - c.startPoint.y
-        let absDx = abs(rawDx)
-        let absDy = abs(rawDy)
-        let elapsed = now - c.downTime
 
-        // Stage 3 (P2): QuickPath continuous swipe-to-type tracking across letter keys
-        if quickPathEnabled && quickPathContactID == id && contacts.count == 1 && !c.didFlick && !c.isShowingVariants {
+        // 4. Opt-in QuickPath (default OFF, disabled in Chinese)
+        if quickPathEnabled && !isChineseActive && quickPathContactID == id && contacts.count == 1 && !c.didFlick && !c.isShowingVariants {
             if let lastPt = quickPathPoints.last, hypot(pt.x - lastPt.x, pt.y - lastPt.y) >= 4.0 {
                 quickPathPoints.append(pt)
                 if let hovered = cellAt(pt), case .character(_, _, let hl, _, _, _, _, _) = hovered.spec.role,
                    hl.count == 1 && hl.first?.isLetter == true {
                     quickPathVisitedKeys.insert(hovered.spec.id)
                 }
-                if !quickPathActive && quickPathVisitedKeys.count >= 2 && hypot(rawDx, rawDy) >= 34.0 && !(rawDy >= 16 && rawDy > absDx * 1.2) {
+                if !quickPathActive && quickPathVisitedKeys.count >= 2 && hypot(rawDx, rawDy) >= 40.0 && !(rawDy >= 16 && rawDy > abs(rawDx) * 1.2) {
                     quickPathActive = true
                     c.longPressWork?.cancel()
                     c.longPressWork = nil
+                    stateMachine.markCommitted(touchID: c.numericID, cancelledByGesture: true)
                     hideCalloutImmediately()
                 }
                 if quickPathActive {
@@ -1170,81 +1009,82 @@ final class OPDMultiTouchKeyView: NSView {
             }
         }
 
-        // 3. Spacebar early horizontal glide OR Any-Key Long-Press (>= 280 ms) + Horizontal Slide -> 2D Cursor Trackpad
-        //    - Spacebar: stationary hold >= 300 ms enters via longPressWork; starting a horizontal slide >= 200 ms ALSO enters!
-        //    - Character keys: single-finger hold >= 280 ms AND clear horizontal dominance (|dx| >= 14 && |dx| > |dy|*1.35)
-        //      (excludes Backspace/Arrows/Modifiers/Globe/Dismiss/Enter/Tab; holding still NEVER false-triggers)
+        // 5. Spacebar early horizontal glide -> 2D cursor trackpad
         if c.spec.role == .space, contacts.count == 1 {
-            if elapsed >= 0.20 && absDx >= 14 && absDx > absDy * 1.2 {
+            let elapsed = now - c.downTime
+            if elapsed >= 0.18 && abs(rawDx) >= 14 && abs(rawDx) > abs(rawDy) * 1.25 {
                 contacts[id] = c
-                enterCursorTrackpadMode(id: id, triggerKind: "space", erasePrimaryChar: false)
+                enterCursorTrackpadMode(id: id)
                 return
             }
-        } else if case .character = c.spec.role,
-                  !c.didFlick,
-                  contacts.count == 1,
-                  (effectiveAllMods() & ~OPDHidMod.shift) == 0 {
-            // Cancel pending variants bubble as soon as clear horizontal slide begins
-            if elapsed >= 0.18 && absDx >= 10 && absDx > absDy * 1.3 {
+            if abs(rawDy) > 30 {
                 c.longPressWork?.cancel()
                 c.longPressWork = nil
             }
-            if elapsed >= 0.28 && absDx >= 14 && absDx > absDy * 1.35 {
+            contacts[id] = c
+            return
+        }
+
+        // 6. Delegate move to OPDKeyStrokeStateMachine (Key Flicks, Backspace swipe-delete, slide-correction)
+        if case .backspace = c.spec.role {
+            let actions = stateMachine.handleTouchMove(touchID: c.numericID, point: pt, timestamp: now, keys: engineKeyRects)
+            if !actions.isEmpty {
+                c.longPressWork?.cancel()
+                c.longPressWork = nil
+                c.repeatTimer?.invalidate()
+                c.repeatTimer = nil
+                c.didBulkSwipeDelete = true
                 contacts[id] = c
-                enterCursorTrackpadMode(id: id, triggerKind: "key:\(c.keyID)", erasePrimaryChar: c.emittedPrimaryChar)
+                dispatchEngineActions(actions, now: now)
+                delegate?.keyboardViewDidBulkDelete()
+                return
+            }
+        } else if case .character = c.spec.role {
+            let wasPreviewing = c.isPreviewingFlick
+            let prevKeyID = c.keyID
+            let actions = stateMachine.handleTouchMove(touchID: c.numericID, point: pt, timestamp: now, keys: engineKeyRects)
+            if let smTouch = stateMachine.activeTouches[c.numericID] {
+                c.isPreviewingFlick = smTouch.previewingFlick
+                if smTouch.committedFlick {
+                    c.didFlick = true
+                    c.longPressWork?.cancel()
+                    c.longPressWork = nil
+                }
+                if smTouch.key.id != prevKeyID, let newCell = cellByID[smTouch.key.id] {
+                    let oldFrame = c.cellFrame
+                    c.keyID = newCell.spec.id
+                    c.spec = newCell.spec
+                    c.cellFrame = newCell.frame
+                    invalidateKeyRect(oldFrame)
+                    invalidateKeyRect(newCell.frame)
+                    if case .character(_, _, let lbl, let shLbl, _, _, _, _) = newCell.spec.role {
+                        let g = isShiftVisuallyEngaged() ? (shLbl ?? lbl.uppercased()) : lbl
+                        showCallout(keyID: newCell.spec.id, text: g, isFlick: false, cellFrame: newCell.frame)
+                    }
+                }
+                if c.isPreviewingFlick != wasPreviewing {
+                    if case .character(_, _, let lbl, let shLbl, let fl, _, _, _) = c.spec.role {
+                        if c.isPreviewingFlick, let fl, !fl.isEmpty {
+                            showCallout(keyID: c.keyID, text: fl, isFlick: true, cellFrame: c.cellFrame)
+                        } else {
+                            let g = isShiftVisuallyEngaged() ? (shLbl ?? lbl.uppercased()) : lbl
+                            showCallout(keyID: c.keyID, text: g, isFlick: false, cellFrame: c.cellFrame)
+                        }
+                    }
+                    invalidateKeyRect(c.cellFrame)
+                }
+            }
+            if !actions.isEmpty {
+                contacts[id] = c
+                dispatchEngineActions(actions, now: now)
                 return
             }
         }
 
-        // 4. iPadOS Key Flicks: downward swipe >= 20 pt within 320 ms on letter key replaces primary char with flick char
-        if !c.didFlick,
-           case .character(_, _, let label, let shiftedLabel, let flickLabel, let flickUsage?, let flickShift, _) = c.spec.role,
-           effectiveStickyMods() == 0,
-           elapsed <= 0.32 {
-            if rawDy >= 20 && rawDy > absDx * 1.25 {
-                c.didFlick = true
-                c.isPreviewingFlick = true
-                c.longPressWork?.cancel()
-                c.longPressWork = nil
-                c.charAutoReleaseWork?.cancel()
-                c.charAutoReleaseWork = nil
-                c.hidUsage = 0
-                c.hidExtraMods = 0
-                c.emittedPrimaryChar = false
-                contacts[id] = c
-                flushHidKeyState()
-                enqueueQuickTap(mods: 0, usage: OPDHidKey.backspace)
-                enqueueQuickTap(mods: flickShift ? OPDHidMod.shift : 0, usage: flickUsage)
-                if let fl = flickLabel, !fl.isEmpty {
-                    showCallout(keyID: c.keyID, text: fl, isFlick: true, cellFrame: c.cellFrame)
-                }
-                invalidateKeyRect(c.cellFrame)
-                return
-            } else if rawDy >= 10 && rawDy > absDx * 1.1, let fl = flickLabel, !fl.isEmpty {
-                // Live flick preview in Key Callout before crossing 20 pt commit threshold
-                if !c.isPreviewingFlick {
-                    c.isPreviewingFlick = true
-                    showCallout(keyID: c.keyID, text: fl, isFlick: true, cellFrame: c.cellFrame)
-                }
-            } else if c.isPreviewingFlick && rawDy < 8 {
-                c.isPreviewingFlick = false
-                let glyph = isShiftVisuallyEngaged() ? (shiftedLabel ?? label.uppercased()) : label
-                showCallout(keyID: c.keyID, text: glyph, isFlick: false, cellFrame: c.cellFrame)
-            }
-        }
-
-        // Cancel pending stationary long-press (variants / globe / dismiss) if finger drifted far away.
-        // For Spacebar, only cancel on clear vertical leave so horizontal glide smoothly enters cursor mode.
-        if c.spec.role == .space {
-            if absDy > 30 {
-                c.longPressWork?.cancel()
-                c.longPressWork = nil
-            }
-        } else if hypot(rawDx, rawDy) > 16 {
+        if hypot(rawDx, rawDy) > 16 {
             c.longPressWork?.cancel()
             c.longPressWork = nil
         }
-
         contacts[id] = c
     }
 
@@ -1256,7 +1096,7 @@ final class OPDMultiTouchKeyView: NSView {
             return
         }
 
-        // Stage 3 (P2): Finalize QuickPath continuous swipe-to-type word on finger lift
+        // Opt-in QuickPath finalize
         if quickPathContactID == id {
             let wasQP = quickPathActive
             let pathCopy = quickPathPoints
@@ -1264,84 +1104,64 @@ final class OPDMultiTouchKeyView: NSView {
             quickPathActive = false
             quickPathPoints.removeAll(keepingCapacity: true)
             quickPathVisitedKeys.removeAll(keepingCapacity: true)
-            if wasQP && !cancelled {
-                if let c = contacts.removeValue(forKey: id) {
-                    c.longPressWork?.cancel()
-                    c.charAutoReleaseWork?.cancel()
-                    c.repeatTimer?.invalidate()
-                    flushHidKeyState()
-                    let letterKeys = engineKeyRects.filter { $0.isLetter }
-                    let cands = OPDQuickPathDecoder.decode(path: pathCopy, letterKeys: letterKeys, maxResults: 3)
-                    if let best = cands.first {
-                        if c.emittedPrimaryChar {
-                            enqueueQuickTap(mods: 0, usage: OPDHidKey.backspace)
-                            if !typedContextBuffer.isEmpty { typedContextBuffer.removeLast() }
-                        }
-                        let finalWord = isShiftVisuallyEngaged() ? best.prefix(1).uppercased() + best.dropFirst() : best
-                        consumeOneShotModifiersAfterKey()
-                        delegate?.keyboardViewDidTypeUnicodeText(finalWord + " ")
-                        typedContextBuffer.append(finalWord + " ")
-                        quickTypeCandidates = cands
-                        delegate?.keyboardViewDidUpdateTypedContext(typedContextBuffer)
-                    }
-                    needsDisplay = true
-                    return
-                }
-            }
-        }
-
-        guard let c = contacts.removeValue(forKey: id) else { return }
-        c.longPressWork?.cancel()
-        c.charAutoReleaseWork?.cancel()
-        c.repeatTimer?.invalidate()
-
-        if debugTouchLogging {
-            opdKbdPerfLog(String(format: "[kbd-touch] up key=%@ cancel=%d cursor=%d dur=%.0fms",
-                                 c.keyID, cancelled ? 1 : 0, c.isCursorDrag ? 1 : 0,
-                                 (CACurrentMediaTime() - c.downTime) * 1000.0))
-        }
-
-        if c.isCursorDrag {
-            let steps = cursorStepsEmitted
-            let trig = cursorTriggerLabel
-            cursorTrackpadActive = false
-            cursorSelectingText = false
-            cursorSelectFingerID = nil
-            cursorTriggerLabel = ""
-            cursorLastDir = 0
-            cursorStepsEmitted = 0
-            quickTapQueue.removeAll { $0.isCursorStep }
-            opdKbdPerfLog("[kbd-cursor] exit trigger=\(trig) steps=\(steps)")
-            flushHidKeyState()
-            needsDisplay = true
-            return
-        }
-
-        if c.isShowingVariants {
-            delegate?.keyboardViewDidHideVariants()
-            if !cancelled,
-               case .character(_, _, _, _, _, _, _, let variants) = c.spec.role,
-               c.variantIndex >= 0 && c.variantIndex < variants.count {
-                let chosen = variants[c.variantIndex]
-                flushHidKeyState()
-                if c.emittedPrimaryChar {
-                    enqueueQuickTap(mods: 0, usage: OPDHidKey.backspace)
-                }
-                if let uni = chosen.unicodeText, chosen.usage == 0 {
-                    delegate?.keyboardViewDidTypeUnicodeText(uni)
-                } else {
-                    enqueueQuickTap(mods: chosen.mods, usage: chosen.usage)
+            if wasQP && !cancelled, let c = contacts.removeValue(forKey: id) {
+                c.longPressWork?.cancel()
+                c.repeatTimer?.invalidate()
+                stateMachine.handleTouchCancel(touchID: c.numericID)
+                let letterKeys = engineKeyRects.filter { $0.isLetter }
+                let cands = OPDQuickPathDecoder.decode(path: pathCopy, letterKeys: letterKeys, maxResults: 3)
+                if let best = cands.first {
+                    let finalWord = isShiftVisuallyEngaged() ? best.prefix(1).uppercased() + best.dropFirst() : best
+                    consumeOneShotModifiersAfterKey()
+                    replaceTrailingPartialWord(charsToDelete: 0, with: finalWord)
                 }
                 needsDisplay = true
                 return
             }
         }
 
-        // Schedule callout dismissal honoring minimum visual press hold so quick taps remain visible
+        guard let c = contacts.removeValue(forKey: id) else { return }
+        let now = CACurrentMediaTime()
+        c.longPressWork?.cancel()
+        c.repeatTimer?.invalidate()
+
+        if c.isCursorDrag {
+            stateMachine.handleTouchCancel(touchID: c.numericID)
+            cursorTrackpadActive = false
+            cursorSelectingText = false
+            cursorSelectFingerID = nil
+            cursorLastDir = 0
+            cursorStepsEmitted = 0
+            quickTapQueue.removeAll { $0.isCursorStep }
+            stateMachine.clearContext()
+            invalidateKeyplaneCache()
+            needsDisplay = true
+            return
+        }
+
+        if c.isShowingVariants {
+            delegate?.keyboardViewDidHideVariants()
+            stateMachine.handleTouchCancel(touchID: c.numericID)
+            if !cancelled,
+               case .character(_, _, _, _, _, _, _, let variants) = c.spec.role,
+               c.variantIndex >= 0 && c.variantIndex < variants.count {
+                let chosen = variants[c.variantIndex]
+                if let uni = chosen.unicodeText, chosen.usage == 0 {
+                    delegate?.keyboardViewDidTypeUnicodeText(uni)
+                    stateMachine.replaceTrailingContext(deleteCount: 0, replacement: uni)
+                } else {
+                    enqueueQuickTap(mods: chosen.mods, usage: chosen.usage)
+                    stateMachine.replaceTrailingContext(deleteCount: 0, replacement: chosen.display)
+                }
+            }
+            invalidateKeyRect(c.cellFrame)
+            return
+        }
+
+        // Schedule callout dismissal
         if activeCalloutKeyID == c.keyID {
-            let now = CACurrentMediaTime()
             let holdUntil = visualHoldUntil[c.keyID] ?? now
-            let remaining = max(holdUntil - now, c.didFlick ? 0.085 : 0.0)
+            let remaining = max(holdUntil - now, c.didFlick ? 0.08 : 0.0)
             if remaining > 0.004 {
                 calloutHideWork?.cancel()
                 let keyBeingReleased = c.keyID
@@ -1358,134 +1178,143 @@ final class OPDMultiTouchKeyView: NSView {
         }
 
         var needFullRedraw = false
-        if !cancelled {
+        if cancelled {
+            stateMachine.handleTouchCancel(touchID: c.numericID)
+            if c.heldModBit != 0 {
+                syncHeldHidState()
+                invalidateKeyplaneCache()
+                needFullRedraw = true
+            }
+        } else {
             switch c.spec.role {
             case .modifier(let bit, _, _):
-                if bit == OPDHidMod.shift {
+                if let targetID = c.chordSlideTargetID,
+                   let targetCell = cellByID[targetID],
+                   case .character(let usage, let primaryShift, _, _, _, _, _, _) = targetCell.spec.role {
+                    // Chord Slide completed! (e.g. Cmd -> C)
+                    let mods = bit | modifierTracker.stickyMask() | (primaryShift ? OPDHidMod.shift : 0)
+                    enqueueQuickTap(mods: mods, usage: usage)
+                    modifierTracker.setState(.off, for: bit)
+                    modifierTracker.consumeOneShots()
+                } else if !c.usedModifierAsChord {
+                    modifierTracker.toggleTap(bit: bit, timestamp: now)
+                }
+                syncHeldHidState()
+                if bit == OPDHidMod.shift || bit == OPDHidMod.cmd {
+                    invalidateKeyplaneCache()
                     needFullRedraw = true
                 }
-                // If NOT held as physical chord with another key, toggle 3-state sticky (off -> oneShot -> locked -> off)
-                if !c.usedModifierAsChord {
-                    let now = CACurrentMediaTime()
-                    let cur = stickyMods[bit] ?? .off
-                    let prevTap = lastModifierTapTime[bit] ?? 0
-                    if cur == .off {
-                        stickyMods[bit] = .oneShot
-                    } else if cur == .oneShot && (now - prevTap) <= 0.36 {
-                        stickyMods[bit] = .locked
-                    } else {
-                        stickyMods[bit] = .off
-                    }
-                    lastModifierTapTime[bit] = now
-                }
-            case .space:
-                // Emit Space cleanly on release (never triggers when held for cursor trackpad)
-                // Stage 2 (P1): Double-Space Period (". ") + Auto-Capitalize + 123->ABC Auto-Return
-                let now = CACurrentMediaTime()
-                let sticky = effectiveAllMods()
-                if enableDoubleSpacePeriod && sticky == 0 && lastTypedWasWordChar &&
-                   (now - lastSpaceReleaseTime) <= 0.42 && typedContextBuffer.hasSuffix(" ") {
-                    enqueueQuickTap(mods: 0, usage: OPDHidKey.backspace)
-                    enqueueQuickTap(mods: 0, usage: OPDHidKey.period)
-                    enqueueQuickTap(mods: 0, usage: OPDHidKey.space)
-                    lastSpaceReleaseTime = 0
-                    lastTypedWasWordChar = false
-                    typedContextBuffer.removeLast()
-                    typedContextBuffer.append(". ")
-                    if enableAutoCapitalize && inputContextKind == .normal && currentLayer == .letters {
-                        stickyMods[OPDHidMod.shift] = .oneShot
-                        needFullRedraw = true
-                    }
-                } else {
-                    enqueueQuickTap(mods: sticky, usage: OPDHidKey.space)
-                    consumeOneShotModifiersAfterKey()
-                    lastSpaceReleaseTime = now
-                    typedContextBuffer.append(" ")
-                    if currentLayer != .letters {
-                        currentLayer = .letters
-                        needFullRedraw = true
-                    }
-                }
-                delegate?.keyboardViewDidUpdateTypedContext(typedContextBuffer)
+
+            case .character, .space, .enter, .backspace:
+                let actions = stateMachine.handleTouchUp(touchID: c.numericID, point: c.currentPoint, timestamp: now, keys: engineKeyRects)
+                dispatchEngineActions(actions, now: now)
+
             case .globe:
-                if !c.didFlick {
-                    delegate?.keyboardViewDidRequestGlobeTap()
-                }
+                if !c.didFlick { delegate?.keyboardViewDidRequestGlobeTap() }
+
             case .dismiss:
-                if !c.didFlick {
-                    delegate?.keyboardViewDidRequestDismiss()
-                }
+                if !c.didFlick { delegate?.keyboardViewDidRequestDismiss() }
+
             default:
                 break
             }
         }
 
-        flushHidKeyState()
         if needFullRedraw {
             needsDisplay = true
         } else {
             invalidateKeyRect(c.cellFrame)
+            if let tid = c.chordSlideTargetID, let tc = cellByID[tid] { invalidateKeyRect(tc.frame) }
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Visual Hold & Callout Helpers (Zero Idle Timers, Localized Dirty Rects)
-    // -------------------------------------------------------------------------
-    private func scheduleVisualHoldCleanup() {
-        let now = CACurrentMediaTime()
-        let expiredNow = visualHoldUntil.filter { $0.value <= now }.map { $0.key }
-        for kid in expiredNow {
-            visualHoldUntil.removeValue(forKey: kid)
-            if let rect = visualHoldFrames.removeValue(forKey: kid) {
-                invalidateKeyRect(rect)
-            }
-        }
-        visualHoldCleanupWork?.cancel()
-        visualHoldCleanupWork = nil
-        guard let earliest = visualHoldUntil.values.min() else { return }
-        let delay = max(earliest - now + 0.002, 0.006)
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            let t = CACurrentMediaTime()
-            let expired = self.visualHoldUntil.filter { $0.value <= t }.map { $0.key }
-            for kid in expired {
-                self.visualHoldUntil.removeValue(forKey: kid)
-                if let rect = self.visualHoldFrames.removeValue(forKey: kid) {
-                    self.invalidateKeyRect(rect)
-                } else {
-                    self.invalidateKeyID(kid)
+    private func dispatchEngineActions(_ actions: [OPDEngineAction], now: CFTimeInterval) {
+        guard !actions.isEmpty else { return }
+        var contextDirty = false
+        for act in actions {
+            switch act {
+            case .emitChar(let keyID, _, let isFlick, let uppercase):
+                guard let cell = cellByID[keyID],
+                      case .character(let usage, let primaryShift, _, _, _, let flickUsage, let flickShift, _) = cell.spec.role else { continue }
+                let outUsage = (isFlick ? flickUsage : nil) ?? usage
+                let needShift = isFlick ? flickShift : (primaryShift || uppercase || isShiftPhysuallyHeld())
+                let mods = (modifierTracker.stickyMask() & ~OPDHidMod.shift) | (needShift ? OPDHidMod.shift : 0)
+                enqueueQuickTap(mods: mods, usage: outUsage)
+                consumeOneShotModifiersAfterKey()
+                lastCharCommitTime = now
+                contextDirty = true
+
+            case .emitSpace:
+                enqueueQuickTap(mods: effectiveAllMods(), usage: OPDHidKey.space)
+                consumeOneShotModifiersAfterKey()
+                lastCharCommitTime = now
+                contextDirty = true
+
+            case .emitDoubleSpacePeriod:
+                enqueueQuickTap(mods: 0, usage: OPDHidKey.backspace)
+                enqueueQuickTap(mods: 0, usage: OPDHidKey.period)
+                enqueueQuickTap(mods: 0, usage: OPDHidKey.space)
+                lastCharCommitTime = now
+                contextDirty = true
+
+            case .emitBackspace(let wordLevel):
+                let mods = wordLevel ? OPDHidMod.opt : (effectiveAllMods() & ~OPDHidMod.shift)
+                enqueueQuickTap(mods: mods, usage: OPDHidKey.backspace)
+                if wordLevel { delegate?.keyboardViewDidBulkDelete() }
+                contextDirty = true
+
+            case .emitReturn:
+                enqueueQuickTap(mods: effectiveAllMods(), usage: OPDHidKey.enter)
+                consumeOneShotModifiersAfterKey()
+                delegate?.keyboardViewDidUpdateTypedContext("")
+
+            case .requestAutoCapitalize(let on):
+                let cur = modifierTracker.state(for: OPDHidMod.shift)
+                if on && cur == .off {
+                    modifierTracker.setState(.oneShot, for: OPDHidMod.shift)
+                    invalidateKeyplaneCache()
+                    needsDisplay = true
+                } else if !on && cur == .oneShot {
+                    modifierTracker.setState(.off, for: OPDHidMod.shift)
+                    invalidateKeyplaneCache()
+                    needsDisplay = true
+                }
+
+            case .requestReturnToLettersLayer:
+                if currentLayer != .letters {
+                    currentLayer = .letters
                 }
             }
-            if !self.visualHoldUntil.isEmpty {
-                self.scheduleVisualHoldCleanup()
-            } else {
-                self.visualHoldCleanupWork = nil
-            }
         }
-        visualHoldCleanupWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        if contextDirty && !isChineseActive {
+            delegate?.keyboardViewDidUpdateTypedContext(stateMachine.typedBuffer)
+        }
     }
 
-    private func showCallout(keyID: String, text: String, isFlick: Bool, cellFrame: NSRect) {
-        calloutHideWork?.cancel()
-        calloutHideWork = nil
-        activeCalloutKeyID = keyID
-        delegate?.keyboardViewDidShowCallout(
-            text: text,
-            isFlick: isFlick,
-            anchorRectInScreen: screenRect(forLocal: cellFrame)
-        )
+    private func enterCursorTrackpadMode(id: TouchContactID) {
+        guard var c = contacts[id], !c.isCursorDrag else { return }
+        let now = CACurrentMediaTime()
+        c.longPressWork?.cancel()
+        c.longPressWork = nil
+        c.isCursorDrag = true
+        c.cursorAnchor = c.currentPoint
+        c.cursorLastMoveTime = now
+        c.cursorAccumX = 0
+        c.cursorAccumY = 0
+        contacts[id] = c
+        stateMachine.markCommitted(touchID: c.numericID, cancelledByGesture: true)
+        hideCalloutImmediately()
+        cursorTrackpadActive = true
+        cursorLastDir = 0
+        cursorStepsEmitted = 0
+        soundEngine.play(.modifier)
+        invalidateKeyplaneCache()
+        needsDisplay = true
     }
 
-    private func hideCalloutImmediately() {
-        calloutHideWork?.cancel()
-        calloutHideWork = nil
-        activeCalloutKeyID = nil
-        delegate?.keyboardViewDidHideCallout()
-    }
+    // MARK: - Auto-Repeat
 
-    private func scheduleAutoRepeat(for id: TouchContactID, usage: UInt8) {
-        let downStart = contacts[id]?.downTime ?? CACurrentMediaTime()
+    private func scheduleBackspaceRepeat(for id: TouchContactID) {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.contacts[id] != nil else { return }
             var wordTickToggle = false
@@ -1495,16 +1324,16 @@ final class OPDMultiTouchKeyView: NSView {
                         t.invalidate()
                         return
                     }
-                    // Stage 2 (P1): iPadOS Smart Backspace Acceleration — after 1.2s continuous hold,
-                    // switch from char-by-char deletion to word-by-word deletion (Opt+Backspace @ ~110ms)!
-                    if usage == OPDHidKey.backspace && (CACurrentMediaTime() - downStart) >= 1.20 {
+                    let now = CACurrentMediaTime()
+                    let act = self.stateMachine.handleBackspaceRepeatTick(timestamp: now)
+                    if case .emitBackspace(let wordLevel) = act, wordLevel {
                         wordTickToggle.toggle()
                         if wordTickToggle {
-                            self.enqueueQuickTap(mods: self.effectiveAllMods() | OPDHidMod.opt, usage: usage)
+                            self.dispatchEngineActions([act], now: now)
                             self.soundEngine.play(.delete)
                         }
                     } else {
-                        self.enqueueQuickTap(mods: self.effectiveAllMods(), usage: usage)
+                        self.dispatchEngineActions([act], now: now)
                     }
                 }
             }
@@ -1514,82 +1343,98 @@ final class OPDMultiTouchKeyView: NSView {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.36, execute: work)
     }
 
-    private func effectiveStickyMods() -> UInt8 {
-        var m: UInt8 = 0
-        for (bit, st) in stickyMods where st != .off {
-            m |= bit
+    private func scheduleGenericRepeat(for id: TouchContactID, usage: UInt8) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.contacts[id] != nil else { return }
+            let timer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] t in
+                Task { @MainActor [weak self] in
+                    guard let self, self.contacts[id] != nil else {
+                        t.invalidate()
+                        return
+                    }
+                    self.enqueueQuickTap(mods: self.effectiveAllMods(), usage: usage)
+                }
+            }
+            self.contacts[id]?.repeatTimer = timer
         }
+        contacts[id]?.longPressWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.36, execute: work)
+    }
+
+    // MARK: - HID 6KRO Composer & Serialized Pulse Queue (Zero Overwrite / Zero Race!)
+
+    private func effectiveAllMods() -> UInt8 {
+        var m = modifierTracker.stickyMask()
+        for (_, c) in contacts { m |= c.heldModBit }
         return m
     }
 
-    private func effectiveAllMods() -> UInt8 {
-        var m = effectiveStickyMods()
-        for (_, c) in contacts {
-            m |= c.hidExtraMods
-            if case .modifier(let bit, _, _) = c.spec.role {
-                m |= bit
-            }
+    private func isShiftPhysuallyHeld() -> Bool {
+        contacts.values.contains { $0.heldModBit == OPDHidMod.shift }
+    }
+
+    var isShiftOneShotActive: Bool {
+        modifierTracker.state(for: OPDHidMod.shift) == .oneShot
+    }
+
+    func clearOneShotModifiers() {
+        if modifierTracker.consumeOneShots() {
+            invalidateKeyplaneCache()
+            needsDisplay = true
         }
-        return m
     }
 
     private func isShiftVisuallyEngaged() -> Bool {
-        if (stickyMods[OPDHidMod.shift] ?? .off) != .off || isCapsLockOn { return true }
-        return contacts.values.contains {
-            if case .modifier(let b, _, _) = $0.spec.role, b == OPDHidMod.shift { return true }
-            return false
-        }
+        modifierTracker.state(for: OPDHidMod.shift) != .off || isCapsLockOn || isShiftPhysuallyHeld()
+    }
+
+    private func isCmdVisuallyEngaged() -> Bool {
+        modifierTracker.state(for: OPDHidMod.cmd) != .off || contacts.values.contains { $0.heldModBit == OPDHidMod.cmd }
     }
 
     private func consumeOneShotModifiersAfterKey() {
-        var changed = false
-        for (bit, st) in stickyMods where st == .oneShot {
-            stickyMods[bit] = .off
-            changed = true
+        if modifierTracker.consumeOneShots() {
+            invalidateKeyplaneCache()
+            needsDisplay = true
         }
-        if changed { needsDisplay = true }
     }
 
-    private func flushHidKeyState() {
-        var keys: [UInt8] = []
-        var mods = effectiveStickyMods()
+    private func syncHeldHidState() {
+        var heldMods: UInt8 = 0
+        var heldKeys: [UInt8] = []
         for (_, c) in contacts {
-            mods |= c.hidExtraMods
-            if case .modifier(let bit, _, _) = c.spec.role {
-                mods |= bit
-            }
-            if c.hidUsage != 0 && !keys.contains(c.hidUsage) && keys.count < 6 {
-                keys.append(c.hidUsage)
+            heldMods |= c.heldModBit
+            if c.heldHidUsage != 0 && !heldKeys.contains(c.heldHidUsage) {
+                heldKeys.append(c.heldHidUsage)
             }
         }
-        // Only send physical key/modifier state (don't hold sticky mods down in kernel while idle!)
-        let physicalActive = !keys.isEmpty || contacts.values.contains {
-            if case .modifier = $0.spec.role { return true }
-            return false
-        }
-        if physicalActive {
-            keys.withUnsafeBufferPointer { ptr in
-                _ = bridge?.sendKeyStateMods(mods, keys: ptr.baseAddress, count: UInt32(ptr.count))
-            }
-            ensureHeartbeatRunning()
-        } else {
+        hidComposer.setHeld(mods: heldMods, keys: heldKeys)
+        emitComposedReport()
+    }
+
+    private func emitComposedReport() {
+        let rep = hidComposer.effectiveReport()
+        guard rep != lastSentReport else { return }
+        lastSentReport = rep
+        if rep.mods == 0 && rep.keys.isEmpty {
             _ = bridge?.clearAllKeys()
             stopHeartbeat()
+        } else {
+            rep.keys.withUnsafeBufferPointer { ptr in
+                _ = bridge?.sendKeyStateMods(rep.mods, keys: ptr.baseAddress, count: UInt32(ptr.count))
+            }
+            ensureHeartbeatRunning()
         }
     }
 
-    /// Serialized pulse queue for Backspace, Key Flicks, Space, Auto-Repeat, and 2D Cursor Arrows.
-    /// Stage 1 (P0): Cap pending cursor steps (<= 3) to prevent overrun lag & run at 9 ms (~111 Hz) cadence.
-    private func enqueueQuickTap(mods: UInt8, usage: UInt8, isCursorStep: Bool = false) {
+    private func enqueueQuickTap(mods: UInt8, usage: UInt8, isCursorStep: Bool = false, completion: (() -> Void)? = nil) {
         if isCursorStep {
             let pendingCursor = quickTapQueue.filter { $0.isCursorStep }.count
-            if pendingCursor >= 3 {
-                if let firstIdx = quickTapQueue.firstIndex(where: { $0.isCursorStep }) {
-                    quickTapQueue.remove(at: firstIdx)
-                }
+            if pendingCursor >= 3, let firstIdx = quickTapQueue.firstIndex(where: { $0.isCursorStep }) {
+                quickTapQueue.remove(at: firstIdx)
             }
         }
-        quickTapQueue.append(QueuedTap(mods: mods, usage: usage, isCursorStep: isCursorStep))
+        quickTapQueue.append(QueuedTap(mods: mods, usage: usage, isCursorStep: isCursorStep, completion: completion))
         if !quickTapDraining {
             drainNextQuickTap()
         }
@@ -1602,15 +1447,16 @@ final class OPDMultiTouchKeyView: NSView {
         }
         quickTapDraining = true
         let next = quickTapQueue.removeFirst()
-        let k: [UInt8] = [next.usage]
-        k.withUnsafeBufferPointer { ptr in
-            _ = bridge?.sendKeyStateMods(next.mods, keys: ptr.baseAddress, count: 1)
-        }
+        hidComposer.beginPulse(mods: next.mods, usage: next.usage)
+        emitComposedReport()
+
         let holdDelay = next.isCursorStep ? 0.005 : 0.006
         let gapDelay  = next.isCursorStep ? 0.004 : 0.004
         DispatchQueue.main.asyncAfter(deadline: .now() + holdDelay) { [weak self] in
             guard let self else { return }
-            self.flushHidKeyState()
+            self.hidComposer.endPulse()
+            self.emitComposedReport()
+            next.completion?()
             if self.quickTapQueue.isEmpty {
                 self.quickTapDraining = false
             } else {
@@ -1623,14 +1469,16 @@ final class OPDMultiTouchKeyView: NSView {
 
     private func ensureHeartbeatRunning() {
         guard watchdogHeartbeatTimer == nil else { return }
-        // Renews kernel 3000 ms watchdog ONLY while a key is physically held down (0 idle wakeups!)
         watchdogHeartbeatTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.contacts.isEmpty {
+                let rep = self.hidComposer.effectiveReport()
+                if rep.mods == 0 && rep.keys.isEmpty {
                     self.stopHeartbeat()
                 } else {
-                    self.flushHidKeyState()
+                    rep.keys.withUnsafeBufferPointer { ptr in
+                        _ = self.bridge?.sendKeyStateMods(rep.mods, keys: ptr.baseAddress, count: UInt32(ptr.count))
+                    }
                 }
             }
         }
@@ -1641,23 +1489,55 @@ final class OPDMultiTouchKeyView: NSView {
         watchdogHeartbeatTimer = nil
     }
 
+    // MARK: - Visual Hold & Callout Helpers
+
+    private func invalidateKeyRect(_ rect: NSRect) {
+        setNeedsDisplay(rect.insetBy(dx: -3.0, dy: -3.0))
+    }
+
+    private func scheduleVisualHoldCleanup() {
+        let now = CACurrentMediaTime()
+        for (kid, exp) in visualHoldUntil where exp <= now {
+            visualHoldUntil.removeValue(forKey: kid)
+            if let r = visualHoldFrames.removeValue(forKey: kid) { invalidateKeyRect(r) }
+        }
+        visualHoldCleanupWork?.cancel()
+        visualHoldCleanupWork = nil
+        guard let earliest = visualHoldUntil.values.min() else { return }
+        let delay = max(earliest - now + 0.002, 0.006)
+        let work = DispatchWorkItem { [weak self] in
+            self?.scheduleVisualHoldCleanup()
+        }
+        visualHoldCleanupWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func showCallout(keyID: String, text: String, isFlick: Bool, cellFrame: NSRect) {
+        calloutHideWork?.cancel()
+        calloutHideWork = nil
+        activeCalloutKeyID = keyID
+        delegate?.keyboardViewDidShowCallout(text: text, isFlick: isFlick, anchorRectInScreen: screenRect(forLocal: cellFrame))
+    }
+
+    private func hideCalloutImmediately() {
+        calloutHideWork?.cancel()
+        calloutHideWork = nil
+        activeCalloutKeyID = nil
+        delegate?.keyboardViewDidHideCallout()
+    }
+
     private func screenPoint(forLocal pt: NSPoint) -> NSPoint {
         guard let win = window else { return pt }
-        let wp = convert(pt, to: nil)
-        return win.convertPoint(toScreen: wp)
+        return win.convertPoint(toScreen: convert(pt, to: nil))
     }
 
     private func screenRect(forLocal rect: NSRect) -> NSRect {
         guard let win = window else { return rect }
-        let wr = convert(rect, to: nil)
-        return win.convertToScreen(wr)
+        return win.convertToScreen(convert(rect, to: nil))
     }
 
-    // -------------------------------------------------------------------------
-    // Stage 1 (P0): UIKBKeyplaneView-style Pre-Cached Keyplane + Incremental Key Redraw
-    // Static unpressed keyboard is rendered once into a Retina CGImage; active keypresses
-    // only blit the cached plane + paint the 1-2 pressed/flicking keys (<0.15 ms @ 120 Hz).
-    // -------------------------------------------------------------------------
+    // MARK: - Drawing (Pre-Cached Keyplane + Incremental Pressed Overlay)
+
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.setAllowsAntialiasing(true)
@@ -1666,63 +1546,59 @@ final class OPDMultiTouchKeyView: NSView {
 
         let now = CACurrentMediaTime()
         var pressedIDs = Set<String>()
-        pressedIDs.reserveCapacity(8)
         var flickedIDs = Set<String>()
+        var chordTargets = Set<String>()
         for (_, c) in contacts {
             pressedIDs.insert(c.keyID)
             if c.didFlick || c.isPreviewingFlick { flickedIDs.insert(c.keyID) }
+            if let tid = c.chordSlideTargetID { chordTargets.insert(tid) }
         }
-        for (kid, expiry) in visualHoldUntil where expiry > now {
+        for (kid, exp) in visualHoldUntil where exp > now {
             pressedIDs.insert(kid)
         }
         let shiftEngaged = isShiftVisuallyEngaged()
+        let cmdEngaged = isCmdVisuallyEngaged()
 
-        if let baseImg = ensureStaticKeyplaneCache(shiftEngaged: shiftEngaged) {
-            // Blit pre-rendered static keyplane in 1 GPU-backed draw (compensate for flipped view)
+        if let baseImg = ensureStaticKeyplaneCache(shiftEngaged: shiftEngaged, cmdEngaged: cmdEngaged) {
             ctx.saveGState()
             ctx.translateBy(x: 0, y: bounds.height)
             ctx.scaleBy(x: 1.0, y: -1.0)
             ctx.draw(baseImg, in: bounds)
             ctx.restoreGState()
 
-            // Incrementally overdraw ONLY the 1-2 active pressed/flicking keys!
-            if !cursorTrackpadActive && (!pressedIDs.isEmpty || !flickedIDs.isEmpty) {
+            if !cursorTrackpadActive && (!pressedIDs.isEmpty || !flickedIDs.isEmpty || !chordTargets.isEmpty) {
                 for cell in cells {
-                    let isPressed = pressedIDs.contains(cell.spec.id)
-                    let isFlicking = flickedIDs.contains(cell.spec.id)
-                    if !isPressed && !isFlicking { continue }
+                    let isP = pressedIDs.contains(cell.spec.id)
+                    let isF = flickedIDs.contains(cell.spec.id)
+                    let isCT = chordTargets.contains(cell.spec.id)
+                    if !isP && !isF && !isCT { continue }
                     if !cell.frame.insetBy(dx: -3.0, dy: -3.0).intersects(dirtyRect) { continue }
-                    // Clear behind active keycap before painting pressed state cleanly
                     ctx.saveGState()
                     ctx.setBlendMode(.clear)
                     ctx.fill(cell.frame.insetBy(dx: -1.5, dy: -1.5))
                     ctx.restoreGState()
-                    drawKeyCell(cell, isPressed: isPressed, isFlicking: isFlicking, shiftEngaged: shiftEngaged, in: ctx)
+                    drawKeyCell(cell, isPressed: isP, isFlicking: isF, isChordTarget: isCT, shiftEngaged: shiftEngaged, cmdEngaged: cmdEngaged, in: ctx)
                 }
             }
         } else {
-            for cell in cells {
-                if !cell.frame.insetBy(dx: -3.0, dy: -3.0).intersects(dirtyRect) { continue }
-                let isPressed = !cursorTrackpadActive && pressedIDs.contains(cell.spec.id)
-                let isFlicking = !cursorTrackpadActive && flickedIDs.contains(cell.spec.id)
-                drawKeyCell(cell, isPressed: isPressed, isFlicking: isFlicking, shiftEngaged: shiftEngaged, in: ctx)
+            for cell in cells where cell.frame.insetBy(dx: -3.0, dy: -3.0).intersects(dirtyRect) {
+                drawKeyCell(
+                    cell,
+                    isPressed: !cursorTrackpadActive && pressedIDs.contains(cell.spec.id),
+                    isFlicking: !cursorTrackpadActive && flickedIDs.contains(cell.spec.id),
+                    isChordTarget: !cursorTrackpadActive && chordTargets.contains(cell.spec.id),
+                    shiftEngaged: shiftEngaged,
+                    cmdEngaged: cmdEngaged,
+                    in: ctx
+                )
             }
-            if isCompactFloating && !grabberRect.isEmpty {
-                let gw: CGFloat = 46
-                let gh: CGFloat = 4.5
-                let gr = NSRect(x: (bounds.width - gw) * 0.5, y: grabberRect.midY - gh * 0.5, width: gw, height: gh)
-                let path = NSBezierPath(roundedRect: gr, xRadius: gh * 0.5, yRadius: gh * 0.5)
-                (isDarkAppearance ? NSColor.white.withAlphaComponent(0.38) : NSColor.black.withAlphaComponent(0.24)).setFill()
-                path.fill()
-            }
+            drawGrabberIfNeeded()
         }
 
-        // Centered iPadOS 2D Cursor Trackpad Overlay HUD when cursor mode is active
         if cursorTrackpadActive {
             drawCursorTrackpadHUD(in: ctx)
         }
 
-        // Stage 3 (P2): QuickPath continuous swipe-to-type translucent ink trail
         if quickPathActive && quickPathPoints.count >= 2 {
             ctx.saveGState()
             let trail = NSBezierPath()
@@ -1730,45 +1606,25 @@ final class OPDMultiTouchKeyView: NSView {
             trail.lineJoinStyle = .round
             trail.lineWidth = 6.0
             trail.move(to: quickPathPoints[0])
-            for pt in quickPathPoints.dropFirst() {
-                trail.line(to: pt)
-            }
-            NSColor(calibratedRed: 0.04, green: 0.52, blue: 1.0, alpha: 0.58).setStroke()
+            for pt in quickPathPoints.dropFirst() { trail.line(to: pt) }
+            NSColor(srgbRed: 0.04, green: 0.48, blue: 0.96, alpha: 0.65).setStroke()
             trail.stroke()
             ctx.restoreGState()
         }
     }
 
     private func drawCursorTrackpadHUD(in ctx: CGContext) {
-        let pillW: CGFloat = isCompactFloating ? 204 : 244
+        let pillW: CGFloat = isCompactFloating ? 210 : 254
         let pillH: CGFloat = isCompactFloating ? 40 : 46
-        let pr = NSRect(
-            x: round((bounds.width - pillW) * 0.5),
-            y: round((bounds.height - pillH) * 0.52),
-            width: pillW,
-            height: pillH
-        )
+        let pr = NSRect(x: round((bounds.width - pillW) * 0.5), y: round((bounds.height - pillH) * 0.48), width: pillW, height: pillH)
         let path = NSBezierPath(roundedRect: pr, xRadius: pillH * 0.5, yRadius: pillH * 0.5)
-
-        ctx.saveGState()
-        let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(isDarkAppearance ? 0.45 : 0.22)
-        shadow.shadowBlurRadius = 10
-        shadow.shadowOffset = NSSize(width: 0, height: -2)
-        shadow.set()
-
-        let bg = isDarkAppearance
-            ? NSColor(calibratedRed: 0.04, green: 0.52, blue: 1.0, alpha: 0.88)
-            : NSColor(calibratedRed: 0.04, green: 0.52, blue: 1.0, alpha: 0.92)
-        bg.setFill()
+        let pal = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: isCompactFloating)
+        nsColor(pal.accentKeyBg).setFill()
         path.fill()
-        ctx.restoreGState()
-
-        NSColor.white.withAlphaComponent(0.38).setStroke()
+        NSColor.white.withAlphaComponent(0.35).setStroke()
         path.lineWidth = 0.8
         path.stroke()
 
-        // Icon + label + directional chevron indicator
         let dirSym: String
         switch cursorLastDir {
         case OPDHidKey.leftArrow:  dirSym = "arrow.left"
@@ -1777,301 +1633,184 @@ final class OPDMultiTouchKeyView: NSView {
         case OPDHidKey.downArrow:  dirSym = "arrow.down"
         default:                   dirSym = "hand.draw"
         }
-
-        let iconRect = NSRect(x: pr.minX + 14, y: pr.minY, width: 20, height: pr.height)
-        drawSFSymbol(dirSym, pointSize: isCompactFloating ? 13.5 : 15, weight: .semibold, in: iconRect, color: .white, ctx: ctx)
-
-        let textRect = NSRect(x: pr.minX + 36, y: pr.minY, width: pr.width - 46, height: pr.height)
-        let font = NSFont.systemFont(ofSize: isCompactFloating ? 12 : 13.5, weight: .semibold)
-        let hudText = cursorSelectingText ? "光标选区 · 拖动选择文本" : "光标触控板 · 上下左右滑动"
-        drawCenteredText(hudText, in: textRect, font: font, color: .white)
+        drawSFSymbol(dirSym, pointSize: 14.5, weight: .semibold, in: NSRect(x: pr.minX + 14, y: pr.minY, width: 20, height: pr.height), color: .white, ctx: ctx)
+        let hudText = cursorSelectingText ? "选区模式 · 拖动选择文本" : "光标触控板 · 第二指轻点选字"
+        drawCenteredText(hudText, in: NSRect(x: pr.minX + 36, y: pr.minY, width: pr.width - 44, height: pr.height), font: .systemFont(ofSize: 12.5, weight: .semibold), color: .white)
     }
 
     private func drawKeyCell(
         _ cell: OPDKeyCell,
         isPressed: Bool,
         isFlicking: Bool,
+        isChordTarget: Bool,
         shiftEngaged: Bool,
+        cmdEngaged: Bool,
         in ctx: CGContext
     ) {
         if case .spacer = cell.spec.role { return }
-        // Subtle tactile press depress (+0.75 pt) when pressed
-        let baseRect = cell.frame
-        let r = isPressed ? baseRect.offsetBy(dx: 0, dy: 0.75) : baseRect
-        let corner: CGFloat = (cell.spec.style == .shortcut) ? 8.5 : (isCompactFloating ? 6.5 : 8.5)
+        let pal = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: isCompactFloating)
+        let r = isPressed ? cell.frame.offsetBy(dx: 0, dy: 0.75) : cell.frame
+        let corner: CGFloat = isCompactFloating ? 7.0 : 9.0
         let dimAll = cursorTrackpadActive
 
-        // Determine active/highlighted state (sticky modifiers, caps lock, active shortcut page)
-        var modState: OPDModifierStickyState = .off
-        var isActiveAccent = false
+        var modState: OPDModifierState = .off
+        var isActiveAccent = isChordTarget
         if !dimAll {
             switch cell.spec.role {
             case .modifier(let bit, _, _):
-                modState = stickyMods[bit] ?? .off
-                isActiveAccent = (modState != .off)
+                modState = modifierTracker.state(for: bit)
+                isActiveAccent = (modState != .off) || contacts.values.contains { $0.heldModBit == bit }
             case .capsLock:
                 isActiveAccent = isCapsLockOn
-            case .shortcutPage(let p):
-                isActiveAccent = (p == shortcutPage)
             default:
                 break
             }
         }
 
-        // 1. Keycap Fill & Bottom Edge Shadow (High-Contrast iPadOS 26/27 Light & Dark Liquid Glass)
         let bgColor: NSColor
         let fgColor: NSColor
         let secColor: NSColor
 
         if dimAll {
-            // Uniform sleek dimmed blank trackpad surface across the entire keyboard
-            if isDarkAppearance {
-                bgColor = NSColor.white.withAlphaComponent(cell.spec.style == .shortcut ? 0.05 : 0.09)
-                fgColor = NSColor.white.withAlphaComponent(0.14)
-                secColor = NSColor.white.withAlphaComponent(0.06)
-            } else {
-                bgColor = NSColor.white.withAlphaComponent(cell.spec.style == .shortcut ? 0.24 : 0.36)
-                fgColor = NSColor(calibratedWhite: 0.15, alpha: 0.14)
-                secColor = NSColor(calibratedWhite: 0.30, alpha: 0.08)
-            }
-        } else if isActiveAccent {
-            bgColor = NSColor(calibratedRed: 0.04, green: 0.52, blue: 1.0, alpha: isPressed ? 1.0 : 0.90)
-            fgColor = .white
-            secColor = NSColor.white.withAlphaComponent(0.84)
-        } else if cell.spec.style == .accent {
-            if isDarkAppearance {
-                bgColor = isPressed
-                    ? NSColor(calibratedRed: 0.24, green: 0.66, blue: 1.0, alpha: 1.0)
-                    : NSColor(calibratedRed: 0.04, green: 0.52, blue: 1.0, alpha: 0.84)
-            } else {
-                bgColor = isPressed
-                    ? NSColor(calibratedRed: 0.02, green: 0.38, blue: 0.86, alpha: 1.0)
-                    : NSColor(calibratedRed: 0.04, green: 0.52, blue: 1.0, alpha: 0.92)
-            }
-            fgColor = .white
-            secColor = NSColor.white.withAlphaComponent(0.78)
-        } else if isDarkAppearance {
-            switch cell.spec.style {
-            case .standard, .spacebar:
-                bgColor = isPressed
-                    ? NSColor.white.withAlphaComponent(0.62)
-                    : NSColor.white.withAlphaComponent(0.24)
-            case .function:
-                bgColor = isPressed
-                    ? NSColor.white.withAlphaComponent(0.48)
-                    : NSColor.white.withAlphaComponent(0.13)
-            case .shortcut:
-                bgColor = isPressed
-                    ? NSColor(calibratedRed: 0.04, green: 0.52, blue: 1.0, alpha: 0.78)
-                    : NSColor.white.withAlphaComponent(0.12)
-            case .accent:
-                bgColor = NSColor.systemBlue
-            }
-            fgColor = isPressed ? .white : NSColor.white.withAlphaComponent(0.96)
-            secColor = NSColor.white.withAlphaComponent(isPressed ? 0.80 : 0.52)
+            bgColor = isDarkAppearance ? NSColor.white.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.32)
+            fgColor = isDarkAppearance ? NSColor.white.withAlphaComponent(0.10) : NSColor.black.withAlphaComponent(0.10)
+            secColor = fgColor
+        } else if isActiveAccent || cell.spec.style == .accent {
+            bgColor = nsColor(isPressed ? pal.accentKeyPressedBg : pal.accentKeyBg)
+            fgColor = nsColor(pal.accentFg)
+            secColor = nsColor(pal.accentFg).withAlphaComponent(0.85)
         } else {
-            // Light Mode: bright white floating keycaps + unmistakable cool-blue pressed contrast
             switch cell.spec.style {
             case .standard, .spacebar:
-                bgColor = isPressed
-                    ? NSColor(calibratedRed: 0.72, green: 0.76, blue: 0.84, alpha: 0.98)
-                    : NSColor.white.withAlphaComponent(0.95)
-            case .function:
-                // Classic iPadOS inversion: cool silver function key flashes bright white when pressed
-                bgColor = isPressed
-                    ? NSColor.white.withAlphaComponent(0.99)
-                    : NSColor(calibratedRed: 0.68, green: 0.71, blue: 0.76, alpha: 0.60)
-            case .shortcut:
-                bgColor = isPressed
-                    ? NSColor(calibratedRed: 0.04, green: 0.52, blue: 1.0, alpha: 0.86)
-                    : NSColor.white.withAlphaComponent(0.64)
+                bgColor = nsColor(isPressed ? pal.standardKeyPressedBg : pal.standardKeyBg)
+            case .function, .shortcut:
+                bgColor = nsColor(isPressed ? pal.functionKeyPressedBg : pal.functionKeyBg)
             case .accent:
-                bgColor = NSColor.systemBlue
+                bgColor = nsColor(pal.accentKeyBg)
             }
-            let shortcutBluePressed = isPressed && cell.spec.style == .shortcut
-            fgColor = shortcutBluePressed ? .white : NSColor(calibratedWhite: 0.08, alpha: 0.96)
-            secColor = shortcutBluePressed ? NSColor.white.withAlphaComponent(0.85) : NSColor(calibratedWhite: 0.34, alpha: 0.72)
+            fgColor = nsColor(pal.primaryFg)
+            secColor = nsColor(pal.secondaryFg)
         }
 
-        // Subtle 1 pt bottom lip shadow (collapses when pressed for tactile key-press depth)
-        if !dimAll && !isPressed && cell.spec.style != .shortcut {
-            let shadowRect = NSRect(x: r.minX, y: r.minY + 1.1, width: r.width, height: r.height)
-            let sp = NSBezierPath(roundedRect: shadowRect, xRadius: corner, yRadius: corner)
-            (isDarkAppearance ? NSColor.black.withAlphaComponent(0.34) : NSColor.black.withAlphaComponent(0.18)).setFill()
-            sp.fill()
+        if !dimAll && !isPressed {
+            let shadowRect = NSRect(x: r.minX, y: r.minY + 1.15, width: r.width, height: r.height)
+            (isDarkAppearance ? NSColor.black.withAlphaComponent(0.42) : NSColor.black.withAlphaComponent(0.20)).setFill()
+            NSBezierPath(roundedRect: shadowRect, xRadius: corner, yRadius: corner).fill()
         }
 
         let path = NSBezierPath(roundedRect: r, xRadius: corner, yRadius: corner)
         bgColor.setFill()
         path.fill()
 
-        // Crisp specular rim (brightened when pressed for immediate tactile feedback)
-        let rimColor: NSColor
-        if dimAll {
-            rimColor = isDarkAppearance ? NSColor.white.withAlphaComponent(0.06) : NSColor.white.withAlphaComponent(0.20)
-        } else if isPressed {
-            rimColor = isDarkAppearance
-                ? NSColor.white.withAlphaComponent(0.75)
-                : NSColor(calibratedRed: 0.04, green: 0.52, blue: 1.0, alpha: 0.55)
-        } else {
-            rimColor = isDarkAppearance
-                ? NSColor.white.withAlphaComponent(0.15)
-                : NSColor.white.withAlphaComponent(isActiveAccent ? 0.28 : 0.64)
-        }
+        let rimColor: NSColor = isPressed
+            ? (isDarkAppearance ? NSColor.white.withAlphaComponent(0.65) : nsColor(pal.accentKeyBg).withAlphaComponent(0.6))
+            : (isDarkAppearance ? NSColor.white.withAlphaComponent(0.16) : NSColor.white.withAlphaComponent(0.70))
         rimColor.setStroke()
         path.lineWidth = isPressed ? 1.0 : 0.6
         path.stroke()
 
-        // In cursor trackpad mode, keep keys visually blank & calm (iPadOS style)
         if dimAll { return }
 
-        // Locked modifier underline indicator
         if modState == .locked {
             let ul = NSRect(x: r.midX - 8, y: r.maxY - 5, width: 16, height: 2.0)
             NSColor.white.setFill()
             NSBezierPath(roundedRect: ul, xRadius: 1, yRadius: 1).fill()
         }
 
-        // CapsLock live indicator LED dot (top-left of CapsLock key)
         if case .capsLock = cell.spec.role {
             let dot = NSRect(x: r.minX + 6, y: r.minY + 6, width: 5, height: 5)
-            (isCapsLockOn ? NSColor.white : (isDarkAppearance ? NSColor.white.withAlphaComponent(0.26) : NSColor.black.withAlphaComponent(0.20))).setFill()
+            (isCapsLockOn ? NSColor.white : secColor.withAlphaComponent(0.45)).setFill()
             NSBezierPath(ovalIn: dot).fill()
         }
 
-        // 2. Render Content (Cached SF Symbols vector template OR SF Pro typography)
         switch cell.spec.role {
         case .character(_, _, let label, let shiftedLabel, let flickLabel, _, _, _):
-            let mainText = (shiftEngaged ? (shiftedLabel ?? label.uppercased()) : label)
-            let mainSize: CGFloat = isCompactFloating ? 16 : 19
-            let mainFont = NSFont.systemFont(ofSize: mainSize, weight: isPressed ? .medium : .regular)
-            let mainOffsetY: CGFloat = (flickLabel != nil && !isCompactFloating) ? 3.5 : 0
-            drawCenteredText(mainText, in: r.offsetBy(dx: 0, dy: mainOffsetY), font: mainFont, color: fgColor)
+            let mainText = shiftEngaged ? (shiftedLabel ?? label.uppercased()) : label
+            if isFlicking, let fl = flickLabel, !fl.isEmpty {
+                // HI spec: when flick reaches threshold, primary shifts up & fades, secondary centers & enlarges!
+                let upFont = NSFont.systemFont(ofSize: isCompactFloating ? 11 : 12.5, weight: .regular)
+                drawCenteredText(mainText, in: NSRect(x: r.minX, y: r.minY + 2, width: r.width, height: 14), font: upFont, color: secColor.withAlphaComponent(0.45))
+                let bigFont = NSFont.systemFont(ofSize: isCompactFloating ? 19 : 22, weight: .semibold)
+                drawCenteredText(fl, in: r.offsetBy(dx: 0, dy: 5), font: bigFont, color: isActiveAccent ? .white : nsColor(pal.accentKeyBg))
+            } else {
+                let mainSize: CGFloat = isCompactFloating ? 16.5 : 20
+                let mainFont = NSFont.systemFont(ofSize: mainSize, weight: isPressed ? .medium : .regular)
+                let mainOffsetY: CGFloat = (flickLabel != nil && !isCompactFloating) ? 3.5 : 0
+                drawCenteredText(mainText, in: r.offsetBy(dx: 0, dy: mainOffsetY), font: mainFont, color: fgColor)
 
-            if let fl = flickLabel, !fl.isEmpty {
-                let flFont = NSFont.systemFont(ofSize: isCompactFloating ? 9.5 : 10.5, weight: isFlicking ? .bold : .medium)
-                let flColor = isFlicking ? NSColor(calibratedRed: 0.04, green: 0.52, blue: 1.0, alpha: 1.0) : secColor
-                let flAttr: [NSAttributedString.Key: Any] = [.font: flFont, .foregroundColor: flColor]
-                let sz = (fl as NSString).size(withAttributes: flAttr)
-                let pt = NSPoint(x: r.maxX - sz.width - (isCompactFloating ? 3.5 : 5.5), y: r.minY + (isCompactFloating ? 1.5 : 2.5))
-                (fl as NSString).draw(at: pt, withAttributes: flAttr)
+                if cmdEngaged, let hint = OPDModifierTracker.cmdShortcutHints[label.lowercased()], !isCompactFloating {
+                    // Subtle corner shortcut hint when Cmd is engaged (C/V/X/Z/A/S)
+                    let hFont = NSFont.systemFont(ofSize: 9.0, weight: .semibold)
+                    let hColor = nsColor(pal.accentKeyBg)
+                    let attr: [NSAttributedString.Key: Any] = [.font: hFont, .foregroundColor: hColor]
+                    let sz = (hint as NSString).size(withAttributes: attr)
+                    (hint as NSString).draw(at: NSPoint(x: r.maxX - sz.width - 4.5, y: r.minY + 2.5), withAttributes: attr)
+                } else if let fl = flickLabel, !fl.isEmpty {
+                    let flFont = NSFont.systemFont(ofSize: isCompactFloating ? 9.5 : 10.5, weight: .medium)
+                    let attr: [NSAttributedString.Key: Any] = [.font: flFont, .foregroundColor: secColor]
+                    let sz = (fl as NSString).size(withAttributes: attr)
+                    (fl as NSString).draw(at: NSPoint(x: r.maxX - sz.width - (isCompactFloating ? 3.5 : 5.5), y: r.minY + (isCompactFloating ? 1.5 : 2.5)), withAttributes: attr)
+                }
             }
 
         case .space:
-            let font = NSFont.systemFont(ofSize: isCompactFloating ? 12 : 13, weight: .medium)
-            drawCenteredText(currentSourceName, in: r, font: font, color: isActiveAccent ? .white : secColor)
+            let font = NSFont.systemFont(ofSize: isCompactFloating ? 12 : 13.5, weight: .medium)
+            drawCenteredText(currentSourceName, in: r, font: font, color: secColor)
+
+        case .enter:
+            if let lbl = cell.spec.secondaryHint, !lbl.isEmpty, r.width >= 58 {
+                let font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+                drawCenteredText(lbl, in: r, font: font, color: fgColor)
+            } else if let sym = cell.spec.sfSymbol {
+                drawSFSymbol(sym, pointSize: 15.5, weight: .semibold, in: r, color: fgColor, ctx: ctx)
+            }
 
         case .layerSwitch(_, let label):
-            let font = NSFont.systemFont(ofSize: isCompactFloating ? 12 : 13.5, weight: .medium)
-            drawCenteredText(label, in: r, font: font, color: fgColor)
-
-        case .shortcutPage(let p):
-            drawSFSymbol(p.symbol, pointSize: isCompactFloating ? 11.5 : 12.5, weight: .semibold, in: r, color: fgColor, ctx: ctx)
-
-        case .combo(_, _, let sym, let label):
-            drawShortcutContent(symbol: sym, label: label, in: r, color: fgColor, compact: isCompactFloating)
-
-        case .comboDeck:
-            drawShortcutContent(symbol: cell.spec.sfSymbol ?? "command.square.fill", label: cell.spec.secondaryHint ?? "组合键", in: r, color: fgColor, compact: isCompactFloating)
-
-        case .quickTypeCandidate(_, let text):
-            let label = cell.spec.secondaryHint ?? (text.isEmpty ? "—" : text)
-            let font = NSFont.systemFont(ofSize: isCompactFloating ? 11.5 : 13.0, weight: text.isEmpty ? .regular : .medium)
-            drawCenteredText(label, in: r, font: font, color: text.isEmpty ? secColor : fgColor)
+            drawCenteredText(label, in: r, font: .systemFont(ofSize: isCompactFloating ? 12 : 13.5, weight: .medium), color: fgColor)
 
         case .literalText(let text):
-            let font = NSFont.systemFont(ofSize: isCompactFloating ? 12 : 13.5, weight: .medium)
-            drawCenteredText(text, in: r, font: font, color: fgColor)
-
-        case .spacer:
-            break
+            drawCenteredText(text, in: r, font: .systemFont(ofSize: 13.5, weight: .medium), color: fgColor)
 
         case .modifier(let bit, let sym, _):
-            let filled = (bit == OPDHidMod.shift && (stickyMods[bit] ?? .off) != .off) ? "shift.fill" : sym
-            drawSFSymbol(filled, pointSize: isCompactFloating ? 13 : 15, weight: .medium, in: r, color: fgColor, ctx: ctx)
+            let filled = (bit == OPDHidMod.shift && (modState != .off || contacts.values.contains { $0.heldModBit == bit })) ? "shift.fill" : sym
+            drawSFSymbol(filled, pointSize: isCompactFloating ? 13.5 : 15.5, weight: .medium, in: r, color: fgColor, ctx: ctx)
 
         case .capsLock:
-            let sym = isCapsLockOn ? "capslock.fill" : "capslock"
-            drawSFSymbol(sym, pointSize: isCompactFloating ? 13 : 15, weight: .medium, in: r, color: fgColor, ctx: ctx)
+            drawSFSymbol(isCapsLockOn ? "capslock.fill" : "capslock", pointSize: 15, weight: .medium, in: r, color: fgColor, ctx: ctx)
 
         case .backspace:
-            let sym = isPressed ? "delete.left.fill" : "delete.left"
-            drawSFSymbol(sym, pointSize: isCompactFloating ? 14 : 16, weight: .medium, in: r, color: fgColor, ctx: ctx)
-
-        case .forwardDelete:
-            let sym = isPressed ? "delete.right.fill" : "delete.right"
-            drawSFSymbol(sym, pointSize: isCompactFloating ? 12 : 13.5, weight: .medium, in: r, color: fgColor, ctx: ctx)
+            drawSFSymbol(isPressed ? "delete.left.fill" : "delete.left", pointSize: isCompactFloating ? 14.5 : 16.5, weight: .medium, in: r, color: fgColor, ctx: ctx)
 
         default:
             if let sym = cell.spec.sfSymbol {
-                let sz: CGFloat = (cell.spec.style == .shortcut) ? 12.5 : (isCompactFloating ? 14 : 15.5)
-                drawSFSymbol(sym, pointSize: sz, weight: .medium, in: r, color: fgColor, ctx: ctx)
+                drawSFSymbol(sym, pointSize: isCompactFloating ? 14 : 15.5, weight: .medium, in: r, color: fgColor, ctx: ctx)
             }
         }
     }
 
-    private func drawShortcutContent(symbol: String?, label: String, in rect: NSRect, color: NSColor, compact: Bool) {
-        if let sym = symbol, rect.width >= 42, !compact {
-            if let img = cachedTintedSymbol(name: sym, pointSize: 10.5, weight: .semibold, color: color) {
-                let font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
-                let attr: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
-                let tsz = (label as NSString).size(withAttributes: attr)
-                let isz = img.size
-                let totalW = isz.width + 3 + tsz.width
-                if totalW + 6 <= rect.width {
-                    let x0 = rect.midX - totalW * 0.5
-                    img.draw(in: NSRect(x: x0, y: rect.midY - isz.height * 0.5, width: isz.width, height: isz.height))
-                    (label as NSString).draw(at: NSPoint(x: x0 + isz.width + 3, y: rect.midY - tsz.height * 0.5), withAttributes: attr)
-                    return
-                }
-            }
-        }
-        if let sym = symbol {
-            if let img = cachedTintedSymbol(name: sym, pointSize: compact ? 11.5 : 12.5, weight: .semibold, color: color) {
-                let isz = img.size
-                img.draw(in: NSRect(x: rect.midX - isz.width * 0.5, y: rect.midY - isz.height * 0.5, width: isz.width, height: isz.height))
-                return
-            }
-        }
-        let font = NSFont.systemFont(ofSize: compact ? 10 : 11, weight: .semibold)
-        drawCenteredText(label, in: rect, font: font, color: color)
+    private func nsColor(_ c: OPDRGBA) -> NSColor {
+        NSColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: c.a)
     }
 
     private func drawCenteredText(_ text: String, in rect: NSRect, font: NSFont, color: NSColor) {
         let attr: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
         let sz = (text as NSString).size(withAttributes: attr)
-        let pt = NSPoint(x: round(rect.midX - sz.width * 0.5), y: round(rect.midY - sz.height * 0.5))
-        (text as NSString).draw(at: pt, withAttributes: attr)
+        (text as NSString).draw(at: NSPoint(x: round(rect.midX - sz.width * 0.5), y: round(rect.midY - sz.height * 0.5)), withAttributes: attr)
     }
 
     private func drawSFSymbol(_ name: String, pointSize: CGFloat, weight: NSFont.Weight, in rect: NSRect, color: NSColor, ctx: CGContext) {
         _ = ctx
         guard let img = cachedTintedSymbol(name: name, pointSize: pointSize, weight: weight, color: color) else { return }
         let isz = img.size
-        let dr = NSRect(
-            x: round(rect.midX - isz.width * 0.5),
-            y: round(rect.midY - isz.height * 0.5),
-            width: isz.width,
-            height: isz.height
-        )
-        img.draw(in: dr)
+        img.draw(in: NSRect(x: round(rect.midX - isz.width * 0.5), y: round(rect.midY - isz.height * 0.5), width: isz.width, height: isz.height))
     }
 
     private func cachedTintedSymbol(name: String, pointSize: CGFloat, weight: NSFont.Weight, color: NSColor) -> NSImage? {
         let rgb = color.usingColorSpace(.sRGB) ?? color
-        let r8 = Int((rgb.redComponent * 255).rounded())
-        let g8 = Int((rgb.greenComponent * 255).rounded())
-        let b8 = Int((rgb.blueComponent * 255).rounded())
-        let a8 = Int((rgb.alphaComponent * 255).rounded())
-        let cacheKey = "\(name)|\(Int((pointSize * 10).rounded()))|\(Int((weight.rawValue * 100).rounded()))|\(r8),\(g8),\(b8),\(a8)"
-        if let hit = symbolCache[cacheKey] {
-            return hit
-        }
-        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
-        guard let base = NSImage(systemSymbolName: name, accessibilityDescription: name)?
-            .withSymbolConfiguration(config) else {
-            return nil
-        }
+        let key = "\(name)|\(Int((pointSize * 10).rounded()))|\(Int((weight.rawValue * 100).rounded()))|\(Int(rgb.redComponent * 255)),\(Int(rgb.greenComponent * 255)),\(Int(rgb.blueComponent * 255)),\(Int(rgb.alphaComponent * 255))"
+        if let hit = symbolCache[key] { return hit }
+        let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+        guard let base = NSImage(systemSymbolName: name, accessibilityDescription: name)?.withSymbolConfiguration(cfg) else { return nil }
         let tinted = NSImage(size: base.size, flipped: false) { dst in
             base.draw(in: dst)
             color.set()
@@ -2079,10 +1818,8 @@ final class OPDMultiTouchKeyView: NSView {
             return true
         }
         tinted.isTemplate = false
-        if symbolCache.count > 256 {
-            symbolCache.removeAll(keepingCapacity: true)
-        }
-        symbolCache[cacheKey] = tinted
+        if symbolCache.count > 256 { symbolCache.removeAll(keepingCapacity: true) }
+        symbolCache[key] = tinted
         return tinted
     }
 }

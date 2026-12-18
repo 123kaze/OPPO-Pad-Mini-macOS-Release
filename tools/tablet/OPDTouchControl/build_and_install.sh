@@ -53,8 +53,10 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/ControlWidgetReload.swift" \
   "$SCRIPT_DIR/Keyboard/OPDInputSourceManager.swift" \
   "$SCRIPT_DIR/Keyboard/OPDKeyboardEngine.swift" \
+  "$SCRIPT_DIR/Keyboard/OPDKeyboardIPC.swift" \
   "$SCRIPT_DIR/Keyboard/OPDQuickTypeEngine.swift" \
   "$SCRIPT_DIR/Keyboard/OPDKeyboardLayout.swift" \
+  "$SCRIPT_DIR/Keyboard/OPDTopBarView.swift" \
   "$SCRIPT_DIR/Keyboard/OPDMultiTouchKeyView.swift" \
   "$SCRIPT_DIR/Keyboard/OPDKeyboardPanel.swift" \
   "$SCRIPT_DIR/Keyboard/OPDFocusMonitor.swift" \

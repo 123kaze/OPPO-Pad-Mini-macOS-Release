@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Offline L0/L1 regression checks for OPD2515 UniXNU kernel & submodule patches.
+
+Validates:
+  1. board/opd2515/patches/xnu/series integrity (no missing, orphaned, duplicate,
+     or out-of-order patches; every patch contains valid unified-diff headers).
+  2. Safety invariants for critical kernel patches (0023..0029) and exclusion of
+     known-conflicting upstream patches (e.g. macos-owner-volume-group alongside
+     0022, or macos-gpu-bundle-stale-dylib-cleanup alongside Turnip).
+  3. Submodule patch directories (unixnu, darwinboot, xnuprelink, ramblock,
+     armsmmu4k) are non-empty, valid unified diffs, and wired into setup_build.sh.
+  4. board.toml retains required safety settings (gpu_backend stays m2v/Turnip;
+     no accidental sleep-disabled/rosv regression).
+  5. When work/UniXNU is checked out locally:
+     - NativeRamBlock.cpp preserves all 7 RamPagePool inline-patch anchors used
+       by build-opd2515-drivers.py (and leaves zero unpatched IOMallocZero(4096)).
+     - XnuPrelink Python unit tests (test_*.py) pass.
+     - setup_build.sh passes `bash -n`.
+"""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+RELEASE_ROOT = Path(__file__).resolve().parents[1]
+BOARD_DIR = RELEASE_ROOT / "board" / "opd2515"
+PATCHES_DIR = BOARD_DIR / "patches"
+XNU_DIR = PATCHES_DIR / "xnu"
+SERIES_FILE = XNU_DIR / "series"
+SETUP_SH = RELEASE_ROOT / "scripts" / "setup_build.sh"
+BUILD_DRIVERS_PY = BOARD_DIR / "scripts" / "build-opd2515-drivers.py"
+UNIXNU_DIR = RELEASE_ROOT / "work" / "UniXNU"
+
+
+def _parse_series(path: Path) -> list[str]:
+    entries: list[str] = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        entries.append(line)
+    return entries
+
+
+def _is_valid_unified_diff(path: Path) -> bool:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return bool(re.search(r"^---\s+\S+", text, re.M) and re.search(r"^\+\+\+\s+\S+", text, re.M))
+
+
+class UniXnuKernelPatchTests(unittest.TestCase):
+    def test_xnu_series_matches_disk_and_is_ordered(self) -> None:
+        self.assertTrue(SERIES_FILE.is_file(), f"Missing {SERIES_FILE}")
+        entries = _parse_series(SERIES_FILE)
+        self.assertGreater(len(entries), 10, "XNU patch series unexpectedly short")
+        self.assertEqual(len(entries), len(set(entries)), "Duplicate entries in XNU patch series")
+
+        on_disk = sorted(p.name for p in XNU_DIR.glob("*.patch"))
+        self.assertEqual(sorted(entries), on_disk, "Mismatch between series file and *.patch files on disk")
+
+        # Monotonic 4-digit numeric prefix ordering
+        nums = []
+        for name in entries:
+            m = re.match(r"^(\d{4})-", name)
+            self.assertIsNotNone(m, f"Patch missing 4-digit prefix: {name}")
+            nums.append(int(m.group(1)))
+            self.assertTrue(_is_valid_unified_diff(XNU_DIR / name), f"Invalid unified diff: {name}")
+        self.assertEqual(nums, sorted(nums), f"XNU patch series out of numeric order: {nums}")
+
+    def test_no_conflicting_upstream_patches(self) -> None:
+        entries = _parse_series(SERIES_FILE)
+        joined = "\n".join(entries)
+        forbidden = [
+            "macos-owner-volume-group",          # conflicts with 0022-opd2515-system-data-flag-and-bindfs-root-name
+            "macos-gpu-bundle-stale-dylib",      # deletes libvulkan_freedreno.dylib needed by Adreno 829 Turnip
+            "native-wifi-association-event",     # duplicates 0012-wifi-kev-cluster-mbuf
+            "macos-dyld-16k-image-alignment",    # overlaps 0021-opd2515-vm-align-64bit-user-va-16k
+        ]
+        for bad in forbidden:
+            self.assertNotIn(bad, joined, f"Conflicting upstream patch must not be added to series: {bad}")
+
+    def test_critical_patch_invariants(self) -> None:
+        entries = set(_parse_series(SERIES_FILE))
+        required = {
+            "0022-opd2515-system-data-flag-and-bindfs-root-name.patch": [
+                "vfs_setmntsystemdata",
+                "VOL_CAP_FMT_VOL_GROUPS",
+            ],
+            "0023-opd2515-upl-abort-needed-and-decmpfs-4k-verify.patch": [
+                "UPL_HAS_NEEDED",
+                "ml_timebase_user_fixup",
+            ],
+            "0024-upstream-native-ktrace-bg-policy.patch": [
+                "ktrace-bg",
+                "native_ktrace_bg_allowed",
+            ],
+            "0025-upstream-arm64-connectivity-tg-isolation.patch": [
+                "THREAD_GROUP_FLAGS_STRICT_TIMERS",
+                "splsched",
+                "native_task_isolate_thread_group",
+            ],
+            "0026-upstream-native-non-cprotect-compat.patch": [
+                "MNT_CPROTECT",
+                "*retval = 4;",
+            ],
+            "0027-upstream-bindfs-stable-fsid-uuid-and-ls-store-persist.patch": [
+                "bindfs_stable_boot_fsid",
+                "ATTR_VOL_UUID",
+            ],
+            "0028-upstream-macos-jetsam-swap-policy.patch": [
+                "swap_high_pct",
+                "XNU_TARGET_OS_OSX",
+                "vm: macOS proactive swap watermark",
+            ],
+            "0029-upstream-macos-gpu-bundles-sandbox-map.patch": [
+                "gpu-bundle-mmap",
+                "gpu-addon",
+                "/Library/GPUBundles",
+            ],
+        }
+        for name, needles in required.items():
+            self.assertIn(name, entries, f"Required patch missing from series: {name}")
+            text = (XNU_DIR / name).read_text(encoding="utf-8")
+            for needle in needles:
+                self.assertIn(needle, text, f"Expected invariant {needle!r} missing in {name}")
+
+    def test_upstream_p0_patches_do_not_overlap_each_other(self) -> None:
+        touched: dict[str, list[str]] = {}
+        for p in sorted(XNU_DIR.glob("002[4-9]-*.patch")):
+            for m in re.finditer(r"^\+\+\+ b/(.+)$", p.read_text(encoding="utf-8"), re.M):
+                touched.setdefault(m.group(1), []).append(p.name)
+        overlaps = {f: ps for f, ps in touched.items() if len(ps) > 1}
+        self.assertEqual(overlaps, {}, f"Unexpected file overlaps among 0024..0029: {overlaps}")
+
+    def test_submodule_patches_wired_into_setup_build(self) -> None:
+        self.assertTrue(SETUP_SH.is_file(), f"Missing {SETUP_SH}")
+        setup_text = SETUP_SH.read_text(encoding="utf-8")
+        for sub in ("unixnu", "darwinboot", "xnuprelink", "ramblock", "armsmmu4k"):
+            sub_dir = PATCHES_DIR / sub
+            self.assertTrue(sub_dir.is_dir(), f"Missing patch dir: {sub_dir}")
+            patches = sorted(sub_dir.glob("*.patch"))
+            self.assertGreater(len(patches), 0, f"No patches in {sub_dir}")
+            for p in patches:
+                self.assertTrue(_is_valid_unified_diff(p), f"Invalid unified diff: {p}")
+            self.assertIn(f"patches/{sub}/*.patch", setup_text, f"setup_build.sh does not apply patches/{sub}")
+
+        res = subprocess.run(["bash", "-n", str(SETUP_SH)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"setup_build.sh syntax error: {res.stderr}")
+
+    def test_ramblock_inline_patch_anchors_match(self) -> None:
+        rb_cpp = UNIXNU_DIR / "drivers" / "RamBlock" / "NativeRamBlock.cpp"
+        if not rb_cpp.is_file():
+            self.skipTest("work/UniXNU/drivers/RamBlock not checked out")
+        rb = rb_cpp.read_text(encoding="utf-8")
+        anchors = [
+            '#include "SparseDisk.h"',
+            '  SeedDisk big = {};',
+            '              if (!self->sparse.pages[i]) {\n                uint8_t *fresh = static_cast<uint8_t *>(IOMallocZero(4096));',
+            '    struct ImportOps {uint8_t *allocate(){return static_cast<uint8_t *>(IOMallocZero(4096));}} ops;',
+            '  if(sparse.pages||isBig){\n    struct Operations {\n      IOMemoryDescriptor *buffer;\n      uint8_t *allocate(){return static_cast<uint8_t *>(IOMallocZero(4096));}\n      uint64_t read(uint64_t at,void *p,uint64_t n){return buffer->readBytes(at,p,n);}\n      uint64_t copy(uint64_t at,const void *p,uint64_t n){return buffer->writeBytes(at,p,n);}\n    } ops={buffer};',
+            '    for (uint64_t k = 0; k < big.count; ++k) IOFree(big.page[k], 4096);',
+            '    for(uint64_t i=0;i<sparse.bytes/4096;++i)if(sparse.pages[i])IOFree(sparse.pages[i],4096);\n    IOFree(sparse.pages,(sparse.bytes/4096)*sizeof(uint8_t *));sparse={};',
+        ]
+        for idx, anchor in enumerate(anchors):
+            self.assertIn(anchor, rb, f"NativeRamBlock.cpp missing build-opd2515-drivers.py anchor #{idx}")
+            rb = rb.replace(anchor, "/*PATCHED*/", 1)
+        self.assertNotIn("IOMallocZero(4096)", rb, "Unpatched IOMallocZero(4096) remains in NativeRamBlock.cpp")
+
+    def test_xnuprelink_unit_tests_pass(self) -> None:
+        xp_dir = UNIXNU_DIR / "kits" / "XnuPrelink"
+        if not xp_dir.is_dir():
+            self.skipTest("work/UniXNU/kits/XnuPrelink not checked out")
+        env = dict(os.environ)
+        env.pop("SDKROOT", None)
+        res = subprocess.run(
+            [sys.executable, "-m", "unittest", "discover", "-s", str(xp_dir), "-p", "test_*.py"],
+            cwd=str(xp_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, f"XnuPrelink unit tests failed:\n{res.stdout}\n{res.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

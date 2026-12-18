@@ -1,0 +1,654 @@
+diff --git a/README.md b/README.md
+index 86e2510..6dbaeea 100644
+--- a/README.md
++++ b/README.md
+@@ -1,81 +1,7 @@
+ # XnuPrelink
+ 
+-XNU kernelcache prelink and ABI inspection.
++XNU kernelcache and `MH_FILESET` prelink emitter and ABI inspection toolkit for UniXNU.
+ 
+-used by the kernel build and the sheng payload step.
++- Supports dynamic 16 KiB (`0x4000`) and 4 KiB (`0x1000`) page-size segment layout, `MH_FILESET` collection rebasing, interior symbol addend binding (including `FairPlayIOKit` and AMFI), and pruning of unprelinked `IOKitPersonalities`.
+ 
+ Build and interface details: [documentation](https://unixnu.com/drivers/xnu-prelink). Component sources and dependencies: [catalog](https://unixnu.com/reference/components).
+-
+-`emit_prelink.py` selects the fileset path for an `MH_FILESET` input. It
+-generates a function/data pairing with `fileset_match.py`, or reads one from
+-`--fileset-map FILE`. Both input hashes must match before an existing map can
+-be reused. The ordinary ARM64 prelink interface remains available.
+-
+-The fileset emitter places the collection root at the native kernel's link
+-address, marks the copied kernel as a fileset member, rebases metadata and
+-keeps only the selected roots and their dependencies in the fileset index.
+-The legacy `--slide` value does not apply to filesets. Rebuilt chains use
+-virtual offsets, including across native BSS gaps.
+-
+-`fileset_layout.py` places native segments in space freed by the replaced
+-kernel and omitted entries. Code follows retained kext code; constants and
+-data precede their kext ranges as required by XNU's `arm_vm_init`.
+-`fileset_segmented.py` applies native split-segment v2 records, rebuilds root
+-fixups and function starts, and recomputes corecrypto's HMAC over relocated
+-code. Segment collisions and unsupported relocation kinds stop emission.
+-Adapters that call retained kext code use a native `BTI c; B` stub and an
+-`N_ABS` symbol named `<stub>.original` at the fixed collection target. The
+-linker emits no split-segment record for this branch. The emitter therefore
+-recomputes its displacement after native placement, checks the declared target
+-against the linked instruction and retained executable ranges, and records each
+-binding in `native_original_branches`. Builders must not subtract a cached
+-native-text slide. Stale targets, missing stubs and out-of-range branches stop
+-emission. Absolute data pointers in GOT entries retain their collection values.
+-The native input executable is unchanged.
+-
+-Maps carry a matcher version as well as input hashes. The integrated CLI
+-regenerates outdated caches. Reviewed symbol anchors in `fixtures/` include
+-function hashes and identification evidence. Other matches use code, data
+-operands and identified vtables. A `.cold` error path is not substituted for
+-its parent function. Link order alone does not bind ambiguous functions.
+-The 24A446 fixture also preserves 23 imported identities from the retained
+-RELEASE-LTO pairing and its matching boot image, plus corecrypto's `kprintf`
+-import. The fixture records those inputs and pins each original function's
+-bytes; native addresses are resolved again by symbol after every build.
+-The fixture also identifies 13 previously missing vnode operation descriptors by
+-`vdesc_name`, four metaclass pointer slots by their chained targets, and the
+-`gIODTPHandleKey` and `audio_active` globals by their source consumers. Unbound
+-vnode descriptors can make APFS registration read a zone field as an operation
+-index in `vfs_fsadd`; they must resolve to the native descriptors initialized by
+-VFS, not preserve old collection data addresses.
+-
+-The comparison recognizes complete compiler-inserted PAC failure checks and
+-preserves branch geometry when comparing bodies. Native code keeps those checks.
+-Both emission entry points reject maps produced by outdated matching code.
+-`emit_prelink.py --fileset-reference FILE` accepts a symbol-bearing comparison
+-kernel, such as a RELEASE build with LTO. Unique code matches may supply an
+-unambiguous symbol name in the actual native kernel. Reference addresses are
+-never emitted; compiler-generated names and graph-only guesses do not transfer.
+-The map records the comparison image hash. The standalone matcher calls this
+-option `--reference-kernel FILE`.
+-
+-Missing mappings stop output and are listed in the JSON report beside the
+-requested image. `--allow-missing` explicitly permits an experimental image
+-with unresolved references. Pairings are inferred from stripped code;
+-successful emission and structural checks do not establish ABI or boot
+-compatibility.
+-
+-In the UniXNU build driver, `unixnu kernel --skip-prelink` builds and stages
+-the native executable as `kernel.macho`. `unixnu prelink --skip-prelink`
+-stages an existing build. This path copies the native bytes unchanged and
+-does not fetch a kernelcache or add its kexts. Its adjacent JSON record marks
+-the output as `native-only`; payload arguments and loader support are separate.
+-
+-The lower-level `fileset_emit.py` accepts `--map FILE`, `--output FILE`,
+-`--report FILE` and repeated `--root BUNDLE_ID` arguments. Run host regressions
+-with `python3 -m unittest discover -p 'test_*.py'`.
+-
+-The 24A446 fixture also pins `IOCircularDataQueueCopyLatest` and `get_aiotask`.
+-A complete rebuild of the native adapter archives changed the RELEASE reference
+-layout and lost these two order-based matches. Their original function digests,
+-source consumers and accessor/copy semantics are recorded in the fixture.
+diff --git a/emit_prelink.py b/emit_prelink.py
+index 173c741..69e209c 100644
+--- a/emit_prelink.py
++++ b/emit_prelink.py
+@@ -28,8 +28,8 @@
+              '__PLK_DATA_CONST': '__DATA_CONST', '__PRELINK_DATA': '__DATA'}
+ 
+ 
+-def align(value):
+-    return (value + 4095) & ~4095
++def align(value, page_size=4096):
++    return (value + page_size - 1) & ~(page_size - 1)
+ 
+ 
+ def to_xml(value):
+@@ -104,7 +104,7 @@ def instruction_inventory(original_data, parent, modules):
+                     continue
+                 target, page = decoded
+                 if page:
+-                    internal = any((s['va'] & ~4095) <= target < align(s['va'] + s['size']) for s in extents)
++                    internal = any((s['va'] & ~4095) <= target < align(s['va'] + s['size'], 4096) for s in extents)
+                 else:
+                     internal = any(s['va'] <= target < s['va'] + s['size'] for s in extents)
+                 if not internal:
+@@ -114,8 +114,8 @@ def instruction_inventory(original_data, parent, modules):
+             'register_dataflow_qualified': False}
+ 
+ 
+-def emit(native_data, original_data, roots, slide, early_security_init=None):
+-    report = plan(native_data, original_data, roots, slide)
++def emit(native_data, original_data, roots, slide, early_security_init=None, page_size=4096):
++    report = plan(native_data, original_data, roots, slide, page_size=page_size)
+     native, original = macho(native_data), macho(original_data)
+     marker = [address for address, names in exports(native_data, native).items()
+               if '_kalloc_sparse_prelink_index_version' in names]
+@@ -158,15 +158,15 @@ def emit(native_data, original_data, roots, slide, early_security_init=None):
+     new_segments = []
+ 
+     def append_segment(name, va, blob, size, protection):
+-        if va % 4096 or size % 4096 or len(blob) > size:
+-            raise ValueError('Coalesced segment must have native 4K alignment')
++        if va % page_size or size % page_size or len(blob) > size:
++            raise ValueError(f'Coalesced segment must have native {page_size // 1024}K alignment')
+         if any(s['size'] and va < s['va'] + s['size'] and s['va'] < va + size
+                for s in [*native['segments'], *new_segments]):
+             raise ValueError('Coalesced segment collides with existing mapping')
+         placeholder = next((s for s in native['segments'] if s['name'] == name), None)
+         if placeholder is None or placeholder['size'] or len(placeholder['sections']) != 1:
+             raise ValueError(f'Expected one empty native {name} segment/section')
+-        fileoff = align(len(output))
++        fileoff = align(len(output), page_size)
+         output.extend(bytes(fileoff - len(output)))
+         output.extend(blob)
+         output.extend(bytes(size - len(blob)))
+@@ -268,8 +268,8 @@ def new_offset(address, length):
+                     '_PrelinkLinkKASLROffsets': struct.pack(f'<{len(offsets) + 1}I', len(offsets), *offsets),
+                     '_PrelinkKCID': hashlib.sha256(native_data + original_data).digest()[:16]}
+     xml = ET.tostring(to_xml(new_metadata), encoding='utf-8').replace(b' />', b'/>') + b'\0'
+-    info_va = align(max(s['va'] + s['size'] for s in native['segments'] if s['size']))
+-    append_segment('__PRELINK_INFO', info_va, xml, align(len(xml)), 3)
++    info_va = align(max(s['va'] + s['size'] for s in native['segments'] if s['size']), page_size)
++    append_segment('__PRELINK_INFO', info_va, xml, align(len(xml), page_size), 3)
+     # Expand the existing command in verified Mach-O header padding; mapped
+     # payload offsets and all original kernel/component instruction bytes stay put.
+     commands = []
+@@ -319,6 +319,8 @@ def main():
+     parser.add_argument('--fileset-reference', type=Path, help='symbol-bearing comparison kernel for fileset matching')
+     parser.add_argument('--allow-missing', action='store_true',
+                         help='MH_FILESET only: emit an experimental image with incomplete mappings')
++    parser.add_argument('--page-size', type=lambda value: int(value, 0), choices=(4096, 16384), default=None,
++                        help='target kernel page size in bytes (4096 or 16384; auto-detected for MH_FILESET)')
+     args = parser.parse_args()
+     if args.output.exists():
+         raise SystemExit('Refuse to overwrite an existing candidate')
+@@ -368,7 +370,8 @@ def main():
+         # a stale address. Data references still have no such fallback.
+         stub_symbol = '_unixnu_fileset_unmapped' if args.allow_missing else None
+         image, report = emit_images(original_data, native_data, pairing, args.root,
+-                                    stub_symbol=stub_symbol, early_security_init=initializers or None)
++                                    stub_symbol=stub_symbol, early_security_init=initializers or None,
++                                    page_size=args.page_size)
+         report.update(kernelcache=str(args.prelinked.resolve()), native=str(args.kernel.resolve()),
+                       map=str(map_path.resolve()))
+         # Filesets use the native link address so early XNU can find their root.
+@@ -377,7 +380,8 @@ def main():
+         return
+     if args.fileset_map or args.fileset_reference or args.allow_missing:
+         parser.error('--fileset-map, --fileset-reference and --allow-missing require an MH_FILESET input')
+-    image, report = emit(native_data, original_data, args.root, args.slide, initializers)
++    image, report = emit(native_data, original_data, args.root, args.slide, initializers,
++                         page_size=args.page_size or 4096)
+     args.output.parent.mkdir(parents=True, exist_ok=True)
+     args.output.write_bytes(image)
+     args.output.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n')
+diff --git a/fileset_emit.py b/fileset_emit.py
+index d48d10f..bf1cdd7 100755
+--- a/fileset_emit.py
++++ b/fileset_emit.py
+@@ -252,9 +252,10 @@ def pages(self, name):
+ 
+ 
+ class Emit:
+-    def __init__(self, cache, native, pairs, closure=None):
++    def __init__(self, cache, native, pairs, closure=None, page_size=None):
+         self.data = bytearray(cache.data)
+         self.cache, self.native, self.pairs = cache, native, pairs
++        self.page_size = page_size
+         _, at = cache.entries['com.apple.kernel']
+         self.old = Image(bytes(cache.data), at)
+         self.old_ranges = ranges(self.old.segments)
+@@ -695,7 +696,7 @@ def validate_map(raw, native_data, payload):
+     return expected
+ 
+ 
+-def emit_images(raw, native_data, payload, roots, stub_symbol=None, early_security_init=None):
++def emit_images(raw, native_data, payload, roots, stub_symbol=None, early_security_init=None, page_size=None):
+     inputs = validate_map(raw, native_data, payload)
+     from fileset_match import MATCHER_VERSION, matcher_signature
+     from fileset_names import expected_signature
+@@ -715,7 +716,7 @@ def emit_images(raw, native_data, payload, roots, stub_symbol=None, early_securi
+         cache, native.base, closure, early_security_init, set(roots))
+     pairs = {(address + collection_slide) & MASK64: target for address, target in pairs.items()}
+     from fileset_segmented import SegmentedEmit
+-    emit = SegmentedEmit(cache, native, pairs, closure)
++    emit = SegmentedEmit(cache, native, pairs, closure, page_size=page_size)
+     emit.site_pairs = reviewed_sites(inputs, native, collection_slide)
+     emit.stub, emit.stubbed = None, defaultdict(Counter)
+     emit.old_starts = set(emit.old.function_starts())
+@@ -747,6 +748,7 @@ def emit_images(raw, native_data, payload, roots, stub_symbol=None, early_securi
+         'stub_symbol': stub_symbol,
+         'personalities_dropped': dropped_personalities,
+         'early_security_init': {k: hex(v) for k, v in (early_security_init or {}).items()},
++        'page_size': emit.layout.page_size,
+         'missing_address_space': 'output collection',
+         'mapping_complete': not bool(emit.missing), 'runtime_qualified': False, 'loadable': False,
+         'candidate_bytes': len(image), 'candidate_sha256': hashlib.sha256(image).hexdigest(),
+@@ -797,6 +799,8 @@ def main():
+                         help='native function that receives calls to unmapped original kernel functions')
+     parser.add_argument('--early-security-init', action='append', default=[], metavar='BUNDLE=ORIGINAL_VA',
+                         help='original registration routine OSKext runs after this component starts')
++    parser.add_argument('--page-size', type=lambda value: int(value, 0), choices=(0x1000, 0x4000), default=None,
++                        help='target kernel page size in bytes (4096 or 16384; auto-detected by default)')
+     args = parser.parse_args()
+     early = {}
+     for item in args.early_security_init:
+@@ -804,7 +808,7 @@ def main():
+         early[identifier] = int(address, 0)
+     payload = json.loads(Path(args.map).read_text())
+     image, report = emit_images(Path(args.kernelcache).read_bytes(), Path(args.native).read_bytes(),
+-                                payload, args.root, args.unmapped_stub, early)
++                                payload, args.root, args.unmapped_stub, early, page_size=args.page_size)
+     report.update(kernelcache=str(Path(args.kernelcache).resolve()), native=str(Path(args.native).resolve()),
+                   map=str(Path(args.map).resolve()))
+     write_candidate(image, report, args.output, args.report or Path(args.output).with_suffix('.json'),
+diff --git a/fileset_layout.py b/fileset_layout.py
+index 384818e..0c5a57d 100644
+--- a/fileset_layout.py
++++ b/fileset_layout.py
+@@ -7,6 +7,7 @@
+ import struct
+ 
+ PAGE = 0x4000
++VALID_PAGE_SIZES = (0x1000, 0x4000)
+ MASK64 = (1 << 64) - 1
+ 
+ 
+@@ -14,6 +15,34 @@ def align(value, alignment=PAGE):
+     return (value + alignment - 1) & -alignment
+ 
+ 
++def detect_page_size(cache=None, native=None):
++    """Infer target kernel page size (0x4000 or 0x1000) from Mach-O fixups or segment alignment."""
++    for image in (native, cache):
++        if image is None or not hasattr(image, 'command') or not hasattr(image, 'data'):
++            continue
++        found = image.command(0x80000034)  # LC_DYLD_CHAINED_FIXUPS
++        if found is None:
++            continue
++        dataoff, _ = struct.unpack_from('<II', image.data, found[0] + 8)
++        _, starts_offset, _, _, _, _, _ = struct.unpack_from('<7I', image.data, dataoff)
++        table = dataoff + starts_offset
++        count, = struct.unpack_from('<I', image.data, table)
++        for index in range(count):
++            relative, = struct.unpack_from('<I', image.data, table + 4 + 4 * index)
++            if not relative:
++                continue
++            _, page_size, _, _, _, _ = struct.unpack_from('<IHHQIH', image.data, table + relative)
++            if page_size in VALID_PAGE_SIZES:
++                return page_size
++    for image in (native, cache):
++        if image is None or not hasattr(image, 'segments'):
++            continue
++        non_zero = [s for s in image.segments if s.get('size') and s.get('name') != '__LINKEDIT']
++        if non_zero and any((s['va'] % PAGE) or (s['size'] % PAGE) for s in non_zero):
++            return 0x1000
++    return PAGE
++
++
+ def split_references(image):
+     found = image.command(0x1e)
+     if found is None:
+@@ -71,9 +100,12 @@ def encode_uleb(value):
+ 
+ class Layout:
+     """Fit native segments around retained kexts, preserving their relative addresses."""
+-    def __init__(self, cache, native, closure):
++    def __init__(self, cache, native, closure, page_size=None):
+         from kc_image import Image
+         self.cache, self.native = cache, native
++        self.page_size = detect_page_size(cache, native) if page_size is None else page_size
++        if self.page_size not in VALID_PAGE_SIZES:
++            raise ValueError(f'Unsupported page size: {self.page_size:#x}')
+         self.roots = {s['name']: dict(s) for s in cache.segments}
+         self.occupied = []
+         self.retained_code = []
+@@ -86,17 +118,13 @@ def __init__(self, cache, native, closure):
+                 if segment['name'] == '__TEXT_EXEC' and segment['filesize']:
+                     self.retained_code.append((segment['va'], segment['va'] + segment['filesize'], name))
+         self.placements = {}
++        self.mapped = {}
+         self.cursor = align(max(len(cache.data), max(s['va'] + s['size'] - cache.base
+                                                   for s in cache.segments)))
+         # Native __TEXT (the entry's header, constants and strings) goes into a hole of the original __PRELINK_TEXT. The linker
+         # pads the segment to a 16 KiB multiple, and a retained kext may begin inside that padding: the hole only has to hold the
+-        # segment's sections, and the segment is then mapped as the whole 4 KiB pages below the next retained segment.
+-        used = self.used('__TEXT')
+-        self.reserve('__TEXT', self.hole('__PRELINK_TEXT', used))
+-        room = self.room('__PRELINK_TEXT', self.placements['__TEXT'])
+-        self.mapped = {'__TEXT': min(self.segment('__TEXT')['size'], room // 0x1000 * 0x1000)}
+-        if used > self.mapped['__TEXT']:
+-            raise ValueError(f'No room for {used:#x} bytes in __PRELINK_TEXT: {self.mapped["__TEXT"]:#x} bytes of whole pages are free')
++        # segment's sections, and the segment is then mapped as the whole kernel pages (page_size) below the next retained segment.
++        self.place_text()
+         const = self.roots['__DATA_CONST']
+         self.reserve('__DATA_CONST', const['va'])
+         self.reserve('__LASTDATA_CONST', align(self.end('__DATA_CONST')))
+@@ -112,10 +140,14 @@ def __init__(self, cache, native, closure):
+         # The old kernel boot segment and prelink XML are replaceable, provided
+         # no retained kext uses them. Move XML into its own mapping below.
+         if code_end > self.roots['__DATA']['va']:
+-            raise ValueError('Native code would collide with collection data')
++            raise ValueError(
++                f'Native code would collide with collection data: '
++                f'code_end={code_end:#x} > data_va={self.roots["__DATA"]["va"]:#x} '
++                f'(excess={code_end - self.roots["__DATA"]["va"]:#x})'
++            )
+         self.roots.pop('__TEXT_BOOT_EXEC', None)
+         code['size'] = code['filesize'] = code_end - code['va']
+-        self.reserve('__DATA', self.roots['__DATA']['va'])
++        data_deferred = self.place_data()
+         link = self.roots['__LINKEDIT']
+         for name in ('__LINKINFO', '__LINKEDIT'):
+             self.reserve(name, self.allocate(self.segment(name)['size']))
+@@ -136,6 +168,12 @@ def __init__(self, cache, native, closure):
+             self.reserve(name, address)
+             self.roots[name] = dict(segment, va=address, fileoff=address-cache.base,
+                                     filesize=segment['size'])
++        if data_deferred:
++            segment = self.segment('__DATA')
++            address = self.allocate(segment['size'])
++            self.reserve('__DATA', address)
++            self.roots['__NATIVE_DATA'] = dict(segment, name='__NATIVE_DATA', va=address,
++                                               fileoff=address - cache.base, filesize=segment['size'])
+         # Zero-sized markers have distinct semantics even when their old
+         # addresses alias a real segment. Relocate them by section ordinal.
+         for segment in native.segments:
+@@ -148,6 +186,47 @@ def __init__(self, cache, native, closure):
+         self.size = self.cursor
+         self.validate()
+ 
++    def place_data(self):
++        """Place native __DATA in a file-backed free hole of root __DATA, or defer to a dedicated RW root segment."""
++        size = self.segment('__DATA')['size']
++        data_root = self.roots['__DATA']
++        try:
++            address = self.hole('__DATA', size)
++        except ValueError:
++            return True
++        if address + size > data_root['va'] + data_root.get('filesize', data_root['size']):
++            return True
++        self.reserve('__DATA', address)
++        return False
++
++    def place_text(self):
++        """Place native __TEXT in __PRELINK_TEXT.
++
++        Prefer a hole that holds whole kernel pages (page_size) below the next
++        retained kext. If __PRELINK_TEXT has no hole wide enough for full
++        page_size padding (as in coalesced collections where retained kext
++        __TEXT headers pack at sub-page offsets inside the same read-only root
++        mapping), fall back to fitting the used sections on whole 4 KiB pages
++        below the next retained segment.
++        """
++        page_size = getattr(self, 'page_size', PAGE)
++        used = self.used('__TEXT')
++        needed = align(used, page_size)
++        try:
++            address = self.hole('__PRELINK_TEXT', needed)
++            granularity = page_size
++        except ValueError:
++            if page_size == 0x1000:
++                raise
++            address = self.hole('__PRELINK_TEXT', used)
++            granularity = 0x1000
++        self.reserve('__TEXT', address)
++        room = self.room('__PRELINK_TEXT', address)
++        self.mapped['__TEXT'] = min(self.segment('__TEXT')['size'], room // granularity * granularity)
++        if used > self.mapped['__TEXT']:
++            raise ValueError(f'No room for {used:#x} bytes in __PRELINK_TEXT: {self.mapped["__TEXT"]:#x} bytes of whole pages are free')
++        return used, room
++
+     def segment(self, name):
+         return next(s for s in self.native.segments if s['name'] == name)
+ 
+@@ -223,6 +302,7 @@ def file(self, old_offset, length=1):
+         return self.placements[segment['name']] - self.cache.base + old_offset - segment['fileoff']
+ 
+     def validate(self):
++        page_size = getattr(self, 'page_size', PAGE)
+         placed = []
+         for segment in self.native.segments:
+             if not segment['size']:
+@@ -230,8 +310,24 @@ def validate(self):
+             begin, end = self.placements[segment['name']], self.end(segment['name'])
+             if begin % PAGE:
+                 raise ValueError('Unaligned native segment')
++            if segment['name'] == '__TEXT':
++                if (end - begin) % 0x1000:
++                    raise ValueError('Native __TEXT mapped span is not page-aligned')
++                prelink_root = self.roots.get('__PRELINK_TEXT')
++                in_prelink = (prelink_root is not None and
++                              prelink_root['va'] <= begin and end <= prelink_root['va'] + prelink_root['size'])
++                if not in_prelink:
++                    if (end - begin) % page_size:
++                        raise ValueError('Native __TEXT mapped span is not page-aligned')
++                    text_start_page = begin // page_size
++                    text_end_page = (end + page_size - 1) // page_size
++                    for b, e in self.occupied:
++                        occ_start_page = b // page_size
++                        occ_end_page = (e + page_size - 1) // page_size
++                        if text_start_page < occ_end_page and occ_start_page < text_end_page:
++                            raise ValueError('Native __TEXT shares a kernel page with a retained segment')
+             if any(begin < e and b < end for b, e in self.occupied + placed):
+-                raise ValueError(f'Native {segment["name"]} overlaps a retained segment')
++                raise ValueError(f'Native {segment["name"]} ({begin:#x}..{end:#x}) overlaps a retained segment')
+             if not any(s['va'] <= begin and end <= s['va'] + s['size'] for s in self.roots.values()):
+                 raise ValueError(f'Native {segment["name"]} is outside collection mappings')
+             placed.append((begin, end))
+diff --git a/fileset_segmented.py b/fileset_segmented.py
+index 00ae54b..f82e56b 100644
+--- a/fileset_segmented.py
++++ b/fileset_segmented.py
+@@ -32,7 +32,8 @@ def rebind(self, target, site):
+         return self.layout.translate(native)
+ 
+     def place_kernel(self):
+-        self.layout = Layout(self.cache, self.native, self.closure)
++        self.layout = Layout(self.cache, self.native, self.closure, page_size=getattr(self, 'page_size', None))
++        self.report['page_size'] = self.layout.page_size
+         self.report['segment_layout'] = self.layout.describe()
+         self.fileoff = self.layout.placements['__TEXT'] - self.cache.base
+         self.data.extend(bytes(self.layout.size - len(self.data)))
+@@ -368,7 +369,7 @@ def patch_headers(self):
+         for name, segment in self.layout.roots.items():
+             if name in original_names:
+                 continue
+-            source = self.layout.segment(name)
++            source = self.layout.segment('__DATA' if name == '__NATIVE_DATA' else name)
+             maxprot, initprot = struct.unpack_from('<II', self.native.data, source['command_offset']+56)
+             rebuilt.append(struct.pack('<II16sQQQQIIII', LC_SEGMENT_64, 72, name.encode().ljust(16,b'\0'),
+                                        segment['va'], segment['size'], segment['fileoff'], segment['filesize'],
+diff --git a/native_prelink.py b/native_prelink.py
+index 3ff3095..3b5e096 100644
+--- a/native_prelink.py
++++ b/native_prelink.py
+@@ -127,9 +127,14 @@ def unique_kernel_binding(address, original_exports, native_by_name):
+     return next(iter(choices))
+ 
+ 
+-def plan(native_data, original_data, roots, slide):
+-    if slide % 4096:
+-        raise ValueError('Rebasing must preserve native 4K alignment')
++VALID_PAGE_SIZES = (4096, 16384)
++
++
++def plan(native_data, original_data, roots, slide, page_size=4096):
++    if page_size not in VALID_PAGE_SIZES:
++        raise ValueError(f'Unsupported page size: {page_size:#x}')
++    if slide % page_size:
++        raise ValueError(f'Rebasing must preserve native {page_size // 1024}K alignment')
+     native, original = macho(native_data), macho(original_data)
+     if native['kind'] != 2 or original['kind'] != 2:
+         raise ValueError('Expected MH_EXECUTE kernel images')
+@@ -239,7 +244,7 @@ def owner(address):
+                         'va': start + slide, 'size': end - start})
+     return {'native_sha256': hashlib.sha256(native_data).hexdigest(),
+             'original_sha256': hashlib.sha256(original_data).hexdigest(),
+-            'slide': slide, 'components': sorted(selected - codeless),
++            'slide': slide, 'page_size': page_size, 'components': sorted(selected - codeless),
+             'codeless_components': sorted(codeless), 'kernel_interfaces': sorted(interfaces),
+             'pointer_counts': dict(Counter(binding['kind'] for binding in bindings)),
+             'extents': extents, 'bindings': bindings, 'images_modified': False,
+@@ -252,9 +257,11 @@ def main():
+     parser.add_argument('--prelinked', required=True, type=Path)
+     parser.add_argument('--root', required=True, action='append')
+     parser.add_argument('--slide', required=True, type=lambda value: int(value, 0))
++    parser.add_argument('--page-size', type=lambda value: int(value, 0), choices=VALID_PAGE_SIZES, default=4096,
++                        help='target kernel page size in bytes (4096 or 16384)')
+     parser.add_argument('--output', required=True, type=Path)
+     args = parser.parse_args()
+-    report = plan(args.kernel.read_bytes(), args.prelinked.read_bytes(), args.root, args.slide)
++    report = plan(args.kernel.read_bytes(), args.prelinked.read_bytes(), args.root, args.slide, page_size=args.page_size)
+     args.output.parent.mkdir(parents=True, exist_ok=True)
+     args.output.write_text(json.dumps(report, indent=2) + '\n')
+     print(json.dumps({key: report[key] for key in ('components', 'kernel_interfaces', 'pointer_counts', 'loadable')}, indent=2))
+diff --git a/test_emit_prelink.py b/test_emit_prelink.py
+index 4d0c694..bc8f9e5 100644
+--- a/test_emit_prelink.py
++++ b/test_emit_prelink.py
+@@ -202,6 +202,11 @@ def test_refuse_missing_native_placeholder(self):
+         with self.assertRaisesRegex(ValueError, 'Expected one empty native'):
+             emit(native, original, ['test.component'], 0x4000)
+ 
++    def test_16k_alignment_rejects_4k_only_coalesced_segments(self):
++        native, original = images()
++        with self.assertRaisesRegex(ValueError, '16K alignment'):
++            emit(native, original, ['test.component'], 0x4000, page_size=0x4000)
++
+ 
+ if __name__ == '__main__':
+     unittest.main()
+diff --git a/test_fileset_layout.py b/test_fileset_layout.py
+index 79f137c..481303c 100644
+--- a/test_fileset_layout.py
++++ b/test_fileset_layout.py
+@@ -3,7 +3,8 @@
+ from types import SimpleNamespace
+ import unittest
+ 
+-from fileset_layout import split_references, encode_uleb, relocate_native, relocate_original_stubs, Layout
++from fileset_layout import (split_references, encode_uleb, relocate_native, relocate_original_stubs,
++                            Layout, detect_page_size)
+ 
+ 
+ def records(groups):
+@@ -111,9 +112,10 @@ def test_native_branch_relocation_checks_old_target_and_signed_range(self):
+ 
+ 
+ class TextPlacementTests(unittest.TestCase):
+-    """Native __TEXT is placed by its sections and mapped as whole 4 KiB pages below the next retained segment."""
+-    def layout(self, section_end, next_kext):
++    """Native __TEXT is placed by its sections and mapped as whole kernel pages below the next retained segment."""
++    def layout(self, section_end, next_kext, page_size=0x1000):
+         layout = object.__new__(Layout)
++        layout.page_size = page_size
+         layout.native = SimpleNamespace(
+             segments=[{'name': '__TEXT', 'va': 0x7004000, 'size': 0x1dc000, 'fileoff': 0, 'filesize': 0x1dc000},
+                       {'name': '__DATA', 'va': 0x9000000, 'size': 0x8000, 'fileoff': 0x200000, 'filesize': 0x8000}],
+@@ -126,22 +128,62 @@ def layout(self, section_end, next_kext):
+         return layout
+ 
+     def place(self, layout):
+-        used = layout.used('__TEXT')
+-        layout.reserve('__TEXT', layout.hole('__PRELINK_TEXT', used))
+-        room = layout.room('__PRELINK_TEXT', layout.placements['__TEXT'])
+-        layout.mapped = {'__TEXT': min(layout.segment('__TEXT')['size'], room // 0x1000 * 0x1000)}
+-        return used, room
++        return layout.place_text()
+ 
+     def test_sections_fit_where_the_padded_segment_does_not(self):
+-        layout = self.layout(section_end=0x1d80a8, next_kext=0x1db750)
++        layout = self.layout(section_end=0x1d80a8, next_kext=0x1db750, page_size=0x1000)
+         used, room = self.place(layout)
+         self.assertEqual((used, room), (0x1d80a8, 0x1db750))
+         self.assertEqual(layout.placements['__TEXT'], 0x104000)
+-        self.assertEqual(layout.span('__TEXT'), 0x1db000)          # whole pages, below the kext
++        self.assertEqual(layout.span('__TEXT'), 0x1db000)          # whole 4 KiB pages, below the kext
+         self.assertEqual(layout.end('__TEXT'), 0x104000 + 0x1db000)
+         self.assertEqual(layout.span('__DATA'), 0x8000)            # other segments keep their size
+         self.assertEqual(layout.used('__DATA'), 0x10)
+ 
++    def test_16k_text_never_shares_16k_page_with_adjacent_retained_kext(self):
++        # 0x1d80a8 needs 0x1dc000 of 16 KiB pages, which would overlap a kext starting at +0x1db750.
++        layout = self.layout(section_end=0x1d80a8, next_kext=0x1db750, page_size=0x4000)
++        used, room = self.place(layout)
++        self.assertEqual(used, 0x1d80a8)
++        self.assertEqual(layout.placements['__TEXT'], 0x300000)    # skips too-tight hole, places after kext
++        self.assertEqual(layout.span('__TEXT'), 0x1dc000)
++        # When no wider hole exists in read-only __PRELINK_TEXT, 16 KiB placement falls back to whole 4 KiB pages below the kext.
++        tight = self.layout(section_end=0x1d80a8, next_kext=0x1db750, page_size=0x4000)
++        tight.roots['__PRELINK_TEXT']['size'] = 0x200000
++        self.place(tight)
++        self.assertEqual(tight.placements['__TEXT'], 0x104000)
++        self.assertEqual(tight.span('__TEXT'), 0x1db000)
++        # If even whole 4 KiB pages below the next kext cannot hold the sections, placement still fails.
++        too_tight = self.layout(section_end=0x1db200, next_kext=0x1db750, page_size=0x4000)
++        too_tight.roots['__PRELINK_TEXT']['size'] = 0x200000
++        with self.assertRaisesRegex(ValueError, 'No room'):
++            self.place(too_tight)
++        # When sections fit in whole 16 KiB pages below the next kext, span rounds down to 16 KiB.
++        fits = self.layout(section_end=0x1d70a8, next_kext=0x1db750, page_size=0x4000)
++        self.place(fits)
++        self.assertEqual(fits.placements['__TEXT'], 0x104000)
++        self.assertEqual(fits.span('__TEXT'), 0x1d8000)
++        self.assertLess((fits.end('__TEXT') - 1) // 0x4000, (0x104000 + 0x1db750) // 0x4000)
++
++    def test_detect_page_size_infers_4k_and_16k_from_headers(self):
++        seg16 = SimpleNamespace(segments=[{'name': '__TEXT', 'va': 0x7004000, 'size': 0x10000}])
++        seg4 = SimpleNamespace(segments=[{'name': '__TEXT', 'va': 0x7004000, 'size': 0x5000}])
++        self.assertEqual(detect_page_size(None, seg16), 0x4000)
++        self.assertEqual(detect_page_size(None, seg4), 0x1000)
++        # Chained fixups table takes precedence over segment alignment.
++        blob = bytearray(0x100)
++        struct.pack_into('<II', blob, 8, 32, 64)                   # LC_DYLD_CHAINED_FIXUPS dataoff=32
++        struct.pack_into('<7I', blob, 32, 0, 28, 28, 28, 0, 1, 0)  # starts_offset=28 -> table=60
++        struct.pack_into('<2I', blob, 60, 1, 8)                    # 1 segment, rel=8 -> entry=68
++        struct.pack_into('<IHHQIH', blob, 68, 24, 0x4000, 8, 0, 0, 1)
++        fixup16 = SimpleNamespace(data=bytes(blob), command=lambda c: (0, 16) if c == 0x80000034 else None,
++                                  segments=seg4.segments)
++        self.assertEqual(detect_page_size(None, fixup16), 0x4000)
++        struct.pack_into('<IHHQIH', blob, 68, 24, 0x1000, 8, 0, 0, 1)
++        fixup4 = SimpleNamespace(data=bytes(blob), command=lambda c: (0, 16) if c == 0x80000034 else None,
++                                 segments=seg16.segments)
++        self.assertEqual(detect_page_size(None, fixup4), 0x1000)
++
+     def test_a_segment_with_room_keeps_its_linked_size(self):
+         layout = self.layout(section_end=0x1d80a8, next_kext=0x1e0000)
+         self.place(layout)
+@@ -153,5 +195,22 @@ def test_sections_past_the_free_run_are_refused(self):
+         with self.assertRaisesRegex(ValueError, 'No room'):
+             layout.hole('__PRELINK_TEXT', layout.used('__TEXT'))
+ 
++    def test_place_data_uses_later_hole_or_defers_when_root_data_is_tight(self):
++        layout = object.__new__(Layout)
++        layout.native = SimpleNamespace(
++            segments=[{'name': '__DATA', 'va': 0x9000000, 'size': 0x40000, 'fileoff': 0, 'filesize': 0x40000}],
++            sections=[])
++        layout.roots = {'__DATA': {'va': 0x500000, 'size': 0x100000}}
++        # Original kernel slot [0x500000..0x530000) is smaller than 0x40000, but [0x540000..0x600000) is free.
++        layout.occupied = [(0x530000, 0x540000)]
++        layout.placements, layout.mapped = {}, {}
++        self.assertFalse(layout.place_data())
++        self.assertEqual(layout.placements['__DATA'], 0x540000)
++        # When no hole in root __DATA fits, place_data defers to a dedicated RW root segment.
++        layout.occupied = [(0x530000, 0x5d0000)]
++        layout.placements = {}
++        self.assertTrue(layout.place_data())
++        self.assertNotIn('__DATA', layout.placements)
++
+ if __name__ == '__main__':
+     unittest.main()
+diff --git a/test_native_prelink.py b/test_native_prelink.py
+index 0925627..32211f7 100644
+--- a/test_native_prelink.py
++++ b/test_native_prelink.py
+@@ -128,6 +128,10 @@ def test_refuse_native_kernel_collision(self):
+     def test_refuse_misaligned_slide(self):
+         with self.assertRaisesRegex(ValueError, '4K alignment'):
+             plan(*fixture(), ['test.a'], 1)
++        with self.assertRaisesRegex(ValueError, '16K alignment'):
++            plan(*fixture(), ['test.a'], 0x1000, page_size=0x4000)
++        report = plan(*fixture(), ['test.a'], 0x4000, page_size=0x4000)
++        self.assertEqual(report['page_size'], 0x4000)
+ 
+     def test_refuse_arm64e(self):
+         data = bytearray(fixture()[0]); struct.pack_into('<I', data, 8, 2)

@@ -119,6 +119,24 @@ __attribute__((visibility("hidden"))) int native_ufs_store_read(uint64_t rel, ui
     return sm8845_ufs_read_blocks(gDataStore.openFirst + rel, blocks, dst) == 0 ? 1 : 0;
 }
 
+// Matches RamBlock's NativeUfsStoreRun ABI (upstream e073e06 pipelined readv).
+// Hidden visibility satisfies arm64e.kernel static resolution without weak-import fixups.
+struct NativeUfsStoreRun {
+    uint64_t rel;
+    uint32_t blocks;
+    void *dst;
+};
+
+__attribute__((visibility("hidden"))) int native_ufs_store_readv(const NativeUfsStoreRun *runs, uint32_t count) {
+    if (!runs && count) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!native_ufs_store_read(runs[i].rel, runs[i].blocks, runs[i].dst)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 __attribute__((visibility("hidden"))) int native_ufs_store_write(uint64_t rel, uint32_t blocks, const void *src) {
     if (__atomic_load_n(&gDataStore.openMode, __ATOMIC_ACQUIRE) != 2 || !src || !blocks ||
         rel >= gDataStore.openBlocks || blocks > gDataStore.openBlocks - rel) {

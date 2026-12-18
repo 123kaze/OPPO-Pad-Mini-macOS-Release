@@ -111,6 +111,18 @@ if [[ -d "$UNIXNU_DIR/drivers/DarwinBoot" ]]; then
   apply_series_idempotent "$UNIXNU_DIR/drivers/DarwinBoot" "$ROOT"/board/opd2515/patches/darwinboot/*.patch
 fi
 
+if [[ -d "$UNIXNU_DIR/kits/XnuPrelink" ]]; then
+  apply_series_idempotent "$UNIXNU_DIR/kits/XnuPrelink" "$ROOT"/board/opd2515/patches/xnuprelink/*.patch
+fi
+
+if [[ -d "$UNIXNU_DIR/drivers/RamBlock" ]]; then
+  apply_series_idempotent "$UNIXNU_DIR/drivers/RamBlock" "$ROOT"/board/opd2515/patches/ramblock/*.patch
+fi
+
+if [[ -d "$UNIXNU_DIR/kits/ArmSmmu4K" ]]; then
+  apply_series_idempotent "$UNIXNU_DIR/kits/ArmSmmu4K" "$ROOT"/board/opd2515/patches/armsmmu4k/*.patch
+fi
+
 if [[ "$WITH_ADRENOMETAL" -eq 1 && -d "$UNIXNU_DIR/drivers/AdrenoMetal" ]]; then
   apply_series_idempotent "$UNIXNU_DIR/drivers/AdrenoMetal" "$ROOT"/board/opd2515/patches/adrenometal/*.patch
 fi

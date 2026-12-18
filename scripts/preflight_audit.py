@@ -710,6 +710,26 @@ def gate_c_host_unit_test(
     if (ROOT / "scripts/extract_ipados27_golden.py").is_file():
         jobs.append(_run_golden)
 
+    kpatch_test = ROOT / "tests/test_unixnu_kernel_patches.py"
+    if kpatch_test.is_file():
+        kpatch_watched = [
+            ROOT / "board/opd2515/patches/xnu/series",
+            ROOT / "scripts/setup_build.sh",
+            ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
+            *sorted((ROOT / "board/opd2515/patches/xnu").glob("*.patch")),
+        ]
+        for sub in ("xnuprelink", "ramblock", "armsmmu4k"):
+            sub_dir = ROOT / "board/opd2515/patches" / sub
+            if sub_dir.is_dir():
+                kpatch_watched.extend(sorted(sub_dir.glob("*.patch")))
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_unixnu_kernel_patches",
+                kpatch_test,
+                kpatch_watched,
+            )
+        )
+
     if include_workspace_tests and WORKSPACE_ROOT != ROOT:
         ws_lease = WORKSPACE_ROOT / "tests/test_device_lease.py"
         if ws_lease.is_file():

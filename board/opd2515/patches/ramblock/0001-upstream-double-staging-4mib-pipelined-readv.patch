@@ -1,0 +1,280 @@
+diff --git a/DirectDisk.h b/DirectDisk.h
+index acc3066..be03abd 100644
+--- a/DirectDisk.h
++++ b/DirectDisk.h
+@@ -15,9 +15,22 @@
+ #include "SeedDisk.h"
+ #include "PersistOverlay.h"
+ 
++// Long changed runs of a read fan out over extra stage buffers (each stagePages pages): when the Store has
++// `bool readv(const DirectRun *runs, unsigned count)`, a run that fills the stage and is followed by more changed pages goes out together
++// with up to `extraCount` (at most kDirectMaxExtra) further runs in one call, which ShengUfs keeps in flight together, and the runs are
++// then copied in order. Without readv or extra stages every run is read on its own.
++struct DirectRun { uint64_t block; uint32_t count; uint8_t *dst; };
++static constexpr unsigned kDirectMaxExtra = 7;
++template<class T> struct DirectHasReadv {
++  template<class U> static char test(decltype(&U::readv));
++  template<class U> static long test(...);
++  static constexpr bool value = sizeof(test<T>(nullptr)) == 1;
++};
++
+ template<class Seed, class Store, class Buf, class Commit>
+-static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *stage, uint32_t stagePages, bool write,
+-                             uint64_t offset, uint64_t length, Buf &buf, bool *storeError, Commit &commit)
++static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *stage, uint32_t stagePages,
++                             uint8_t *const *extra, unsigned extraCount, bool write, uint64_t offset, uint64_t length, Buf &buf,
++                             bool *storeError, Commit &commit)
+ {
+   static const uint8_t zero[4096] = {};
+   *storeError = false;
+@@ -31,6 +44,34 @@ static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &stor
+       if (ov.has(index)) {
+         uint32_t n = 1;
+         while (n < stagePages && index + n <= lastIndex && ov.has(index + n)) ++n;
++        if constexpr (DirectHasReadv<Store>::value) {
++          if (extra && extraCount && n == stagePages && index + n <= lastIndex && ov.has(index + n)) {
++            const unsigned most = 1 + (extraCount < kDirectMaxExtra ? extraCount : kDirectMaxExtra);
++            DirectRun runs[1 + kDirectMaxExtra];
++            unsigned count = 0;
++            uint64_t next = index + n;
++            runs[count++] = {persist::pageBlock(ov.pages, index), n, stage};
++            while (count < most && next <= lastIndex && ov.has(next)) {
++              uint32_t m = 1;
++              while (m < stagePages && next + m <= lastIndex && ov.has(next + m)) ++m;
++              runs[count] = {persist::pageBlock(ov.pages, next), m, extra[count - 1]};
++              ++count;
++              next += m;
++            }
++            if (!store.readv(runs, count)) { *storeError = true; break; }
++            bool shortCopy = false;
++            for (unsigned k = 0; k < count && !shortCopy; ++k) {
++              const uint64_t from = k == 0 ? skip : 0;
++              uint64_t avail = (uint64_t) runs[k].count * 4096 - from;
++              if (avail > length - done) avail = length - done;
++              const uint64_t got = buf.copy(done, runs[k].dst + from, avail);
++              done += got;
++              shortCopy = got != avail;
++            }
++            if (shortCopy) break;
++            continue;
++          }
++        }
+         if (!store.read(persist::pageBlock(ov.pages, index), n, stage)) { *storeError = true; break; }
+         uint64_t avail = (uint64_t) n * 4096 - skip;
+         if (avail > length - done) avail = length - done;
+@@ -70,6 +111,13 @@ static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &stor
+   return done;
+ }
+ 
++template<class Seed, class Store, class Buf, class Commit>
++static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *stage, uint32_t stagePages, bool write,
++                             uint64_t offset, uint64_t length, Buf &buf, bool *storeError, Commit &commit)
++{
++  return directDiskIO(seed, ov, store, stage, stagePages, nullptr, 0, write, offset, length, buf, storeError, commit);
++}
++
+ template<class Store> struct DirectCommit {
+   persist::Overlay &ov; Store &store;
+   bool operator()(uint64_t index, uint32_t count) { return ov.commitRun(store, index, count); }
+@@ -81,3 +129,11 @@ static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &stor
+   DirectCommit<Store> commit = {ov, store};
+   return directDiskIO(seed, ov, store, stage, stagePages, write, offset, length, buf, storeError, commit);
+ }
++template<class Seed, class Store, class Buf>
++static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *stage, uint32_t stagePages,
++                             uint8_t *const *extra, unsigned extraCount, bool write, uint64_t offset, uint64_t length, Buf &buf,
++                             bool *storeError)
++{
++  DirectCommit<Store> commit = {ov, store};
++  return directDiskIO(seed, ov, store, stage, stagePages, extra, extraCount, write, offset, length, buf, storeError, commit);
++}
+diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
+index 070c60b..1e6c5cf 100644
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -2,6 +2,7 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/storage/IOBlockStorageDevice.h>
+ #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
++#include <IOKit/IOKitKeys.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSDictionary.h>
+@@ -41,6 +42,9 @@ uint8_t native_ram_block_seed_sha256[32];
+ unsigned native_ufs_store_mode(void) __attribute__((weak_import));
+ int native_ufs_store_open(uint64_t, uint64_t *, const char **) __attribute__((weak_import));
+ int native_ufs_store_read(uint64_t, uint32_t, void *) __attribute__((weak_import));
++// Several runs of the store window at once (ShengUfs keeps them in flight together); its layout is ShengUfs's NativeUfsStoreRun.
++struct NativeUfsStoreRun { uint64_t rel; uint32_t blocks; void *dst; };
++int native_ufs_store_readv(const NativeUfsStoreRun *, uint32_t) __attribute__((weak_import));
+ int native_ufs_store_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
+ // Write without forced unit access (the device's write cache may hold it until native_ufs_store_sync). Present: write back.
+ int native_ufs_store_write_cached(uint64_t, uint32_t, const void *) __attribute__((weak_import));
+@@ -78,14 +82,16 @@ class NativeRamBlock : public IOBlockStorageDevice {
+   uint8_t seedHash[32] = {};
+   persist::Overlay overlay;
+   uint8_t *overlayBits = nullptr, *stage = nullptr;   // stage: kStagePages pages, one write or read run
+-  static constexpr uint32_t kStagePages = 32;
++  static constexpr uint32_t kStagePages = 64;
+   // Direct mode runs requests concurrently; only a request's own state is unshared:
+   //  - a staging buffer from the pool (stage is its first entry), taken for the request;
+   //  - a write holds its page range (writes to the same pages never overlap; a partial page is read, merged and written back) and the
+   //    flush lock shared; a flush holds it exclusive, so every bit it writes names a page the sync before it made durable;
+   //  - bitLock serializes Overlay::commitRun (bits, their bitmap blocks in write through, the dirty marks) and the flush timer state.
+   // Lock order: page range, flush lock, bitLock; flushMutex before the flush lock. Reads take none of them.
+-  static constexpr uint32_t kStagePool = 8, kRanges = 16;
++  static constexpr uint32_t kStagePool = 16, kRanges = 32;
++  static constexpr uint64_t kMaxTransferBytes = 4ull << 20;   // the request size published to IOBlockStorageDriver
++  static constexpr unsigned kReadExtra = 3;   // extra stage buffers one read may borrow: 4 store runs in flight (ShengUfs kReadPipe)
+   uint8_t *stagePool[kStagePool] = {};
+   uint32_t stageFree = 0, stageCount = 0;
+   IOLock *poolLock = nullptr, *rangeLock = nullptr, *bitLock = nullptr, *flushMutex = nullptr;
+@@ -107,6 +113,17 @@ class NativeRamBlock : public IOBlockStorageDevice {
+   struct StoreOps {
+     bool cached = false;
+     bool read(uint64_t b, uint32_t n, void *d) { __atomic_fetch_add(&native_data_persist_loaded, n, __ATOMIC_RELAXED); return native_ufs_store_read(b, n, d); }
++    bool readv(const DirectRun *runs, unsigned count) {
++      if (!&native_ufs_store_readv || count > 1 + kDirectMaxExtra) {
++        for (unsigned k = 0; k < count; ++k) if (!read(runs[k].block, runs[k].count, runs[k].dst)) return false;
++        return true;
++      }
++      NativeUfsStoreRun out[1 + kDirectMaxExtra];
++      uint32_t blocks = 0;
++      for (unsigned k = 0; k < count; ++k) { out[k] = {runs[k].block, runs[k].count, runs[k].dst}; blocks += runs[k].count; }
++      __atomic_fetch_add(&native_data_persist_loaded, blocks, __ATOMIC_RELAXED);
++      return native_ufs_store_readv(out, count) != 0;
++    }
+     bool write(uint64_t b, uint32_t n, const void *s) { return cached ? native_ufs_store_write_cached(b, n, s) : native_ufs_store_write(b, n, s); }
+     bool sync() { return native_ufs_store_sync(); }
+   };
+@@ -165,6 +182,18 @@ class NativeRamBlock : public IOBlockStorageDevice {
+     IOLockUnlock(poolLock);
+     return stagePool[k];
+   }
++  // A stage buffer only when one is free now (the extra stages of a read: a reader must not wait for buffers other readers hold).
++  uint8_t *tryTakeStage() {
++    IOLockLock(poolLock);
++    uint8_t *buffer = nullptr;
++    if (stageFree) {
++      const unsigned k = static_cast<unsigned>(__builtin_ctz(stageFree));
++      stageFree &= ~(1u << k);
++      buffer = stagePool[k];
++    }
++    IOLockUnlock(poolLock);
++    return buffer;
++  }
+   void giveStage(uint8_t *buffer) {
+     IOLockLock(poolLock);
+     for (unsigned k = 0; k < stageCount; ++k) if (stagePool[k] == buffer) stageFree |= 1u << k;
+@@ -428,6 +457,17 @@ bool NativeRamBlock::start(IOService *provider)
+   }
+   OSSafeReleaseNULL(medium);
+   OSSafeReleaseNULL(characteristics);
++  // Transfer limits for IOBlockStorageDriver, which otherwise splits every request into 256 blocks (128 KiB): each piece pays the
++  // storage stack, the gate and a store command of its own. This device copies through its stage buffers and never DMAs from the
++  // caller's memory, so 4 MiB requests in any number of segments are fine; the store still sees runs of at most kStagePages pages.
++  static const struct { const char *key; uint64_t value; } kLimits[] = {
++    {kIOMaximumBlockCountReadKey, kMaxTransferBytes / 512}, {kIOMaximumBlockCountWriteKey, kMaxTransferBytes / 512},
++    {kIOMaximumByteCountReadKey, kMaxTransferBytes}, {kIOMaximumByteCountWriteKey, kMaxTransferBytes},
++    {kIOMaximumSegmentCountReadKey, kMaxTransferBytes / 4096}, {kIOMaximumSegmentCountWriteKey, kMaxTransferBytes / 4096},
++  };
++  for (const auto &limit : kLimits) {
++    if (OSNumber *number = OSNumber::withNumber(limit.value, 64)) { setProperty(limit.key, number); number->release(); }
++  }
+   online = true;
+   native_ram_block_ready = 1;
+   registerService();
+@@ -568,8 +608,19 @@ IOReturn NativeRamBlock::directReadWrite(IOMemoryDescriptor *buffer, uint64_t of
+   StoreOps store; store.cached = writeBack;
+   BitCommit commit = {this, store};
+   bool storeError = false;
+-  *actual = isBig ? directDiskIO(big, overlay, store, buf, kStagePages, write, offset, bytes, bops, &storeError, commit)
+-                  : directDiskIO(sparse, overlay, store, buf, kStagePages, write, offset, bytes, bops, &storeError, commit);
++  // A read longer than one stage may borrow up to kReadExtra more for ShengUfs's pipelined store reads (DirectDisk.h readv).
++  uint8_t *extra[kReadExtra] = {};
++  unsigned extraCount = 0;
++  if (!write && bytes > (uint64_t) kStagePages * 4096) {
++    while (extraCount < kReadExtra && (uint64_t) (extraCount + 1) * kStagePages * 4096 < bytes) {
++      uint8_t *more = tryTakeStage();
++      if (!more) break;
++      extra[extraCount++] = more;
++    }
++  }
++  *actual = isBig ? directDiskIO(big, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit)
++                  : directDiskIO(sparse, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit);
++  for (unsigned k = 0; k < extraCount; ++k) giveStage(extra[k]);
+   if (storeError) {
+     if (write) __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);
+     native_data_persist_state = 5;
+diff --git a/Test/direct.cpp b/Test/direct.cpp
+index b09009c..61643cd 100644
+--- a/Test/direct.cpp
++++ b/Test/direct.cpp
+@@ -14,6 +14,17 @@ struct Medium {
+   bool write(uint64_t b, uint32_t n, const void *s) { if (writes++ == failWriteAt) return false; memcpy(&blocks[b * kBlock], s, (size_t) n * kBlock); return true; }
+   bool sync() { return true; }
+ };
++// The same medium with readv (ShengUfs's pipelined store reads): counts the calls and the runs they carried.
++struct VMedium : Medium {
++  unsigned readvCalls = 0, readvRuns = 0, failReadvAt = ~0u;
++  explicit VMedium(uint64_t n) : Medium(n) {}
++  bool readv(const DirectRun *runs, unsigned count) {
++    if (readvCalls++ == failReadvAt) return false;
++    readvRuns += count;
++    for (unsigned k = 0; k < count; ++k) if (!read(runs[k].block, runs[k].count, runs[k].dst)) return false;
++    return true;
++  }
++};
+ struct Buffer {
+   std::vector<uint8_t> &data; uint64_t limit = ~0ULL;     // limit: bytes the buffer will actually move (short-copy injection)
+   uint64_t read(uint64_t at, void *p, uint64_t n) { if (at + n > limit) n = at > limit ? 0 : limit - at; memcpy(p, &data[at], n); return n; }
+@@ -74,6 +85,49 @@ int main() {
+     assert(directDiskIO(seed, ov, m, stage.data(), 8, true, 0, 4096, b, &storeError) == 0); ov.readOnly = false; }
+   assert(m.writes > 0 && m.reads > 0);
+   puts("PASS: direct Data disk against a flat oracle: runs, partial pages, seed immutability, reopen, store failures, short copies");
++  // Long changed runs of a read fan out over extra stage buffers through readv; the data equals the single-stage path's.
++  {
++    VMedium v(windowBlocks(pages));
++    std::vector<uint8_t> vbits(bitmapBlocks(pages) * kBlock);
++    Overlay vo; assert(vo.open(v, pages, digest, false, vbits.data(), true) == Open::Fresh);
++    std::vector<uint8_t> extraStore(3 * 8 * kBlock);
++    uint8_t *extra[3] = {extraStore.data(), extraStore.data() + 8 * kBlock, extraStore.data() + 16 * kBlock};
++    std::vector<uint8_t> vor(seedCopy);
++    for (int op = 0; op < 3000; ++op) {
++      uint64_t length = 1 + (uint64_t) rand() % (op % 3 == 0 ? 200000 : 20000), offset = (uint64_t) rand() % (seed.bytes - length);
++      if (op % 4 == 0) offset &= ~4095ULL;
++      Buffer b{io}; bool e = false;
++      if (op < 200 || rand() % 3 == 0) {
++        for (uint64_t k = 0; k < length; ++k) io[k] = (uint8_t) rand();
++        assert(directDiskIO(seed, vo, v, stage.data(), 8, extra, 3, true, offset, length, b, &e) == length && !e);
++        memcpy(&vor[offset], io.data(), length);
++      } else {
++        memset(io.data(), 0xEE, length);
++        const unsigned extras = (unsigned) (rand() % 4);
++        assert(directDiskIO(seed, vo, v, stage.data(), 8, extra, extras, false, offset, length, b, &e) == length && !e);
++        assert(!memcmp(io.data(), &vor[offset], length));
++      }
++    }
++    assert(v.readvCalls > 0 && v.readvRuns > v.readvCalls);   // several runs went out together
++    // A failing readv is a store error; a short copy in the middle of the runs stops without one.
++    const uint64_t start = 100;
++    { Buffer b{io}; bool e = false;
++      // Make 32 pages from `start` changed so the read is one long run.
++      for (uint64_t k = 0; k < 32 * 4096; ++k) io[k] = (uint8_t) (k * 7);
++      assert(directDiskIO(seed, vo, v, stage.data(), 8, extra, 3, true, start * 4096, 32 * 4096, b, &e) == 32 * 4096 && !e);
++      v.failReadvAt = v.readvCalls;
++      assert(directDiskIO(seed, vo, v, stage.data(), 8, extra, 3, false, start * 4096, 32 * 4096, b, &e) == 0 && e);
++      v.failReadvAt = ~0u; e = false;
++      b.limit = 9 * 4096 + 5;
++      assert(directDiskIO(seed, vo, v, stage.data(), 8, extra, 3, false, start * 4096, 32 * 4096, b, &e) == 9 * 4096 + 5 && !e);
++      b.limit = ~0ULL;
++      const unsigned calls = v.readvCalls;
++      assert(directDiskIO(seed, vo, v, stage.data(), 8, extra, 0, false, start * 4096, 32 * 4096, b, &e) == 32 * 4096 && !e);
++      assert(v.readvCalls == calls);   // no extra stages: one run at a time, as before
++      for (uint64_t k = 0; k < 32 * 4096; ++k) assert(io[k] == (uint8_t) (k * 7));
++    }
++    puts("PASS: multi-stage reads: readv of long changed runs over extra stages, failures, short copies, single-stage fallback");
++  }
+   for (auto p : seedPages) free(p);
+   return 0;
+ }

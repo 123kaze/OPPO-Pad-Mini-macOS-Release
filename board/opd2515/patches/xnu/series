@@ -17,3 +17,10 @@
 0021-opd2515-vm-align-64bit-user-va-16k.patch
 0022-opd2515-system-data-flag-and-bindfs-root-name.patch
 0023-opd2515-upl-abort-needed-and-decmpfs-4k-verify.patch
+# Upstream UniXNU P0 kernel patches cherry-picked from UniXNU/UniXNU@6b5722b (PR #381 + 1243b88):
+0024-upstream-native-ktrace-bg-policy.patch
+0025-upstream-arm64-connectivity-tg-isolation.patch
+0026-upstream-native-non-cprotect-compat.patch
+0027-upstream-bindfs-stable-fsid-uuid-and-ls-store-persist.patch
+0028-upstream-macos-jetsam-swap-policy.patch
+0029-upstream-macos-gpu-bundles-sandbox-map.patch

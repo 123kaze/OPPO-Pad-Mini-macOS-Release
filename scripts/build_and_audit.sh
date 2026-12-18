@@ -112,7 +112,7 @@ fi
 if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 ]]; then
   echo "==> [1/3] Building kernel & payload (./unixnu kernel && ./unixnu payload)..."
   T1=$SECONDS
-  (cd "$ROOT/work/UniXNU" && ./unixnu kernel && ./unixnu payload)
+  (cd "$ROOT/work/UniXNU" && unset SDKROOT && ./unixnu kernel && ./unixnu payload)
   echo "    done in $((SECONDS - T1))s"
 fi
 

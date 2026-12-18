@@ -341,6 +341,18 @@ static void testCeHtcWmiWire() {
 }
 
 static void testDpAndHttCodecs() {
+    uint32_t head = 0;
+    assert(readRingHead(8, 16, 0, 32, 8, head) && head == 8);
+    assert(readRingHead(24, 0, 24, 32, 8, head) && head == 0);
+    assert(readRingHead(8, 8, 8, 32, 8, head) && head == 8);
+    for (uint32_t bad : {0xffffffffu, 32u, 7u}) {
+        assert(!readRingHead(8, bad, 8, 32, 8, head));
+        assert(!readRingHead(16, bad, 8, 32, 8, head));
+        assert(!readRingHead(bad, 8, 8, 32, 8, head));
+        assert(!readRingHead(0, 8, bad, 32, 8, head));
+    }
+    assert(!validRingOffset(0, 32, 0));
+    assert(!validRingOffset(0, 0, 8));
     // 1. BAR window translator (hal_get_window_address_7750)
     assert(socToBar7750(0x00a38500u) == kBarReo2Sw1R0);
     assert(socToBar7750(0x00a44918u) == kBarTclData0R0);

@@ -20,6 +20,19 @@
 
 namespace opd2515_dp {
 
+// SRNG pointers are word offsets. An unreachable head would replay the ring.
+inline bool validRingOffset(uint32_t offset, uint32_t words, uint32_t stride) {
+    return stride != 0 && offset < words && offset % stride == 0;
+}
+
+inline bool readRingHead(uint32_t dma, uint32_t reg, uint32_t tail,
+                         uint32_t words, uint32_t stride, uint32_t &head) {
+    if (!validRingOffset(reg, words, stride) || !validRingOffset(dma, words, stride) ||
+        !validRingOffset(tail, words, stride)) return false;
+    head = dma != tail ? dma : reg;
+    return true;
+}
+
 // ---- Static 3-window BAR address translator (hal_get_window_address_7750 @ 0x42fdd0) ----
 inline uint32_t socToBar7750(uint32_t socAddr) {
     uint32_t win = (socAddr >> 19) & 0x3fu;

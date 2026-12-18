@@ -3230,6 +3230,15 @@ extern "C" bool opd2515_wifi_get_hw(struct Opd2515WifiHwInfo *out) {
     return gWifiSmmu.live && gWifiInMission && gWifiBarAddr != 0u;
 }
 
+// Serialize runtime recovery with manual Stage 6 firmware operations.
+extern "C" bool opd2515_wifi_claim_recovery(void) {
+    return __atomic_exchange_n(&gS6Busy, 1u, __ATOMIC_ACQ_REL) == 0u;
+}
+
+extern "C" void opd2515_wifi_release_recovery(void) {
+    __atomic_store_n(&gS6Busy, 0u, __ATOMIC_RELEASE);
+}
+
 extern "C" bool opd2515_wifi_ensure_mission(void) {
     if (gWifiMissionLock) IOLockLock(gWifiMissionLock);
     bool ok = (gWifiInMission && gWifiSmmu.live && gWifiBarAddr != 0u);

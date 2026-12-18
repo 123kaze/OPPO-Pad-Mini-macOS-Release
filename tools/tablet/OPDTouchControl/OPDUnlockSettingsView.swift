@@ -74,7 +74,70 @@ final class OPDUnlockDaemonClient {
               let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any] else {
             return nil
         }
+        if let enabled = obj["authdbEnabled"] as? Bool {
+            setCachedAuthDBEnabled(enabled)
+        }
         return obj
+    }
+
+    private static let cacheLock = NSLock()
+    private static var cachedAuthDBEnabled: Bool?
+    /// Latched `true` once per lock cycle so `SACSwitchToLoginWindow()` can NEVER be
+    /// re-entered while a prior 3–5 s Fast User Switching transition is still in flight.
+    /// Cleared only on `com.apple.screenIsUnlocked` or `sessionDidBecomeActiveNotification`.
+    private static var switchedForCurrentLock: Bool = false
+
+    typealias SACVoidFn = @convention(c) () -> Void
+    private static let loginFrameworkHandle: UnsafeMutableRawPointer? =
+        dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/A/login", RTLD_LAZY)
+    private static let sacSwitchToLoginWindowFn: SACVoidFn? = {
+        guard let h = loginFrameworkHandle, let ptr = dlsym(h, "SACSwitchToLoginWindow") else { return nil }
+        return unsafeBitCast(ptr, to: SACVoidFn.self)
+    }()
+    private static let sacLockScreenImmediateFn: SACVoidFn? = {
+        guard let h = loginFrameworkHandle, let ptr = dlsym(h, "SACLockScreenImmediate") else { return nil }
+        return unsafeBitCast(ptr, to: SACVoidFn.self)
+    }()
+
+    static func setCachedAuthDBEnabled(_ enabled: Bool) {
+        cacheLock.lock()
+        cachedAuthDBEnabled = enabled
+        cacheLock.unlock()
+    }
+
+    static func getCachedAuthDBEnabled() -> Bool? {
+        cacheLock.lock()
+        let v = cachedAuthDBEnabled
+        cacheLock.unlock()
+        return v
+    }
+
+    static func resetLockSwitchLatch(source: String = "unlock") {
+        cacheLock.lock()
+        let was = switchedForCurrentLock
+        switchedForCurrentLock = false
+        cacheLock.unlock()
+        if was {
+            print(String(format: "[%.3f] [kbd-lock] resetLockSwitchLatch src=%@", CACurrentMediaTime(), source))
+            fflush(stdout)
+        }
+    }
+
+    private static func tryAcquireLockSwitchLatch() -> Bool {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if switchedForCurrentLock { return false }
+        switchedForCurrentLock = true
+        return true
+    }
+
+    /// Warms `authdbEnabled` cache and `login.framework` symbol off the main thread so
+    /// subsequent `com.apple.screenIsLocked` / Power-key lock triggers incur 0 ms I/O.
+    static func primeCacheAsync() {
+        _ = sacSwitchToLoginWindowFn
+        DispatchQueue.global(qos: .utility).async {
+            _ = send(["cmd": "status"])
+        }
     }
 
     // Invoked by Power key (kGestKeyLockScreen) or "立即锁屏" button:
@@ -87,17 +150,48 @@ final class OPDUnlockDaemonClient {
            !onConsole {
             return
         }
-        let status = send(["cmd": "status"])
-        let useSwitch = (status?["authdbEnabled"] as? Bool) ?? false
-        guard let h = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/A/login", RTLD_LAZY) else {
+        let useSwitch: Bool
+        if let cached = getCachedAuthDBEnabled() {
+            useSwitch = cached
+        } else {
+            let status = send(["cmd": "status"])
+            useSwitch = (status?["authdbEnabled"] as? Bool) ?? false
+        }
+        if useSwitch {
+            guard tryAcquireLockSwitchLatch() else { return }
+            sacSwitchToLoginWindowFn?()
+        } else {
+            sacLockScreenImmediateFn?()
+        }
+    }
+
+    // Invoked on `com.apple.screenIsLocked` (`.deliverImmediately`), `Ctrl+Cmd+Q`, or
+    // `CGSSessionScreenIsLocked` rising edge:
+    // macOS's native LockScreen shield blocks all Aqua-session virtual keyboard windows.
+    // Strictly latched ONCE per lock cycle (`tryAcquireLockSwitchLatch`) so we never
+    // re-enter `SACSwitchToLoginWindow()` and cause SecurityAgent respawn storms.
+    static func switchToLoginWindowIfAuthDBEnabled(source: String = "unknown") {
+        if let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
+           let onConsole = dict[kCGSessionOnConsoleKey as String] as? Bool,
+           !onConsole {
             return
         }
-        typealias VoidFn = @convention(c) () -> Void
-        let sym = useSwitch ? "SACSwitchToLoginWindow" : "SACLockScreenImmediate"
-        if let ptr = dlsym(h, sym) {
-            let fn = unsafeBitCast(ptr, to: VoidFn.self)
-            fn()
+        let wasCached = getCachedAuthDBEnabled() != nil
+        let enabled: Bool
+        if let cached = getCachedAuthDBEnabled() {
+            enabled = cached
+        } else {
+            let status = send(["cmd": "status"])
+            enabled = (status?["authdbEnabled"] as? Bool) ?? false
         }
+        guard enabled else { return }
+        guard tryAcquireLockSwitchLatch() else { return }
+        let now = CACurrentMediaTime()
+        let wallMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        print(String(format: "[%.3f] [kbd-lock] switchToLoginWindow src=%@ wall_ms=%lld cached=%d",
+                     now, source, wallMs, wasCached ? 1 : 0))
+        fflush(stdout)
+        sacSwitchToLoginWindowFn?()
     }
 }
 

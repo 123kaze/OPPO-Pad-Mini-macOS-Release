@@ -160,24 +160,40 @@ final class OPDInputSourceManager: ObservableObject {
         }
     }
 
+    var isForeignChineseActive: Bool {
+        isChineseActive
+            && !currentSourceID.lowercased().contains("opdrime")
+            && sources.contains(where: { $0.id.lowercased().contains("opdrime") })
+    }
+
+    private(set) var isSwitchingViaGlobe: Bool = false
+
+    func selectOPDPinyin(hidFallback: @escaping () -> Void) {
+        guard let opd = sources.first(where: { $0.id.lowercased().contains("opdrime") }) else { return }
+        switchViaGlobeTo(targetID: opd.id, remainingHops: 3, hidGlobe: hidFallback)
+    }
+
     func switchViaGlobeTo(targetID: String, remainingHops: Int, hidGlobe: @escaping () -> Void) {
         globeHopGeneration &+= 1
         let gen = globeHopGeneration
+        isSwitchingViaGlobe = true
         stepGlobeHop(targetID: targetID, remainingHops: remainingHops, gen: gen, hidGlobe: hidGlobe)
     }
 
     private func stepGlobeHop(targetID: String, remainingHops: Int, gen: UInt64, hidGlobe: @escaping () -> Void) {
         guard globeHopGeneration == gen else { return }
         if remainingHops <= 0 {
+            isSwitchingViaGlobe = false
             _ = selectInputSource(id: targetID)
             return
         }
         hidGlobe()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) { [weak self] in
             guard let self, self.globeHopGeneration == gen else { return }
             let curRef = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue()
             let curID = curRef.flatMap { self.stringProperty($0, key: kTISPropertyInputSourceID) } ?? ""
             if curID == targetID {
+                self.isSwitchingViaGlobe = false
                 self.refresh()
                 return
             }

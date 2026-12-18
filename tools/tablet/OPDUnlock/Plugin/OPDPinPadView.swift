@@ -169,6 +169,7 @@ struct OPDLockTouchKeyboard: View {
 
     @State private var shifted = false
     @State private var symbols = false
+    @State private var moreSymbols = false
 
     private let rowsLower = [
         ["q","w","e","r","t","y","u","i","o","p"],
@@ -180,18 +181,27 @@ struct OPDLockTouchKeyboard: View {
         ["-","/",":",";","(",")","$","&","@","\""],
         [".",",","?","!","'","_","#","%","*","+"],
     ]
+    private let rowsMoreSymbols = [
+        ["[","]","{","}","#","%","^","*","+","="],
+        ["_","\\","|","~","<",">","`","€","£","¥"],
+        [".",",","?","!","'","\"","@","$","&","/"],
+    ]
 
     var body: some View {
         VStack(spacing: 8) {
-            let activeRows = symbols ? rowsSymbols : rowsLower
+            let activeRows = symbols ? (moreSymbols ? rowsMoreSymbols : rowsSymbols) : rowsLower
             ForEach(0..<activeRows.count, id: \.self) { r in
                 HStack(spacing: 6) {
                     if r == 2 && !symbols {
                         keyButton(symbol: shifted ? "shift.fill" : "shift", width: 54, active: shifted) {
                             shifted.toggle()
                         }
+                    } else if r == 2 && symbols {
+                        keyButton(label: moreSymbols ? "123" : "#+=", width: 54, active: moreSymbols) {
+                            moreSymbols.toggle()
+                        }
                     }
-                    ForEach(activeRows[r], id: \.self) { ch in
+                    ForEach(Array(activeRows[r].enumerated()), id: \.offset) { _, ch in
                         let display = (!symbols && shifted) ? ch.uppercased() : ch
                         keyButton(label: display, width: nil, active: false) {
                             text.append(display)
@@ -208,6 +218,7 @@ struct OPDLockTouchKeyboard: View {
             HStack(spacing: 8) {
                 keyButton(label: symbols ? "ABC" : "123", width: 76, active: symbols) {
                     symbols.toggle()
+                    if !symbols { moreSymbols = false }
                 }
                 keyButton(label: "空格", width: nil, active: false) {
                     text.append(" ")

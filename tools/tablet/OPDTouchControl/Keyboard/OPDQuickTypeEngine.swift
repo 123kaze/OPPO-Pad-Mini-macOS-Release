@@ -74,12 +74,13 @@ final class OPDQuickTypeEngine {
         let partial = String(trimmed[wordStart..<trimmed.endIndex])
         currentPartialWord = partial
 
-        // Fast debounce (25 ms) so rapid 12-key/sec typing coalesces cleanly
+        // Debounce (75 ms) so rapid 25 ms 2-thumb rollover bursts coalesce without triggering
+        // AppleSpell XPC mid-rollover (e.g. right after spacebar).
         let work = DispatchWorkItem { [weak self] in
             self?.queryNativeSpellChecker(fullText: trimmed, partial: partial)
         }
         debounceWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.025, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.075, execute: work)
     }
 
     private func queryNativeSpellChecker(fullText: String, partial: String) {

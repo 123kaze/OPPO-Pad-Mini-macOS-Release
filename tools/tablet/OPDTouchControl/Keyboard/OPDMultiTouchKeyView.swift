@@ -319,6 +319,13 @@ final class OPDMultiTouchKeyView: NSView {
     private var quickPathVisitedKeys: Set<String> = []
     private var quickPathActive: Bool = false
     private var lastPinchActionTime: CFTimeInterval = 0
+    private var recentlyEndedDirectIDs: [TouchContactID: CFTimeInterval] = [:]
+
+    /// True shortly after the user committed a key on this virtual keyboard (guards against
+    /// spurious mid-typing auto-hide when WebKit/AX transiently returns non-editable).
+    var isTypingRecently: Bool {
+        (CACurrentMediaTime() - lastCharCommitTime) < 0.45 || !contacts.isEmpty
+    }
 
     // 0 ms press highlight + 68 ms smooth visual hold
     private static let minVisualHoldSec: CFTimeInterval = 0.068
@@ -463,6 +470,7 @@ final class OPDMultiTouchKeyView: NSView {
         quickPathVisitedKeys.removeAll(keepingCapacity: true)
         quickPathContactID = nil
         isDraggingGrabber = false
+        recentlyEndedDirectIDs.removeAll(keepingCapacity: true)
         delegate?.keyboardViewDidHideCallout()
         delegate?.keyboardViewDidHideVariants()
         modifierTracker.clearAll()
@@ -594,16 +602,36 @@ final class OPDMultiTouchKeyView: NSView {
             }
         }
 
+        if !recentlyEndedDirectIDs.isEmpty {
+            recentlyEndedDirectIDs = recentlyEndedDirectIDs.filter { now - $0.value < 0.25 }
+        }
+
+        // Catch any live touching finger whose .began AppKit omitted while dispatching another
+        // finger's event (e.g. rapid 25 ms 2-thumb rollover from space -> next letter).
+        if !isDraggingGrabber {
+            for lt in event.touches(matching: .touching, in: self) {
+                guard lt.phase != .began && lt.phase != .ended && lt.phase != .cancelled else { continue }
+                let ltid = TouchContactID(touch: lt)
+                if contacts[ltid] == nil && cursorSelectFingerID != ltid && recentlyEndedDirectIDs[ltid] == nil {
+                    let lpt = lt.location(in: self)
+                    if !(isCompactFloating && grabberRect.contains(lpt)) {
+                        handleContactDown(id: ltid, at: lpt, source: "directGR-live-began")
+                    }
+                }
+            }
+        }
+
         for t in event.touches(matching: phase, in: self) {
             let pt = t.location(in: self)
+            let tid = TouchContactID(touch: t)
             switch phase {
             case .began:
+                recentlyEndedDirectIDs.removeValue(forKey: tid)
                 if isCompactFloating && grabberRect.contains(pt) {
                     isDraggingGrabber = true
                     grabberLastScreenPt = screenPoint(forLocal: pt)
                     continue
                 }
-                let tid = TouchContactID(touch: t)
                 if contacts[tid] != nil {
                     handleContactUp(id: tid, cancelled: false)
                 }
@@ -616,14 +644,23 @@ final class OPDMultiTouchKeyView: NSView {
                     delegate?.keyboardViewDidDragFloating(deltaScreen: delta, ended: false)
                     continue
                 }
-                handleContactMove(id: TouchContactID(touch: t), to: pt)
+                // AppKit can coalesce .began into .moved during rapid 25 ms 2-thumb rollover
+                if contacts[tid] == nil && cursorSelectFingerID != tid && recentlyEndedDirectIDs[tid] == nil {
+                    handleContactDown(id: tid, at: pt, source: "directGR-move-began")
+                }
+                handleContactMove(id: tid, to: pt)
             case .ended, .cancelled:
                 if isDraggingGrabber {
                     isDraggingGrabber = false
                     delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true)
                     continue
                 }
-                handleContactUp(id: TouchContactID(touch: t), cancelled: phase == .cancelled)
+                // Recover a very fast tap whose .began + .ended were coalesced into one NSEvent
+                if phase == .ended && contacts[tid] == nil && cursorSelectFingerID != tid && recentlyEndedDirectIDs[tid] == nil {
+                    handleContactDown(id: tid, at: pt, source: "directGR-end-began")
+                }
+                recentlyEndedDirectIDs[tid] = now
+                handleContactUp(id: tid, cancelled: phase == .cancelled)
             default:
                 break
             }

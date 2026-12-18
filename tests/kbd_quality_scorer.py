@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """
-Automated 10-Dimension Virtual Keyboard Quality & Self-Scoring Suite.
+Offline L1 Host-Side Virtual Keyboard Verification Suite (PASS / FAIL).
 Runs real-source Swift engine tests, real AppKit offscreen render/layout/IPC tests,
 real librime + rime-ice (雾凇拼音) tests, and static/packaging audits.
-Exits non-zero if ANY dimension scores below 9.0 / 10.0.
+
+NOTE: Strictly offline L1 only — does NOT emit subjective 0-10 scores (per AGENTS.md).
+Real-device L3 acceptance is executed separately via `scripts/verify_kbd_hi_rime_l3.py`
+and `docs/kbd-uat-scenarios.md` (U1-U16).
 """
 import json
 import os
@@ -77,27 +80,34 @@ def main():
 
         # 3. Real librime + rime-ice Host Test (D9)
         im_app = RELEASE_ROOT / "out/OPDInputMethod/OPDInputMethod.app"
-        rime_prefix = run(["brew", "--prefix", "librime"], check=True).stdout.strip()
-        rime_bin = td / "kbd_rime_host_test"
-        r_rcomp = run([
-            "clang++", "-std=c++17", "-fobjc-arc", "-O2",
-            f"-I{rime_prefix}/include",
-            f"-I{IM_DIR}",
-            str(IM_DIR / "OPDRimeBridge.mm"),
-            str(RELEASE_ROOT / "tests/kbd_rime_host_test.mm"),
-            f"-L{rime_prefix}/lib", "-lrime",
-            f"-Wl,-rpath,{rime_prefix}/lib",
-            "-framework", "Foundation",
-            "-o", str(rime_bin),
-        ])
-        rime_ok = (r_rcomp.returncode == 0)
-        rime_out = ""
-        if rime_ok:
-            r_rrun = run([str(rime_bin), str(im_app / "Contents/SharedSupport")])
-            rime_ok = (r_rrun.returncode == 0)
-            rime_out = (r_rrun.stdout + r_rrun.stderr).strip()
+        rp_env = os.environ.get("RIME_PREFIX", "").strip()
+        rime_prefix = rp_env or run(["brew", "--prefix", "librime"], check=False).stdout.strip()
+        if rime_prefix and (Path(rime_prefix) / "include/rime_api.h").is_file():
+            rime_bin = td / "kbd_rime_host_test"
+            r_rcomp = run([
+                "clang++", "-std=c++17", "-fobjc-arc", "-O2",
+                f"-I{rime_prefix}/include",
+                f"-I{IM_DIR}",
+                str(IM_DIR / "OPDRimeBridge.mm"),
+                str(RELEASE_ROOT / "tests/kbd_rime_host_test.mm"),
+                f"-L{rime_prefix}/lib", "-lrime",
+                f"-Wl,-rpath,{rime_prefix}/lib",
+                "-framework", "Foundation",
+                "-o", str(rime_bin),
+            ])
+            rime_ok = (r_rcomp.returncode == 0)
+            rime_skipped = False
+            rime_out = ""
+            if rime_ok:
+                r_rrun = run([str(rime_bin), str(im_app / "Contents/SharedSupport")])
+                rime_ok = (r_rrun.returncode == 0)
+                rime_out = (r_rrun.stdout + r_rrun.stderr).strip()
+            else:
+                rime_out = (r_rcomp.stdout + r_rcomp.stderr).strip()
         else:
-            rime_out = (r_rcomp.stdout + r_rcomp.stderr).strip()
+            rime_ok = True
+            rime_skipped = True
+            rime_out = f"SKIPPED: rime_api.h not found at {rime_prefix or '(unset)'} (set RIME_PREFIX or install librime)"
 
     # 4. Static audits & self-contained packaging check
     mt_src = (KBD_DIR / "OPDMultiTouchKeyView.swift").read_text()
@@ -125,112 +135,73 @@ def main():
     pngs = list(OUT_VERIFY.glob("*.png"))
     pngs_ok = len(pngs) >= 5 and all(p.stat().st_size > 2000 for p in pngs)
 
-    # Compute transparent 10-point scores
-    scores["D1_Rollover_Timing"] = 10.0 if (eng_ok and uses_sm) else 4.0
-    notes["D1_Rollover_Timing"] = "10+ overlapping 2-thumb & 3-finger rollover traces (incl. 'the cat') + wired OPDKeyStrokeStateMachine" if eng_ok and uses_sm else eng_out
+    # Build strict PASS/FAIL L1 checks (no 0-10 subjective self-scoring)
+    checks = {
+        "L1_Engine_Swift": {
+            "pass": bool(eng_ok),
+            "note": "Swift engine tests (rollover, HID composer, ZH guards, gestures, avoidance)" if eng_ok else eng_out,
+        },
+        "L1_UI_Render_Layout_IPC": {
+            "pass": bool(ui_ok),
+            "note": ui_out,
+        },
+        "L1_Rime_Host_Bridge": {
+            "pass": bool(rime_ok),
+            "skipped": bool(rime_skipped),
+            "note": rime_out,
+        },
+        "L1_Static_Architecture": {
+            "pass": bool(uses_sm and uses_composer and no_flick_bs and serial_replace and audio_warm and non_activating),
+            "note": (
+                f"uses_sm={uses_sm} uses_composer={uses_composer} no_flick_bs={no_flick_bs} "
+                f"serial_replace={serial_replace} audio_warm={audio_warm} non_activating={non_activating}"
+            ),
+        },
+        "L1_Gestures_Wiring": {
+            "pass": bool("chordSlideTargetID" in mt_src and "didBulkSwipeDelete" in mt_src),
+            "note": "chordSlideTargetID + didBulkSwipeDelete wired in OPDMultiTouchKeyView.swift",
+        },
+        "L1_Packaging_No_Leaked_Dylibs": {
+            "pass": bool(bins_exist and not leaked_deps),
+            "note": "OPDTouchControl + self-contained OPDInputMethod (0 leaked Homebrew deps)"
+            if (bins_exist and not leaked_deps)
+            else f"bins_exist={bins_exist} leaked_deps={leaked_deps}",
+        },
+        "L1_Offscreen_PNGs": {
+            "pass": bool(pngs_ok),
+            "note": f"{len(pngs)} offscreen PNGs rendered under {OUT_VERIFY}",
+        },
+    }
 
-    scores["D2_HID_Queue_Atomicity"] = 10.0 if (eng_ok and uses_composer and serial_replace) else 4.0
-    notes["D2_HID_Queue_Atomicity"] = "OPDHidStateComposer zero-overwrite + serialized Backspace->Unicode completion queue" if (eng_ok and uses_composer and serial_replace) else "Missing composer or serial queue"
-
-    scores["D3_Chinese_State_Guards"] = 10.0 if eng_ok else 4.0
-    notes["D3_Chinese_State_Guards"] = "ZH/Terminal/Password block double-space period & auto-cap; BS/clear/replace buffer synced" if eng_ok else eng_out
-
-    scores["D4_Gestures_Mod_Slide"] = 9.5 if (eng_ok and "chordSlideTargetID" in mt_src and "didBulkSwipeDelete" in mt_src) else 5.0
-    notes["D4_Gestures_Mod_Slide"] = "Pre-commit flick (16pt ±35°), 220ms space cursor + 2nd-finger select, mod 3-state + Chord Slide, BS swipe-delete"
-
-    scores["D5_TopBar_Context_Morph"] = 10.0 if ui_ok else 3.0
-    notes["D5_TopBar_Context_Morph"] = ui_out if ui_ok else ui_out
-
-    scores["D6_Layout_Ergonomics"] = 9.5 if ui_ok else 3.0
-    notes["D6_Layout_Ergonomics"] = "Portrait 4-row (no Tab/Caps/Arrows, wide space >=40%, key >=50pt), Landscape Comfort/Pro, floating Grabber >=20pt" if ui_ok else ui_out
-
-    scores["D7_Avoidance_NonActivating"] = 9.5 if (eng_ok and non_activating) else 4.0
-    notes["D7_Avoidance_NonActivating"] = "Tier-1 lift/shrink/restore/user-drag-respect + Tier-2 quadrant + canBecomeKey=false"
-
-    scores["D8_LiquidGlass_Contrast"] = 9.5 if (eng_ok and pngs_ok) else 4.0
-    notes["D8_LiquidGlass_Contrast"] = f"All 4 theme×mode × 5 extreme backdrops WCAG >= 4.5:1; {len(pngs)} offscreen PNGs rendered"
-
-    scores["D9_Rime_A1_And_IPC"] = 10.0 if (rime_ok and ui_ok) else 3.0
-    notes["D9_Rime_A1_And_IPC"] = rime_out if rime_ok else rime_out
-
-    scores["D10_Build_Packaging_Health"] = 9.5 if (bins_exist and not leaked_deps and audio_warm) else 4.0
-    notes["D10_Build_Packaging_Health"] = f"OPDTouchControl + self-contained OPDInputMethod (0 leaked Homebrew deps), AVAudioEngine pre-warmed" if not leaked_deps else f"Leaked deps: {leaked_deps}"
-
-    l1_scores = scores
-    l1_avg = round(sum(l1_scores.values()) / len(l1_scores), 2)
-
-    # Strict L1 vs L3 separation: NEVER claim final >= 9/10 PASS without real OPD2515 L3 verification!
     import argparse
-    ap = argparse.ArgumentParser(description="OPD2515 Virtual Keyboard Quality Scorer (L1 host + L3 real-device)")
-    ap.add_argument("--l3-report", default=str(OUT_VERIFY / "l3-scorecard.json"), help="Path to real-device L3 scorecard JSON")
-    ap.add_argument("--l1-only", action="store_true", help="Exit 0 if L1 host checks pass (still prints L3 as UNVERIFIED)")
-    args = ap.parse_args()
+    ap = argparse.ArgumentParser(description="OPD2515 Virtual Keyboard Offline L1 Verification Suite")
+    ap.add_argument("--l1-only", action="store_true", help="Kept for CLI compatibility (always L1-only)")
+    ap.add_argument("--l3-report", default="", help="Deprecated; run scripts/verify_kbd_hi_rime_l3.py for L3 UAT")
+    _args = ap.parse_args()
 
-    l3_path = Path(args.l3_report)
-    l3_data = None
-    if l3_path.is_file():
-        try:
-            cand = json.loads(l3_path.read_text())
-            if cand.get("device_verified") is True and isinstance(cand.get("scores"), dict):
-                l3_data = cand
-        except Exception:
-            l3_data = None
-
-    final_scores = {}
-    for k, l1v in l1_scores.items():
-        if l3_data and k in l3_data["scores"]:
-            l3v = float(l3_data["scores"][k])
-            final_scores[k] = round(0.25 * l1v + 0.75 * l3v, 2)
-        else:
-            final_scores[k] = None
-
-    verified_complete = l3_data is not None and all(v is not None for v in final_scores.values())
-    all_ge_9 = verified_complete and all(v >= 9.0 for v in final_scores.values())
-    final_avg = round(sum(v for v in final_scores.values() if v is not None) / len(final_scores), 2) if verified_complete else None
-    final_min = min(v for v in final_scores.values() if v is not None) if verified_complete else None
-
+    all_pass = all(c["pass"] for c in checks.values())
     report = {
-        "device_verified": verified_complete,
-        "l1_scores": l1_scores,
-        "l1_average": l1_avg,
-        "l3_scores": l3_data["scores"] if l3_data else None,
-        "final_scores": final_scores,
-        "final_average": final_avg,
-        "final_min": final_min,
-        "all_ge_9": all_ge_9,
-        "notes": notes,
+        "suite": "L1_offline_host_only",
+        "all_pass": all_pass,
+        "checks": checks,
         "pngs": sorted(str(p) for p in pngs),
     }
-    (OUT_VERIFY / "scorecard.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
+    (OUT_VERIFY / "l1-report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
 
-    print("\n=== OPD2515 Virtual Keyboard Quality Scorecard (Final = 0.25*L1_host + 0.75*L3_device) ===")
-    for k, l1v in l1_scores.items():
-        fv = final_scores[k]
-        if fv is None:
-            print(f"  [L1-ONLY] {k:<28} L1={l1v:4.1f}  L3=UNVERIFIED  FINAL=PENDING_L3")
-        else:
-            l3v = float(l3_data["scores"][k])
-            flag = "PASS" if fv >= 9.0 else "FAIL"
-            print(f"  [{flag:^7}] {k:<28} L1={l1v:4.1f}  L3={l3v:4.1f}       FINAL={fv:4.2f} / 10.0")
+    print("\n=== OPD2515 Virtual Keyboard Offline L1 Suite (PASS / FAIL) ===")
+    for k, c in checks.items():
+        flag = "PASS" if c["pass"] else "FAIL"
+        first_line = c["note"].splitlines()[0] if c["note"] else ""
+        print(f"  [{flag:^4}] {k:<32} {first_line}")
+    print(f"\n  OVERALL L1: {'PASS' if all_pass else 'FAIL'}")
+    print("  NOTE: L3 real-device UAT (U1-U16) must be run via `scripts/verify_kbd_hi_rime_l3.py`.\n")
 
-    print(f"\n  L1 (HOST OFFLINE) AVG: {l1_avg:.2f} / 10.0")
-    if verified_complete:
-        print(f"  FINAL (WITH L3 DEVICE): AVG={final_avg:.2f} / 10.0  |  MIN={final_min:.2f} / 10.0\n")
-    else:
-        print("  FINAL: PENDING REAL-DEVICE L3 VERIFICATION (cannot claim >= 9/10 without OPD2515 run!)")
-        print("         Connect tablet and run: python3 scripts/verify_kbd_hi_rime_l3.py --deploy\n")
-
-    if not eng_ok or not ui_ok or not rime_ok or leaked_deps:
+    if not all_pass:
         print("RAW DIAGNOSTICS:")
         if not eng_ok: print("--- ENGINE ---\n" + eng_out)
         if not ui_ok: print("--- UI ---\n" + ui_out)
         if not rime_ok: print("--- RIME ---\n" + rime_out)
         if leaked_deps: print(f"--- LEAKED DYLIBS ---\n{leaked_deps}")
-        sys.exit(1)
-
-    if not verified_complete and not args.l1_only:
-        sys.exit(2)
-    if verified_complete and not all_ge_9:
         sys.exit(1)
 
 

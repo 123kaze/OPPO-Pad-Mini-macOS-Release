@@ -958,6 +958,20 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private var visibilityGeneration: UInt64 = 0
     private var observers: [NSObjectProtocol] = []
     private var dncObservers: [NSObjectProtocol] = []
+    private var lastForeignRedirectTime: CFTimeInterval = 0
+    private var foreignRedirectWork: DispatchWorkItem?
+
+    var isTypingRecently: Bool { keyView.isTypingRecently }
+    var isComposing: Bool { topBarView.candidateState.isComposing }
+
+    /// Clears active Rime composition & candidate bar when the user taps outside the keyboard
+    /// panel (e.g. blank area inside TextEdit) without changing the focused AXTextArea.
+    func clearCompositionOnExternalTap() {
+        guard topBarView.candidateState.isComposing || !topBarView.candidateState.candidates.isEmpty else { return }
+        imeIPC?.send(.clearComposition)
+        handleCandidateSnapshot(.empty)
+        setCandidateGridExpanded(false)
+    }
 
     private static var keyboardBaseLevel: NSWindow.Level {
         // Match macOS Accessibility Keyboard level (1500) so the keyboard & fallback edge
@@ -1095,6 +1109,28 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 self.quickType.clear()
             } else {
                 self.handleCandidateSnapshot(.empty)
+            }
+            // Guard against manually selecting a broken/absent system CJK IME (e.g. SCIM/TCIM on
+            // macOS 27.3, where even raw HID keys are swallowed by TSM). Automatically redirect
+            // to OPD 拼音 once the menu closes (never during an in-progress Globe hop).
+            self.foreignRedirectWork?.cancel()
+            self.foreignRedirectWork = nil
+            if self.inputSources.isForeignChineseActive && !self.inputSources.isSwitchingViaGlobe {
+                let now = CACurrentMediaTime()
+                if now - self.lastForeignRedirectTime > 1.5 {
+                    let badID = self.inputSources.currentSourceID
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self, self.inputSources.isForeignChineseActive,
+                              !self.inputSources.isSwitchingViaGlobe else { return }
+                        self.lastForeignRedirectTime = CACurrentMediaTime()
+                        opdKbdPerfLog("[kbd-ime] foreign CJK IME (\(badID)) selected; redirecting to OPD 拼音")
+                        self.inputSources.selectOPDPinyin { [weak self] in
+                            _ = self?.bridge?.sendConsumerTap(0x029D)
+                        }
+                    }
+                    self.foreignRedirectWork = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+                }
             }
         }
         inputSources.start()
@@ -1609,6 +1645,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         imeIPC?.send(.clearComposition)
         handleCandidateSnapshot(.empty)
         topBarView.quickTypeCandidates = []
+        if !inputSources.isSecureEventInputEnabled {
+            applyContextKind(.normal)
+        }
         bridge?.clearDirectTouchRect()
         focusMonitor?.restoreDockedWindowAvoidance()
 

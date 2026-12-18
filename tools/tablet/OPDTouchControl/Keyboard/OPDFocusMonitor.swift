@@ -82,9 +82,13 @@ final class OPDFocusMonitor {
     private let axQueue = DispatchQueue(label: "org.unixnu.opdtouch.axfocus", qos: .userInteractive)
     private var evalGeneration: UInt64 = 0
     private var lastFocusedElement: AXUIElement?
+    private var lastFocusedPID: pid_t = 0
+    private var lastTapScreenLoc: NSPoint?
     private(set) var lastFocusedFrameInScreen: NSRect = .zero
     private(set) var lastInputContextKind: OPDInputContextKind = .normal
     var onFocusedElementChanged: ((OPDInputContextKind) -> Void)?
+    var onScreenLockedDetected: (() -> Void)?
+    private var wasScreenLocked: Bool = false
 
     private var hideWork: DispatchWorkItem?
     private var mouseDownCheckWork: DispatchWorkItem?
@@ -139,7 +143,7 @@ final class OPDFocusMonitor {
     init(keyboard: OPDKeyboardController, bridge: OPDTouchBridge) {
         self.keyboard = keyboard
         self.bridge = bridge
-        AXUIElementSetMessagingTimeout(systemWideElement, 0.03)
+        AXUIElementSetMessagingTimeout(systemWideElement, 0.08)
     }
 
     /// Asynchronously reads up to 64 characters before the text caret from the currently focused AX element
@@ -203,7 +207,16 @@ final class OPDFocusMonitor {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.scheduleSecureInputBurst(trigger: "deactivate_secure")
+                guard let self else { return }
+                self.scheduleSecureInputBurst(trigger: "deactivate_secure")
+                // Non-activating overlays (Spotlight, XPC sheets) deactivate the front app
+                // without firing didActivateApplicationNotification; probe system-wide focus!
+                for delay in [0.08, 0.25, 0.50] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled, !kbd.isVisible, AXIsProcessTrusted() else { return }
+                        self.evaluateSystemFocusedElementAsync(trigger: "deactivate_focus", allowHide: false)
+                    }
+                }
             }
         })
 
@@ -286,9 +299,17 @@ final class OPDFocusMonitor {
         //    controls that focus on mouseUp), SecurityAgent password sheets, double-tap
         //    follow-up when focus settled on release, and auto-hide.
         mouseUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] _ in
-            let loc = NSEvent.mouseLocation
+            let mouseLoc = NSEvent.mouseLocation
             Task { @MainActor [weak self] in
                 guard let self, let kbd = self.keyboard else { return }
+                // In macOS 27 kModeTouch, NSEvent.mouseLocation can lag behind the actual finger
+                // coordinate from hidTouch; prefer lastTapScreenLoc when recorded < 0.8s ago.
+                let loc: NSPoint = {
+                    if let tloc = self.lastTapScreenLoc, (CACurrentMediaTime() - self.lastTapDownTime) < 0.8 {
+                        return tloc
+                    }
+                    return mouseLoc
+                }()
                 guard !kbd.containsScreenPoint(loc) else {
                     self.pendingDoubleTapUpCheck = false
                     return
@@ -308,7 +329,7 @@ final class OPDFocusMonitor {
                 if kbd.isVisible && (CACurrentMediaTime() - self.lastAutoShowTime) < 0.14 {
                     return
                 }
-                self.reevaluateAfterExternalTap()
+                self.reevaluateAfterExternalTap(at: loc)
             }
         }
 
@@ -394,11 +415,33 @@ final class OPDFocusMonitor {
         secureWatchTimer = nil
     }
 
+    private func isSessionScreenLocked() -> Bool {
+        guard geteuid() >= 500,
+              let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+            return false
+        }
+        return (dict["CGSSessionScreenIsLocked"] as? Bool) == true
+            || (dict["CGSSessionScreenIsLocked"] as? Int) == 1
+    }
+
     /// Zero-TCC detection of macOS password dialogs (SecurityAgent / NSSecureTextField):
     /// pops keyboard on Secure Event Input rising edge (false -> true) and auto-hides when
     /// the password prompt closes (true -> false).
     private func checkSecureInputTransition(trigger: String) {
         let nowSecure = IsSecureEventInputEnabled()
+        let locked = nowSecure && isSessionScreenLocked()
+        let prevLocked = wasScreenLocked
+        wasScreenLocked = locked
+        // If native LockScreen (e.g. Ctrl+Cmd+Q) is active, notify on rising edge ONLY
+        // (fallback in case distnoted delayed com.apple.screenIsLocked) and skip showing
+        // the hidden Aqua keyboard.
+        if locked {
+            wasSecureInputActive = nowSecure
+            if !prevLocked {
+                onScreenLockedDetected?()
+            }
+            return
+        }
         let prev = wasSecureInputActive
         wasSecureInputActive = nowSecure
 
@@ -522,7 +565,10 @@ final class OPDFocusMonitor {
         guard let kbd = keyboard, kbd.autoPopupEnabled, AXIsProcessTrusted() else { return }
         let t0 = CACurrentMediaTime()
         if name == (kAXFocusedUIElementChangedNotification as String) {
-            evaluateElementAsync(element, pid: activePID, trigger: "ax_focus", tStart: t0, allowHide: true)
+            // If a non-activating overlay (e.g. Spotlight) currently owns keyboard focus,
+            // don't let the underlying frontmost app's stale AX notification hide the keyboard.
+            let allowHide = (lastFocusedPID == 0 || lastFocusedPID == activePID)
+            evaluateElementAsync(element, pid: activePID, trigger: "ax_focus", tStart: t0, allowHide: allowHide)
         } else {
             evaluateFocusedElementAsync(for: activePID, trigger: "ax_win", allowHide: true)
         }
@@ -544,6 +590,7 @@ final class OPDFocusMonitor {
             return
         }
         lastTapDownTime = timestamp
+        lastTapScreenLoc = loc
         if suppressedElementHash != 0 {
             suppressedElementHash = 0
         }
@@ -573,8 +620,14 @@ final class OPDFocusMonitor {
             return
         }
 
+        // If the user taps outside the keyboard while composing (e.g. blank area inside TextEdit
+        // where the focused AXTextArea hash does not change), immediately clear active composition.
+        if !isLocal && kbd.isVisible && kbd.isComposing {
+            kbd.clearCompositionOnExternalTap()
+        }
+
         guard !isLocal, kbd.autoPopupEnabled, !kbd.isVisible else { return }
-        scheduleEarlyMouseDownCheck()
+        scheduleEarlyMouseDownCheck(at: loc)
     }
 
     private func cancelDoubleTapBurst() {
@@ -754,6 +807,7 @@ final class OPDFocusMonitor {
                 self.suppressedElementHash = 0
                 self.currentFocusedHash = res.elemHash
                 self.lastFocusedElement = res.element
+                self.lastFocusedPID = res.pid
                 self.lastFocusedFrameInScreen = focusedAppKit
                 self.lastInputContextKind = res.inputContextKind
 
@@ -774,20 +828,20 @@ final class OPDFocusMonitor {
         }
     }
 
-    private func scheduleEarlyMouseDownCheck() {
+    private func scheduleEarlyMouseDownCheck(at loc: NSPoint? = nil) {
         mouseDownCheckWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled, !kbd.isVisible else { return }
             guard AXIsProcessTrusted() else { return }
-            self.evaluateSystemFocusedElementAsync(trigger: "mouseDown", allowHide: false)
+            self.evaluateSystemFocusedElementAsync(trigger: "mouseDown", allowHide: false, clickLoc: loc)
         }
         mouseDownCheckWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.006, execute: work)
     }
 
-    private func reevaluateAfterExternalTap() {
+    private func reevaluateAfterExternalTap(at loc: NSPoint? = nil) {
         guard let kbd = keyboard, kbd.autoPopupEnabled, AXIsProcessTrusted() else { return }
-        evaluateSystemFocusedElementAsync(trigger: "mouseUp", allowHide: true, scheduleFollowupIfMiss: true)
+        evaluateSystemFocusedElementAsync(trigger: "mouseUp", allowHide: true, scheduleFollowupIfMiss: true, clickLoc: loc)
         if let front = NSWorkspace.shared.frontmostApplication {
             let pid = front.processIdentifier
             if pid != 0 && pid != ProcessInfo.processInfo.processIdentifier && pid != activePID {
@@ -807,15 +861,17 @@ final class OPDFocusMonitor {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.022, execute: work)
     }
 
-    private func evaluateSystemFocusedElementAsync(trigger: String, allowHide: Bool, scheduleFollowupIfMiss: Bool = false) {
+    private func evaluateSystemFocusedElementAsync(trigger: String, allowHide: Bool, scheduleFollowupIfMiss: Bool = false, clickLoc: NSPoint? = nil) {
         evalGeneration &+= 1
         let gen = evalGeneration
         let t0 = CACurrentMediaTime()
         let sysElem = systemWideElement
         let fallbackPid = activePID
         let selfPid = ProcessInfo.processInfo.processIdentifier
+        let primaryMaxY = (NSScreen.screens.first ?? NSScreen.main)?.frame.maxY ?? 0
         axQueue.async { [weak self] in
             let tAx0 = CACurrentMediaTime()
+            let axTimeout: Float = 0.08
             var focusedRef: CFTypeRef?
             let rc = AXUIElementCopyAttributeValue(sysElem, kAXFocusedUIElementAttribute as CFString, &focusedRef)
             let tAxMs = (CACurrentMediaTime() - tAx0) * 1000.0
@@ -829,7 +885,7 @@ final class OPDFocusMonitor {
                 }
             } else if fallbackPid != 0 && fallbackPid != selfPid {
                 let appElem = AXUIElementCreateApplication(fallbackPid)
-                AXUIElementSetMessagingTimeout(appElem, 0.025)
+                AXUIElementSetMessagingTimeout(appElem, 0.04)
                 var f2: CFTypeRef?
                 if AXUIElementCopyAttributeValue(appElem, kAXFocusedUIElementAttribute as CFString, &f2) == .success,
                    let f2, CFGetTypeID(f2) == AXUIElementGetTypeID() {
@@ -837,7 +893,36 @@ final class OPDFocusMonitor {
                     elemPid = fallbackPid
                 }
             }
-            let res = Self.inspectElementOffMain(targetElem, pid: elemPid, tAxMs: tAxMs)
+            var res = Self.inspectElementOffMain(targetElem, pid: elemPid, tAxMs: tAxMs, timeout: axTimeout)
+            // Fallback hit-test under clickLoc for non-activating overlays (e.g. Spotlight, XPC sheets)
+            // whose focused element is not exposed via the previous app's activePID.
+            if !res.editable, let pt = clickLoc, primaryMaxY > 0 {
+                let qx = Float(pt.x)
+                let qy = Float(primaryMaxY - pt.y)
+                var hitRef: AXUIElement?
+                if AXUIElementCopyElementAtPosition(sysElem, qx, qy, &hitRef) == .success, let hitEl = hitRef {
+                    var cur: AXUIElement? = hitEl
+                    for _ in 0..<5 {
+                        guard let el = cur else { break }
+                        var hPid: pid_t = 0
+                        AXUIElementGetPid(el, &hPid)
+                        if hPid != selfPid {
+                            let hRes = Self.inspectElementOffMain(el, pid: hPid, tAxMs: tAxMs, timeout: axTimeout)
+                            if hRes.editable {
+                                res = hRes
+                                break
+                            }
+                        }
+                        var pRef: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &pRef) == .success,
+                           let pRef, CFGetTypeID(pRef) == AXUIElementGetTypeID() {
+                            cur = (pRef as! AXUIElement)
+                        } else {
+                            break
+                        }
+                    }
+                }
+            }
             Task { @MainActor [weak self] in
                 guard let self, self.evalGeneration == gen else { return }
                 let found = self.applyInspectionResult(res, trigger: trigger, tStart: t0, allowHide: allowHide)
@@ -904,7 +989,13 @@ final class OPDFocusMonitor {
         }
 
         if res.editable {
+            // Never pop the Aqua-session virtual keyboard over macOS's native LockScreen
+            // (e.g. spurious AXTextField focus on loginwindow while switching to OPDUnlock).
+            if (trigger == "ax_focus" || IsSecureEventInputEnabled()) && isSessionScreenLocked() {
+                return false
+            }
             lastFocusedElement = res.element
+            lastFocusedPID = res.pid
             lastInputContextKind = res.inputContextKind
             if !res.focusedFrameTopLeft.isEmpty, let scr = NSScreen.screens.first ?? NSScreen.main {
                 // Convert Quartz top-left AX coordinates -> AppKit bottom-left screen coordinates
@@ -938,11 +1029,19 @@ final class OPDFocusMonitor {
             return true
         } else {
             lastFocusedElement = nil
+            lastFocusedPID = 0
             lastFocusedFrameInScreen = .zero
             lastInputContextKind = .normal
             if allowHide {
+                // Never auto-hide while Secure Event Input is active (Safari/WebKit password
+                // fields transiently fail AX editable checks while typing) or right after a
+                // keystroke on the virtual keyboard!
+                if IsSecureEventInputEnabled() || kbd.isTypingRecently {
+                    return false
+                }
                 currentFocusedHash = 0
                 suppressedElementHash = 0
+                onFocusedElementChanged?(.normal)
                 scheduleAutoHide()
             }
             return false
@@ -1086,9 +1185,12 @@ final class OPDFocusMonitor {
         tapFollowupWork?.cancel()
         tapFollowupWork = nil
         if keyboard?.isVisible == false { return }
+        if IsSecureEventInputEnabled() { return }
         hideWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled else { return }
+            if IsSecureEventInputEnabled() || kbd.isTypingRecently { return }
+            opdKbdPerfLog("[kbd-focus] autoHide firing activePID=\(self.activePID) lastFocusedPID=\(self.lastFocusedPID)")
             kbd.hide(animated: true, manual: false)
         }
         hideWork = work

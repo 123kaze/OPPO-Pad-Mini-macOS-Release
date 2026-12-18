@@ -582,6 +582,13 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var mainWindowController: OPDMainWindowController?
     private var transitionController: OPDRotationTransitionController?
     private var windowAdapter: OPDRotationWindowAdapter?
+    private var lockKeyMonitor: Any?
+    private var sessionActiveObserver: NSObjectProtocol?
+    private var loginWindowKbdStarted = false
+
+    private static var isLoginWindowSession: Bool {
+        geteuid() < 500
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let kbd = OPDKeyboardController(bridge: store.bridge)
@@ -591,6 +598,42 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         focusMonitor = focus
         kbd.onManualDismiss = { [weak focus] in focus?.noteManualDismiss() }
         kbd.onAutoPopupSettingChanged = { [weak focus] _ in focus?.refreshSettingAndTrust() }
+
+        if Self.isLoginWindowSession {
+            // Lightweight pre-login path: only virtual keyboard + focus monitor + HID bridge
+            // (no NSStatusItem, telemetry polling, ControlWidgets, or user-session windows).
+            // When OPDUnlock AuthDB is active, OPDUnlockPlugin renders its own Liquid Glass
+            // keyboard immediately; defer our Metal keyboard prewarm so we never compete with
+            // SecurityAgentHelper for CPU/GPU during the lockscreen transition!
+            // On cold boot launchd creates StandardOutPath (/tmp/opd-touch-ui.log) as root:wheel 0644
+            // before exec; relax permissions so the subsequent Aqua-session (uid 501) instance can append.
+            _ = chmod("/tmp/opd-touch-ui.log", 0o666)
+            opdKbdPerfLog("[kbd-session] LoginWindow lightweight launch (euid=\(geteuid()))")
+            let ensureLWKeyboardStarted: @MainActor () -> Void = { [weak self] in
+                guard let self, !self.loginWindowKbdStarted else { return }
+                self.loginWindowKbdStarted = true
+                self.kbdController?.start()
+                self.focusMonitor?.start()
+            }
+            store.onToggleKeyboard = { [weak self] in
+                ensureLWKeyboardStarted()
+                self?.kbdController?.toggle()
+            }
+            store.start()
+            DispatchQueue.global(qos: .utility).async {
+                let st = OPDUnlockDaemonClient.send(["cmd": "status"])
+                let authdbOn = (st?["authdbEnabled"] as? Bool) ?? false
+                let delay: TimeInterval = authdbOn ? 3.5 : 0.0
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                    Task { @MainActor in ensureLWKeyboardStarted() }
+                }
+            }
+            return
+        }
+        OPDUnlockDaemonClient.primeCacheAsync()
+        focus.onScreenLockedDetected = { [weak self] in
+            self?.redirectNativeLockToOPDUnlock(source: "secure_watch")
+        }
         kbd.onVisibilityChanged = { [weak self] _ in
             Task { @MainActor [weak self] in self?.syncControlWidgets() }
         }
@@ -701,6 +744,38 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 self?.statusItem?.button?.highlight(false)
             }
         }
+        // Use .deliverImmediately (NOT default .coalesce) so distnoted never holds
+        // com.apple.screenIsLocked until the user wakes/taps the native lock screen!
+        dnc.addObserver(
+            self,
+            selector: #selector(handleScreenIsLockedNotification(_:)),
+            name: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            suspensionBehavior: .deliverImmediately
+        )
+        dnc.addObserver(
+            self,
+            selector: #selector(handleScreenIsUnlockedNotification(_:)),
+            name: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            suspensionBehavior: .deliverImmediately
+        )
+        sessionActiveObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            OPDUnlockDaemonClient.resetLockSwitchLatch(source: "session_active")
+        }
+        // Best-effort instant intercept of Ctrl+Cmd+Q before macOS renders native LockScreen
+        lockKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] ev in
+            let flags = ev.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if ev.keyCode == 12 && flags == [.control, .command] {
+                Task { @MainActor [weak self] in
+                    self?.redirectNativeLockToOPDUnlock(source: "ctrl_cmd_q")
+                }
+            }
+        }
         // Backward-compatible section-open shortcuts
         dnc.addObserver(forName: Notification.Name("org.unixnu.opdtouch.SetExpanded"), object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in self?.mainWindowController?.show(section: .touch) }
@@ -734,7 +809,39 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    @objc private func handleScreenIsLockedNotification(_ note: Notification) {
+        Task { @MainActor [weak self] in
+            self?.redirectNativeLockToOPDUnlock(source: "dist_screenIsLocked")
+        }
+    }
+
+    @objc private func handleScreenIsUnlockedNotification(_ note: Notification) {
+        Task { @MainActor in
+            if let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
+               let onConsole = dict[kCGSessionOnConsoleKey as String] as? Bool,
+               !onConsole {
+                return
+            }
+            OPDUnlockDaemonClient.resetLockSwitchLatch(source: "dist_screenIsUnlocked")
+        }
+    }
+
+    private func redirectNativeLockToOPDUnlock(source: String) {
+        panelController?.hide()
+        kbdController?.hide(animated: false, manual: false)
+        OPDUnlockDaemonClient.switchToLoginWindowIfAuthDBEnabled(source: source)
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        DistributedNotificationCenter.default().removeObserver(self)
+        if let obs = sessionActiveObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            sessionActiveObserver = nil
+        }
+        if let m = lockKeyMonitor {
+            NSEvent.removeMonitor(m)
+            lockKeyMonitor = nil
+        }
         telemetry.stop()
         focusMonitor?.stop()
         kbdController?.stop()

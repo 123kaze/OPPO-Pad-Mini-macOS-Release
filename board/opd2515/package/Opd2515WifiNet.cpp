@@ -1099,6 +1099,19 @@ extern "C" bool opd2515_wifi_net_is_attached(void) {
     return __atomic_load_n(&gNet.attached, __ATOMIC_ACQUIRE);
 }
 
+extern "C" void opd2515_wifi_net_notify_recovered(void) {
+    if (!__atomic_load_n(&gNet.attached, __ATOMIC_ACQUIRE)) return;
+    ensureLocks();
+    IOLockLock(gNet.ioctlLock);
+    if (gNet.power) {
+        gNet.linkSuppressed = false;
+        postDriverAvailable(true);
+        postEvent(kEvPowerChanged, nullptr, 0u);
+        sm8845_usbcon_printf("[wifi-net] notified airportd of WPSS recovery (power=1)\r\n");
+    }
+    IOLockUnlock(gNet.ioctlLock);
+}
+
 extern "C" void opd2515_wifi_net_attach(void) {
     if (gNet.attached) return;
     ensureLocks();

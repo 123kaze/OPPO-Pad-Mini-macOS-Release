@@ -30,6 +30,8 @@ extern "C" void sm8845_usbcon_printf(const char *fmt, ...);
 extern "C" int  opd2515_wpss_smp2p_soc_wake(int wake);
 extern "C" int  opd2515_wpss_restart(void);
 extern "C" int  opd2515_wpss_is_fatal(void);
+extern "C" void opd2515_wpss_dump_crash_reason(void);
+extern "C" void opd2515_wifi_net_notify_recovered(void);
 extern "C" uint32_t opd2515_rpmh_get_done0_count(void);
 
 namespace {
@@ -4800,13 +4802,20 @@ fail_join:
 __attribute__((noinline))
 void recoverWifi() {
     __atomic_store_n(&gRecovering, true, __ATOMIC_RELEASE);
-    sm8845_usbcon_printf("[wifi] WPSS fault: fatal=%u invalid_ring=%u; stopping data path\r\n",
-                         opd2515_wpss_is_fatal(), ringFaulted() ? 1u : 0u);
+    const int isFatal = opd2515_wpss_is_fatal();
+    sm8845_usbcon_printf("[wifi] WPSS fault: fatal=%d invalid_ring=%u; dumping SMEM and stopping data path\r\n",
+                         isFatal, ringFaulted() ? 1u : 0u);
+    // Capture SMEM 611/626 crash reason BEFORE opd2515_wpss_restart() overwrites it.
+    opd2515_wpss_dump_crash_reason();
+
     IOLockLock(gWifi.lock);
     const bool scanning = gWifi.scanActive || gWifi.pendScan.pending;
     const bool joining = gWifi.pendConn.pending || gWifi.staState == OPD_STA_KEYS;
     const uint32_t gen = gWifi.pendConn.pending ? gWifi.pendConn.gen : gWifi.activeConnGen;
-    gWifi.numAps = 0;
+    const bool wasAwdl = gWifi.awdlEnabled;
+    uint8_t savedAwdlMac[6] = {};
+    memcpy(savedAwdlMac, gWifi.awdlMac, 6u);
+    gWifi.numAps = 0u;
     IOLockUnlock(gWifi.lock);
 
     // Drain any sender that passed the readiness check before the fault.
@@ -4839,6 +4848,10 @@ void recoverWifi() {
     sm8845_usbcon_printf("[wifi] WPSS recovery: %s\r\n", gWifi.autoInitDone ? "ready" : "offline");
     __atomic_store_n(&gRecovering, false, __ATOMIC_RELEASE);
     opd2515_wifi_release_recovery();
+    if (gWifi.autoInitDone) {
+        if (wasAwdl) opd2515_wifi_awdl_start(savedAwdlMac);
+        opd2515_wifi_net_notify_recovered();
+    }
 }
 
 // ---- Main Wi-Fi background worker thread ----
@@ -5114,7 +5127,7 @@ extern "C" bool opd2515_wifi_bss_get(int idx, struct Opd2515WifiBss *out) {
 }
 
 extern "C" int opd2515_wifi_req_scan(const uint8_t *ssid, uint8_t ssidLen, const uint32_t *freqs, uint32_t numFreqs) {
-    if (!gWifi.vdevCreated) return ENETDOWN;
+    if (!gWifi.vdevCreated || recovering()) return ENETDOWN;
     wifiEnsureLocks();
     IOLockLock(gWifi.lock);
     if (recovering() || !gWifi.vdevCreated) {
@@ -5147,7 +5160,8 @@ extern "C" void opd2515_wifi_req_abort_scan(void) {
 
 extern "C" int opd2515_wifi_req_connect_ex(const uint8_t *ssid, uint8_t ssidLen, const uint8_t *bssid,
                                            const char *pass, uint32_t passLen, bool isRawPmk) {
-    if (!gWifi.vdevCreated || !ssid || ssidLen == 0u || ssidLen > 32u || passLen > 64u) return EINVAL;
+    if (!gWifi.vdevCreated || recovering()) return ENETDOWN;
+    if (!ssid || ssidLen == 0u || ssidLen > 32u || passLen > 64u) return EINVAL;
     wifiEnsureLocks();
     IOLockLock(gWifi.lock);
     if (recovering() || !gWifi.vdevCreated) {
@@ -5246,6 +5260,12 @@ extern "C" void opd2515_wifi_reset_state(void) {
     gWifi.awdlVdevUp = false;
     memset(gWifi.txSlotBusy, 0, sizeof(gWifi.txSlotBusy));
     memset(gWifi.httPeerMap, 0, sizeof(gWifi.httPeerMap));
+    memset(gWifi.connSsid, 0, sizeof(gWifi.connSsid));
+    memset(gWifi.connBssid, 0, sizeof(gWifi.connBssid));
+    gWifi.connSsidLen = 0u;
+    gWifi.connFreqMhz = 0u;
+    gWifi.connAid = 0u;
+    gWifi.connBwMhz = 20u;
     if (gWifi.lock) {
         IOLockLock(gWifi.lock);
         gWifi.pendScan.pending = false;
@@ -5605,6 +5625,15 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
             sm8845_usbcon_printf("[wifi] WMI REQUEST_STATS(0x%x) sent=%u (no 0x1d004 reply within 400ms)\r\n",
                                  mask, ok ? 1u : 0u);
         }
+        return true;
+    }
+    if (strcmp(subcmd, "recover") == 0) {
+        if (!__atomic_load_n(&gWifi.ceReady, __ATOMIC_ACQUIRE)) {
+            sm8845_usbcon_printf("[wifi] recover ignored (ceReady=0)\r\n");
+            return true;
+        }
+        reportRingFault();
+        sm8845_usbcon_printf("[wifi] fault injected; WPSS recovery queued on worker thread\r\n");
         return true;
     }
     if (strcmp(subcmd, "diag") == 0 || strncmp(subcmd, "diag ", 5) == 0) {

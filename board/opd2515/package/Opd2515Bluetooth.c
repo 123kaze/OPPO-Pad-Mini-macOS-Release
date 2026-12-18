@@ -546,13 +546,13 @@ static bool bt_hw_bringup(void) {
         return false;
     }
 
-    /* 2. Power 6 WCN RPMh rails + refcounted rfclka1 (PMIC5 HPM=7 on L3D/L2D/S4F; mode=0 on S2D/S4D/S3D) */
-    (void)opd2515_rpmh_vrm_vote("L3D_E0", 1200u, 7u, 1);
-    (void)opd2515_rpmh_vrm_vote("L2D_E0", 1800u, 7u, 1);
-    (void)opd2515_rpmh_vrm_vote("S2D_E0",  976u, 0u, 1);
-    (void)opd2515_rpmh_vrm_vote("S4D_E0", 1856u, 0u, 1);
-    (void)opd2515_rpmh_vrm_vote("S4F_E0", 1304u, 7u, 1);
-    (void)opd2515_rpmh_vrm_vote("S3D_E0", 2156u, 0u, 1);
+    /* 2. Power 6 WCN RPMh rails (max-aggregated across BT/Wi-Fi) + refcounted rfclka1 */
+    (void)opd2515_rpmh_vrm_vote_client("L3D_E0", OPD_VRM_CLIENT_BT, 1200u, 7u, 1);
+    (void)opd2515_rpmh_vrm_vote_client("L2D_E0", OPD_VRM_CLIENT_BT, 1800u, 7u, 1);
+    (void)opd2515_rpmh_vrm_vote_client("S2D_E0", OPD_VRM_CLIENT_BT,  976u, 0u, 1);
+    (void)opd2515_rpmh_vrm_vote_client("S4D_E0", OPD_VRM_CLIENT_BT, 1856u, 0u, 1);
+    (void)opd2515_rpmh_vrm_vote_client("S4F_E0", OPD_VRM_CLIENT_BT, 1304u, 7u, 1);
+    (void)opd2515_rpmh_vrm_vote_client("S3D_E0", OPD_VRM_CLIENT_BT, 2156u, 0u, 1);
     (void)opd2515_rpmh_clk_vote_client("rfclka1", OPD_CLK_CLIENT_BT, 1);
 
     /* 3. Vote GCC Wrap2 + SE6 clocks */

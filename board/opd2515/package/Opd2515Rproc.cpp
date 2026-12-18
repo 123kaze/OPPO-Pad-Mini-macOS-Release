@@ -43,6 +43,7 @@ extern "C" {
 #include "Opd2515Rproc.h"
 #include "Opd2515HwMon.h"
 #include "Opd2515Sensors.h"
+#include "Opd2515WifiDiagProto.h"
 
 int opd2515_fw_open(const char *path, void **handle, uint64_t *size);
 int opd2515_fw_read(void *handle, uint64_t offset, void *to, size_t length);
@@ -56,6 +57,8 @@ void opd2515_audio_set_sink(void (*fn)(const int16_t *frames, uint32_t count));
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router);
 }
+
+static int rpmhDirectTcs1(const uint32_t *addrs, const uint32_t *vals, unsigned count, const char *tag);
 
 namespace {
 
@@ -266,10 +269,51 @@ enum CmdKind : uint32_t {
     kCmdWpssRestart = 29,
     kCmdWpssSocWake = 30,
 };
-volatile uint32_t gPendingCmd   = kCmdNone;
-char     gQmpArgMsg[96]         = {};
-volatile int32_t  gQmpArgRc     = 0;
-volatile uint32_t gQmpDoneSeq   = 0;
+constexpr uint32_t kCmdRingCap   = 16u;
+IOSimpleLock *gCmdLock           = nullptr;
+IOLock   *gCmdApiLock            = nullptr;
+IOLock   *gRpmhLock              = nullptr;
+uint32_t gCmdRing[kCmdRingCap]   = {};
+uint32_t gCmdHead                = 0u;
+uint32_t gCmdCount               = 0u;
+volatile uint32_t gCmdDropCount  = 0u;
+volatile uint32_t gRpmhDone0Cnt  = 0u;
+uint32_t gCe0RefCount            = 0u;
+char     gQmpArgMsg[96]          = {};
+volatile int32_t  gQmpArgRc      = 0;
+volatile uint32_t gQmpDoneSeq    = 0;
+
+bool enqueueCmd(uint32_t cmd) {
+    if (!gCmdLock || cmd == kCmdNone) return false;
+    bool ok = false;
+    IOSimpleLockLock(gCmdLock);
+    if (gCmdCount < kCmdRingCap) {
+        gCmdRing[(gCmdHead + gCmdCount) % kCmdRingCap] = cmd;
+        gCmdCount++;
+        ok = true;
+    } else {
+        __atomic_fetch_add(&gCmdDropCount, 1u, __ATOMIC_RELAXED);
+    }
+    IOSimpleLockUnlock(gCmdLock);
+    if (!ok) {
+        sm8845_usbcon_printf("[rproc] WARNING: cmd ring full, dropped cmd=%u (drops=%u)\r\n", cmd, gCmdDropCount);
+    }
+    return ok;
+}
+
+bool dequeueCmd(uint32_t *outCmd) {
+    if (!gCmdLock || !outCmd) return false;
+    bool ok = false;
+    IOSimpleLockLock(gCmdLock);
+    if (gCmdCount > 0u) {
+        *outCmd = gCmdRing[gCmdHead];
+        gCmdHead = (gCmdHead + 1u) % kCmdRingCap;
+        gCmdCount--;
+        ok = true;
+    }
+    IOSimpleLockUnlock(gCmdLock);
+    return ok;
+}
 bool     gWpssForceColdBoot     = false;
 int      gWpssWlanEntry         = -1;
 int      gWpssSocWakeEntry      = -1;
@@ -614,33 +658,29 @@ bool gAdspRailsResolved = false;
 bool gWpssRailsResolved = false;
 
 int rpmhVoteN(const uint32_t *addrs, const uint32_t *vals, unsigned count, const char *tag) {
-    constexpr unsigned kTcs = 1u;
-    if (!count || count > 4u) return -22;
-    gRscIrqBits = 1u << kTcs;
-    mmioWr32(gRscW.va, kRscTcsOff + 0u, mmioRd32(gRscW.va, kRscTcsOff + 0u) | gRscIrqBits);
-    QcomRpmhWrite writes[24];
-    const unsigned n = qcom_rpmh_active_request(&gRscLayout, kTcs, addrs, vals, count, writes, 24);
-    if (!n) return -22;
-    __atomic_store_n(&gRscDone, 0u, __ATOMIC_RELEASE);
-    for (unsigned i = 0; i < n; ++i) mmioWr32(gRscW.va, kRscTcsOff + writes[i].offset, writes[i].value);
-    uint64_t deadline = 0;
-    clock_interval_to_deadline(100, kMillisecondScale, &deadline);
-    while (!(__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & gRscIrqBits) && mach_absolute_time() < deadline) {
-        if (mmioRd32(gRscW.va, kRscTcsOff + gRscLayout.irq_status) & gRscIrqBits) break;
-        serviceEvents(waitEvents(15));
-    }
-    const bool done = ((__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & gRscIrqBits) != 0) ||
-                      ((mmioRd32(gRscW.va, kRscTcsOff + gRscLayout.irq_status) & gRscIrqBits) != 0);
-    const unsigned m = qcom_rpmh_finish(&gRscLayout, kTcs, writes, 24);
-    for (unsigned i = 0; i < m; ++i) mmioWr32(gRscW.va, kRscTcsOff + writes[i].offset, writes[i].value);
-    sm8845_usbcon_printf("[rproc] RPMh TCS#1 %s (n=%u) done=%u\r\n", tag, count, done ? 1u : 0u);
-    return 0;
+    // Route all TCS #1 active votes through gRpmhLock-serialized rpmhDirectTcs1()
+    // (never calls serviceEvents() while TCS #1 is active, preventing cross-thread
+    // stomp and recursive SMP2P-handover re-entry).
+    return rpmhDirectTcs1(addrs, vals, count, tag);
 }
 
 int voteBcm(const char *name, uint32_t addr, bool up) {
     if (!addr) {
         sm8845_usbcon_printf("[rproc] RPMh BCM %s not in cmd-db, skipped\r\n", name);
         return -2;
+    }
+    if (name && strcmp(name, "CE0") == 0) {
+        bool sendHw = false;
+        if (gRpmhLock) IOLockLock(gRpmhLock);
+        if (up) {
+            if (gCe0RefCount == 0u) sendHw = true;
+            gCe0RefCount++;
+        } else if (gCe0RefCount > 0u) {
+            gCe0RefCount--;
+            if (gCe0RefCount == 0u) sendHw = true;
+        }
+        if (gRpmhLock) IOLockUnlock(gRpmhLock);
+        if (!sendHw) return 0;
     }
     const uint32_t val = up ? (kBcmCommit | kBcmValid | kBcmVoteMax) : kBcmCommit;
     char tag[48];
@@ -1374,6 +1414,26 @@ void runWpssBringup() {
         serviceEdgeSmp2p(e);
         if ((e.slaveBits & kSmp2pReady) && !(e.slaveBits & kSmp2pFatal)) {
             sm8845_usbcon_printf("[rproc] WPSS already ready (slave=0x%x), attaching GLINK\r\n", e.slaveBits);
+            // Re-bind outbound SMP2P entry indices so opd2515_wpss_smp2p_soc_wake() still works.
+            if (!e.p2p.out && e.partValid) {
+                e.p2p.out = reinterpret_cast<volatile uint32_t *>(findSmemItem(e.part, e.smp2pOutId, nullptr));
+            }
+            if (e.p2p.out && (gWpssWlanEntry < 0 || gWpssSocWakeEntry < 0 || gWpssEpPsEntry < 0)) {
+                uint32_t nOut = e.p2p.out[3] >> 16;
+                for (uint32_t i = 0; i < nOut && i < QCOM_SMP2P_MAX_ENTRIES; ++i) {
+                    char nm[17] = {};
+                    for (unsigned w = 0; w < 4u; ++w) {
+                        uint32_t v = e.p2p.out[5u + 5u * i + w];
+                        nm[w * 4u + 0u] = static_cast<char>(v & 0xffu);
+                        nm[w * 4u + 1u] = static_cast<char>((v >> 8) & 0xffu);
+                        nm[w * 4u + 2u] = static_cast<char>((v >> 16) & 0xffu);
+                        nm[w * 4u + 3u] = static_cast<char>((v >> 24) & 0xffu);
+                    }
+                    if (strcmp(nm, "wlan") == 0)               gWpssWlanEntry    = static_cast<int>(i);
+                    else if (strcmp(nm, "wlan_soc_wake") == 0) gWpssSocWakeEntry = static_cast<int>(i);
+                    else if (strcmp(nm, "wlan_ep_power_save") == 0) gWpssEpPsEntry = static_cast<int>(i);
+                }
+            }
             releaseFwImg(gWpssImg);
             ensureWpssIpcrtrRegistered();
             startEdgeGlink(e);
@@ -2279,7 +2339,6 @@ volatile uint32_t gWpssWlfwPort = 0;
 volatile uint32_t gWpssWlfwInst = 0;
 typedef void (*WpssQrtrDataCb)(uint32_t src_node, uint32_t src_port, const uint8_t *data, uint32_t len);
 WpssQrtrDataCb volatile gWpssQrtrDataCb = nullptr;
-IOLock *gRpmhLock = nullptr;
 
 void wpssIpcrtrStateCb(void *, int up) {
     gWpssIpcrtrUp = (up != 0);
@@ -2993,7 +3052,8 @@ void rprocThread(void *, wait_result_t) {
     }
 
     for (;;) {
-        uint32_t cmd = __atomic_exchange_n(&gPendingCmd, kCmdNone, __ATOMIC_ACQ_REL);
+        uint32_t cmd = kCmdNone;
+        if (!dequeueCmd(&cmd)) cmd = kCmdNone;
         switch (cmd) {
         case kCmdSurvey:      runSurveyReadOnly(); break;
         case kCmdSoccp:       runSoccpAttach(false); break;
@@ -3053,9 +3113,15 @@ void rprocThread(void *, wait_result_t) {
             audioPumpTick();
         }
 
+        bool hasQueuedCmd = false;
+        if (gCmdLock) {
+            IOSimpleLockLock(gCmdLock);
+            hasQueuedCmd = (gCmdCount > 0u);
+            IOSimpleLockUnlock(gCmdLock);
+        }
         bool pending = false;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= (gClients[i].count != 0);
-        uint32_t waitMs = __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) ? 5u : (pending ? 200u : 5000u);
+        uint32_t waitMs = hasQueuedCmd ? 0u : (__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) ? 5u : (pending ? 200u : 5000u));
         uint32_t bits = waitEvents(waitMs);
         if (pending) bits |= kEvSend;
         if (bits) serviceEvents(bits);
@@ -3209,8 +3275,7 @@ int cmdRproc(const char *line) {
             "  tfa   [scan|id|dump <addr>|init|up|down|r <a> <r>|w <a> <r> <v>|rst <0|1>]\r\n");
         return 1;
     }
-    __atomic_store_n(&gPendingCmd, cmd, __ATOMIC_RELEASE);
-    wakeWorker(kEvCmd);
+    if (enqueueCmd(cmd)) wakeWorker(kEvCmd);
     return 1;
 }
 
@@ -3282,16 +3347,15 @@ extern "C" int opd2515_cmddb_lookup(const char *name, uint32_t *out_addr) {
     return rc;
 }
 
-static int rpmhDirectTcs1(const uint32_t *addrs, const uint32_t *vals, unsigned count, const char *tag) {
-    if (!gRpmhLock || !ensureMapped() || !count || count > 4u) return -22;
-    IOLockLock(gRpmhLock);
+static int rpmhDirectTcs1Locked(const uint32_t *addrs, const uint32_t *vals, unsigned count, const char *tag) {
+    if (!ensureMapped() || !count || count > 4u) return -22;
     constexpr unsigned kTcs = 1u;
     const uint32_t bit = 1u << kTcs;
     __atomic_fetch_and(&gRscDone, ~bit, __ATOMIC_ACQ_REL);
     mmioWr32(gRscW.va, kRscTcsOff + 0u, mmioRd32(gRscW.va, kRscTcsOff + 0u) | bit);
     QcomRpmhWrite writes[24];
     const unsigned n = qcom_rpmh_active_request(&gRscLayout, kTcs, addrs, vals, count, writes, 24);
-    if (!n) { IOLockUnlock(gRpmhLock); return -22; }
+    if (!n) return -22;
     for (unsigned i = 0; i < n; ++i) mmioWr32(gRscW.va, kRscTcsOff + writes[i].offset, writes[i].value);
     bool done = false;
     for (unsigned i = 0; i < 100u; ++i) {
@@ -3305,22 +3369,63 @@ static int rpmhDirectTcs1(const uint32_t *addrs, const uint32_t *vals, unsigned 
     const unsigned m = qcom_rpmh_finish(&gRscLayout, kTcs, writes, 24);
     for (unsigned i = 0; i < m; ++i) mmioWr32(gRscW.va, kRscTcsOff + writes[i].offset, writes[i].value);
     __atomic_fetch_and(&gRscDone, ~bit, __ATOMIC_ACQ_REL);
-    IOLockUnlock(gRpmhLock);
+    if (!done) __atomic_fetch_add(&gRpmhDone0Cnt, 1u, __ATOMIC_RELAXED);
     sm8845_usbcon_printf("[rproc] RPMh %s (n=%u) done=%u\r\n", tag, count, done ? 1u : 0u);
     return done ? 0 : -60;
 }
 
-extern "C" int opd2515_rpmh_vrm_vote(const char *name, uint32_t mv, uint32_t mode, int enable) {
+static int rpmhDirectTcs1(const uint32_t *addrs, const uint32_t *vals, unsigned count, const char *tag) {
+    if (!gRpmhLock || !count || count > 4u) return -22;
+    IOLockLock(gRpmhLock);
+    int rc = rpmhDirectTcs1Locked(addrs, vals, count, tag);
+    IOLockUnlock(gRpmhLock);
+    return rc;
+}
+
+extern "C" uint32_t opd2515_rpmh_get_done0_count(void) {
+    return __atomic_load_n(&gRpmhDone0Cnt, __ATOMIC_RELAXED);
+}
+
+static OpdVrmAggregator gVrmAgg = {};
+
+extern "C" int opd2515_rpmh_vrm_vote_client(const char *name, uint32_t client_id, uint32_t mv, uint32_t mode, int enable) {
     uint32_t base = 0;
     if (opd2515_cmddb_lookup(name, &base) != 0 || !base) return -2;
+    if (!gRpmhLock) return -22;
+    if (client_id >= OPD_VRM_AGG_MAX_CLIENTS) client_id = OPD_VRM_CLIENT_MISC;
+
+    IOLockLock(gRpmhLock);
+    OpdVrmRailSlot *slot = opd_vrm_agg_find_or_add(&gVrmAgg, base);
+    OpdVrmClientVote prev = {};
+    uint32_t effMv = mv, effMode = mode;
+    uint8_t effEn = enable ? 1u : 0u;
+    bool needHw = true;
+    if (slot) {
+        needHw = opd_vrm_agg_stage(slot, client_id, mv, mode, enable, &prev, &effMv, &effMode, &effEn);
+    }
+    if (!needHw) {
+        IOLockUnlock(gRpmhLock);
+        return 0;
+    }
+
     uint32_t addrs[3], vals[3];
     unsigned cnt = 0;
-    if (mv > 0u)   { addrs[cnt] = base + 0x0u; vals[cnt] = mv; cnt++; }
-    if (mode > 0u) { addrs[cnt] = base + 0x8u; vals[cnt] = mode; cnt++; }
-    addrs[cnt] = base + 0x4u; vals[cnt] = enable ? 1u : 0u; cnt++;
+    if (effMv > 0u)   { addrs[cnt] = base + 0x0u; vals[cnt] = effMv; cnt++; }
+    if (effMode > 0u) { addrs[cnt] = base + 0x8u; vals[cnt] = effMode; cnt++; }
+    addrs[cnt] = base + 0x4u; vals[cnt] = effEn ? 1u : 0u; cnt++;
     char tag[48];
-    snprintf(tag, sizeof(tag), "VRM %s@0x%x %umV m=%u en=%d", name, base, mv, mode, enable);
-    return rpmhDirectTcs1(addrs, vals, cnt, tag);
+    snprintf(tag, sizeof(tag), "VRM %s@0x%x %umV m=%u en=%u", name, base, effMv, effMode, effEn);
+    int rc = rpmhDirectTcs1Locked(addrs, vals, cnt, tag);
+    if (slot) {
+        if (rc == 0) opd_vrm_agg_commit(slot, effMv, effMode, effEn);
+        else         opd_vrm_agg_rollback(slot, client_id, &prev);
+    }
+    IOLockUnlock(gRpmhLock);
+    return rc;
+}
+
+extern "C" int opd2515_rpmh_vrm_vote(const char *name, uint32_t mv, uint32_t mode, int enable) {
+    return opd2515_rpmh_vrm_vote_client(name, OPD_VRM_CLIENT_MISC, mv, mode, enable);
 }
 
 struct RpmhClkVoteSlot {
@@ -3333,10 +3438,11 @@ static uint32_t gClkVoteCount = 0;
 extern "C" int opd2515_rpmh_clk_vote_client(const char *name, uint32_t client_bit, int enable) {
     uint32_t base = 0;
     if (opd2515_cmddb_lookup(name, &base) != 0 || !base) return -2;
+    if (!gRpmhLock) return -22;
     if (!client_bit) client_bit = OPD_CLK_CLIENT_MISC;
 
+    IOLockLock(gRpmhLock);
     uint32_t prevMask = 0, newMask = 0;
-    if (gRpmhLock) IOLockLock(gRpmhLock);
     RpmhClkVoteSlot *slot = nullptr;
     for (uint32_t i = 0; i < gClkVoteCount; ++i) {
         if (gClkVotes[i].base == base) { slot = &gClkVotes[i]; break; }
@@ -3354,26 +3460,26 @@ extern "C" int opd2515_rpmh_clk_vote_client(const char *name, uint32_t client_bi
     } else {
         newMask = enable ? client_bit : 0u;
     }
-    if (gRpmhLock) IOLockUnlock(gRpmhLock);
 
     if (!enable && newMask != 0u) {
+        IOLockUnlock(gRpmhLock);
         sm8845_usbcon_printf("[rproc] RPMh CLK %s@0x%x en=0 skipped (active clients=0x%x)\r\n",
                              name, base, newMask);
         return 0;
     }
     if (enable && prevMask != 0u) {
+        IOLockUnlock(gRpmhLock);
         return 0;
     }
 
     uint32_t addr = base + 0x4u, val = newMask ? 1u : 0u;
     char tag[48];
     snprintf(tag, sizeof(tag), "CLK %s@0x%x en=%u m=0x%x", name, base, val, newMask);
-    int rc = rpmhDirectTcs1(&addr, &val, 1u, tag);
+    int rc = rpmhDirectTcs1Locked(&addr, &val, 1u, tag);
     if (rc != 0 && slot) {
-        if (gRpmhLock) IOLockLock(gRpmhLock);
-        slot->mask = prevMask;
-        if (gRpmhLock) IOLockUnlock(gRpmhLock);
+        slot->mask = (slot->mask & ~client_bit) | (prevMask & client_bit);
     }
+    IOLockUnlock(gRpmhLock);
     return rc;
 }
 
@@ -3557,7 +3663,7 @@ extern "C" int opd2515_wpss_qrtr_send(uint32_t dst_node, uint32_t dst_port, uint
 
 extern "C" int opd2515_wpss_trigger_boot(void) {
     if (!gWpssIpcrtrUp || __atomic_load_n(&gWpssWlfwPort, __ATOMIC_ACQUIRE) == 0u) {
-        __atomic_store_n(&gPendingCmd, kCmdWpss, __ATOMIC_RELEASE);
+        if (!enqueueCmd(kCmdWpss)) return -35;
         wakeWorker(kEvCmd);
         for (unsigned i = 0; i < 100u; ++i) {
             if (gWpssIpcrtrUp && __atomic_load_n(&gWpssWlfwPort, __ATOMIC_ACQUIRE) != 0u) return 0;
@@ -3569,7 +3675,7 @@ extern "C" int opd2515_wpss_trigger_boot(void) {
 }
 
 extern "C" int opd2515_wpss_trigger_stop(void) {
-    __atomic_store_n(&gPendingCmd, kCmdWpssStop, __ATOMIC_RELEASE);
+    if (!enqueueCmd(kCmdWpssStop)) return -35;
     wakeWorker(kEvCmd);
     for (unsigned i = 0; i < 30u; ++i) {
         if (!gEdges[OPD_EDGE_WPSS].glinkStarted) return 0;
@@ -3580,7 +3686,7 @@ extern "C" int opd2515_wpss_trigger_stop(void) {
 
 extern "C" int opd2515_wpss_restart(void) {
     uint32_t seq0 = __atomic_load_n(&gWpssRestartDoneSeq, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&gPendingCmd, kCmdWpssRestart, __ATOMIC_RELEASE);
+    if (!enqueueCmd(kCmdWpssRestart)) return -35;
     wakeWorker(kEvCmd);
     for (unsigned i = 0; i < 120u; ++i) {
         if (__atomic_load_n(&gWpssRestartDoneSeq, __ATOMIC_ACQUIRE) != seq0 &&
@@ -3612,17 +3718,24 @@ extern "C" int opd2515_wpss_is_fatal(void) {
 }
 
 extern "C" int opd2515_wpss_smp2p_soc_wake(int wake) {
+    if (gCmdApiLock) IOLockLock(gCmdApiLock);
     uint32_t seq0 = __atomic_load_n(&gWpssSocWakeDoneSeq, __ATOMIC_ACQUIRE);
     __atomic_store_n(&gWpssSocWakeArg, wake ? 1u : 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gPendingCmd, kCmdWpssSocWake, __ATOMIC_RELEASE);
-    wakeWorker(kEvCmd);
-    for (unsigned i = 0; i < 80u; ++i) {
-        if (__atomic_load_n(&gWpssSocWakeDoneSeq, __ATOMIC_ACQUIRE) != seq0) {
-            return __atomic_load_n(&gWpssSocWakeRc, __ATOMIC_ACQUIRE);
+    int rc = -60;
+    if (enqueueCmd(kCmdWpssSocWake)) {
+        wakeWorker(kEvCmd);
+        for (unsigned i = 0; i < 100u; ++i) {
+            if (__atomic_load_n(&gWpssSocWakeDoneSeq, __ATOMIC_ACQUIRE) != seq0) {
+                rc = __atomic_load_n(&gWpssSocWakeRc, __ATOMIC_ACQUIRE);
+                break;
+            }
+            IOSleep(10);
         }
-        IOSleep(10);
+    } else {
+        rc = -35;
     }
-    return -60;
+    if (gCmdApiLock) IOLockUnlock(gCmdApiLock);
+    return rc;
 }
 
 extern "C" void opd2515_wpss_smp2p_dump(void) {
@@ -3664,25 +3777,32 @@ extern "C" void opd2515_wpss_smp2p_dump(void) {
 
 extern "C" int opd2515_qmp_send(const char *msg) {
     if (!msg || !msg[0]) return -22;
+    if (gCmdApiLock) IOLockLock(gCmdApiLock);
     size_t len = strlen(msg);
     if (len >= sizeof(gQmpArgMsg)) len = sizeof(gQmpArgMsg) - 1u;
     memcpy(gQmpArgMsg, msg, len);
     gQmpArgMsg[len] = '\0';
     uint32_t seq0 = __atomic_load_n(&gQmpDoneSeq, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&gPendingCmd, kCmdQmpSend, __ATOMIC_RELEASE);
-    wakeWorker(kEvCmd);
-    for (unsigned i = 0; i < 150u; ++i) {
-        if (__atomic_load_n(&gQmpDoneSeq, __ATOMIC_ACQUIRE) != seq0) {
-            return __atomic_load_n(&gQmpArgRc, __ATOMIC_ACQUIRE);
+    int rc = -60;
+    if (enqueueCmd(kCmdQmpSend)) {
+        wakeWorker(kEvCmd);
+        for (unsigned i = 0; i < 150u; ++i) {
+            if (__atomic_load_n(&gQmpDoneSeq, __ATOMIC_ACQUIRE) != seq0) {
+                rc = __atomic_load_n(&gQmpArgRc, __ATOMIC_ACQUIRE);
+                break;
+            }
+            IOSleep(10);
         }
-        IOSleep(10);
+    } else {
+        rc = -35;
     }
-    return -60;
+    if (gCmdApiLock) IOLockUnlock(gCmdApiLock);
+    return rc;
 }
 
 extern "C" int opd2515_adsp_trigger_boot(void) {
     if (!gGprUp) {
-        __atomic_store_n(&gPendingCmd, kCmdAdsp, __ATOMIC_RELEASE);
+        if (!enqueueCmd(kCmdAdsp)) return -35;
         wakeWorker(kEvCmd);
         for (unsigned i = 0; i < 100u; ++i) {
             if (gGprUp) return 0;
@@ -3741,7 +3861,9 @@ extern "C" void opd2515_rproc_init(void) {
     sStarted = true;
     gClientLock = IOLockAlloc();
     gRpmhLock = IOLockAlloc();
-    if (!gClientLock || !gRpmhLock) return;
+    gCmdLock = IOSimpleLockAlloc();
+    gCmdApiLock = IOLockAlloc();
+    if (!gClientLock || !gRpmhLock || !gCmdLock || !gCmdApiLock) return;
     sm8845_usbcon_register_cmd(cmdRproc);
     opd2515_battery_init();
     opd2515_stage6_init();

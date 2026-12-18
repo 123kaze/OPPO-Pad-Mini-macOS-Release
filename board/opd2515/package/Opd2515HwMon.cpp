@@ -106,6 +106,7 @@ static Opd2515SubsysSnapshotV1 gSnapBuf = {};
 static Opd2515WifiStatus       gWifiStBuf = {};
 static opd_awdl_status         gAwdlStBuf = {};
 static Opd2515CoreTelemetryV1  gHealthCore = {};
+static char                    gWifiDiagBuf[1024] = {};
 
 static struct sysctl_oid_list  gOpd2515Children = SLIST_HEAD_INITIALIZER(gOpd2515Children);
 static struct sysctl_oid       gOidNode = {};
@@ -115,6 +116,7 @@ static struct sysctl_oid       gOidAlsEnable = {};
 static struct sysctl_oid       gOidChargeLimit = {};
 static struct sysctl_oid       gOidHallEnable = {};
 static struct sysctl_oid       gOidFbPerf = {};
+static struct sysctl_oid       gOidWifiDiag = {};
 
 static uint64_t hwmonNowMs() {
     uint64_t abstime = mach_absolute_time();
@@ -588,6 +590,16 @@ static int sysctlFbPerf(struct sysctl_oid *, void *, int, struct sysctl_req *req
     return err;
 }
 
+static int sysctlWifiDiag(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (!gHwMonLock) return ENXIO;
+    IOLockLock(gHwMonLock);
+    memset(gWifiDiagBuf, 0, sizeof(gWifiDiagBuf));
+    opd2515_wifi_format_diag(gWifiDiagBuf, sizeof(gWifiDiagBuf));
+    int err = SYSCTL_OUT(req, gWifiDiagBuf, strlen(gWifiDiagBuf) + 1u);
+    IOLockUnlock(gHwMonLock);
+    return err;
+}
+
 static void registerSysctls() {
     if (gSysctlRegistered) return;
     gSysctlRegistered = true;
@@ -622,6 +634,7 @@ static void registerSysctls() {
     };
 
     const int kRoOpaque = static_cast<int>(CTLTYPE_STRUCT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    const int kRoString = static_cast<int>(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
     const int kRwInt    = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
 
     regChild(&gOidTelemetry,   "telemetry",    kRoOpaque, sysctlTelemetry,   "S,Opd2515CoreTelemetryV1",   "OPD2515 core telemetry snapshot");
@@ -630,6 +643,7 @@ static void registerSysctls() {
     regChild(&gOidChargeLimit, "charge_limit", kRwInt,    sysctlChargeLimit, "I", "Battery charge limit (0=off, 60..95)");
     regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
+    regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
 }
 
 static void registerBuiltins() {

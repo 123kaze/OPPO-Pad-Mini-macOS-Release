@@ -131,10 +131,12 @@ void opsCountryGet(void *, char cc[3]) {
     int best = -200;
     Opd2515WifiBss *b = static_cast<Opd2515WifiBss *>(IOMallocData(sizeof(Opd2515WifiBss)));
     if (b) {
+        memset(b, 0, sizeof(*b));
         int n = opd2515_wifi_bss_count();
         for (int i = 0; i < n; ++i) {
-            if (opd2515_wifi_bss_get(i, b) != 0 || b->rssiDbm <= best) continue;
-            for (unsigned o = 0u; o + 2u <= b->ieLen && o + 2u + b->ie[o + 1u] <= b->ieLen; o += 2u + b->ie[o + 1u]) {
+            if (!opd2515_wifi_bss_get(i, b) || b->rssiDbm <= best) continue;
+            unsigned ieLen = b->ieLen <= sizeof(b->ie) ? b->ieLen : static_cast<unsigned>(sizeof(b->ie));
+            for (unsigned o = 0u; o + 2u <= ieLen && o + 2u + b->ie[o + 1u] <= ieLen; o += 2u + b->ie[o + 1u]) {
                 if (b->ie[o] == 7u && b->ie[o + 1u] >= 2u &&
                     b->ie[o + 2u] >= 'A' && b->ie[o + 2u] <= 'Z' &&
                     b->ie[o + 3u] >= 'A' && b->ie[o + 3u] <= 'Z') {

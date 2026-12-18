@@ -50,9 +50,16 @@ void opd2515_video_init(void);
 #define OPD_CLK_CLIENT_BT   (1u << 1)
 #define OPD_CLK_CLIENT_MISC (1u << 2)
 
+#define OPD_VRM_CLIENT_WIFI  0u
+#define OPD_VRM_CLIENT_BT    1u
+#define OPD_VRM_CLIENT_AUDIO 2u
+#define OPD_VRM_CLIENT_MISC  3u
+
 // Shared Stage-6 helpers (thread-safe, backed by Opd2515Rproc)
 int  opd2515_cmddb_lookup(const char *name, uint32_t *out_addr);
 int  opd2515_rpmh_vrm_vote(const char *name, uint32_t mv, uint32_t mode, int enable);
+int  opd2515_rpmh_vrm_vote_client(const char *name, uint32_t client_id, uint32_t mv, uint32_t mode, int enable);
+uint32_t opd2515_rpmh_get_done0_count(void);
 int  opd2515_rpmh_clk_vote(const char *name, int enable);
 int  opd2515_rpmh_clk_vote_client(const char *name, uint32_t client_bit, int enable);
 int  opd2515_rpmh_bcm_info(const char *name, uint32_t *out_addr, uint32_t *out_unit, uint32_t *out_width);

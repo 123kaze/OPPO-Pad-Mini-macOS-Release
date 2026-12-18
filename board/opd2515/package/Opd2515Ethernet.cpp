@@ -837,9 +837,9 @@ extern "C" bool opd2515_ethernet_wifi_attach(int (*output)(void *mbuf),
     Opd2515Ethernet *c = __atomic_load_n(&gEthController, __ATOMIC_ACQUIRE);
     if (!c || !output) return false;
     gWifiLink = false;
-    gWifiRequest = request;
-    gWifiKernelRequest = kernelRequest;
-    gWifiOutput = output;
+    __atomic_store_n(&gWifiRequest, request, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWifiKernelRequest, kernelRequest, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWifiOutput, output, __ATOMIC_RELEASE);
     if (c->fEnabled) c->updateLink(false);
     return true;
 }

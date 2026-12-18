@@ -81,6 +81,8 @@ struct Opd2515WifiNetCallbacks {
 // Implemented in Opd2515Stage6.cpp:
 bool opd2515_wifi_get_hw(struct Opd2515WifiHwInfo *out);
 bool opd2515_wifi_ensure_mission(void);
+void opd2515_wifi_invalidate_mission(void);
+void opd2515_stage6_get_wifi_diag(void *outDiag);
 void opd2515_wifi_dump_smmu_status(const char *tag);
 
 // Implemented in Opd2515Ethernet.cpp:
@@ -94,6 +96,7 @@ void *opd2515_ethernet_ifnet(void);
 
 // Implemented in Opd2515WifiNet.cpp:
 void opd2515_wifi_net_attach(void);
+bool opd2515_wifi_net_is_attached(void);
 void opd2515_wifi_net_dump_stats(void);
 void opd2515_wifi_net_on_client_opened(void);
 void opd2515_wifi_net_note_manual_join(void);
@@ -103,19 +106,25 @@ void opd2515_wifi_net_on_manual_leave(void);
 void opd2515_wifi_autostart(void);
 void opd2515_wifi_set_callbacks(const struct Opd2515WifiNetCallbacks *cb);
 void opd2515_wifi_get_status(struct Opd2515WifiStatus *out);
+void opd2515_wifi_get_mac(uint8_t out[6]);
 bool opd2515_wifi_get_country(char out[3]);
 int  opd2515_wifi_bss_count(void);
 bool opd2515_wifi_bss_get(int idx, struct Opd2515WifiBss *out);
 int  opd2515_wifi_req_scan(const uint8_t *ssid, uint8_t ssidLen, const uint32_t *freqs, uint32_t numFreqs);
+void opd2515_wifi_req_abort_scan(void);
 int  opd2515_wifi_req_connect(const uint8_t *ssid, uint8_t ssidLen, const uint8_t *bssid,
                               const char *pass, uint32_t passLen);
 int  opd2515_wifi_req_connect_ex(const uint8_t *ssid, uint8_t ssidLen, const uint8_t *bssid,
                                  const char *pass, uint32_t passLen, bool isRawPmk);
+bool opd2515_wifi_has_pending_connect(void);
+uint32_t opd2515_wifi_get_queued_join_gen(void);
+uint32_t opd2515_wifi_get_done_join_gen(void);
 void opd2515_wifi_req_disconnect(void);
 bool opd2515_wifi_teardown_pending(void);
 int  opd2515_wifi_tx_eth(const uint8_t *frame, uint32_t len);
 void opd2515_wifi_run_cmd(const char *subcmd);
 void opd2515_wifi_reset_state(void);
+void opd2515_wifi_format_diag(char *buf, uint32_t bufCap);
 
 #ifdef __cplusplus
 }

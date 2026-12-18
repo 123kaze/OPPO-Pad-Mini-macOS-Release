@@ -24,6 +24,7 @@ extern "C" {
 #include "Opd2515FastChg.h"
 #include "Opd2515PenChg.h"
 #include "Opd2515Wifi.h"
+#include "Opd2515WifiDiagProto.h"
 #include "qcom/ShengGpr.h"
 #include "qcom/ShengAudioReach.h"
 
@@ -131,24 +132,57 @@ void dumpCmdDbList(const char *tag, const char *const *names, unsigned count) {
 // ============================================================================
 constexpr uint32_t kWifiClientPort = 0x100u;
 
+constexpr uint32_t kQmiRingCap = 32u;
 struct QmiRxSlot {
     uint32_t srcNode, srcPort, len;
     uint8_t  data[512];
 };
 IOSimpleLock *gQmiLock = nullptr;
-QmiRxSlot gQmiRing[8];
+IOLock       *gWifiMissionLock = nullptr;
+QmiRxSlot gQmiRing[kQmiRingCap];
 uint32_t gQmiHead = 0, gQmiCount = 0;
 volatile uint32_t gQmiRxSeq = 0;
+volatile uint32_t gQmiDropCnt = 0;
+volatile uint32_t gQmiTruncCnt = 0;
+volatile uint32_t gQmiStaleTxnCnt = 0;
+
+void wifiClearQmiRing() {
+    if (!gQmiLock) return;
+    IOSimpleLockLock(gQmiLock);
+    gQmiHead = 0u;
+    gQmiCount = 0u;
+    IOSimpleLockUnlock(gQmiLock);
+}
+
+extern volatile bool gWifiFwMemReady;
+extern volatile bool gWifiFwInitDone;
+extern volatile bool gWifiFwReadyInd;
+extern volatile bool gWifiCalDoneInd;
 
 void wifiQrtrRxCb(uint32_t srcNode, uint32_t srcPort, const uint8_t *data, uint32_t len) {
     if (!gQmiLock || !data || len < 7u) return;
+    // Latch critical WLFW indications immediately so even a ring burst cannot lose them.
+    if (data[0] == 0x04u) {
+        uint16_t mid = static_cast<uint16_t>(data[3] | (static_cast<uint16_t>(data[4]) << 8));
+        if (mid == 0x0037u) __atomic_store_n(reinterpret_cast<volatile uint8_t *>(&gWifiFwMemReady), 1u, __ATOMIC_RELEASE);
+        if (mid == 0x0038u) __atomic_store_n(reinterpret_cast<volatile uint8_t *>(&gWifiFwInitDone), 1u, __ATOMIC_RELEASE);
+        if (mid == 0x003eu) __atomic_store_n(reinterpret_cast<volatile uint8_t *>(&gWifiCalDoneInd), 1u, __ATOMIC_RELEASE);
+        if (mid == 0x0021u) __atomic_store_n(reinterpret_cast<volatile uint8_t *>(&gWifiFwReadyInd), 1u, __ATOMIC_RELEASE);
+    }
     IOSimpleLockLock(gQmiLock);
-    if (gQmiCount < 8u) {
-        QmiRxSlot &s = gQmiRing[(gQmiHead + gQmiCount) & 7u];
+    if (gQmiCount < kQmiRingCap) {
+        QmiRxSlot &s = gQmiRing[(gQmiHead + gQmiCount) & (kQmiRingCap - 1u)];
         s.srcNode = srcNode; s.srcPort = srcPort;
-        s.len = len < sizeof(s.data) ? len : static_cast<uint32_t>(sizeof(s.data));
+        if (len > sizeof(s.data)) {
+            s.len = static_cast<uint32_t>(sizeof(s.data));
+            __atomic_fetch_add(&gQmiTruncCnt, 1u, __ATOMIC_RELAXED);
+        } else {
+            s.len = len;
+        }
         memcpy(s.data, data, s.len);
         gQmiCount++;
+    } else {
+        __atomic_fetch_add(&gQmiDropCnt, 1u, __ATOMIC_RELAXED);
     }
     IOSimpleLockUnlock(gQmiLock);
     __atomic_fetch_add(&gQmiRxSeq, 1u, __ATOMIC_RELEASE);
@@ -188,6 +222,7 @@ volatile bool gWifiFwInitDone = false;
 volatile bool gWifiFwReadyInd = false;
 volatile bool gWifiCalDoneInd = false;
 volatile bool gWifiInMission  = false;
+OpdStage6WifiDiag gWifiS6Diag = {};
 volatile uint32_t gWifiMissionMode = 0; // 0=full stock (elf+qmp+cal+ini+cfg+mission), 1=bin, 2=skip-cal
 volatile uint32_t gWifiManualMode = 0;
 char     gWifiStepArg[128] = {};
@@ -280,29 +315,37 @@ bool sendQmiWlfwSync(uint32_t node, uint32_t port, uint16_t txn, uint16_t msgId,
     }
     bool gotResp = false;
     uint16_t res = 0xffffu, err = 0xffffu;
-    for (unsigned wait = 0; wait < 350u; ++wait) {
+    for (unsigned idle = 0; idle < 350u; ) {
         QmiRxSlot slot = {};
         bool has = false;
         IOSimpleLockLock(gQmiLock);
         if (gQmiCount > 0u) {
             slot = gQmiRing[gQmiHead];
-            gQmiHead = (gQmiHead + 1u) & 7u;
+            gQmiHead = (gQmiHead + 1u) & (kQmiRingCap - 1u);
             gQmiCount--;
             has = true;
         }
         IOSimpleLockUnlock(gQmiLock);
         if (has) {
             uint8_t ctrl = slot.data[0];
+            uint16_t rxTxn = rdLe16(slot.data + 1u);
             uint16_t rxMid = rdLe16(slot.data + 3u);
+            const bool isMatch = (ctrl == 0x02u && rxMid == msgId && rxTxn == txn);
             dumpQmiTlvs(ctrl == 0x04u ? "IND" : label, rxMid, slot.data, slot.len,
-                        (ctrl == 0x02u && rxMid == msgId) ? &res : nullptr,
-                        (ctrl == 0x02u && rxMid == msgId) ? &err : nullptr);
-            if (ctrl == 0x02u && rxMid == msgId) {
+                        isMatch ? &res : nullptr,
+                        isMatch ? &err : nullptr);
+            if (isMatch) {
                 gotResp = true;
                 break;
             }
+            if (ctrl == 0x02u && rxMid == msgId && rxTxn != txn) {
+                __atomic_fetch_add(&gQmiStaleTxnCnt, 1u, __ATOMIC_RELAXED);
+                sm8845_usbcon_printf("[s6] QMI %s ignoring stale txn=%u (want=%u)\r\n",
+                                     label ? label : "?", rxTxn, txn);
+            }
         } else {
             IOSleep(10);
+            idle++;
         }
     }
     if (outRes) *outRes = res;
@@ -485,17 +528,17 @@ bool wifiDownloadBdfFile(uint32_t node, uint32_t port, uint16_t &txn, const char
 }
 
 void drainWifiInds(unsigned loops, volatile bool *stopFlag = nullptr) {
-    for (unsigned i = 0; i < loops; ++i) {
+    for (unsigned idle = 0; idle < loops; ) {
         if (stopFlag && __atomic_load_n(stopFlag, __ATOMIC_ACQUIRE)) break;
         QmiRxSlot slot = {};
         bool has = false;
         IOSimpleLockLock(gQmiLock);
         if (gQmiCount > 0u) {
-            slot = gQmiRing[gQmiHead]; gQmiHead = (gQmiHead + 1u) & 7u; gQmiCount--; has = true;
+            slot = gQmiRing[gQmiHead]; gQmiHead = (gQmiHead + 1u) & (kQmiRingCap - 1u); gQmiCount--; has = true;
         }
         IOSimpleLockUnlock(gQmiLock);
         if (has) dumpQmiTlvs("IND", rdLe16(slot.data + 3u), slot.data, slot.len);
-        else     IOSleep(10);
+        else     { IOSleep(10); idle++; }
     }
 }
 
@@ -746,12 +789,12 @@ void wifiStepVregOnly(bool on) {
     //   S2D_E0 (vdd-cx-mx) & S4D_E0 (vdd-1.8-xo) have no qcom,supported-modes -> mode=0 (omit +0x8 write).
     //   S4F_E0 (vdd-1.3-rfa, shared with UFS vccq-parent & BT), L2D_E0, L3D_E0 -> PMIC5 HPM (mode=7).
     if (on) {
-        (void)opd2515_rpmh_vrm_vote("S2D_E0",  864u, 0u, 1);
-        (void)opd2515_rpmh_vrm_vote("S4D_E0", 1840u, 0u, 1);
-        (void)opd2515_rpmh_vrm_vote("S4F_E0", 1256u, 7u, 1);
-        (void)opd2515_rpmh_vrm_vote("L2D_E0", 1800u, 7u, 1);
-        (void)opd2515_rpmh_vrm_vote("L3D_E0", 1200u, 7u, 1);
-        sm8845_usbcon_printf("[s6] Wi-Fi 5x VRM rails -> ON (PMIC5 HPM=7 on S4F/L2D/L3D)\r\n");
+        (void)opd2515_rpmh_vrm_vote_client("S2D_E0", OPD_VRM_CLIENT_WIFI,  864u, 0u, 1);
+        (void)opd2515_rpmh_vrm_vote_client("S4D_E0", OPD_VRM_CLIENT_WIFI, 1840u, 0u, 1);
+        (void)opd2515_rpmh_vrm_vote_client("S4F_E0", OPD_VRM_CLIENT_WIFI, 1256u, 7u, 1);
+        (void)opd2515_rpmh_vrm_vote_client("L2D_E0", OPD_VRM_CLIENT_WIFI, 1800u, 7u, 1);
+        (void)opd2515_rpmh_vrm_vote_client("L3D_E0", OPD_VRM_CLIENT_WIFI, 1200u, 7u, 1);
+        sm8845_usbcon_printf("[s6] Wi-Fi 5x VRM rails -> ON (max-aggregated, PMIC5 HPM=7 on S4F/L2D/L3D)\r\n");
     } else {
         // Never send raw un-refcounted en=0 on UFS/BT-shared rails (S4F_E0 = UFS vccq-parent!).
         sm8845_usbcon_printf("[s6] Wi-Fi 5x VRM rails -> OFF skipped (shared w/ UFS/BT)\r\n");
@@ -951,11 +994,12 @@ bool wifiStepCal(uint32_t node, uint32_t port, uint16_t &txn) {
     if (!sendQmiWlfwSync(node, port, txn++, 0x0022u, tlvs, static_cast<uint16_t>(p - tlvs), "WLAN_MODE(CAL=7)")) return false;
     // Exact stock Android ipc-logging-initial.txt:308: SUBSYS_RESTART_LEVEL(1) right after MODE(7) ACK!
     (void)wifiStepSsr(node, port, txn, 1u);
-    // Stock Android calibration takes ~8.1s before PIN_CONNECT_RESULT + CAL_DONE(0x3E) + FW_READY(0x21)
-    drainWifiInds(1200u, &gWifiFwReadyInd);
+    // Stock Android calibration takes ~8.1s before PIN_CONNECT_RESULT + CAL_DONE(0x3E) + FW_READY(0x21).
+    // Allow 16s of idle wait (draining queued indications does not burn idle budget).
+    drainWifiInds(1600u, &gWifiFwReadyInd);
     sm8845_usbcon_printf("[s6] Wi-Fi post-CAL: calDone=%u fwReadyInd=%u\r\n",
                          gWifiCalDoneInd ? 1u : 0u, gWifiFwReadyInd ? 1u : 0u);
-    return gWifiFwReadyInd || gWifiCalDoneInd;
+    return gWifiFwReadyInd && gWifiCalDoneInd;
 }
 
 bool wifiStepMac(uint32_t node, uint32_t port, uint16_t &txn, const uint8_t mac[6]) {
@@ -1160,8 +1204,10 @@ void runWifiMissionProbe() {
                          mode == 1u ? "bin+cal" : (mode == 2u ? "elf-nocal" : "elf+qmp+cal+vregcyc+ini+cfg+mission+smp2p"));
     gWifiBoardId = 0xffu; gWifiVoltageMv = 958u;
     gWifiBarAddr = 0; gWifiBarSize = 0; gWifiInMission = false;
+    memset(&gWifiS6Diag, 0, sizeof(gWifiS6Diag));
     opd2515_wifi_reset_state();
     gWifiFwMemReady = false; gWifiFwInitDone = false; gWifiFwReadyInd = false; gWifiCalDoneInd = false;
+    wifiClearQmiRing();
 
     if (!ensureWifiSmmu()) return;
     if (!wifiStepPower(true)) return;
@@ -1172,7 +1218,13 @@ void runWifiMissionProbe() {
     if (!wifiStepInd(node, port, txn)) return;
     if (!wifiStepHcap(node, port, txn)) return;
     if (!sendQmiWlfwSync(node, port, txn++, 0x0024u, nullptr, 0u, "CAP_REQ(0x24)")) return;
-    (void)wifiStepQmpVoltage(gWifiVoltageMv);
+    bool qmpOk = wifiStepQmpVoltage(gWifiVoltageMv);
+    if (!qmpOk) {
+        IOSleep(50);
+        qmpOk = wifiStepQmpVoltage(gWifiVoltageMv);
+    }
+    if (qmpOk) gWifiS6Diag.healthBits |= OPD_WHEALTH_QMP_OK;
+    else       sm8845_usbcon_printf("[s6] WARNING: Wi-Fi QMP voltage update failed after retry\r\n");
     if (!sendQmiWlfwSync(node, port, txn++, 0x004cu, nullptr, 0u, "DEVICE_INFO(0x4c)")) return;
     drainWifiInds(50u, &gWifiFwMemReady);
 
@@ -1180,13 +1232,16 @@ void runWifiMissionProbe() {
     //   /odm/etc/wifi/wcn7750/regdb.bin (type=4) -> /odm/etc/wifi/wcn7750/bdwlan.elf (type=1)
     //   -> M3(phy_ucode) -> AUX(aux_ucode) -> QDSS(0x44).
     // Prefer SHA-pinned ODM blobs (OPD2515 PCB FEM/LNA/antenna switch); fall back to modem_a if absent.
+    bool regdbOk = false;
     if (mode != 1u && opd2515_wifi_regdb_size > 0u) {
-        (void)wifiDownloadBdfBuf(node, port, txn, "odm:wcn7750/regdb.bin",
-                                 opd2515_wifi_regdb_image, static_cast<uint32_t>(opd2515_wifi_regdb_size),
-                                 gWifiBoardId, 4u);
+        regdbOk = wifiDownloadBdfBuf(node, port, txn, "odm:wcn7750/regdb.bin",
+                                     opd2515_wifi_regdb_image, static_cast<uint32_t>(opd2515_wifi_regdb_size),
+                                     gWifiBoardId, 4u);
     } else {
-        (void)wifiDownloadBdfFile(node, port, txn, "image/wcn7750/regdb.bin", gWifiBoardId, 4u);
+        regdbOk = wifiDownloadBdfFile(node, port, txn, "image/wcn7750/regdb.bin", gWifiBoardId, 4u);
     }
+    if (regdbOk) gWifiS6Diag.healthBits |= OPD_WHEALTH_REGDB_OK;
+    else         sm8845_usbcon_printf("[s6] WARNING: Wi-Fi regdb.bin download failed\r\n");
     if (mode != 1u && opd2515_wifi_bdwlan_size > 0u) {
         if (!wifiDownloadBdfBuf(node, port, txn, "odm:wcn7750/bdwlan.elf",
                                 opd2515_wifi_bdwlan_image, static_cast<uint32_t>(opd2515_wifi_bdwlan_size),
@@ -1195,28 +1250,50 @@ void runWifiMissionProbe() {
         const char *bdfPath = (mode == 1u) ? "image/wcn7750/bdwlan.bin" : "image/wcn7750/bdwlan.e01";
         if (!wifiDownloadBdfFile(node, port, txn, bdfPath, gWifiBoardId, 0u)) return;
     }
-    (void)wifiStepM3(node, port, txn);
-    (void)wifiStepAux(node, port, txn);
-    (void)wifiStepQdss(node, port, txn);
+    if (!wifiStepM3(node, port, txn))   sm8845_usbcon_printf("[s6] WARNING: Wi-Fi M3_INFO failed\r\n");
+    if (!wifiStepAux(node, port, txn))  sm8845_usbcon_printf("[s6] WARNING: Wi-Fi AUX_UC_INFO failed\r\n");
+    if (!wifiStepQdss(node, port, txn)) sm8845_usbcon_printf("[s6] WARNING: Wi-Fi QDSS_DNLD failed\r\n");
 
-    drainWifiInds(500u, &gWifiFwInitDone);
+    drainWifiInds(800u, &gWifiFwInitDone);
+    gWifiS6Diag.fwInitDone = gWifiFwInitDone ? 1u : 0u;
+    if (gWifiFwInitDone) gWifiS6Diag.healthBits |= OPD_WHEALTH_FW_INIT_DONE;
     wifiSmmuDumpFsr("post-ucode");
     sm8845_usbcon_printf("[s6] Wi-Fi post-ucode: fwMemReady=%u fwInitDone=%u fwReadyInd=%u calDone=%u bar=0x%llx(0x%x)\r\n",
                          gWifiFwMemReady ? 1u : 0u, gWifiFwInitDone ? 1u : 0u,
                          gWifiFwReadyInd ? 1u : 0u, gWifiCalDoneInd ? 1u : 0u,
                          (unsigned long long)gWifiBarAddr, gWifiBarSize);
+    if (!gWifiFwInitDone) {
+        sm8845_usbcon_printf("[s6] ERROR: Wi-Fi FW_INIT_DONE(0x38) timed out; aborting before MISSION\r\n");
+        return;
+    }
 
     // Cold-boot calibration (mode=7) unless explicitly skipped (mode==2)
-    if (mode != 2u && gWifiFwInitDone) {
-        (void)wifiStepCal(node, port, txn);
+    bool calOk = (mode == 2u);
+    if (mode != 2u) {
+        calOk = wifiStepCal(node, port, txn);
+    }
+    gWifiS6Diag.calDone = gWifiCalDoneInd ? 1u : 0u;
+    gWifiS6Diag.fwReadyInd = gWifiFwReadyInd ? 1u : 0u;
+    if (calOk) {
+        gWifiS6Diag.healthBits |= OPD_WHEALTH_CAL_OK;
+    } else {
+        sm8845_usbcon_printf("[s6] ERROR: Wi-Fi CAL=7 failed (calDone=%u fwReady=%u); aborting before MISSION\r\n",
+                             gWifiCalDoneInd ? 1u : 0u, gWifiFwReadyInd ? 1u : 0u);
+        return;
     }
     // Post-CAL WLAN_MAC(0x33) + re-affirm PMIC5 HPM rails without cutting UFS/BT-shared S4F_E0.
     static const uint8_t kDefaultMac[6] = { 0x02u, 0x25u, 0x15u, 0x77u, 0x50u, 0x01u };
-    (void)wifiStepMac(node, port, txn, kDefaultMac);
+    bool macOk = wifiStepMac(node, port, txn, kDefaultMac);
+    if (macOk) {
+        gWifiS6Diag.healthBits |= OPD_WHEALTH_MAC_QMI_OK;
+    } else {
+        sm8845_usbcon_printf("[s6] ERROR: Wi-Fi WLAN_MAC(0x33) failed; aborting before MISSION\r\n");
+        return;
+    }
     wifiStepVregOnly(true);
     IOSleep(10);
 
-    (void)wifiStepIni(node, port, txn, 1u);
+    if (!wifiStepIni(node, port, txn, 1u)) sm8845_usbcon_printf("[s6] WARNING: Wi-Fi WLAN_INI(0x2f) failed\r\n");
     if (!wifiStepCfg(node, port, txn)) return;
     if (wifiStepMode(node, port, txn, 0u)) {
         // NOTE: Stock icnss2.ko NEVER sends QMI SOC_WAKE (0x004f) on WCN7750 (zero callers in icnss2.ko);
@@ -1226,6 +1303,7 @@ void runWifiMissionProbe() {
         wifiSmmuDumpFsr("post-mode0");
         opd2515_wpss_smp2p_dump();
         if (opd2515_wpss_is_fatal()) {
+            gWifiInMission = false;
             sm8845_usbcon_printf("[s6] WPSS fatal detected post-MODE(0) (without QMI 0x4f!)\r\n");
             opd2515_wpss_dump_crash_reason();
             return;
@@ -3153,10 +3231,30 @@ extern "C" bool opd2515_wifi_get_hw(struct Opd2515WifiHwInfo *out) {
 }
 
 extern "C" bool opd2515_wifi_ensure_mission(void) {
-    if (gWifiInMission && gWifiSmmu.live && gWifiBarAddr != 0u) return true;
-    __atomic_store_n(&gWifiMissionMode, 0u, __ATOMIC_RELEASE);
-    runWifiMissionProbe();
-    return gWifiInMission && gWifiSmmu.live && gWifiBarAddr != 0u;
+    if (gWifiMissionLock) IOLockLock(gWifiMissionLock);
+    bool ok = (gWifiInMission && gWifiSmmu.live && gWifiBarAddr != 0u);
+    if (!ok) {
+        __atomic_store_n(&gWifiMissionMode, 0u, __ATOMIC_RELEASE);
+        runWifiMissionProbe();
+        ok = (gWifiInMission && gWifiSmmu.live && gWifiBarAddr != 0u);
+    }
+    if (gWifiMissionLock) IOLockUnlock(gWifiMissionLock);
+    return ok;
+}
+
+extern "C" void opd2515_wifi_invalidate_mission(void) {
+    if (gWifiMissionLock) IOLockLock(gWifiMissionLock);
+    gWifiInMission = false;
+    if (gWifiMissionLock) IOLockUnlock(gWifiMissionLock);
+}
+
+extern "C" void opd2515_stage6_get_wifi_diag(void *outDiag) {
+    if (!outDiag) return;
+    OpdStage6WifiDiag d = gWifiS6Diag;
+    d.qmiDropCnt = __atomic_load_n(&gQmiDropCnt, __ATOMIC_RELAXED);
+    d.qmiTruncCnt = __atomic_load_n(&gQmiTruncCnt, __ATOMIC_RELAXED);
+    d.qmiStaleTxnCnt = __atomic_load_n(&gQmiStaleTxnCnt, __ATOMIC_RELAXED);
+    memcpy(outDiag, &d, sizeof(d));
 }
 
 extern "C" uint32_t opd2515_wifi_get_cb_fsr(void) {
@@ -3193,6 +3291,7 @@ extern "C" void opd2515_stage6_init(void) {
     if (sInit) return;
     sInit = true;
     gQmiLock = IOSimpleLockAlloc();
+    gWifiMissionLock = IOLockAlloc();
     sm8845_usbcon_register_cmd(cmdS6);
     sm8845_usbcon_register_cmd(cmdHotDbg);
     opd2515_fastchg_init();

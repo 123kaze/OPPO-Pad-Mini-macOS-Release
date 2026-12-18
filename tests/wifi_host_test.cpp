@@ -10,6 +10,7 @@
 // Invoked automatically by scripts/preflight_audit.py (Gate C) with -Wall -Wextra -Werror
 // and AddressSanitizer + UndefinedBehaviorSanitizer.
 
+#include "Opd2515WifiDiagProto.h"
 #include "Opd2515WifiDpProto.h"
 #include "Opd2515WifiProto.h"
 #include "Opd2515WifiScan.h"
@@ -1000,6 +1001,83 @@ static void testWpa3SaePmfAndHe160() {
     assert(opd2515_wmi::rdLe32(pa160 + 0x90u) == 2u);
 }
 
+static void testWifiDiagAndVrmAgg() {
+    // 1. Multi-client RPMh VRM max-aggregator (BT vs Wi-Fi shared rails: S2D_E0 / S4F_E0 / S4D_E0)
+    OpdVrmAggregator agg = {};
+    OpdVrmRailSlot *s2d = opd_vrm_agg_find_or_add(&agg, 0x40300u);
+    assert(s2d != nullptr && agg.count == 1u);
+    assert(opd_vrm_agg_find_or_add(&agg, 0x40300u) == s2d);
+    OpdVrmClientVote prev = {};
+    uint32_t effMv = 0u, effMode = 0u;
+    uint8_t effEn = 0u;
+
+    // BT votes 976 mV first
+    assert(opd_vrm_agg_stage(s2d, 1u, 976u, 0u, 1, &prev, &effMv, &effMode, &effEn) == true);
+    assert(effMv == 976u && effMode == 0u && effEn == 1u);
+    opd_vrm_agg_commit(s2d, effMv, effMode, effEn);
+
+    // Wi-Fi votes 864 mV after -> MUST stay at 976 mV and skip redundant HW write
+    assert(opd_vrm_agg_stage(s2d, 0u, 864u, 0u, 1, &prev, &effMv, &effMode, &effEn) == false);
+    assert(effMv == 976u && effEn == 1u);
+
+    // Reverse order on S4F_E0: Wi-Fi 1256 mV first, then BT 1304 mV raises it
+    OpdVrmRailSlot *s4f = opd_vrm_agg_find_or_add(&agg, 0x40500u);
+    assert(opd_vrm_agg_stage(s4f, 0u, 1256u, 4u, 1, &prev, &effMv, &effMode, &effEn) == true);
+    assert(effMv == 1256u && effMode == 4u && effEn == 1u);
+    opd_vrm_agg_commit(s4f, effMv, effMode, effEn);
+    assert(opd_vrm_agg_stage(s4f, 1u, 1304u, 7u, 1, &prev, &effMv, &effMode, &effEn) == true);
+    assert(effMv == 1304u && effMode == 7u && effEn == 1u);
+    // Simulate HW write failure -> rollback only BT slot, Wi-Fi stays intact
+    opd_vrm_agg_rollback(s4f, 1u, &prev);
+    opd_vrm_agg_compute(s4f, &effMv, &effMode, &effEn);
+    assert(effMv == 1256u && effMode == 4u && effEn == 1u);
+
+    // Commit BT 1304 mV, then BT disables -> Wi-Fi still holds 1256 mV enabled
+    assert(opd_vrm_agg_stage(s4f, 1u, 1304u, 7u, 1, &prev, &effMv, &effMode, &effEn) == true);
+    opd_vrm_agg_commit(s4f, effMv, effMode, effEn);
+    assert(opd_vrm_agg_stage(s4f, 1u, 0u, 0u, 0, &prev, &effMv, &effMode, &effEn) == true);
+    assert(effMv == 1256u && effMode == 4u && effEn == 1u);
+    opd_vrm_agg_commit(s4f, effMv, effMode, effEn);
+    // Wi-Fi disables -> now rail can disable
+    assert(opd_vrm_agg_stage(s4f, 0u, 0u, 0u, 0, &prev, &effMv, &effMode, &effEn) == true);
+    assert(effEn == 0u);
+
+    // 2. Diag ring wraparound, SSID sanitization & stage names
+    OpdWifiDiagRing ring = {};
+    assert(std::strcmp(opd_wifi_diag_stage_name(OPD_JSTG_OK), "OK") == 0);
+    assert(std::strcmp(opd_wifi_diag_stage_name(OPD_JSTG_EAPOL_TO), "EAPOL_TO") == 0);
+    assert(std::strcmp(opd_wifi_diag_stage_name(OPD_JSTG_KEY_INSTALL), "KEY_INST") == 0);
+    const char *badSsid = "ZTE_'8AFEC2\"\x01\\";
+    for (uint32_t i = 0; i < 12u; ++i) {
+        opd_wifi_diag_push(&ring, static_cast<uint8_t>((i == 11u) ? OPD_JSTG_AUTH : OPD_JSTG_OK),
+                           static_cast<uint16_t>(i), 5300u, 2u, 1u, 1u,
+                           reinterpret_cast<const uint8_t *>(badSsid),
+                           static_cast<uint8_t>(std::strlen(badSsid)));
+    }
+    assert(ring.nextSeq == 12u);
+    const OpdWifiJoinEvent &latest = ring.entries[(12u - 1u) % OPD_WIFI_DIAG_HIST_CAP];
+    assert(latest.seq == 12u && latest.stage == OPD_JSTG_AUTH && latest.status == 11u);
+    assert(std::strcmp(latest.ssid, "ZTE_?8AFEC2???") == 0);
+
+    // 3. Scan-guard watchdog & join generation tracker
+    assert(!opd_scan_guard_expired(0u, 1000u, 50000u, 15000u));
+    assert(!opd_scan_guard_expired(1u, 1000u, 15999u, 15000u));
+    assert(opd_scan_guard_expired(1u, 1000u, 16000u, 15000u));
+    assert(!opd_scan_guard_expired(1u, 20000u, 19000u, 15000u)); // wrap/clock skew safe
+
+    OpdJoinGenTracker jt = {};
+    uint32_t g1 = opd_join_gen_begin(&jt);
+    uint32_t g2 = opd_join_gen_begin(&jt);
+    assert(g1 != 0u && g2 != g1);
+    assert(!opd_join_gen_complete(&jt, g1)); // stale completion rejected!
+    assert(jt.pending == true);
+    assert(opd_join_gen_complete(&jt, g2));  // matching completion accepted
+    assert(!opd_join_gen_complete(&jt, g2)); // duplicate rejected
+    uint32_t g3 = opd_join_gen_begin(&jt);
+    assert(opd_join_gen_cancel(&jt) == true);
+    assert(!opd_join_gen_complete(&jt, g3));
+}
+
 int main() {
     testCeHtcWmiWire();
     testDpAndHttCodecs();
@@ -1007,6 +1085,7 @@ int main() {
     testApple80211Abi();
     testHttAddbaAndReoCmd();
     testWpa3SaePmfAndHe160();
+    testWifiDiagAndVrmAgg();
     std::printf("PASS: real-source Mac host suite (CE/HTC/WMI 13 cmds + DP/HTT + REO-ADDBA + WPA2/WPA3-SAE/PMF + HE160 + Apple80211 26C5035r) 100%% GREEN!\n");
     return 0;
 }

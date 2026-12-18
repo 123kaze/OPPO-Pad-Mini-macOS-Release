@@ -1,133 +1,62 @@
 #!/usr/bin/env bash
-# Bootstrap the gitignored work/UniXNU checkout and apply OPD2515 patches.
+# Bootstrap the gitignored work/UniXNU checkout from the OPD2515 fork.
+#
+# All OPD2515 changes to UniXNU and its 5 modified submodules (DarwinBoot,
+# RamBlock, ArmSmmu4K, XnuPrelink, AdrenoMetal) live directly as commits on
+# the `opd2515` branch under https://github.com/GuangYiDing/.
 #
 # Usage:
-#   bash scripts/setup_build.sh                    # clone/pin UniXNU + apply unixnu & DarwinBoot patches
-#   bash scripts/setup_build.sh --with-adrenometal # also apply OPD2515 AdrenoMetal cache patch
-#   bash scripts/setup_build.sh --no-submodules    # skip `git submodule update --init`
+#   bash scripts/setup_build.sh                 # clone/pin UniXNU fork & init submodules
+#   bash scripts/setup_build.sh --no-submodules # skip `git submodule update --init`
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UNIXNU_DIR="$ROOT/work/UniXNU"
-UNIXNU_URL="https://github.com/UniXNU/UniXNU.git"
-UNIXNU_COMMIT="46e7331"
+UNIXNU_URL="https://github.com/GuangYiDing/UniXNU.git"
+UNIXNU_UPSTREAM_URL="https://github.com/UniXNU/UniXNU.git"
+UNIXNU_BRANCH="opd2515"
+UNIXNU_COMMIT="f997d41"
 RUNTIME_DIR="$UNIXNU_DIR/out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime"
 
-WITH_ADRENOMETAL=0
 INIT_SUBMODULES=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --with-adrenometal) WITH_ADRENOMETAL=1; shift ;;
-    --no-submodules)    INIT_SUBMODULES=0; shift ;;
-    -h|--help)          sed -n '2,8p' "$0"; exit 0 ;;
-    *)                  echo "Unknown option: $1" >&2; exit 2 ;;
+    --with-adrenometal)
+      echo "Note: --with-adrenometal is now a no-op (AdrenoMetal opd2515 patches are included in the fork submodule)."
+      shift
+      ;;
+    --no-submodules) INIT_SUBMODULES=0; shift ;;
+    -h|--help)       sed -n '2,10p' "$0"; exit 0 ;;
+    *)               echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
-
-apply_series_idempotent() {
-  local repo="$1"
-  shift
-  python3 - "$repo" "$@" <<'PY'
-import os, shutil, subprocess, sys, tempfile
-from pathlib import Path
-
-repo = Path(sys.argv[1]).resolve()
-patches = [Path(p).resolve() for p in sys.argv[2:] if os.path.isfile(p)]
-if not patches:
-    sys.exit(0)
-
-# Collect all relative paths touched by the series so we can probe stacked patches in a temp copy.
-touched = set()
-for p in patches:
-    out = subprocess.check_output(["git", "apply", "--numstat", str(p)], text=True)
-    for line in out.splitlines():
-        parts = line.split("\t", 2)
-        if len(parts) == 3:
-            touched.add(parts[2])
-
-def reverse_series_ok(sub):
-    if not sub:
-        return True
-    with tempfile.TemporaryDirectory() as td:
-        td_p = Path(td)
-        subprocess.run(["git", "init", "-q"], cwd=td, check=True)
-        for rel in touched:
-            src = repo / rel
-            dst = td_p / rel
-            if src.is_file():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-        for p in reversed(sub):
-            r = subprocess.run(["git", "apply", "--reverse", str(p)], cwd=td, capture_output=True)
-            if r.returncode != 0:
-                return False
-        return True
-
-# Find longest already-applied prefix.
-applied = 0
-for k in range(len(patches), 0, -1):
-    if reverse_series_ok(patches[:k]):
-        applied = k
-        break
-
-for p in patches[:applied]:
-    print(f"  SKIP (already applied): {p.name}")
-
-for p in patches[applied:]:
-    r_fwd = subprocess.run(["git", "-C", str(repo), "apply", "--check", str(p)], capture_output=True, text=True)
-    if r_fwd.returncode == 0:
-        subprocess.run(["git", "-C", str(repo), "apply", str(p)], check=True)
-        print(f"  APPLIED: {p.name}")
-    elif subprocess.run(["git", "-C", str(repo), "apply", "--reverse", "--check", str(p)], capture_output=True).returncode == 0:
-        print(f"  SKIP (already applied): {p.name}")
-    else:
-        print(f"  ERROR: patch does not apply cleanly to {repo}: {p.name}\n{r_fwd.stderr}", file=sys.stderr)
-        sys.exit(1)
-PY
-}
 
 mkdir -p "$ROOT/work" "$ROOT/inputs" "$ROOT/out"
 
 if [[ ! -d "$UNIXNU_DIR/.git" && ! -f "$UNIXNU_DIR/.git" ]]; then
-  echo "==> [1/4] Cloning UniXNU ($UNIXNU_URL)..."
-  git clone "$UNIXNU_URL" "$UNIXNU_DIR"
+  echo "==> [1/3] Cloning UniXNU fork ($UNIXNU_URL, branch $UNIXNU_BRANCH)..."
+  git clone -b "$UNIXNU_BRANCH" "$UNIXNU_URL" "$UNIXNU_DIR"
   git -C "$UNIXNU_DIR" checkout "$UNIXNU_COMMIT"
+  git -C "$UNIXNU_DIR" remote add upstream "$UNIXNU_UPSTREAM_URL" 2>/dev/null || true
 else
-  echo "==> [1/4] Found existing $UNIXNU_DIR (HEAD=$(git -C "$UNIXNU_DIR" rev-parse --short HEAD))"
+  CUR_HEAD="$(git -C "$UNIXNU_DIR" rev-parse --short HEAD)"
+  echo "==> [1/3] Found existing $UNIXNU_DIR (HEAD=$CUR_HEAD, pinned=$UNIXNU_COMMIT)"
+  if [[ "$CUR_HEAD" != "$UNIXNU_COMMIT" ]]; then
+    echo "  Hint: to sync to the pinned OPD2515 commit, run:"
+    echo "    git -C work/UniXNU fetch origin && git -C work/UniXNU checkout $UNIXNU_COMMIT"
+  fi
 fi
 
 if [[ "$INIT_SUBMODULES" -eq 1 ]]; then
-  echo "==> [2/4] Updating UniXNU submodules..."
+  echo "==> [2/3] Syncing and updating UniXNU submodules..."
+  git -C "$UNIXNU_DIR" submodule sync --recursive
   git -C "$UNIXNU_DIR" submodule update --init --recursive
 else
-  echo "==> [2/4] Skipping submodule update (--no-submodules)"
+  echo "==> [2/3] Skipping submodule update (--no-submodules)"
 fi
 
-echo "==> [3/4] Applying OPD2515 patches..."
-apply_series_idempotent "$UNIXNU_DIR" "$ROOT"/board/opd2515/patches/unixnu/*.patch
-
-if [[ -d "$UNIXNU_DIR/drivers/DarwinBoot" ]]; then
-  apply_series_idempotent "$UNIXNU_DIR/drivers/DarwinBoot" "$ROOT"/board/opd2515/patches/darwinboot/*.patch
-fi
-
-if [[ -d "$UNIXNU_DIR/kits/XnuPrelink" ]]; then
-  apply_series_idempotent "$UNIXNU_DIR/kits/XnuPrelink" "$ROOT"/board/opd2515/patches/xnuprelink/*.patch
-fi
-
-if [[ -d "$UNIXNU_DIR/drivers/RamBlock" ]]; then
-  apply_series_idempotent "$UNIXNU_DIR/drivers/RamBlock" "$ROOT"/board/opd2515/patches/ramblock/*.patch
-fi
-
-if [[ -d "$UNIXNU_DIR/kits/ArmSmmu4K" ]]; then
-  apply_series_idempotent "$UNIXNU_DIR/kits/ArmSmmu4K" "$ROOT"/board/opd2515/patches/armsmmu4k/*.patch
-fi
-
-if [[ "$WITH_ADRENOMETAL" -eq 1 && -d "$UNIXNU_DIR/drivers/AdrenoMetal" ]]; then
-  apply_series_idempotent "$UNIXNU_DIR/drivers/AdrenoMetal" "$ROOT"/board/opd2515/patches/adrenometal/*.patch
-fi
-
-echo "==> [4/4] Staging unixnu.local.toml & NativeAdrenoMetal.primelist..."
+echo "==> [3/3] Staging unixnu.local.toml & NativeAdrenoMetal.primelist..."
 LOCAL_TOML="$UNIXNU_DIR/unixnu.local.toml"
 if [[ ! -f "$LOCAL_TOML" ]]; then
   cp "$ROOT/board/opd2515/configs/unixnu.local.toml.example" "$LOCAL_TOML"

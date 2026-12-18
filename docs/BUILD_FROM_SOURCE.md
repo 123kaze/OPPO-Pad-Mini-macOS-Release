@@ -11,10 +11,10 @@
 | 路径 | 作用 |
 |---|---|
 | `board/sm8845/` | SM8845P 公共 DTSI、内核配置片段与 SoC 级 XNU 补丁 |
-| `board/opd2515/` | OPD2515 `board.toml`、DTS、驱动源码（`package/`）、`unixnu.lock`、固件 `.pins` 与补丁集（`patches/{xnu,unixnu,darwinboot,adrenometal,efisp}/`） |
+| `board/opd2515/` | OPD2515 `board.toml`、DTS、驱动源码（`package/`）、`unixnu.lock`、固件 `.pins` 与补丁集（`patches/{xnu,efisp}/`） |
 | `tools/tablet/` | 随行应用与工具源码：`OPDTouchControl`、`OPDUnlock`、`OPDPenBridge`、`opd-hw-check.c`、`opd-display-*.m`、`opd-kbd-inject.mm` |
 | `tests/` | 宿主机同源 C/C++/Swift 单元测试（Gate C，直接 `#include` 生产头文件并以 ASan/UBSan 编译） |
-| `scripts/setup_build.sh` | 一键拉取 `UniXNU`（锁 `46e7331`）并幂等应用 OPD2515 补丁 |
+| `scripts/setup_build.sh` | 一键拉取 OPD2515 `UniXNU` Fork（`opd2515` 分支，锁 `f997d41`）并初始化子模块 |
 | `scripts/build_and_audit.sh` | 增量编译内核 + payload + 打包 `boot.img` + 门禁审计 |
 | `scripts/preflight_audit.py` | 四重门禁（Gate A 栈帧/符号/ISV=1、Gate B 源码契约与 `.pins`、Gate C 宿主机单测、Gate D 镜像完整性） |
 | `work/`、`inputs/`、`out/` | **已 `.gitignore`** — 本地 `UniXNU` 工作区、提取的本机固件与构建产物 |
@@ -35,19 +35,16 @@
 
 ## 三、快速开始（5 步构建 `boot.img`）
 
-### 第 1 步：初始化 `work/UniXNU` 并应用补丁
+### 第 1 步：初始化 `work/UniXNU`（OPD2515 Fork）
 
 ```bash
 bash scripts/setup_build.sh
-# 如计划自行重编 NativeAdrenoMetal（gpu-addon），改用：
-# bash scripts/setup_build.sh --with-adrenometal
 ```
 
 脚本会：
-1. 克隆 `https://github.com/UniXNU/UniXNU.git` 到 `work/UniXNU` 并检出已验证的 `46e7331`；
-2. 更新子模块（`DarwinBoot`、`AdrenoMetal`、`GopFramebuffer`、`VerifiedRoot`、`XnuPrelink` 等）；
-3. 幂等应用 `board/opd2515/patches/unixnu/` 与 `patches/darwinboot/` 补丁；
-4. 生成 `work/UniXNU/unixnu.local.toml` 并拷贝 `NativeAdrenoMetal.primelist`。
+1. 克隆 `https://github.com/GuangYiDing/UniXNU.git`（`opd2515` 分支）到 `work/UniXNU` 并检出已验证的 `f997d41`（同时添加上游 `upstream` remote `https://github.com/UniXNU/UniXNU.git`）；
+2. 同步并初始化全部子模块（其中 `DarwinBoot`、`RamBlock`、`ArmSmmu4K`、`XnuPrelink`、`AdrenoMetal` 5 个含 OPD2515 改动的子模块通过 `.gitmodules` 指向 `GuangYiDing/*` 的 `opd2515` 分支，其余子模块保持指向上游 `UniXNU/*`，无需再手工打补丁）；
+3. 生成 `work/UniXNU/unixnu.local.toml` 并拷贝 `NativeAdrenoMetal.primelist`。
 
 ### 第 2 步：从自己的设备只读提取专有固件
 
@@ -86,7 +83,7 @@ python3 scripts/extract_esp_kit.py releases/opd2515-macos-27.3-boot.img --out es
 
 #### 路径 B：全量从零构建
 - `data-306g.dbr`：参考 `board/opd2515/scripts/make-opd2515-ram-data-seed.py`（或 `scripts/grow_data_seed.py`）与 `UniXNU` 的 `make-macos-data-seed.py` 生成。
-- `opd2515-gpu-addon.bin` & `opd2515-owner-trust-gpu.bundle`：在 `work/UniXNU/drivers/AdrenoMetal` 应用 `board/opd2515/patches/adrenometal/0001-opd2515-metal-caller-cache-and-shared-cache.patch` 后按 `UniXNU` 文档构建 `NativeAdrenoMetal`；`BlueTool` 源码与 entitlements 位于 `board/opd2515/tools/{BlueTool.c,BlueTool.entitlements.plist}`；预编译着色器清单位于 `board/opd2515/configs/NativeAdrenoMetal.primelist`。
+- `opd2515-gpu-addon.bin` & `opd2515-owner-trust-gpu.bundle`：直接使用已包含 OPD2515 改动的 `work/UniXNU/drivers/AdrenoMetal`（`GuangYiDing/AdrenoMetal` `opd2515` 分支）按 `UniXNU` 文档构建 `NativeAdrenoMetal`；`BlueTool` 源码与 entitlements 位于 `board/opd2515/tools/{BlueTool.c,BlueTool.entitlements.plist}`；预编译着色器清单位于 `board/opd2515/configs/NativeAdrenoMetal.primelist`。
 
 ### 第 5 步：编译、打包与四重门禁审计
 

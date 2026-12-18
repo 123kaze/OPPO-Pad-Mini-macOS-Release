@@ -136,17 +136,37 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         overlaps = {f: ps for f, ps in touched.items() if len(ps) > 1}
         self.assertEqual(overlaps, {}, f"Unexpected file overlaps among 0024..0029: {overlaps}")
 
-    def test_submodule_patches_wired_into_setup_build(self) -> None:
+    def test_unixnu_fork_wired_into_setup_build(self) -> None:
         self.assertTrue(SETUP_SH.is_file(), f"Missing {SETUP_SH}")
         setup_text = SETUP_SH.read_text(encoding="utf-8")
-        for sub in ("unixnu", "darwinboot", "xnuprelink", "ramblock", "armsmmu4k"):
-            sub_dir = PATCHES_DIR / sub
-            self.assertTrue(sub_dir.is_dir(), f"Missing patch dir: {sub_dir}")
-            patches = sorted(sub_dir.glob("*.patch"))
-            self.assertGreater(len(patches), 0, f"No patches in {sub_dir}")
-            for p in patches:
-                self.assertTrue(_is_valid_unified_diff(p), f"Invalid unified diff: {p}")
-            self.assertIn(f"patches/{sub}/*.patch", setup_text, f"setup_build.sh does not apply patches/{sub}")
+        self.assertIn('UNIXNU_URL="https://github.com/GuangYiDing/UniXNU.git"', setup_text)
+        self.assertIn('UNIXNU_BRANCH="opd2515"', setup_text)
+        self.assertRegex(setup_text, r'UNIXNU_COMMIT="[0-9a-f]{7,40}"')
+        self.assertIn("submodule sync --recursive", setup_text)
+        self.assertIn("submodule update --init --recursive", setup_text)
+
+        # Migrated patch directories must not linger to avoid dual-source drift.
+        for migrated in ("unixnu", "darwinboot", "xnuprelink", "ramblock", "armsmmu4k", "adrenometal"):
+            self.assertFalse(
+                (PATCHES_DIR / migrated).exists(),
+                f"Stale migrated patch dir still exists: {PATCHES_DIR / migrated}",
+            )
+
+        gitmodules = UNIXNU_DIR / ".gitmodules"
+        if gitmodules.is_file():
+            gm_text = gitmodules.read_text(encoding="utf-8")
+            for sub, name in (
+                ("drivers/DarwinBoot", "DarwinBoot"),
+                ("drivers/RamBlock", "RamBlock"),
+                ("kits/ArmSmmu4K", "ArmSmmu4K"),
+                ("kits/XnuPrelink", "XnuPrelink"),
+                ("drivers/AdrenoMetal", "AdrenoMetal"),
+            ):
+                self.assertIn(
+                    f"url = https://github.com/GuangYiDing/{name}.git",
+                    gm_text,
+                    f".gitmodules missing GuangYiDing fork URL for {sub}",
+                )
 
         res = subprocess.run(["bash", "-n", str(SETUP_SH)], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, f"setup_build.sh syntax error: {res.stderr}")

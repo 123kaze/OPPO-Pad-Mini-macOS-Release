@@ -435,6 +435,11 @@ struct WifiCtrlState {
     PendingScanReq    pendScan = {};
     PendingConnectReq pendConn = {};
     volatile bool     pendDisconnect = false;
+    volatile bool     dbglogEnabled = true;
+    volatile bool     diagAutoDisable = false;
+    volatile bool     pendDbglogOff = false;
+    bool              staPsEnabled = false;
+    uint32_t          connScanLogCnt = 0u;
     volatile uint32_t scanDoneSeq = 0u;
     volatile uint32_t connDoneSeq = 0u;
     volatile int32_t  lastConnResult = OPD_WIFI_RES_FAIL;
@@ -1551,14 +1556,18 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
             sm8845_usbcon_printf("[wifi] MGMT RX %s from AP reason=%u (state=%u)\r\n",
                                  subtype == 0xc0u ? "Deauth" : "Disassoc", reason, gWifi.staState);
             if (gWifi.staState == OPD_STA_UP) {
-                gWifi.pendDisconnect = true;
+                opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_DEAUTH, reason,
+                                   gWifi.connFreqMhz, gWifi.connAkm,
+                                   static_cast<uint8_t>(gWifi.eapolRxCount), static_cast<uint8_t>(gWifi.eapolTxCount),
+                                   gWifi.connSsid, gWifi.connSsidLen);
+                __atomic_store_n(&gWifi.pendDisconnect, true, __ATOMIC_RELEASE);
                 if (gWifi.cb.onLinkLost) gWifi.cb.onLinkLost(reason);
             } else if (gWifi.staState == OPD_STA_KEYS) {
                 // Fast-fail WPA2 4-way on AP rejection (e.g. wrong passphrase / MIC failure)
                 int32_t res = (reason == 14u || reason == 15u || reason == 2u) ? OPD_WIFI_RES_BAD_KEY : OPD_WIFI_RES_FAIL;
                 gWifi.lastConnResult = res;
                 gWifi.staState = OPD_STA_IDLE;
-                gWifi.pendDisconnect = true;
+                __atomic_store_n(&gWifi.pendDisconnect, true, __ATOMIC_RELEASE);
                 __atomic_fetch_add(&gWifi.connDoneSeq, 1u, __ATOMIC_RELEASE);
                 if (gWifi.cb.onConnectDone) gWifi.cb.onConnectDone(res);
             }
@@ -2046,6 +2055,9 @@ void wmiProcessOneEvent(bool verboseEvents) {
             __atomic_store_n(&gWifi.diagDumpQuota, q - 1u, __ATOMIC_RELEASE);
             if (evtId == kWmiEvtDiagDataContainer) wifiDumpDiagContainer(tlvs, tlvLen);
             else wifiDumpDiagRaw(tlvs, tlvLen);
+            if (q == 1u && __atomic_exchange_n(&gWifi.diagAutoDisable, false, __ATOMIC_ACQ_REL)) {
+                __atomic_store_n(&gWifi.pendDbglogOff, true, __ATOMIC_RELEASE);
+            }
         }
         // Still record counter in unkEvts bucket so `status` keeps showing total diag count
         gWifi.wmiUnknownEvtCount++;
@@ -2117,7 +2129,7 @@ void wmiProcessOneEvent(bool verboseEvents) {
                                    gWifi.connFreqMhz, gWifi.connAkm,
                                    static_cast<uint8_t>(gWifi.eapolRxCount), static_cast<uint8_t>(gWifi.eapolTxCount),
                                    gWifi.connSsid, gWifi.connSsidLen);
-                gWifi.pendDisconnect = true;
+                __atomic_store_n(&gWifi.pendDisconnect, true, __ATOMIC_RELEASE);
                 if (gWifi.cb.onLinkLost) gWifi.cb.onLinkLost(static_cast<int>(reason));
             }
         }
@@ -2128,7 +2140,7 @@ void wmiProcessOneEvent(bool verboseEvents) {
         sm8845_usbcon_printf("[wifi] WMI ROAM_EVENT (0xb001) vdev=%u reason=%u state=%u\r\n",
                              vdevId, reason, gWifi.staState);
         if (gWifi.staState == OPD_STA_UP && vdevId == 0u && (reason == 1u || reason == 7u)) {
-            gWifi.pendDisconnect = true;
+            __atomic_store_n(&gWifi.pendDisconnect, true, __ATOMIC_RELEASE);
             if (gWifi.cb.onLinkLost) gWifi.cb.onLinkLost(static_cast<int>(reason));
         }
     } else if (evtId == kWmiEvtVdevStartResp) {
@@ -2348,13 +2360,16 @@ void wifiReapMgmtRxSrng() {
     }
 }
 
-void wmiDrainEvents(uint32_t maxBurst, bool verbose) {
+uint32_t wmiDrainEvents(uint32_t maxBurst, bool verbose) {
+    uint32_t drained = 0u;
     for (uint32_t i = 0; i < maxBurst; ++i) {
         uint32_t prev = gWifi.ce2.rxCount;
         wmiProcessOneEvent(verbose);
         if (gWifi.ce2.rxCount == prev) break;
+        drained++;
     }
     wifiReapMgmtRxSrng();
+    return drained;
 }
 
 // ---- Data Path (DP) Ring Init + TX/RX ----
@@ -2684,13 +2699,21 @@ int wifiTxEthFrame(const uint8_t *frame, uint32_t len, bool forceEapol) {
     return 0;
 }
 
+void wifiApplyPostConnectParams();
+
 bool wifiInstallWpa2Key(uint32_t keyIdx, uint32_t keyFlags, uint32_t cipher,
                         const uint8_t *key, uint32_t keyLen, const uint8_t *rsc) {
     gWifi.gotInstallKeyComp = false;
     gWifi.installKeyStatus = 0xffu;
+    uint8_t tkipSwapped[32];
+    const uint8_t *keyPtr = key;
+    if (cipher == kWmiCipherTkip && keyFlags == kWmiKeyGroup && key && keyLen == 32u) {
+        opd2515_wpa2::swapTkipMicForSta(tkipSwapped, key);
+        keyPtr = tkipSwapped;
+    }
     uint32_t len = buildWmiVdevInstallKeyCmd(
         gWifi.wmiTlvBuf, sizeof(gWifi.wmiTlvBuf), 0u, gWifi.connBssid,
-        keyIdx, keyFlags, cipher, key, keyLen, rsc);
+        keyIdx, keyFlags, cipher, keyPtr, keyLen, rsc);
     if (len && wmiSendCmd(kWmiCmdVdevInstallKey, gWifi.wmiTlvBuf, len)) {
         for (uint32_t ms = 0; ms < 500u && !gWifi.gotInstallKeyComp; ms += 2u) {
             wmiDrainEvents(8u, false);
@@ -2803,6 +2826,7 @@ void wifiHandleEapolRx(const uint8_t *eth, uint32_t ethLen) {
 
         gWifi.staState = OPD_STA_UP;
         gWifi.lastConnResult = OPD_WIFI_RES_OK;
+        wifiApplyPostConnectParams();
         opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_OK, 0u,
                            gWifi.connFreqMhz, gWifi.connAkm,
                            static_cast<uint8_t>(gWifi.eapolRxCount), static_cast<uint8_t>(gWifi.eapolTxCount),
@@ -3033,6 +3057,57 @@ void wifiPaceWmiBootBurst() {
 
 // ---- Post-WMI_READY RF / Chainmask / TX-Power / ANI / Base-MAC setup (stock hdd_configure_cds + hdd_set_fw_params) ----
 __attribute__((noinline))
+bool wifiSetDbglogEnable(bool enable) {
+    uint8_t buf[0x50u];
+    uint32_t len = buildWmiDbglogCfgCmd(buf, 4u, enable ? 0xffffu : 0u);
+    bool ok1 = wmiSendCmd(kWmiCmdDbglogCfg, buf, len);
+    const uint32_t bmOff[2] = { 0u, 0u };
+    const uint32_t bmOn[2]  = { 0xffffffffu, 0x1fu };
+    len = buildWmiDbglogCfgCmd(buf, 5u, enable ? 0u : 6u, enable ? bmOn : bmOff, 2u);
+    bool ok2 = wmiSendCmd(kWmiCmdDbglogCfg, buf, len);
+    if (ok1 && ok2) __atomic_store_n(&gWifi.dbglogEnabled, enable, __ATOMIC_RELEASE);
+    return ok1 && ok2;
+}
+
+__attribute__((noinline))
+bool wifiSetStaPowersave(bool enable) {
+    if (enable) {
+        static const struct { uint32_t id; uint32_t val; } kPsParams[] = {
+            { 4u, 0u }, { 6u, 0u }, { 3u, 0xc8u }, { 0xdu, 1u },
+            { 0xcu, 0u }, { 0u, 0u }, { 1u, 1u }, { 2u, 0u },
+        };
+        uint8_t pbuf[16];
+        for (uint32_t i = 0; i < sizeof(kPsParams) / sizeof(kPsParams[0]); ++i) {
+            uint32_t plen = buildWmiStaPsParamCmd(pbuf, 0u, kPsParams[i].id, kPsParams[i].val);
+            if (!wmiSendCmd(kWmiCmdStaPowersaveParam, pbuf, plen)) return false;
+        }
+    }
+    uint8_t mbuf[12];
+    uint32_t mlen = buildWmiStaPsModeCmd(mbuf, 0u, enable ? 1u : 0u);
+    bool ok = wmiSendCmd(kWmiCmdStaPowersaveMode, mbuf, mlen);
+    if (ok) gWifi.staPsEnabled = enable;
+    return ok;
+}
+
+__attribute__((noinline))
+bool wifiSetStaKeepalive(uint32_t intervalSec) {
+    if (intervalSec > 1000u) intervalSec = 1000u;
+    uint8_t kbuf[40];
+    uint32_t klen = buildWmiStaKeepaliveCmd(kbuf, 0u, 1u, intervalSec);
+    return wmiSendCmd(kWmiCmdStaKeepalive, kbuf, klen);
+}
+
+__attribute__((noinline))
+void wifiApplyPostConnectParams() {
+    uint8_t wmmBuf[124];
+    uint32_t wmmLen = buildWmiVdevSetWmmParamsCmd(wmmBuf, 0u);
+    bool wmmOk = wmiSendCmd(kWmiCmdVdevSetWmmParams, wmmBuf, wmmLen);
+    bool kaOk = wifiSetStaKeepalive(30u); // stock wifi_live_state.txt: gStaKeepAlivePeriod=30, Method=1 (NULL)
+    sm8845_usbcon_printf("[wifi] post-connect params: wmm=%u keepalive(30s)=%u\r\n",
+                         wmmOk ? 1u : 0u, kaOk ? 1u : 0u);
+}
+
+__attribute__((noinline))
 void wifiSendPostReadyRfConfig() {
     // Wait briefly for Opd2515Ethernet to publish en0's MAC so BASE_MACADDR and VDEV 0 match BSD en0.
     uint8_t en0Mac[6] = {};
@@ -3090,10 +3165,12 @@ void wifiSendPostReadyRfConfig() {
         IOSleep(200);
     }
     gWifi.lastSocWakeRc = wakeRc;
+    wifiPaceWmiBootBurst();
+    bool dbgOffOk = wifiSetDbglogEnable(false);
     IOSleep(20);
     wmiDrainEvents(16u, false);
-    sm8845_usbcon_printf("[wifi] WMI post-READY RF cfg sent (baseMAC, chainmask 2x2 2G/5G, txpwr 0x114, ANI=1, ant 2x2, socWake=%d)\r\n",
-                         wakeRc);
+    sm8845_usbcon_printf("[wifi] WMI post-READY RF cfg sent (baseMAC, chainmask 2x2 2G/5G, txpwr 0x114, ANI=1, ant 2x2, socWake=%d, dbglog=%s)\r\n",
+                         wakeRc, dbgOffOk ? "off" : "err");
 }
 
 // ---- WMI Init + ScanChanList + VDEV Create + VDEV SetParam + DP Init ----
@@ -3228,14 +3305,20 @@ bool wifiStartScanHw(const uint8_t *ssid, uint8_t ssidLen, const uint32_t *freqs
 
     uint32_t scanId = gWifi.scanIdSeq++;
     if (scanId == 0u) scanId = gWifi.scanIdSeq++;
+    const bool connected = (gWifi.staState == OPD_STA_UP);
     gWifi.scanActive = true;
     gWifi.activeScanId = scanId;
-    gWifi.scanDeadlineMs = wifiNowMs() + ((gWifi.staState == OPD_STA_UP) ? 10000ULL : 5500ULL);
+    gWifi.scanDeadlineMs = wifiNowMs() + (connected ? 15000ULL : 5500ULL);
     if (gWifi.staState == OPD_STA_IDLE) gWifi.staState = OPD_STA_SCANNING;
 
     uint32_t len = buildWmiStartScanCmd(
         gWifi.scanCmdBuf, sizeof(gWifi.scanCmdBuf),
-        scanId, 0u, freqs, numFreqs, ssid, ssidLen, passive);
+        scanId, 0u, freqs, numFreqs, ssid, ssidLen, passive, connected);
+    if (connected && !passive && (gWifi.connScanLogCnt < 16u || gWifi.traceEvents)) {
+        gWifi.connScanLogCnt++;
+        sm8845_usbcon_printf("[wifi] scan start (connected): id=%u n=%u prio=1 dwell=40 rest=50..100\r\n",
+                             scanId, numFreqs);
+    }
     if (!len || !wmiSendCmd(kWmiCmdStartScan, gWifi.scanCmdBuf, len)) {
         gWifi.scanActive = false;
         gWifi.activeScanId = 0u;
@@ -4331,7 +4414,8 @@ void wifiDoDisconnect() {
     gWifi.connHe160 = false;
     gWifi.connBwMhz = 20u;
     gWifi.saeRxState = 0u;
-    gWifi.pendDisconnect = false;
+    gWifi.staPsEnabled = false;
+    __atomic_store_n(&gWifi.pendDisconnect, false, __ATOMIC_RELEASE);
 }
 
 // Run WPA3-SAE Dragonfly (P-256 Group 19) Commit + Confirm exchange on vdev 0 (noinline to keep wifiDoConnect stack <= 512 B)
@@ -4770,6 +4854,7 @@ void wifiDoConnect(const PendingConnectReq &req) {
         (void)wmiSendCmd(kWmiCmdPeerSetParam, pbuf, sizeof(pbuf));
         gWifi.staState = OPD_STA_UP;
         gWifi.lastConnResult = OPD_WIFI_RES_OK;
+        wifiApplyPostConnectParams();
         opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_OK, 0u, gWifi.connFreqMhz, gWifi.connAkm,
                            0u, 0u, gWifi.connSsid, gWifi.connSsidLen);
         __atomic_store_n(&gWifi.doneConnGen, gWifi.activeConnGen, __ATOMIC_RELEASE);
@@ -4964,11 +5049,13 @@ void wifiWorkerLoop(void *, wait_result_t) {
         }
 
         // 4. Drain WMI/HTT events & DP RX/TX
-        wmiDrainEvents(16u, false);
+        uint32_t wmiBatch = wmiDrainEvents(16u, false);
         if (ringFaulted()) continue;
         uint32_t rxBatch = wifiPollDp();
-
         if (ringFaulted()) continue;
+        if (__atomic_exchange_n(&gWifi.pendDbglogOff, false, __ATOMIC_ACQ_REL)) {
+            (void)wifiSetDbglogEnable(false);
+        }
 
         // 5. Timeouts for active scan or WPA2 handshake + AWDL S1 worker tick
         uint64_t nowMs = wifiNowMs();
@@ -4992,10 +5079,18 @@ void wifiWorkerLoop(void *, wait_result_t) {
             if (gWifi.cb.onConnectDone) gWifi.cb.onConnectDone(OPD_WIFI_RES_TIMEOUT);
         }
 
-        if (rxBatch > 0u && ++busyBatches < 32u) continue;
-        busyBatches = 0;
-        bool busy = gWifi.scanActive || gWifi.staState >= OPD_STA_AUTH || gWifi.awdlEnabled;
-        IOSleep(busy ? 1u : 8u);
+        if ((rxBatch > 0u || wmiBatch > 0u) && ++busyBatches < 32u) continue;
+        busyBatches = 0u;
+        uint32_t sleepMs = 8u;
+        if (gWifi.scanActive || gWifi.awdlEnabled ||
+            (gWifi.staState >= OPD_STA_AUTH && gWifi.staState < OPD_STA_UP)) {
+            sleepMs = 1u;
+        } else if (gWifi.staState == OPD_STA_UP) {
+            uint64_t idleMs = (gWifi.en0LastDataMs != 0u && nowMs >= gWifi.en0LastDataMs)
+                            ? (nowMs - gWifi.en0LastDataMs) : 10000ULL;
+            sleepMs = (idleMs < 100u) ? 1u : (idleMs < 1000u) ? 4u : 8u;
+        }
+        IOSleep(sleepMs);
     }
 }
 
@@ -5228,6 +5323,10 @@ extern "C" void opd2515_wifi_reset_state(void) {
     __atomic_store_n(&gRingFault, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.pendDisconnect, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.pendAbortScan, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWifi.diagAutoDisable, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWifi.pendDbglogOff, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWifi.dbglogEnabled, true, __ATOMIC_RELEASE);
+    gWifi.staPsEnabled = false;
     gWifi.htcReady = false;
     gWifi.wmiSvcReady = false;
     gWifi.wmiReady = false;
@@ -5636,6 +5735,42 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         sm8845_usbcon_printf("[wifi] fault injected; WPSS recovery queued on worker thread\r\n");
         return true;
     }
+    if (strcmp(subcmd, "ps") == 0 || strncmp(subcmd, "ps ", 3) == 0) {
+        if (strcmp(subcmd, "ps on") == 0) {
+            bool ok = wifiSetStaPowersave(true);
+            sm8845_usbcon_printf("[wifi] STA powersave ON -> %u\r\n", ok ? 1u : 0u);
+        } else if (strcmp(subcmd, "ps off") == 0) {
+            bool ok = wifiSetStaPowersave(false);
+            sm8845_usbcon_printf("[wifi] STA powersave OFF -> %u\r\n", ok ? 1u : 0u);
+        } else {
+            sm8845_usbcon_printf("[wifi] STA powersave=%s (usage: s6 wifi ps on|off)\r\n",
+                                 gWifi.staPsEnabled ? "on" : "off");
+        }
+        return true;
+    }
+    if (strncmp(subcmd, "keepalive ", 10) == 0) {
+        uint32_t sec = 30u;
+        const char *p = subcmd + 10;
+        (void)parseHexOrDecU32(&p, &sec);
+        bool ok = wifiSetStaKeepalive(sec);
+        sm8845_usbcon_printf("[wifi] STA keepalive method=1 interval=%us -> %u\r\n", sec, ok ? 1u : 0u);
+        return true;
+    }
+    if (strcmp(subcmd, "diag on") == 0) {
+        __atomic_store_n(&gWifi.diagAutoDisable, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWifi.pendDbglogOff, false, __ATOMIC_RELEASE);
+        bool ok = wifiSetDbglogEnable(true);
+        sm8845_usbcon_printf("[wifi] WPSS dbglog ON -> %u\r\n", ok ? 1u : 0u);
+        return true;
+    }
+    if (strcmp(subcmd, "diag off") == 0) {
+        __atomic_store_n(&gWifi.diagAutoDisable, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWifi.pendDbglogOff, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWifi.diagDumpQuota, 0u, __ATOMIC_RELEASE);
+        bool ok = wifiSetDbglogEnable(false);
+        sm8845_usbcon_printf("[wifi] WPSS dbglog OFF -> %u\r\n", ok ? 1u : 0u);
+        return true;
+    }
     if (strcmp(subcmd, "diag") == 0 || strncmp(subcmd, "diag ", 5) == 0) {
         uint32_t n = 3u;
         if (subcmd[4] == ' ') {
@@ -5644,9 +5779,13 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         }
         if (n == 0u) n = 1u;
         if (n > 8u) n = 8u;
-        sm8845_usbcon_printf("[wifi] armed diag dump for next %u WMI_DIAG/CE7 packets (ce7Rx=%u)\r\n",
-                             n, gWifi.ce7RxCount);
         __atomic_store_n(&gWifi.diagDumpQuota, n, __ATOMIC_RELEASE);
+        if (!__atomic_load_n(&gWifi.dbglogEnabled, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&gWifi.diagAutoDisable, true, __ATOMIC_RELEASE);
+            (void)wifiSetDbglogEnable(true);
+        }
+        sm8845_usbcon_printf("[wifi] armed diag dump for next %u WMI_DIAG/CE7 packets (ce7Rx=%u, dbglog=%u)\r\n",
+                             n, gWifi.ce7RxCount, __atomic_load_n(&gWifi.dbglogEnabled, __ATOMIC_ACQUIRE) ? 1u : 0u);
         return true;
     }
     return false;

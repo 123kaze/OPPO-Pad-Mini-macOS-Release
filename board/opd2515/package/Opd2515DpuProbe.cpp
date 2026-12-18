@@ -28,6 +28,10 @@
 #include <string.h>
 #include "Opd2515PowerProto.h"
 #include "Opd2515DisplayProto.h"
+#include "Opd2515Backlight.h"
+
+extern "C" void opd2515_backlight_publish(int pct);
+extern "C" int opd2515_buttons_is_screen_off(void);
 
 extern "C" {
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
@@ -222,7 +226,8 @@ void restoreBank() {
 
 static volatile uint32_t gProbeBusy = 0;
 static volatile uint32_t gProbeMask = 0;
-static volatile uint32_t gBlTarget  = 0x666u;
+static volatile uint32_t gBlTarget  = opd2515_bl::dbv(55);
+static volatile uint64_t gManualUntil = 0;
 static volatile int32_t  gBlCurPct  = 55;
 static volatile uint32_t gFpsTarget = 120u;
 static volatile uint32_t gFpsCur    = 120u;
@@ -663,6 +668,9 @@ void runDsiDcsRead() {
 
 void runDsiBacklight(uint32_t level, bool allowHbm = false) {
     const uint32_t cap = allowHbm ? opd2515_disp::kDsiBlHbmMax : opd2515_disp::kDsiBlNormalMax;
+    // The power button uses zero to blank the OLED on the original driver.
+    if ((level && opd2515_buttons_is_screen_off()) ||
+        level != __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE)) return;
     if (level > cap) level = cap;
     if (gDsiLock) IOLockLock(gDsiLock);
     volatile uint8_t *dsi = nullptr, *pkt = nullptr;
@@ -686,10 +694,12 @@ void runDsiBacklight(uint32_t level, bool allowHbm = false) {
     };
     sm8845_usbcon_printf("\r\n[dpu] %s: sending BOE XN254 DCS 0x51 level=%u (0x%02x %02x)\r\n",
                          allowHbm ? "hbm" : "bl", level, hi, lo);
-    (void)dsi0SendDma(dsi, pkt, pktWords, 2u, 8u, allowHbm ? "DCS_HBM(0x51)" : "DCS_BL(0x51)");
+    const bool sent = dsi0SendDma(dsi, pkt, pktWords, 2u, 8u, allowHbm ? "DCS_HBM(0x51)" : "DCS_BL(0x51)");
     pktMap->release();
     dsiMap->release();
     if (gDsiLock) IOLockUnlock(gDsiLock);
+    if (sent && level && !allowHbm && level == __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE))
+        opd2515_backlight_publish(__atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE));
 }
 
 void runDsiPanelSleep(bool sleepIn) {
@@ -743,8 +753,8 @@ void runDsiPanelSleep(bool sleepIn) {
     if (gDsiLock) IOLockUnlock(gDsiLock);
 }
 
-void dpuProbeWorker(void *, wait_result_t) {
-    uint32_t mask = __atomic_load_n(&gProbeMask, __ATOMIC_ACQUIRE);
+__attribute__((noinline))
+void runProbeMask(uint32_t mask) {
     if (mask & kMaskAll) {
         sm8845_usbcon_printf("\r\n[dpu] === Read-Only DPU/DSI/SMMU Survey (mask=0x%x, ZERO writes) ===\r\n", mask);
         if (mask & (kMaskPipes | kMaskIntf)) {
@@ -782,16 +792,24 @@ void dpuProbeWorker(void *, wait_result_t) {
     if (mask & kMaskUlpsTest) {
         runDsiUlpsTest();
     }
-    __atomic_store_n(&gProbeBusy, 0u, __ATOMIC_RELEASE);
+}
+
+// Coalesce a native slider drag without dropping its final update when the
+// worker is already sending a DSI packet or changing refresh rate.
+void dpuProbeWorker(void *, wait_result_t) {
+    for (;;) {
+        const uint32_t mask = __atomic_exchange_n(&gProbeMask, 0u, __ATOMIC_ACQ_REL);
+        if (mask) runProbeMask(mask);
+        __atomic_store_n(&gProbeBusy, 0u, __ATOMIC_RELEASE);
+        if (!__atomic_load_n(&gProbeMask, __ATOMIC_ACQUIRE) ||
+            __atomic_exchange_n(&gProbeBusy, 1u, __ATOMIC_ACQ_REL)) break;
+    }
     thread_terminate(current_thread());
 }
 
 void launchWorker(uint32_t mask) {
-    if (__atomic_exchange_n(&gProbeBusy, 1u, __ATOMIC_ACQ_REL) != 0) {
-        sm8845_usbcon_printf("\r\n[dpu] worker busy\r\n");
-        return;
-    }
-    __atomic_store_n(&gProbeMask, mask, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&gProbeMask, mask, __ATOMIC_ACQ_REL);
+    if (__atomic_exchange_n(&gProbeBusy, 1u, __ATOMIC_ACQ_REL)) return;
     thread_t th = nullptr;
     if (kernel_thread_start(dpuProbeWorker, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);
@@ -1181,26 +1199,24 @@ void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out) {
     out->faults    = gDir.faultCount;
 }
 
+static void requestBacklight(int requested, bool manual) {
+    if (opd2515_buttons_is_screen_off()) return;
+    const uint64_t now = mach_absolute_time();
+    if (manual) {
+        uint64_t grace = 0;
+        nanoseconds_to_absolutetime(30000000000ULL, &grace);
+        __atomic_store_n(&gManualUntil, now + grace, __ATOMIC_RELEASE);
+    } else if (now < __atomic_load_n(&gManualUntil, __ATOMIC_ACQUIRE)) return;
+    const int pct = static_cast<int>(opd2515_bl::clampPct(requested));
+    __atomic_store_n(&gBlCurPct, pct, __ATOMIC_RELEASE);
+    __atomic_store_n(&gBlTarget, opd2515_bl::dbv(pct), __ATOMIC_RELEASE);
+    launchWorker(kMaskBlSet);
+}
 void opd2515_dpu_step_backlight(int deltaPct) {
-    int32_t next = __atomic_load_n(&gBlCurPct, __ATOMIC_RELAXED) + deltaPct;
-    if (next < 5) next = 5;
-    if (next > 100) next = 100;
-    __atomic_store_n(&gBlCurPct, next, __ATOMIC_RELAXED);
-    uint32_t lvl = static_cast<uint32_t>((next * 0x0dbb) / 100);
-    if (lvl < 1u) lvl = 1u;
-    __atomic_store_n(&gBlTarget, lvl, __ATOMIC_RELEASE);
-    launchWorker(kMaskBlSet);
+    requestBacklight(__atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE) + deltaPct, true);
 }
-
-void opd2515_dpu_set_backlight_pct(int pct) {
-    if (pct < 5) pct = 5;
-    if (pct > 100) pct = 100;
-    __atomic_store_n(&gBlCurPct, pct, __ATOMIC_RELAXED);
-    uint32_t lvl = static_cast<uint32_t>((pct * 0x0dbb) / 100);
-    if (lvl < 1u) lvl = 1u;
-    __atomic_store_n(&gBlTarget, lvl, __ATOMIC_RELEASE);
-    launchWorker(kMaskBlSet);
-}
+void opd2515_dpu_set_backlight_pct(int pct) { requestBacklight(pct, true); }
+void opd2515_dpu_als_backlight_pct(int pct) { requestBacklight(pct, false); }
 
 int opd2515_dpu_get_backlight_pct(void) {
     int32_t pct = __atomic_load_n(&gBlCurPct, __ATOMIC_RELAXED);

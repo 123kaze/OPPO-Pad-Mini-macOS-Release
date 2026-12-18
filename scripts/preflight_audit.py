@@ -12,10 +12,15 @@ Runs 4 mandatory offline checks before any fastboot boot (AGENTS.md Iron Rule #4
   Gate D: Boot image integrity summary (size & SHA256).
 """
 
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 import argparse
 import hashlib
+import importlib.util
+import json
 import os
+import platform
 import re
 import struct
 import subprocess
@@ -24,6 +29,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+WORKSPACE_ROOT = ROOT.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 PKG_DIR = ROOT / "board/opd2515/package"
 WIFI_CPP = PKG_DIR / "Opd2515Wifi.cpp"
@@ -56,17 +62,52 @@ IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
 BOOT_IMG = ROOT / "out/opd2515-stage6b.img"
+GATE_C_CACHE_DIR = ROOT / "board/opd2515/.cache/gate_c"
+GATE_C_CACHE_VERSION = "v1"
 
 
-def find_stock_ko():
-    hits = sorted(ROOT.glob("capture/groundtruth/**/qca_cld3_wcn7750.ko"))
+def find_capture_root() -> Path | None:
+    """Locate private capture/ directory (release root first, then workspace parent)."""
+    for cand in (ROOT / "capture", WORKSPACE_ROOT / "capture"):
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def find_stock_ko(capture_root: Path | None = None) -> Path | None:
+    cap = capture_root if capture_root is not None else find_capture_root()
+    if cap is None:
+        return None
+    hits = sorted(cap.glob("groundtruth/**/qca_cld3_wcn7750.ko"))
     if not hits:
-        hits = sorted(ROOT.glob("capture/stage6-groundtruth/**/qca_cld3_wcn7750.ko"))
+        hits = sorted(cap.glob("stage6-groundtruth/**/qca_cld3_wcn7750.ko"))
     return hits[0] if hits else None
 
 
+def load_ko_disasm_cache():
+    for sdir in (ROOT / "scripts", WORKSPACE_ROOT / "scripts"):
+        mod_path = sdir / "ko_disasm_cache.py"
+        if mod_path.is_file():
+            spec = importlib.util.spec_from_file_location("ko_disasm_cache", mod_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+    return None
+
+
+def load_driver_obj_audit():
+    mod_path = ROOT / "board/opd2515/scripts/driver_obj_audit.py"
+    spec = importlib.util.spec_from_file_location("driver_obj_audit", mod_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"missing shared driver audit module: {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def gate_a_binary_audit():
-    print("[Gate A] Binary object audit (stack frames / chkstk / weak / Gunyah ISV=1)...")
+    print("[Gate A] Binary object audit (stack frames / chkstk / weak / all-driver Gunyah ISV=1)...")
     objs = sorted(BUILD_DIR.glob("opd2515-drivers/*.o"))
     objs += sorted(BUILD_DIR.glob("opd2515-drivers/ethernet/*.late.o"))
     objs += sorted(BUILD_DIR.glob("opd2515-drivers/ufs-storage/*.late.o"))
@@ -78,79 +119,8 @@ def gate_a_binary_audit():
     if not objs:
         return ["Gate A: no built driver objects found under build/opd2515-drivers"]
 
-    default_limit = 512
-    legacy_limits = {
-        "Opd2515AgxAccelerator.late.o": 1088,
-        "Opd2515Battery.late.o": 624,
-        "Opd2515CrashDump.o": 896,
-        "Opd2515GpuProbe.o": 624,
-        "Opd2515RootWindows.late.o": 1312,
-        "Opd2515Rproc.o": 752,
-        "Opd2515Stage6.o": 912,
-        "Opd2515TouchProbe.o": 2112,
-        "qcom_FatVolume.o": 1376,
-        "xnu_crypto.o": 1600,
-    }
-    legacy_chkstk = {
-        "Opd2515Stage6.o": {"__ZN12_GLOBAL__N_116micCapReadDoneCbEyjj"},
-        "NativeRamBlock.late.o": {"*"},
-    }
-
-    def _audit_obj(obj):
-        name = obj.name
-        obj_errs = []
-        nm = subprocess.check_output(["llvm-nm", "-u", str(obj)], text=True)
-        for line in nm.splitlines():
-            if re.match(r"^\s*w\s+", line):
-                obj_errs.append(f"{name}: forbidden weak undefined import: {line.strip()}")
-        has_chkstk = "___chkstk_darwin" in nm
-        dis = subprocess.check_output(["llvm-objdump", "-dr", str(obj)], text=True)
-
-        fn = "<unknown>"
-        limit = legacy_limits.get(name, default_limit)
-        chk_fns = set()
-        mmio_fns = {}
-        max_seen = 0
-        for line in dis.splitlines():
-            if re.match(r"^[0-9a-f]+ <.*>:$", line):
-                fn = line.split("<", 1)[1].split(">", 1)[0]
-                if name == "Opd2515Wifi.o" and ("barRd32" in fn or "barWr32" in fn):
-                    mmio_fns[fn] = []
-                continue
-            if name == "Opd2515Wifi.o" and fn in mmio_fns:
-                mmio_fns[fn].append(line)
-            if "___chkstk_darwin" in line:
-                chk_fns.add(fn)
-            m = re.search(r"\bsub\s+sp,\s+sp,\s+#(0x[0-9a-f]+|\d+)", line)
-            if m:
-                sz = int(m.group(1), 0)
-                max_seen = max(max_seen, sz)
-                if sz > limit:
-                    obj_errs.append(f"{name}: {fn} stack {sz} B > limit {limit} B")
-        if name == "Opd2515Wifi.o":
-            if len(mmio_fns) < 2:
-                obj_errs.append(f"{name}: missing standalone barRd32/barWr32 ISV=1 helpers")
-            for mfn, mlines in mmio_fns.items():
-                txt = "\n".join(mlines)
-                if "barRd32" in mfn and not re.search(r"\bldr\s+w\d+,\s+\[x\d+\]", txt):
-                    obj_errs.append(f"{name}: {mfn} missing single-instruction ldr wN, [xM]")
-                if "barWr32" in mfn and not re.search(r"\bstr\s+w\d+,\s+\[x\d+\]", txt):
-                    obj_errs.append(f"{name}: {mfn} missing single-instruction str wN, [xM]")
-        if has_chkstk:
-            allowed = legacy_chkstk.get(name, set())
-            if "*" not in allowed:
-                bad = sorted(chk_fns - allowed)
-                if bad or not chk_fns:
-                    obj_errs.append(f"{name}: forbidden ___chkstk_darwin in {bad or ['<unknown>']}")
-        return name, max_seen, obj_errs
-
-    errs = []
-    max_by_name = {}
-    workers = min(8, os.cpu_count() or 4)
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        for name, max_seen, obj_errs in ex.map(_audit_obj, objs):
-            max_by_name[name] = max_seen
-            errs.extend(obj_errs)
+    audit_mod = load_driver_obj_audit()
+    max_by_name, mmio_count, errs = audit_mod.audit_objects(objs)
 
     for req_obj in ("Opd2515Wifi.o", "Opd2515WifiNet.o", "Opd2515Ethernet.late.o", "Opd2515UsbNet.late.o", "Opd2515Bluetooth.o", "Opd2515ThermalPower.o"):
         if req_obj not in max_by_name:
@@ -158,11 +128,12 @@ def gate_a_binary_audit():
 
     if not errs:
         print(
-            f"  PASS: {len(objs)} objects audited; Wifi={max_by_name['Opd2515Wifi.o']}B, "
+            f"  PASS: {len(objs)} objects audited, {mmio_count} MMIO helpers ISV=1 OK; "
+            f"Wifi={max_by_name['Opd2515Wifi.o']}B, "
             f"WifiNet={max_by_name['Opd2515WifiNet.o']}B, Eth={max_by_name['Opd2515Ethernet.late.o']}B, "
             f"UsbNet={max_by_name['Opd2515UsbNet.late.o']}B, BT={max_by_name['Opd2515Bluetooth.o']}B, "
             f"Power={max_by_name['Opd2515ThermalPower.o']}B "
-            f"(all <= 512B, 0 weak, 0 new chkstk, ISV=1 OK)"
+            f"(all <= 512B, 0 weak, 0 new chkstk)"
         )
     return errs
 
@@ -188,16 +159,11 @@ def parse_elf_symbol(ko_bytes, target_sym):
     return None
 
 
-def gate_b_stock_ko_crosscheck(public_mode: bool = False):
+def gate_b_stock_ko_crosscheck(public_mode: bool = False, allow_skip_ko: bool = False):
     print("[Gate B] Stock qca_cld3_wcn7750.ko cross-check, .pins & zero-silence audit...")
-    ko = None if public_mode else find_stock_ko()
-    ko_disasm_cache = None
-    if ko is not None:
-        try:
-            import ko_disasm_cache as _kdc  # type: ignore[import-not-found]
-            ko_disasm_cache = _kdc
-        except ImportError:
-            ko_disasm_cache = None
+    capture_root = None if public_mode else find_capture_root()
+    ko = None if capture_root is None else find_stock_ko(capture_root)
+    ko_disasm_cache = load_ko_disasm_cache() if ko is not None else None
 
     src_all = WIFI_CPP.read_text() + "\n" + WIFI_PROTO_H.read_text() + "\n" + WIFI_DP_H.read_text()
     errs = []
@@ -234,9 +200,14 @@ def gate_b_stock_ko_crosscheck(public_mode: bool = False):
         did_ko_disasm = True
     else:
         reason = "--public" if public_mode else (
-            "capture/ qca_cld3_wcn7750.ko not present" if ko is None else "ko_disasm_cache.py not present"
+            "capture/ not present (standalone public checkout)" if capture_root is None else (
+                f"qca_cld3_wcn7750.ko not found under {capture_root}" if ko is None else "ko_disasm_cache.py not found under scripts/ or ../scripts/"
+            )
         )
-        print(f"  SKIP: stock .ko disassembly cross-check ({reason}; running source invariants + .pins + zero-silence)")
+        if not public_mode and capture_root is not None and not allow_skip_ko:
+            errs.append(f"Gate B: stock .ko disassembly cross-check unavailable ({reason}); pass --allow-skip-ko to override")
+        else:
+            print(f"  SKIP: stock .ko disassembly cross-check ({reason}; running source invariants + .pins + zero-silence)")
 
     def dis_sym(sym):
         if asm_fp is None:
@@ -318,7 +289,7 @@ def gate_b_stock_ko_crosscheck(public_mode: bool = False):
         asm_fp.close()
 
     # 3. Stock ueventd firmware manifest + Layer 1 QMI BDF/PMIC5 VRM invariants + .pins + linked .o integrity check
-    wifi_live = ROOT / "capture/groundtruth/wifi/wifi_live_state.txt"
+    wifi_live = (capture_root / "groundtruth/wifi/wifi_live_state.txt") if capture_root is not None else (ROOT / "capture/groundtruth/wifi/wifi_live_state.txt")
     s6_src = STAGE6_CPP.read_text()
     for l1_desc, l1_pat in [
         ("QMI BDF_DOWNLOAD TLV 0x11 total_size==sz (icnss_wlfw_bdf_dnld_send_sync)", r"putTlvU32\(p,\s*0x11u,\s*sz\)"),
@@ -343,9 +314,10 @@ def gate_b_stock_ko_crosscheck(public_mode: bool = False):
             if not re.search(code_pat, s6_src):
                 errs.append(f"Gate B: Opd2515Stage6.cpp missing stock firmware loader for {stock_path}")
 
+    wifi_gt_dir = (capture_root / "groundtruth/vendor_configs/odm/etc/wifi/wcn7750") if capture_root is not None else None
     strict_runtime_pins = (not public_mode) and (ko is not None)
     for pins_file, inputs_dir, gt_dir, req_obj, required_for_build in [
-        (WIFI_BDF_PINS, ROOT / "inputs/wifi-bdf", ROOT / "capture/groundtruth/vendor_configs/odm/etc/wifi/wcn7750", BUILD_DIR / "opd2515-drivers/Opd2515WifiBdf.o", True),
+        (WIFI_BDF_PINS, ROOT / "inputs/wifi-bdf", wifi_gt_dir, BUILD_DIR / "opd2515-drivers/Opd2515WifiBdf.o", True),
         (GPU_FW_PINS, ROOT / "inputs/gpu-firmware", None, BUILD_DIR / "opd2515-drivers/Opd2515GpuFirmware.o", True),
         (VIDEO_FW_PINS, ROOT / "inputs", None, None, False),
         (SENSORS_REG_PINS, ROOT / "inputs/sensors-registry", None, None, False),
@@ -403,102 +375,389 @@ def gate_b_stock_ko_crosscheck(public_mode: bool = False):
     return errs
 
 
-def gate_c_host_unit_test():
-    print("[Gate C] Real-source Mac host C++ unit tests (ASan+UBSan against production headers)...")
-    errs = []
-    for label, src_path in (("wifi_host_test", HOST_TEST_CPP), ("bt_host_test", BT_HOST_TEST_CPP), ("fbsnap_host_test", FBSNAP_HOST_TEST_CPP), ("power_host_test", POWER_HOST_TEST_CPP), ("video_host_test", VIDEO_HOST_TEST_CPP), ("touch_host_test", TOUCH_HOST_TEST_CPP), ("touch_eval_bench", TOUCH_EVAL_BENCH_CPP), ("kbd_host_test", KBD_HOST_TEST_CPP), ("unlock_host_test", UNLOCK_HOST_TEST_CPP), ("orient_host_test", ORIENT_HOST_TEST_CPP), ("awdl_host_test", AWDL_HOST_TEST_CPP), ("ufs_queue_host_test", UFS_QUEUE_HOST_TEST_CPP), ("aux_host_test", AUX_HOST_TEST_CPP), ("display_host_test", DISPLAY_HOST_TEST_CPP), ("fastchg_host_test", FASTCHG_HOST_TEST_CPP), ("penchg_host_test", PENCHG_HOST_TEST_CPP), ("stylus_host_test", STYLUS_HOST_TEST_CPP), ("telemetry_host_test", TELEMETRY_HOST_TEST_CPP)):
-        if not src_path.is_file():
-            errs.append(f"Gate C: missing real-source host test {src_path}")
+_LOCAL_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.M)
+
+
+def _collect_local_includes(entry_files: list[Path], include_dirs: list[Path]) -> list[Path]:
+    seen: dict[Path, None] = {}
+    stack = [p.resolve() for p in entry_files if p.is_file()]
+    resolved_dirs = [d.resolve() for d in include_dirs if d.is_dir()]
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
             continue
+        seen[cur] = None
+        try:
+            txt = cur.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for inc in _LOCAL_INCLUDE_RE.findall(txt):
+            for base in (cur.parent, *resolved_dirs):
+                cand = (base / inc).resolve()
+                if cand.is_file():
+                    if cand not in seen:
+                        stack.append(cand)
+                    break
+    return sorted(seen.keys())
+
+
+def _compute_cache_key(label: str, files: list[Path], extra_tokens: list[str]) -> str:
+    h = hashlib.sha256()
+    h.update(f"{GATE_C_CACHE_VERSION}|{label}|{platform.machine()}|{sys.platform}\0".encode())
+    for tok in extra_tokens:
+        h.update(tok.encode("utf-8", "replace"))
+        h.update(b"\0")
+    for fp in sorted({p.resolve() for p in files if p.is_file()}):
+        h.update(str(fp).encode("utf-8", "replace"))
+        h.update(b"\0")
+        h.update(fp.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _read_gate_c_cache(label: str, key: str) -> str | None:
+    path = GATE_C_CACHE_DIR / f"{label}.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("key") == key and isinstance(data.get("output"), str):
+            return data["output"]
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _write_gate_c_cache(label: str, key: str, output: str) -> None:
+    try:
+        GATE_C_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        path = GATE_C_CACHE_DIR / f"{label}.json"
+        path.write_text(json.dumps({"key": key, "output": output}), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _find_rime_prefix() -> Path | None:
+    rp_env = os.environ.get("RIME_PREFIX", "").strip()
+    if rp_env:
+        p = Path(rp_env)
+        if (p / "include/rime_api.h").is_file():
+            return p
+    for cand in (
+        Path("/opt/homebrew/opt/librime"),
+        Path("/usr/local/opt/librime"),
+        Path.home() / ".homebrew/opt/librime",
+    ):
+        if (cand / "include/rime_api.h").is_file():
+            return cand
+    try:
+        r = subprocess.run(["brew", "--prefix", "librime"], capture_output=True, text=True, timeout=3)
+        if r.returncode == 0 and r.stdout.strip():
+            p = Path(r.stdout.strip())
+            if (p / "include/rime_api.h").is_file():
+                return p
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def gate_c_host_unit_test(
+    use_cache: bool = True,
+    include_workspace_tests: bool = True,
+):
+    print("[Gate C] Real-source Mac host unit tests (parallel, cached, ASan+UBSan against production sources)...")
+    cpp_suites = [
+        ("wifi_host_test", HOST_TEST_CPP),
+        ("bt_host_test", BT_HOST_TEST_CPP),
+        ("fbsnap_host_test", FBSNAP_HOST_TEST_CPP),
+        ("power_host_test", POWER_HOST_TEST_CPP),
+        ("video_host_test", VIDEO_HOST_TEST_CPP),
+        ("touch_host_test", TOUCH_HOST_TEST_CPP),
+        ("touch_eval_bench", TOUCH_EVAL_BENCH_CPP),
+        ("kbd_host_test", KBD_HOST_TEST_CPP),
+        ("unlock_host_test", UNLOCK_HOST_TEST_CPP),
+        ("orient_host_test", ORIENT_HOST_TEST_CPP),
+        ("awdl_host_test", AWDL_HOST_TEST_CPP),
+        ("ufs_queue_host_test", UFS_QUEUE_HOST_TEST_CPP),
+        ("aux_host_test", AUX_HOST_TEST_CPP),
+        ("display_host_test", DISPLAY_HOST_TEST_CPP),
+        ("fastchg_host_test", FASTCHG_HOST_TEST_CPP),
+        ("penchg_host_test", PENCHG_HOST_TEST_CPP),
+        ("stylus_host_test", STYLUS_HOST_TEST_CPP),
+        ("telemetry_host_test", TELEMETRY_HOST_TEST_CPP),
+    ]
+
+    # Each task returns (label, status, line_or_err, cached)
+    # status in {"PASS", "SKIP", "FAIL"}
+    def _run_cpp(label: str, src_path: Path):
+        if not src_path.is_file():
+            return label, "FAIL", f"Gate C: missing real-source host test {src_path}", False
+        deps = _collect_local_includes([src_path], [PKG_DIR, UNLOCK_DIR])
+        flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined"]
+        key = _compute_cache_key(label, deps, ["clang++", *flags])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            cmd = ["clang++", *flags, "-I", str(PKG_DIR), "-I", str(UNLOCK_DIR), str(src_path), "-o", str(exe)]
+            c = subprocess.run(cmd, capture_output=True, text=True)
+            if c.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
+    def _run_iris():
+        label = "iris_session_host_test"
+        iris_dir = PKG_DIR / "qcom_iris"
+        iris_linux = iris_dir / "deps/linux/drivers/media/platform/qcom/iris"
+        srcs = [
+            IRIS_SESSION_HOST_TEST_C,
+            iris_dir / "src/IrisBuffers.c",
+            iris_dir / "src/IrisHfi.c",
+            iris_dir / "src/IrisSession.c",
+            iris_linux / "iris_vpu_buffer.c",
+        ]
+        inc_dirs = [iris_dir / "include", iris_dir / "src", iris_dir / "shim", iris_linux]
+        # Upstream vendored iris_vpu_buffer.{h,c} has unused parameters; enforce -Werror on everything else.
+        flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-O2", "-fsanitize=address,undefined"]
+        deps = _collect_local_includes(srcs, inc_dirs)
+        key = _compute_cache_key(label, deps, ["clang", *flags])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            cmd = ["clang", *flags]
+            for d in inc_dirs:
+                cmd.extend(["-I", str(d)])
+            cmd.extend(str(s) for s in srcs)
+            cmd.extend(["-o", str(exe)])
+            c = subprocess.run(cmd, capture_output=True, text=True)
+            if c.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
+    def _run_swift(label: str, srcs: list[Path], frameworks: list[str] | None = None, pass_tmpdir: bool = False):
+        key = _compute_cache_key(label, srcs, ["swiftc", "-parse-as-library", "-O", *(frameworks or [])])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            cmd = ["swiftc", "-parse-as-library", "-O", *(str(s) for s in srcs)]
+            if frameworks:
+                sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
+                cmd.extend(["-sdk", sdk])
+                for fw in frameworks:
+                    cmd.extend(["-framework", fw])
+            cmd.extend(["-o", str(exe)])
+            c = subprocess.run(cmd, capture_output=True, text=True)
+            if c.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): compile failed:\n{c.stderr}", False
+            run_cmd = [str(exe)]
+            if pass_tmpdir:
+                out_dir = Path(td) / "out"
+                out_dir.mkdir()
+                run_cmd.append(str(out_dir))
+            r = subprocess.run(run_cmd, capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
+    def _run_rime():
+        label = "kbd_rime_host_test"
+        rime_test = ROOT / "tests/kbd_rime_host_test.mm"
+        im_dir = ROOT / "tools/tablet/OPDInputMethod"
+        rime_bridge = im_dir / "OPDRimeBridge.mm"
+        shared_support = ROOT / "out/OPDInputMethod/OPDInputMethod.app/Contents/SharedSupport"
+        rime_prefix = _find_rime_prefix()
+        if rime_prefix is None:
+            return label, "SKIP", "SKIP: kbd_rime_host_test (librime headers not found; set RIME_PREFIX or install librime)", False
+        if not shared_support.is_dir():
+            return label, "SKIP", f"SKIP: kbd_rime_host_test (missing staged SharedSupport at {shared_support})", False
+        deps = _collect_local_includes([rime_bridge, rime_test], [im_dir])
+        key = _compute_cache_key(label, deps, ["clang++", str(rime_prefix), str(shared_support)])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
         with tempfile.TemporaryDirectory() as td:
             exe = Path(td) / label
             cmd = [
-                "clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2",
-                "-fsanitize=address,undefined",
-                "-I", str(PKG_DIR),
-                "-I", str(UNLOCK_DIR),
-                str(src_path), "-o", str(exe),
-            ]
-            c = subprocess.run(cmd, capture_output=True, text=True)
-            if c.returncode != 0:
-                errs.append(f"Gate C ({label}): host test compile failed:\n{c.stderr}")
-                continue
-            r = subprocess.run([str(exe)], capture_output=True, text=True)
-            if r.returncode != 0:
-                errs.append(f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}")
-                continue
-            print(f"  {r.stdout.strip()}")
-    if IRIS_SESSION_HOST_TEST_C.is_file():
-        iris_dir = PKG_DIR / "qcom_iris"
-        iris_linux = iris_dir / "deps/linux/drivers/media/platform/qcom/iris"
-        with tempfile.TemporaryDirectory() as td:
-            exe = Path(td) / "iris_session_host_test"
-            cmd = [
-                "clang", "-std=c11", "-Wall", "-Wextra", "-O2",
-                "-fsanitize=address,undefined",
-                "-I", str(iris_dir / "include"),
-                "-I", str(iris_dir / "src"),
-                "-I", str(iris_dir / "shim"),
-                "-I", str(iris_linux),
-                str(IRIS_SESSION_HOST_TEST_C),
-                str(iris_dir / "src/IrisBuffers.c"),
-                str(iris_dir / "src/IrisHfi.c"),
-                str(iris_dir / "src/IrisSession.c"),
-                str(iris_linux / "iris_vpu_buffer.c"),
+                "clang++", "-std=c++17", "-fobjc-arc", "-O2",
+                f"-I{rime_prefix}/include",
+                f"-I{im_dir}",
+                str(rime_bridge),
+                str(rime_test),
+                f"-L{rime_prefix}/lib", "-lrime",
+                f"-Wl,-rpath,{rime_prefix}/lib",
+                "-framework", "Foundation",
                 "-o", str(exe),
             ]
             c = subprocess.run(cmd, capture_output=True, text=True)
             if c.returncode != 0:
-                errs.append(f"Gate C (iris_session_host_test): host test compile failed:\n{c.stderr}")
-            else:
-                r = subprocess.run([str(exe)], capture_output=True, text=True)
-                if r.returncode != 0:
-                    errs.append(f"Gate C (iris_session_host_test): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}")
-                else:
-                    print(f"  {r.stdout.strip()}")
-    # Real-source Swift L1 keyboard engine test (iPadOS 27.0 hit-bias + Rollover + Flick + Variants + QuickPath)
-    swift_engine = ROOT / "tools/tablet/OPDTouchControl/Keyboard/OPDKeyboardEngine.swift"
+                return label, "FAIL", f"Gate C ({label}): compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe), str(shared_support)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
+    def _run_golden():
+        label = "ipados27_golden"
+        golden_verifier = ROOT / "scripts/extract_ipados27_golden.py"
+        golden_json = ROOT / "tests/fixtures/ipados27_golden.json"
+        key = _compute_cache_key(label, [golden_verifier, golden_json], ["python3", "--verify"])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        r = subprocess.run([sys.executable, str(golden_verifier), "--verify"], capture_output=True, text=True)
+        if r.returncode != 0:
+            return label, "FAIL", f"Gate C ({label}): verify failed:\n{r.stderr}", False
+        out = r.stdout.strip()
+        if use_cache:
+            _write_gate_c_cache(label, key, out)
+        return label, "PASS", out, False
+
+    def _run_workspace_unittest(label: str, test_file: Path, watched_files: list[Path]):
+        key = _compute_cache_key(label, [test_file, *watched_files], ["python3", "unittest"])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        # Redirect to files instead of PIPE so detached grandchildren (e.g. SIGKILL
+        # crash-reclamation test's `sleep(60)`) cannot block EOF after unittest exits.
+        with tempfile.TemporaryDirectory() as td:
+            out_p = Path(td) / "stdout.txt"
+            err_p = Path(td) / "stderr.txt"
+            with out_p.open("wb") as out_f, err_p.open("wb") as err_f:
+                rc = subprocess.call(
+                    [sys.executable, "-m", "unittest", str(test_file)],
+                    cwd=str(WORKSPACE_ROOT),
+                    stdout=out_f,
+                    stderr=err_f,
+                    start_new_session=True,
+                )
+            stdout_txt = out_p.read_text(encoding="utf-8", errors="replace")
+            stderr_txt = err_p.read_text(encoding="utf-8", errors="replace")
+        if rc != 0:
+            return label, "FAIL", f"Gate C ({label}): unittest failed (rc={rc}):\n{stdout_txt}\n{stderr_txt}", False
+        summary = next((ln.strip() for ln in reversed(stderr_txt.splitlines()) if ln.strip().startswith("Ran ")), "OK")
+        out = f"PASS: {label} ({summary})"
+        if use_cache:
+            _write_gate_c_cache(label, key, out)
+        return label, "PASS", out, False
+
+    jobs = []
+    for label, src_path in cpp_suites:
+        jobs.append(lambda l=label, p=src_path: _run_cpp(l, p))
+    if IRIS_SESSION_HOST_TEST_C.is_file():
+        jobs.append(_run_iris)
+
+    kbd_dir = ROOT / "tools/tablet/OPDTouchControl/Keyboard"
+    swift_engine = kbd_dir / "OPDKeyboardEngine.swift"
     swift_test = ROOT / "tests/kbd_engine_swift_test.swift"
     if swift_engine.is_file() and swift_test.is_file():
-        with tempfile.TemporaryDirectory() as td:
-            exe = Path(td) / "kbd_engine_swift_test"
-            c = subprocess.run(
-                ["swiftc", "-parse-as-library", "-O", str(swift_engine), str(swift_test), "-o", str(exe)],
-                capture_output=True, text=True,
-            )
-            if c.returncode != 0:
-                errs.append(f"Gate C (kbd_engine_swift_test): compile failed:\n{c.stderr}")
-            else:
-                r = subprocess.run([str(exe)], capture_output=True, text=True)
-                if r.returncode != 0:
-                    errs.append(f"Gate C (kbd_engine_swift_test): failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}")
-                else:
-                    print(f"  {r.stdout.strip()}")
-    # Real-source Swift L1 interaction core test (rotation window adapt + double-tap keyboard trigger)
+        jobs.append(lambda: _run_swift("kbd_engine_swift_test", [swift_engine, swift_test]))
+
     swift_interact = ROOT / "tools/tablet/OPDTouchControl/OPDInteractionCore.swift"
     swift_interact_test = ROOT / "tests/interaction_core_swift_test.swift"
     if swift_interact.is_file() and swift_interact_test.is_file():
-        with tempfile.TemporaryDirectory() as td:
-            exe = Path(td) / "interaction_core_swift_test"
-            c = subprocess.run(
-                ["swiftc", "-parse-as-library", "-O", str(swift_interact), str(swift_interact_test), "-o", str(exe)],
-                capture_output=True, text=True,
+        jobs.append(lambda: _run_swift("interaction_core_swift_test", [swift_interact, swift_interact_test]))
+
+    swift_ui_srcs = [
+        kbd_dir / "OPDKeyboardEngine.swift",
+        kbd_dir / "OPDKeyboardIPC.swift",
+        kbd_dir / "OPDKeyboardLayout.swift",
+        kbd_dir / "OPDTopBarView.swift",
+        kbd_dir / "OPDMultiTouchKeyView.swift",
+        ROOT / "tests/kbd_ui_render_test.swift",
+    ]
+    if sys.platform == "darwin" and all(s.is_file() for s in swift_ui_srcs):
+        jobs.append(
+            lambda: _run_swift(
+                "kbd_ui_render_test",
+                swift_ui_srcs,
+                frameworks=["AppKit", "QuartzCore"],
+                pass_tmpdir=True,
             )
-            if c.returncode != 0:
-                errs.append(f"Gate C (interaction_core_swift_test): compile failed:\n{c.stderr}")
+        )
+
+    if sys.platform == "darwin" and (ROOT / "tests/kbd_rime_host_test.mm").is_file() and (ROOT / "tools/tablet/OPDInputMethod/OPDRimeBridge.mm").is_file():
+        jobs.append(_run_rime)
+
+    if (ROOT / "scripts/extract_ipados27_golden.py").is_file():
+        jobs.append(_run_golden)
+
+    if include_workspace_tests and WORKSPACE_ROOT != ROOT:
+        ws_lease = WORKSPACE_ROOT / "tests/test_device_lease.py"
+        if ws_lease.is_file():
+            jobs.append(
+                lambda: _run_workspace_unittest(
+                    "test_device_lease",
+                    ws_lease,
+                    [WORKSPACE_ROOT / "scripts/device_lease.py"],
+                )
+            )
+        ws_pad = WORKSPACE_ROOT / "tests/test_pad_ui.py"
+        if ws_pad.is_file():
+            jobs.append(
+                lambda: _run_workspace_unittest(
+                    "test_pad_ui",
+                    ws_pad,
+                    [
+                        WORKSPACE_ROOT / "scripts/pad_ui.py",
+                        WORKSPACE_ROOT / "scripts/ui_harness.py",
+                        WORKSPACE_ROOT / "scripts/device_lease.py",
+                    ],
+                )
+            )
+
+    errs = []
+    passed = 0
+    skipped = 0
+    cached_hits = 0
+    workers = min(8, os.cpu_count() or 4, max(1, len(jobs)))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(fn) for fn in jobs]
+        for fut in futs:
+            label, status, msg, was_cached = fut.result()
+            if status == "PASS":
+                passed += 1
+                if was_cached:
+                    cached_hits += 1
+                tag = " [cached]" if was_cached else ""
+                print(f"  {msg}{tag}")
+            elif status == "SKIP":
+                skipped += 1
+                print(f"  {msg}")
             else:
-                r = subprocess.run([str(exe)], capture_output=True, text=True)
-                if r.returncode != 0:
-                    errs.append(f"Gate C (interaction_core_swift_test): failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}")
-                else:
-                    print(f"  {r.stdout.strip()}")
-    golden_verifier = ROOT / "scripts/extract_ipados27_golden.py"
-    if golden_verifier.is_file():
-        r = subprocess.run([sys.executable, str(golden_verifier), "--verify"], capture_output=True, text=True)
-        if r.returncode != 0:
-            errs.append(f"Gate C (ipados27_golden): verify failed:\n{r.stderr}")
-        else:
-            print(f"  {r.stdout.strip()}")
+                errs.append(msg)
+
+    if not errs:
+        skip_note = f", {skipped} skipped" if skipped else ""
+        print(f"  SUMMARY: {passed} passed ({cached_hits} cached){skip_note}")
     return errs
 
 
@@ -521,20 +780,28 @@ def gate_d_image_check():
 def main():
     global BOOT_IMG
     ap = argparse.ArgumentParser(description="OPD2515 4-gate pre-flight audit")
-    ap.add_argument("--public", action="store_true", help="Skip private capture/ stock .ko checks")
+    ap.add_argument("--public", action="store_true", help="Skip private capture/ stock .ko checks and workspace harness tests")
     ap.add_argument("--gate-c-only", action="store_true", help="Run only Gate C host unit tests")
+    ap.add_argument("--skip-gate-c", action="store_true", help="Skip Gate C (used when Gate C already passed in fast-fail stage)")
+    ap.add_argument("--allow-skip-ko", action="store_true", help="Allow skipping stock .ko disassembly cross-check even when capture/ exists")
+    ap.add_argument("--no-cache", action="store_true", help="Disable Gate C content-hash result cache")
+    ap.add_argument("--no-workspace-tests", action="store_true", help="Skip parent workspace harness tests (test_device_lease/test_pad_ui)")
     ap.add_argument("--boot-img", type=Path, default=None, help="Override boot image path for Gate D")
     args = ap.parse_args()
     if args.boot_img is not None:
         BOOT_IMG = args.boot_img
 
+    use_cache = not args.no_cache
+    include_ws = (not args.public) and (not args.no_workspace_tests)
+
     all_errs = []
     if args.gate_c_only:
-        all_errs.extend(gate_c_host_unit_test())
+        all_errs.extend(gate_c_host_unit_test(use_cache=use_cache, include_workspace_tests=include_ws))
     else:
         all_errs.extend(gate_a_binary_audit())
-        all_errs.extend(gate_b_stock_ko_crosscheck(public_mode=args.public))
-        all_errs.extend(gate_c_host_unit_test())
+        all_errs.extend(gate_b_stock_ko_crosscheck(public_mode=args.public, allow_skip_ko=args.allow_skip_ko))
+        if not args.skip_gate_c:
+            all_errs.extend(gate_c_host_unit_test(use_cache=use_cache, include_workspace_tests=include_ws))
         all_errs.extend(gate_d_image_check())
     if all_errs:
         print("\nPRE-FLIGHT AUDIT FAILED:", file=sys.stderr)

@@ -177,23 +177,32 @@ def main():
     ap = argparse.ArgumentParser(description="OPD2515 Virtual Keyboard Offline L1 Verification Suite")
     ap.add_argument("--l1-only", action="store_true", help="Kept for CLI compatibility (always L1-only)")
     ap.add_argument("--l3-report", default="", help="Deprecated; run scripts/verify_kbd_hi_rime_l3.py for L3 UAT")
-    _args = ap.parse_args()
+    ap.add_argument("--strict-rime", action="store_true", help="Fail instead of skipping when librime headers are absent")
+    args = ap.parse_args()
 
-    all_pass = all(c["pass"] for c in checks.values())
+    skipped_count = sum(1 for c in checks.values() if c.get("skipped"))
+    all_pass = all(c["pass"] and (not args.strict_rime or not c.get("skipped")) for c in checks.values())
     report = {
         "suite": "L1_offline_host_only",
         "all_pass": all_pass,
+        "skipped_count": skipped_count,
         "checks": checks,
         "pngs": sorted(str(p) for p in pngs),
     }
     (OUT_VERIFY / "l1-report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
 
-    print("\n=== OPD2515 Virtual Keyboard Offline L1 Suite (PASS / FAIL) ===")
+    print("\n=== OPD2515 Virtual Keyboard Offline L1 Suite (PASS / SKIP / FAIL) ===")
     for k, c in checks.items():
-        flag = "PASS" if c["pass"] else "FAIL"
+        if c.get("skipped"):
+            flag = "FAIL" if args.strict_rime else "SKIP"
+        else:
+            flag = "PASS" if c["pass"] else "FAIL"
         first_line = c["note"].splitlines()[0] if c["note"] else ""
         print(f"  [{flag:^4}] {k:<32} {first_line}")
-    print(f"\n  OVERALL L1: {'PASS' if all_pass else 'FAIL'}")
+    overall = "PASS" if all_pass else "FAIL"
+    if all_pass and skipped_count:
+        overall = f"PASS ({skipped_count} skipped)"
+    print(f"\n  OVERALL L1: {overall}")
     print("  NOTE: L3 real-device UAT (U1-U16) must be run via `scripts/verify_kbd_hi_rime_l3.py`.\n")
 
     if not all_pass:

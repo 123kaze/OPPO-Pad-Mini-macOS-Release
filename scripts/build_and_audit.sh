@@ -9,6 +9,7 @@
 #   bash scripts/build_and_audit.sh --audit-only         # 4-gate audit only
 #   bash scripts/build_and_audit.sh --no-audit           # build + pack without running audit or Gate C fast-fail
 #   bash scripts/build_and_audit.sh --no-fast-gate-c     # skip pre-compile Gate C fast-fail (still runs full audit at [3/3])
+#   bash scripts/build_and_audit.sh --skip-gate-c        # skip Gate C in [3/3] audit (used when Gate C already passed)
 #   bash scripts/build_and_audit.sh --output out/foo.img
 set -euo pipefail
 
@@ -21,6 +22,7 @@ BUILD_ONLY=0
 PACK_AND_AUDIT_ONLY=0
 RUN_AUDIT=1
 FAST_GATE_C=1
+SKIP_GATE_C=0
 OUTPUT_IMG="out/opd2515-stage6b.img"
 
 while [[ $# -gt 0 ]]; do
@@ -30,6 +32,7 @@ while [[ $# -gt 0 ]]; do
     --pack-and-audit-only) PACK_AND_AUDIT_ONLY=1; shift ;;
     --no-audit)            RUN_AUDIT=0; FAST_GATE_C=0; shift ;;
     --no-fast-gate-c)      FAST_GATE_C=0; shift ;;
+    --skip-gate-c)         SKIP_GATE_C=1; shift ;;
     --output)              OUTPUT_IMG="$2"; shift 2 ;;
     -h|--help)
       sed -n '2,12p' "$0"
@@ -49,10 +52,16 @@ if [[ "$MODE_COUNT" -gt 1 ]]; then
 fi
 
 # Serialize concurrent builds targeting the same work/UniXNU tree WITHOUT holding the tablet device lease.
-if [[ -z "${OPD_BUILD_LOCK_WRAPPED:-}" && "${OPD_BUILD_LOCK_BYPASS:-0}" != "1" && -f "$ROOT/scripts/device_lease.py" ]]; then
+DEVICE_LEASE_PY=""
+if [[ -f "$ROOT/scripts/device_lease.py" ]]; then
+  DEVICE_LEASE_PY="$ROOT/scripts/device_lease.py"
+elif [[ -f "$ROOT/../scripts/device_lease.py" ]]; then
+  DEVICE_LEASE_PY="$ROOT/../scripts/device_lease.py"
+fi
+if [[ -z "${OPD_BUILD_LOCK_WRAPPED:-}" && "${OPD_BUILD_LOCK_BYPASS:-0}" != "1" && -n "$DEVICE_LEASE_PY" ]]; then
   export OPD_BUILD_LOCK_WRAPPED=1
   if [[ ${#ORIG_ARGS[@]} -gt 0 ]]; then
-    exec python3 "$ROOT/scripts/device_lease.py" run \
+    exec python3 "$DEVICE_LEASE_PY" run \
       --resource build \
       --build-root "$ROOT/work/UniXNU" \
       --mode exclusive-build \
@@ -60,7 +69,7 @@ if [[ -z "${OPD_BUILD_LOCK_WRAPPED:-}" && "${OPD_BUILD_LOCK_BYPASS:-0}" != "1" &
       --wait "${OPD_BUILD_WAIT_SEC:-600}" \
       -- bash "$0" "${ORIG_ARGS[@]}"
   else
-    exec python3 "$ROOT/scripts/device_lease.py" run \
+    exec python3 "$DEVICE_LEASE_PY" run \
       --resource build \
       --build-root "$ROOT/work/UniXNU" \
       --mode exclusive-build \
@@ -91,20 +100,12 @@ fi
 
 T_START=$SECONDS
 
-if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 && "$RUN_AUDIT" -eq 1 && "$FAST_GATE_C" -eq 1 ]]; then
-  echo "==> [0/3] Fast-Fail Gate C (<1s Mac host ASan/UBSan unit test)..."
+DID_FAST_GATE_C=0
+if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 && "$RUN_AUDIT" -eq 1 && "$FAST_GATE_C" -eq 1 && "$SKIP_GATE_C" -eq 0 ]]; then
+  echo "==> [0/3] Fast-Fail Gate C (parallel cached Mac host ASan/UBSan unit tests)..."
   T0=$SECONDS
-  python3 -c '
-import sys
-sys.path.insert(0, "scripts")
-import preflight_audit as pa
-errs = pa.gate_c_host_unit_test()
-if errs:
-    print("\nFAST-FAIL GATE C FAILED:", file=sys.stderr)
-    for e in errs:
-        print(f"  - {e}", file=sys.stderr)
-    sys.exit(1)
-'
+  python3 "$ROOT/scripts/preflight_audit.py" --gate-c-only
+  DID_FAST_GATE_C=1
   echo "    done in $((SECONDS - T0))s"
 fi
 
@@ -130,7 +131,11 @@ fi
 if [[ "$RUN_AUDIT" -eq 1 && "$BUILD_ONLY" -eq 0 ]]; then
   echo "==> [3/3] Running pre-flight audit (scripts/preflight_audit.py)..."
   T3=$SECONDS
-  python3 "$ROOT/scripts/preflight_audit.py" --boot-img "$OUTPUT_IMG"
+  AUDIT_ARGS=(--boot-img "$OUTPUT_IMG")
+  if [[ "$SKIP_GATE_C" -eq 1 || "$DID_FAST_GATE_C" -eq 1 ]]; then
+    AUDIT_ARGS+=(--skip-gate-c)
+  fi
+  python3 "$ROOT/scripts/preflight_audit.py" "${AUDIT_ARGS[@]}"
   echo "    done in $((SECONDS - T3))s"
 fi
 

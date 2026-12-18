@@ -1666,99 +1666,23 @@ objects = [
     STOR_OUT / 'RootAnchor.o',
 ]
 def audit_driver_objects(objs):
-    """Hard pre-archive safety gate for arm64e.kernel drivers.
+    """Hard pre-archive safety gate for arm64e.kernel drivers (shared with Gate A)."""
+    import importlib.util as _ilu
 
-    Blocks packaging on:
-      1) Any undefined weak import (unsupported by XnuPrelink chained-fixups).
-      2) Any ___chkstk_darwin (>= 4 KiB single-function stack frame) outside the
-         frozen legacy allowlist.
-      3) Any per-function stack allocation > 512 B (or above frozen legacy
-         ceiling for pre-existing verified drivers).
-      4) Any MMIO helper in Opd2515Wifi.o that fails Gunyah EL2 ISV=1 single
-         ldr/str rules.
-    """
-    import re as _re
+    _audit_mod_path = Path(__file__).resolve().parent / 'driver_obj_audit.py'
+    _spec = _ilu.spec_from_file_location('driver_obj_audit', _audit_mod_path)
+    if _spec is None or _spec.loader is None:
+        print(f'FATAL: missing shared audit module {_audit_mod_path}', file=sys.stderr)
+        sys.exit(1)
+    _mod = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
 
-    default_max_stack = 512
-    # Frozen legacy ceilings (pre-existing verified drivers only; never raise).
-    legacy_stack_ceiling = {
-        'LegacyDisplayProbe.o': 720,
-        'Opd2515AgxAccelerator.late.o': 1088,
-        'Opd2515Battery.late.o': 624,
-        'Opd2515CrashDump.o': 896,
-        'Opd2515GpuProbe.o': 624,
-        'Opd2515RootWindows.late.o': 1312,
-        'Opd2515Rproc.o': 752,
-        'Opd2515Stage6.o': 912,
-        'Opd2515TouchProbe.o': 2112,
-        'qcom_FatVolume.o': 1376,
-        'xnu_crypto.o': 1600,
-    }
-    # Frozen legacy ___chkstk_darwin allowlist (exact function allowlist).
-    legacy_chkstk_funcs = {
-        'Opd2515Stage6.o': {'__ZN12_GLOBAL__N_116micCapReadDoneCbEyjj'},
-        'NativeRamBlock.late.o': {'__ZL14writeSeedChunkP26IOMemoryDescriptorImpl_bad', '*'},
-    }
-
-    def _audit_one(obj_path):
-        name = Path(obj_path).name
-        obj_errs = []
-        nm_out = subprocess.check_output([str(llvm / 'llvm-nm'), '-u', str(obj_path)], text=True)
-        for line in nm_out.splitlines():
-            if _re.match(r'^\s*w\s+', line):
-                obj_errs.append(f'{name}: forbidden undefined weak import: {line.strip()}')
-
-        has_chkstk = '___chkstk_darwin' in nm_out
-        dis_out = subprocess.check_output([str(llvm / 'llvm-objdump'), '-dr', str(obj_path)], text=True)
-
-        cur_fn = '<unknown>'
-        limit = legacy_stack_ceiling.get(name, default_max_stack)
-        chkstk_fns = set()
-        wifi_mmio_fns = {}
-
-        for line in dis_out.splitlines():
-            if _re.match(r'^[0-9a-f]+ <.*>:$', line):
-                cur_fn = line.split('<', 1)[1].split('>', 1)[0]
-                if name == 'Opd2515Wifi.o' and ('barRd32' in cur_fn or 'barWr32' in cur_fn):
-                    wifi_mmio_fns[cur_fn] = []
-                continue
-
-            if name == 'Opd2515Wifi.o' and cur_fn in wifi_mmio_fns:
-                wifi_mmio_fns[cur_fn].append(line)
-
-            if '___chkstk_darwin' in line:
-                chkstk_fns.add(cur_fn)
-
-            m = _re.search(r'\bsub\s+sp,\s+sp,\s+#(0x[0-9a-f]+|\d+)', line)
-            if m:
-                sz = int(m.group(1), 0)
-                if sz > limit:
-                    obj_errs.append(f'{name}: function {cur_fn} stack frame {sz} B > limit {limit} B')
-
-        if has_chkstk:
-            allowed = legacy_chkstk_funcs.get(name, set())
-            if '*' not in allowed:
-                unexpected = sorted(chkstk_fns - allowed)
-                if unexpected or not chkstk_fns:
-                    obj_errs.append(f'{name}: forbidden ___chkstk_darwin (>=4KiB stack) in {unexpected or ["<unknown>"]}')
-
-        if name == 'Opd2515Wifi.o':
-            if len(wifi_mmio_fns) < 2:
-                obj_errs.append(f'{name}: barRd32/barWr32 must remain non-inlined Gunyah ISV=1 helpers (found {list(wifi_mmio_fns)})')
-            for fn_name, lines in wifi_mmio_fns.items():
-                joined = '\n'.join(lines)
-                if 'barRd32' in fn_name and not _re.search(r'\bldr\s+w\d+,\s+\[x\d+\]', joined):
-                    obj_errs.append(f'{name}: {fn_name} missing single-instruction ldr wN, [xM] (ISV=1)')
-                if 'barWr32' in fn_name and not _re.search(r'\bstr\s+w\d+,\s+\[x\d+\]', joined):
-                    obj_errs.append(f'{name}: {fn_name} missing single-instruction str wN, [xM] (ISV=1)')
-                if _re.search(r'\b(ldp|stp)\b.*\[x[^sp]', joined):
-                    obj_errs.append(f'{name}: {fn_name} uses multi-reg ldp/stp on MMIO (violates Gunyah ISV=1)')
-        return obj_errs
-
-    errors = []
-    with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as ex:
-        for obj_errs in ex.map(_audit_one, objs):
-            errors.extend(obj_errs)
+    _, mmio_count, errors = _mod.audit_objects(
+        objs,
+        llvm_nm=str(llvm / 'llvm-nm'),
+        llvm_objdump=str(llvm / 'llvm-objdump'),
+        max_workers=_MAX_WORKERS,
+    )
     audited = len(objs)
 
     if errors:
@@ -1766,7 +1690,10 @@ def audit_driver_objects(objs):
         for e in errors:
             print(f'  - {e}', file=sys.stderr)
         sys.exit(1)
-    print(f'OPD2515 safety gate PASS: {audited} objects checked (0 weak imports, 0 new chkstk, stack budgets + Gunyah ISV=1 OK)')
+    print(
+        f'OPD2515 safety gate PASS: {audited} objects checked, '
+        f'{mmio_count} MMIO helpers ISV=1 OK (0 weak imports, 0 new chkstk, stack budgets OK)'
+    )
 
 
 audit_driver_objects(objects)

@@ -191,13 +191,20 @@ func runAll() {
     let sem = DispatchSemaphore(value: 0)
     var gotPong = false
     var gotSnap: OPDCandidateSnapshot?
+    var gotToggle = false
+    var gotExtKbd: Bool?
     imEP.onMessage = { msg in
-        if msg == .imePing { imEP.send(.imePong) }
+        switch msg {
+        case .imePing: imEP.send(.imePong)
+        case .externalKeyboardState(let c): gotExtKbd = c; sem.signal()
+        default: break
+        }
     }
     kbdEP.onMessage = { msg in
         switch msg {
         case .imePong: gotPong = true; sem.signal()
         case .candidateUpdate(let s): gotSnap = s; sem.signal()
+        case .toggleVirtualKeyboard: gotToggle = true; sem.signal()
         default: break
         }
     }
@@ -206,6 +213,12 @@ func runAll() {
     check(sem.wait(timeout: .now() + 1.0) == .success && gotPong, "IPC ping/pong failed")
     imEP.send(.candidateUpdate(snap))
     check(sem.wait(timeout: .now() + 1.0) == .success && gotSnap == snap, "IPC candidateUpdate mismatch")
+    kbdEP.send(.externalKeyboardState(connected: true))
+    check(sem.wait(timeout: .now() + 1.0) == .success && gotExtKbd == true, "IPC externalKeyboardState(true) mismatch")
+    kbdEP.send(.externalKeyboardState(connected: false))
+    check(sem.wait(timeout: .now() + 1.0) == .success && gotExtKbd == false, "IPC externalKeyboardState(false) mismatch")
+    imEP.send(.toggleVirtualKeyboard)
+    check(sem.wait(timeout: .now() + 1.0) == .success && gotToggle, "IPC toggleVirtualKeyboard failed")
     kbdEP.stop()
     imEP.stop()
 

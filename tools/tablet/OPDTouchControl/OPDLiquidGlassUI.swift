@@ -577,6 +577,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var kbdController: OPDKeyboardController?
     private var focusMonitor: OPDFocusMonitor?
     private var statusItem: NSStatusItem?
+    private var keyboardStatusItem: NSStatusItem?
     private var hudController: OPDGlassHUDController?
     private var panelController: OPDGlassPanelController?
     private var mainWindowController: OPDMainWindowController?
@@ -635,7 +636,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             self?.redirectNativeLockToOPDUnlock(source: "secure_watch")
         }
         kbd.onVisibilityChanged = { [weak self] _ in
-            Task { @MainActor [weak self] in self?.syncControlWidgets() }
+            Task { @MainActor [weak self] in
+                self?.syncControlWidgets()
+                self?.updateKeyboardStatusItem()
+            }
         }
 
         hudController = OPDGlassHUDController()
@@ -670,6 +674,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             onVisibilityChanged: { [weak self] vis in self?.telemetry.setPopoverVisible(vis) }
         )
         setupStatusItem()
+        setupKeyboardStatusItem()
 
         telemetry.onMenuBarMetricsChanged = { [weak self] _ in
             guard let self else { return }
@@ -707,6 +712,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         store.onExternalKeyboardChanged = { [weak self] connected in
             guard let self, let kbd = self.kbdController else { return }
+            kbd.notifyExternalKeyboardChanged(connected)
+            self.updateKeyboardStatusItem()
             if connected && kbd.silenceOnExternalKeyboard && kbd.isVisible {
                 kbd.hide(animated: true, manual: false)
             }
@@ -800,6 +807,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         focus.start()
         telemetry.reconcilePolling()
         syncControlWidgets()
+        updateKeyboardStatusItem()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -842,6 +850,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             NSEvent.removeMonitor(m)
             lockKeyMonitor = nil
         }
+        if let item = keyboardStatusItem {
+            NSStatusBar.system.removeStatusItem(item)
+            keyboardStatusItem = nil
+        }
         telemetry.stop()
         focusMonitor?.stop()
         kbdController?.stop()
@@ -874,6 +886,44 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         statusItem = item
         updateStatusIcon(mode: store.mode)
+    }
+
+    private func setupKeyboardStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.autosaveName = "OPDVirtualKeyboardStatusItem"
+        item.isVisible = false // Revealed by updateKeyboardStatusItem() after store.start() to avoid flash when external keyboard is attached
+        if let btn = item.button {
+            btn.target = self
+            btn.action = #selector(onKeyboardStatusBarClicked(_:))
+            btn.sendAction(on: [.leftMouseUp])
+            btn.imagePosition = .imageOnly
+        }
+        keyboardStatusItem = item
+    }
+
+    private func updateKeyboardStatusItem() {
+        guard let item = keyboardStatusItem else { return }
+        let hasExt = store.bridge.hasExternalHardwareKeyboard
+        item.isVisible = !hasExt
+        guard !hasExt, let btn = item.button else { return }
+        let visible = kbdController?.isVisible ?? false
+        let sym = visible ? "keyboard.chevron.compact.down" : "keyboard"
+        let desc = visible ? "收起虚拟键盘" : "呼出虚拟键盘"
+        let cfg = NSImage.SymbolConfiguration(pointSize: 14.5, weight: .medium)
+        if let img = NSImage(systemSymbolName: sym, accessibilityDescription: desc)?.withSymbolConfiguration(cfg) {
+            img.isTemplate = true
+            btn.image = img
+        }
+        btn.toolTip = visible ? "点击收起虚拟键盘" : "点击呼出虚拟键盘"
+    }
+
+    @objc private func onKeyboardStatusBarClicked(_ sender: Any?) {
+        guard !store.bridge.hasExternalHardwareKeyboard else {
+            updateKeyboardStatusItem()
+            return
+        }
+        panelController?.hide()
+        kbdController?.toggle()
     }
 
     private func updateStatusIcon(mode: UInt32) {
@@ -970,12 +1020,45 @@ struct OPDTouchControlMain {
             OPDTouchBridge.postRemoteCommand("org.unixnu.opdkbd.Command", object: args[2]); return
         }
         if #available(macOS 26.0, *) {
+            redirectLogsIfNeeded()
             MainActor.assumeIsolated {
                 let app = NSApplication.shared
                 app.setActivationPolicy(.accessory)
                 let delegate = OPDTouchAppDelegate()
                 app.delegate = delegate
                 withExtendedLifetime(delegate) { app.run() }
+            }
+        }
+    }
+
+    /// Redirects stdout/stderr to /tmp/opd-touch-ui.log when launched without a tty or regular
+    /// file redirection (e.g. via launchd). Done in-process instead of LaunchAgent StandardOutPath
+    /// so a root-owned 0644 file created during LoginWindow never causes launchd to loop with
+    /// EX_CONFIG (78) for the Aqua user session (uid 501).
+    private static func redirectLogsIfNeeded() {
+        let primary = "/tmp/opd-touch-ui.log"
+        if geteuid() < 500 {
+            _ = chmod(primary, mode_t(0o666))
+        }
+        if isatty(STDOUT_FILENO) != 0 { return }
+        var st = stat()
+        if fstat(STDOUT_FILENO, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
+            return
+        }
+        let flags = O_WRONLY | O_CREAT | O_APPEND
+        var fd = open(primary, flags, mode_t(0o666))
+        if fd >= 0 && geteuid() < 500 {
+            _ = fchmod(fd, mode_t(0o666))
+        }
+        if fd < 0 {
+            let fallback = "/tmp/opd-touch-ui-\(geteuid()).log"
+            fd = open(fallback, flags, mode_t(0o644))
+        }
+        if fd >= 0 {
+            _ = dup2(fd, STDOUT_FILENO)
+            _ = dup2(fd, STDERR_FILENO)
+            if fd > STDERR_FILENO {
+                close(fd)
             }
         }
     }

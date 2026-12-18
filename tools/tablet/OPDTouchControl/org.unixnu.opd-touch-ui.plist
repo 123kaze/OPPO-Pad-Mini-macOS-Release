@@ -17,9 +17,5 @@
         <string>Aqua</string>
         <string>LoginWindow</string>
     </array>
-    <key>StandardOutPath</key>
-    <string>/tmp/opd-touch-ui.log</string>
-    <key>StandardErrorPath</key>
-    <string>/tmp/opd-touch-ui.log</string>
 </dict>
 </plist>

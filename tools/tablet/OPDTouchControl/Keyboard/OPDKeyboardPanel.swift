@@ -1155,6 +1155,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                     self.lastIMEPongTime = CACurrentMediaTime()
                     opdKbdPerfLog("[kbd-ime] pong received")
                     self.sendIMEKeyboardState()
+                case .toggleVirtualKeyboard:
+                    if self.bridge?.hasExternalHardwareKeyboard == true {
+                        opdKbdPerfLog("[kbd-ime] toggleVirtualKeyboard ignored: external keyboard connected")
+                        self.sendIMEKeyboardState()
+                        return
+                    }
+                    self.toggle()
                 default:
                     break
                 }
@@ -1407,6 +1414,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 "keyCount": keyView.cells.count,
                 "sources": inputSources.sources.map { $0.id },
                 "doubleTapEnabled": doubleTapToShowEnabled,
+                "hasExternalKeyboard": bridge?.hasExternalHardwareKeyboard ?? false,
                 "secureInput": inputSources.isSecureEventInputEnabled,
                 "shiftOneShot": keyView.isShiftOneShotActive,
             ]
@@ -1979,8 +1987,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
     }
 
+    func notifyExternalKeyboardChanged(_ connected: Bool) {
+        imeIPC?.send(.externalKeyboardState(connected: connected))
+    }
+
     private func sendIMEKeyboardState() {
         imeIPC?.send(.keyboardState(visible: isVisible, isDocked: presentationMode != .floating))
+        imeIPC?.send(.externalKeyboardState(connected: bridge?.hasExternalHardwareKeyboard ?? false))
     }
 
     private func handleCandidateSnapshot(_ snap: OPDCandidateSnapshot) {

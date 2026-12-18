@@ -22,8 +22,16 @@ final class OPDRimeRuntime {
     var candidatesPanel: IMKCandidates?
     weak var activeController: OPDInputMethodController?
     private(set) var isVirtualKeyboardVisible: Bool = false
+    private(set) var hasExternalHardwareKeyboard: Bool = false
     private(set) var generation: UInt64 = 0
     private(set) var currentState: OPDRimeState = OPDRimeState()
+    private var lastStateSyncTime: CFTimeInterval = 0
+
+    // Single strongly-retained NSMenu + NSMenuItem shared with IMKInputController.menu().
+    // TextInputMenuAgent proxies menu() over XPC; returning a fresh temporary NSMenu on
+    // every open can leave IMK with a deallocated/stale placeholder ("..........").
+    let inputMenu: NSMenu
+    let toggleKeyboardMenuItem: NSMenuItem
 
     private init() {
         let bundle = Bundle.main
@@ -49,6 +57,18 @@ final class OPDRimeRuntime {
         }
 
         bridge = OPDRimeBridge(sharedDataDir: sharedDir, userDataDir: userDir, logDir: logDir)
+        let menu = NSMenu(title: "OPD 拼音")
+        menu.autoenablesItems = false
+        let item = NSMenuItem(
+            title: "显示虚拟键盘",
+            action: #selector(OPDInputMethodController.toggleVirtualKeyboard(_:)),
+            keyEquivalent: ""
+        )
+        item.isEnabled = true
+        menu.addItem(item)
+        self.inputMenu = menu
+        self.toggleKeyboardMenuItem = item
+
         ipc = OPDDatagramEndpoint(
             localPath: OPDKeyboardIPCPaths.inputMethodSocketPath(),
             peerPath: OPDKeyboardIPCPaths.keyboardSocketPath(),
@@ -70,7 +90,9 @@ final class OPDRimeRuntime {
     private func handleIPCMessage(_ msg: OPDIMEMessage) {
         switch msg {
         case .keyboardState(let visible, _):
+            lastStateSyncTime = CACurrentMediaTime()
             isVirtualKeyboardVisible = visible
+            refreshMenu(target: nil)
             if visible {
                 candidatesPanel?.hide()
                 if currentState.isComposing {
@@ -80,6 +102,10 @@ final class OPDRimeRuntime {
                 candidatesPanel?.update()
                 candidatesPanel?.show(kIMKLocateCandidatesBelowHint)
             }
+        case .externalKeyboardState(let connected):
+            lastStateSyncTime = CACurrentMediaTime()
+            hasExternalHardwareKeyboard = connected
+            refreshMenu(target: nil)
         case .selectCandidate(let index, let gen):
             guard gen == generation || gen == 0 else { return }
             activeController?.selectCandidateFromKeyboard(index: index)
@@ -132,6 +158,32 @@ final class OPDRimeRuntime {
         )
         ipc.send(.candidateUpdate(snap))
     }
+
+    func syncStateIfNeeded() {
+        let now = CACurrentMediaTime()
+        if (now - lastStateSyncTime) >= 1.5 {
+            lastStateSyncTime = now
+            ipc.send(.imePong)
+        }
+    }
+
+    func refreshMenu(target: AnyObject?) {
+        if let target {
+            toggleKeyboardMenuItem.target = target
+        }
+        if hasExternalHardwareKeyboard {
+            toggleKeyboardMenuItem.title = "虚拟键盘（已连接外接键盘）"
+            toggleKeyboardMenuItem.isEnabled = false
+        } else {
+            toggleKeyboardMenuItem.title = isVirtualKeyboardVisible ? "隐藏虚拟键盘" : "显示虚拟键盘"
+            toggleKeyboardMenuItem.isEnabled = true
+        }
+    }
+
+    func requestToggleVirtualKeyboard() {
+        guard !hasExternalHardwareKeyboard else { return }
+        ipc.send(.toggleVirtualKeyboard)
+    }
 }
 
 // X11 KeySym constants expected by librime
@@ -153,10 +205,30 @@ private enum RimeKeySym {
 
 @objc(OPDInputMethodController)
 @MainActor
-final class OPDInputMethodController: IMKInputController {
+final class OPDInputMethodController: IMKInputController, NSMenuItemValidation {
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
         OPDRimeRuntime.shared.activeController = self
+        OPDRimeRuntime.shared.refreshMenu(target: self)
+        OPDRimeRuntime.shared.syncStateIfNeeded()
+    }
+
+    override func menu() -> NSMenu! {
+        let rt = OPDRimeRuntime.shared
+        rt.syncStateIfNeeded()
+        rt.refreshMenu(target: self)
+        return rt.inputMenu
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(toggleVirtualKeyboard(_:)) {
+            return !OPDRimeRuntime.shared.hasExternalHardwareKeyboard
+        }
+        return true
+    }
+
+    @objc func toggleVirtualKeyboard(_ sender: Any!) {
+        OPDRimeRuntime.shared.requestToggleVirtualKeyboard()
     }
 
     override func deactivateServer(_ sender: Any!) {

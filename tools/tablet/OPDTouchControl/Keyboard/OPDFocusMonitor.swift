@@ -103,6 +103,8 @@ final class OPDFocusMonitor {
     private var localMouseDownMonitor: Any?
     private var directTouchMonitor: Any?
     private var lastTouchOrMouseDownTime: CFTimeInterval = -1.0
+    private var lastHidTouchDownTime: CFTimeInterval = -1.0
+    private var manualAxEnabledPIDs: Set<pid_t> = []
     var debugLogging: Bool = false
     private var doubleTapDetector = OPDDoubleTapDetector()
     private var pendingDoubleTapUpCheck: Bool = false
@@ -131,6 +133,43 @@ final class OPDFocusMonitor {
         "AXSearchField",
         "AXComboBox",
         "AXTextView",
+    ]
+
+    nonisolated private static let nonEditableControlRoles: Set<String> = [
+        "AXApplication",
+        "AXWindow",
+        "AXSheet",
+        "AXDrawer",
+        "AXButton",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXPopUpButton",
+        "AXMenuButton",
+        "AXMenuItem",
+        "AXMenuBarItem",
+        "AXSlider",
+        "AXImage",
+        "AXToolbar",
+        "AXTabGroup",
+        "AXProgressIndicator",
+        "AXSplitter",
+        "AXGrowArea",
+        "AXColorWell",
+    ]
+
+    nonisolated private static let textContainerRoles: Set<String> = [
+        "AXWebArea",
+        "AXGroup",
+        "AXGenericElement",
+        "AXStaticText",
+        "AXUnknown",
+        "AXScrollArea",
+        "AXDocument",
+        "AXParagraph",
+        "AXHeading",
+        "AXCell",
+        "AXLayoutArea",
+        "",
     ]
 
     private static let batchAttributes: CFArray = [
@@ -259,7 +298,7 @@ final class OPDFocusMonitor {
                     }
                     // Deduplicate if .leftMouseDown already fired for this exact tap
                     if (tNow - self.lastTouchOrMouseDownTime) < 0.04 { return }
-                    self.handleMouseDown(at: loc, timestamp: tNow, clickCount: 1, isLocal: false)
+                    self.handleMouseDown(at: loc, timestamp: tNow, clickCount: 1, isLocal: false, fromHidTouch: true)
                 }
             } else if !ended.isEmpty && ev.touches(matching: .touching, in: nil).isEmpty {
                 Task { @MainActor [weak self] in
@@ -286,7 +325,7 @@ final class OPDFocusMonitor {
                     if self.debugLogging {
                         opdKbdPerfLog(String(format: "[kbd-focus] hidTouch down loc=(%.0f,%.0f) dt=%.3f", loc.x, loc.y, tNow - self.lastTouchOrMouseDownTime))
                     }
-                    self.handleMouseDown(at: loc, timestamp: tNow, clickCount: 1, isLocal: false)
+                    self.handleMouseDown(at: loc, timestamp: tNow, clickCount: 1, isLocal: false, fromHidTouch: true)
                 } else if let kbd = self.keyboard, self.pendingDoubleTapUpCheck, kbd.doubleTapToShowEnabled, !kbd.isVisible {
                     let isLocal = self.pendingDoubleTapIsLocal
                     self.pendingDoubleTapUpCheck = false
@@ -574,14 +613,23 @@ final class OPDFocusMonitor {
         }
     }
 
-    private func handleMouseDown(at loc: NSPoint, timestamp: CFTimeInterval, clickCount: Int, isLocal: Bool) {
+    private func handleMouseDown(at loc: NSPoint, timestamp: CFTimeInterval, clickCount: Int, isLocal: Bool, fromHidTouch: Bool = false) {
         if debugLogging {
-            opdKbdPerfLog(String(format: "[kbd-focus] mouseDown loc=(%.0f,%.0f) cc=%d local=%d vis=%d dt=%.3f", loc.x, loc.y, clickCount, isLocal ? 1 : 0, (keyboard?.isVisible ?? false) ? 1 : 0, timestamp - lastTouchOrMouseDownTime))
+            opdKbdPerfLog(String(format: "[kbd-focus] mouseDown loc=(%.0f,%.0f) cc=%d local=%d hid=%d vis=%d dt=%.3f", loc.x, loc.y, clickCount, isLocal ? 1 : 0, fromHidTouch ? 1 : 0, (keyboard?.isVisible ?? false) ? 1 : 0, timestamp - lastTouchOrMouseDownTime))
+        }
+        // When GT9966 direct-touch HID just fired, suppress macOS's delayed/synthesized
+        // leftMouseDown / directTouch (including clickCount==2) so stale NSEvent.mouseLocation
+        // cannot poison doubleTapDetector or cancel the in-flight AX double-tap query.
+        if !fromHidTouch && !isLocal && (timestamp - lastHidTouchDownTime) < 0.14 {
+            return
         }
         if (timestamp - lastTouchOrMouseDownTime) < 0.035 && clickCount == 1 {
             return
         }
         lastTouchOrMouseDownTime = timestamp
+        if fromHidTouch {
+            lastHidTouchDownTime = timestamp
+        }
         guard let kbd = keyboard else { return }
         if kbd.containsScreenPoint(loc) {
             doubleTapDetector.reset()
@@ -595,13 +643,13 @@ final class OPDFocusMonitor {
             suppressedElementHash = 0
         }
 
-        let maxInterval = min(max(NSEvent.doubleClickInterval, 0.25), 0.55)
+        let maxInterval = min(max(NSEvent.doubleClickInterval, 0.25), 0.60)
         let isDoubleTap = kbd.doubleTapToShowEnabled && doubleTapDetector.recordMouseDown(
             timestamp: timestamp,
             location: loc,
             clickCount: clickCount,
             maxInterval: maxInterval,
-            maxDistance: 36.0
+            maxDistance: 52.0
         )
         if isDoubleTap && !kbd.isVisible {
             hideWork?.cancel()
@@ -615,8 +663,8 @@ final class OPDFocusMonitor {
             pendingDoubleTapIsLocal = isLocal
             evaluateDoubleTapShowAsync(at: loc, allowSelfPid: isLocal, isFollowup: false)
             // Safety-net staggered burst: catches cross-app / WebKit / Electron / SwiftUI focus
-            // shifts that finalize 40-280 ms after mouseDown (or when leftMouseUp is consumed).
-            scheduleDoubleTapBurst(at: loc, allowSelfPid: isLocal, delays: [0.055, 0.16, 0.30])
+            // shifts (and lazy AXManualAccessibility activation) that finalize after mouseDown.
+            scheduleDoubleTapBurst(at: loc, allowSelfPid: isLocal, delays: [0.055, 0.16, 0.32, 0.52])
             return
         }
 
@@ -698,6 +746,7 @@ final class OPDFocusMonitor {
         let fallbackPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? activePID
         let selfPid = ProcessInfo.processInfo.processIdentifier
         let primaryMaxY = (NSScreen.screens.first ?? NSScreen.main)?.frame.maxY ?? 0
+        let shouldTryManualAx = !isFollowup && fallbackPid != 0 && fallbackPid != selfPid && !manualAxEnabledPIDs.contains(fallbackPid)
 
         axQueue.async { [weak self] in
             let tAx0 = CACurrentMediaTime()
@@ -724,35 +773,42 @@ final class OPDFocusMonitor {
                 }
             }
 
-            var res = Self.inspectElementOffMain(targetElem, pid: elemPid, tAxMs: tAxMs, timeout: axTimeout)
+            // Walk up to 8 ancestors on the focused element too: WebKit/Electron/Notes/SwiftUI
+            // frequently report a leaf AXStaticText or inline wrapper as AXFocusedUIElement.
+            var res = Self.inspectElementWithAncestorsOffMain(targetElem, pid: elemPid, tAxMs: tAxMs, timeout: axTimeout, maxDepth: 8)
             var matchedByHitTest = false
+            var hitRoleForLog = ""
             let focusedMatchesPoint: Bool = {
                 guard res.editable else { return false }
                 let focusedAppKit: NSRect = (!res.focusedFrameTopLeft.isEmpty && primaryMaxY > 0)
                     ? opdQuartzToAppKitRect(res.focusedFrameTopLeft, primaryScreenMaxY: primaryMaxY)
                     : .zero
-                return opdPointMatchesFocusedInput(clickPoint: clickLoc, focusedFrame: focusedAppKit, tolerance: 28.0)
+                return opdPointMatchesFocusedInput(clickPoint: clickLoc, focusedFrame: focusedAppKit, tolerance: 40.0)
             }()
 
             // Fallback: when switching focus between fields or apps (e.g. WebKit/Electron/Notes/
             // System Settings), kAXFocusedUIElementAttribute can lag behind or still report the
             // PREVIOUS field. Hit-test the exact element under the user's finger (walking up to
-            // 4 parent elements to step out of AXStaticText leaves into editable containers).
+            // 10 parent elements to step out of deeply nested DOM/SwiftUI leaves).
             if (!res.editable || !focusedMatchesPoint) && primaryMaxY > 0 {
                 let qx = Float(clickLoc.x)
                 let qy = Float(primaryMaxY - clickLoc.y)
                 var hitRef: AXUIElement?
                 if AXUIElementCopyElementAtPosition(sysElem, qx, qy, &hitRef) == .success, let hitEl = hitRef {
                     var cur: AXUIElement? = hitEl
-                    for _ in 0..<5 {
+                    for depth in 0..<10 {
                         guard let el = cur else { break }
                         var hPid: pid_t = 0
                         AXUIElementGetPid(el, &hPid)
                         if allowSelfPid || hPid != selfPid {
                             let hRes = Self.inspectElementOffMain(el, pid: hPid, tAxMs: tAxMs, timeout: axTimeout)
+                            if depth == 0 { hitRoleForLog = hRes.role }
                             if hRes.editable {
                                 res = hRes
                                 matchedByHitTest = true
+                                break
+                            }
+                            if hRes.role == "AXWindow" || hRes.role == "AXApplication" {
                                 break
                             }
                         }
@@ -767,18 +823,36 @@ final class OPDFocusMonitor {
                 }
             }
 
+            // Lazily activate Chromium/Electron accessibility trees once per PID on initial miss
+            // so the staggered follow-up burst (+55/+160/+320/+520 ms) can see editable DOM nodes.
+            var didEnableManualAx = false
+            if !res.editable && shouldTryManualAx {
+                let appElem = AXUIElementCreateApplication(fallbackPid)
+                AXUIElementSetMessagingTimeout(appElem, 0.05)
+                let setRC = AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+                if setRC == .success || setRC == .attributeUnsupported || setRC == .cannotComplete {
+                    didEnableManualAx = true
+                }
+            }
+
             Task { @MainActor [weak self] in
-                guard let self, self.doubleTapGeneration == gen else { return }
+                guard let self else { return }
+                if didEnableManualAx {
+                    self.manualAxEnabledPIDs.insert(fallbackPid)
+                }
+                guard self.doubleTapGeneration == gen else { return }
                 guard let kbd = self.keyboard, kbd.doubleTapToShowEnabled, !kbd.isVisible else {
                     self.pendingDoubleTapUpCheck = false
                     self.cancelDoubleTapBurst()
                     return
                 }
                 guard res.editable else {
-                    if isFollowup {
+                    if isFollowup || self.debugLogging {
                         opdKbdPerfLog(String(
-                            format: "[kbd-focus] dbltap miss editable=0 pid=%d role=%@ pt=(%.0f,%.0f)",
-                            res.pid, res.role.isEmpty ? "none" : res.role, clickLoc.x, clickLoc.y
+                            format: "[kbd-focus] dbltap miss editable=0 pid=%d role=%@ hit=%@ pt=(%.0f,%.0f)",
+                            res.pid, res.role.isEmpty ? "none" : res.role,
+                            hitRoleForLog.isEmpty ? "none" : hitRoleForLog,
+                            clickLoc.x, clickLoc.y
                         ))
                     }
                     return
@@ -786,7 +860,7 @@ final class OPDFocusMonitor {
                 let focusedAppKit: NSRect = (!res.focusedFrameTopLeft.isEmpty && primaryMaxY > 0)
                     ? opdQuartzToAppKitRect(res.focusedFrameTopLeft, primaryScreenMaxY: primaryMaxY)
                     : .zero
-                let inRect = matchedByHitTest || opdPointMatchesFocusedInput(clickPoint: clickLoc, focusedFrame: focusedAppKit, tolerance: 28.0)
+                let inRect = matchedByHitTest || opdPointMatchesFocusedInput(clickPoint: clickLoc, focusedFrame: focusedAppKit, tolerance: 40.0)
                 guard inRect else {
                     // Do NOT clear pendingDoubleTapUpCheck on the initial mouseDown probe:
                     // AXFocusedUIElement may still point to the previous field until mouseUp!
@@ -1048,6 +1122,40 @@ final class OPDFocusMonitor {
         }
     }
 
+    private nonisolated static func inspectElementWithAncestorsOffMain(
+        _ element: AXUIElement?,
+        pid: pid_t,
+        tAxMs: Double,
+        timeout: Float,
+        maxDepth: Int
+    ) -> OPDAXInspectionResult {
+        let first = inspectElementOffMain(element, pid: pid, tAxMs: tAxMs, timeout: timeout)
+        if first.editable || element == nil || first.role == "AXWindow" || first.role == "AXApplication" {
+            return first
+        }
+        var cur = element
+        for _ in 1..<maxDepth {
+            guard let el = cur else { break }
+            var pRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &pRef) == .success,
+                  let pRef, CFGetTypeID(pRef) == AXUIElementGetTypeID() else {
+                break
+            }
+            let parent = pRef as! AXUIElement
+            var pPid: pid_t = pid
+            AXUIElementGetPid(parent, &pPid)
+            let pRes = inspectElementOffMain(parent, pid: pPid, tAxMs: tAxMs, timeout: timeout)
+            if pRes.editable {
+                return pRes
+            }
+            if pRes.role == "AXWindow" || pRes.role == "AXApplication" {
+                break
+            }
+            cur = parent
+        }
+        return first
+    }
+
     /// Ultra-fast off-main-thread AX inspection: checks kAXRoleAttribute FIRST (1 single ~0.4ms IPC
     /// for standard AXTextField/AXTextArea instead of 4-6 fallback calls that caused 277ms stalls!).
     private nonisolated static func inspectElementOffMain(_ element: AXUIElement?, pid: pid_t, tAxMs: Double, timeout: Float = 0.025) -> OPDAXInspectionResult {
@@ -1069,12 +1177,12 @@ final class OPDFocusMonitor {
             } else {
                 isEditable = true
             }
-        } else if role == "AXWebArea" || role == "AXGroup" || role == "AXGenericElement" || role == "AXStaticText" || role.isEmpty {
+        } else if !nonEditableControlRoles.contains(role) {
             if let en = copyBoolAttrStatic(element, attr: kAXEnabledAttribute), !en {
                 isEditable = false
             } else if copyBoolAttrStatic(element, attr: "AXEditable") == true {
                 isEditable = true
-            } else {
+            } else if textContainerRoles.contains(role) {
                 var settable = DarwinBoolean(false)
                 if AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString, &settable) == .success,
                    settable.boolValue {

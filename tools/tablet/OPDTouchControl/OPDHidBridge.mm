@@ -726,7 +726,7 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         };
         IOHIDManagerSetDeviceMatching(_touchMgr, (__bridge CFDictionaryRef)tMatch);
         IOHIDManagerRegisterInputReportCallback(_touchMgr, onTouchScreenReport, (__bridge void *)self);
-        IOHIDManagerScheduleWithRunLoop(_touchMgr, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
+        IOHIDManagerScheduleWithRunLoop(_touchMgr, CFRunLoopGetMain(), kCFRunLoopCommonModes);
         IOHIDManagerOpen(_touchMgr, kIOHIDOptionsTypeNone);
     }
     _hidMgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);

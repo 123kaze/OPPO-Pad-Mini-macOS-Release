@@ -49,9 +49,11 @@ public enum OPDIMEMessage: Codable, Equatable, Sendable {
     // OPDInputMethod -> OPDTouchControl
     case candidateUpdate(OPDCandidateSnapshot)
     case imePong
+    case toggleVirtualKeyboard
 
     // OPDTouchControl -> OPDInputMethod
     case keyboardState(visible: Bool, isDocked: Bool)
+    case externalKeyboardState(connected: Bool)
     case selectCandidate(index: Int, generation: UInt64)
     case pageChange(delta: Int)
     case commitRaw

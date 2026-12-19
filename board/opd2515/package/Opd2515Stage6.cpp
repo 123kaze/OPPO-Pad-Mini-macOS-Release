@@ -3137,6 +3137,9 @@ int cmdS6(const char *line) {
                strcmp(arg, "wifi awdl") == 0 || strncmp(arg, "wifi awdl ", 10) == 0 ||
                strncmp(arg, "wifi stats ", 11) == 0 || strncmp(arg, "wifi coex ", 10) == 0 ||
                strcmp(arg, "wifi clear") == 0 ||
+               strcmp(arg, "wifi ba") == 0 || strncmp(arg, "wifi ba ", 8) == 0 ||
+               strcmp(arg, "wifi qstats") == 0 || strncmp(arg, "wifi qstats ", 12) == 0 ||
+               strcmp(arg, "wifi he") == 0 || strncmp(arg, "wifi he ", 8) == 0 ||
                strncmp(arg, "wifi join ", 10) == 0 ||
                strcmp(arg, "wifi leave") == 0 || strcmp(arg, "wifi status") == 0) {
         size_t len = strlen(arg + 5);

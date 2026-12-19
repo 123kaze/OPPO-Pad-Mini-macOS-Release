@@ -27,3 +27,4 @@
 0030-opd2515-rosv-shared-space-and-iokit-volgroup.patch
 0031-opd2515-usbcon-klog-snapshot-and-ring.patch
 0032-opd2515-usbcon-host-suspend-and-pm.patch
+0033-opd2515-builtin-boot-args.patch

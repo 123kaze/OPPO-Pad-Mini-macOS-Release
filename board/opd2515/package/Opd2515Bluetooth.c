@@ -50,6 +50,7 @@ extern void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 extern int opd2515_fw_read_part_file(const char *part_name, const char *path, uint8_t **out_buf, uint32_t *out_size);
 extern void opd2515_fw_free_buf(uint8_t *buf, uint32_t size);
 extern void opd2515_bt_publish_service(const uint8_t mac[6], uint32_t speed);
+extern void opd2515_bt_default_mac(uint8_t out[6]);
 
 extern struct sysctl_oid_list sysctl__kern_children;
 
@@ -90,7 +91,6 @@ static uint32_t bt_now_ms(void) {
 }
 
 /* ---- Driver state ---- */
-static const uint8_t kBtMac[6] = { 0x02, 0x25, 0x15, 0x07, 0x75, 0x01 }; /* locally administered unicast, MSB-first */
 static uint8_t gActiveMac[6]   = { 0x02, 0x25, 0x15, 0x07, 0x75, 0x01 };
 
 static vm_offset_t gGcc, gQup2, gSe, gPads[4], gPadSwCtrl;
@@ -706,7 +706,9 @@ static bool bt_hw_bringup(void) {
         sm8845_usbcon_printf("[bt] failed to read bluetooth_a:image/ornnv10.bin\r\n");
         return false;
     }
-    uint32_t patched = opd_bt_patch_orne_nvm(nvBuf, nvSz, gIbsEnable, gIbsEnable, 0x11u, kBtMac);
+    uint8_t defMac[6];
+    opd2515_bt_default_mac(defMac);
+    uint32_t patched = opd_bt_patch_orne_nvm(nvBuf, nvSz, gIbsEnable, gIbsEnable, 0x11u, defMac);
     bool tag28Patched = gScoNvmTag28 && opd_bt_patch_orne_nvm_tag28_hci(nvBuf, nvSz);
     sm8845_usbcon_printf("[bt] NVM patched (flags=0x%x, IBS=%s, sleep=%s, baud=3.2M, tag28=%s)\r\n",
                          patched, gIbsEnable ? "on" : "off", gIbsEnable ? "on" : "off",
@@ -764,8 +766,10 @@ static bool bt_hw_bringup(void) {
         }
     }
     if (!haveAddr) {
+        uint8_t defMac[6];
+        opd2515_bt_default_mac(defMac);
         uint8_t setAddr[10] = { 0x01, 0x14, 0xfc, 0x06,
-                                kBtMac[0], kBtMac[1], kBtMac[2], kBtMac[3], kBtMac[4], kBtMac[5] };
+                                defMac[0], defMac[1], defMac[2], defMac[3], defMac[4], defMac[5] };
         int sst = bt_xchg(setAddr, sizeof(setAddr), 0xfc14u, -1, 300u, gBringupResp, sizeof(gBringupResp), &rlen);
         sm8845_usbcon_printf("[bt] 0xFC14 Set_BD_ADDR: rx=%uB st=%d\r\n", rlen, sst);
         st = bt_xchg(kReadAddr, sizeof(kReadAddr), 0x1009u, -1, 300u, gBringupResp, sizeof(gBringupResp), &rlen);
@@ -773,7 +777,7 @@ static bool bt_hw_bringup(void) {
             for (unsigned i = 0; i < 6u; ++i) gActiveMac[i] = gBringupResp[12u - i];
             haveAddr = true;
         } else {
-            memcpy(gActiveMac, kBtMac, 6u);
+            memcpy(gActiveMac, defMac, 6u);
         }
     }
 
@@ -1602,7 +1606,9 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
     sysctl_register_oid(&gOidQbtFirmware);
 
     if (gBootReq) {
-        opd2515_bt_publish_service(kBtMac, 3200000u);
+        uint8_t bootMac[6];
+        opd2515_bt_default_mac(bootMac);
+        opd2515_bt_publish_service(bootMac, 3200000u);
         for (unsigned w = 0; w < 30u; ++w) {
             uint8_t *probe = NULL; uint32_t psz = 0u;
             if (opd2515_fw_read_part_file("bluetooth_a", "image/ornbtfw10.ver", &probe, &psz) == 0) {

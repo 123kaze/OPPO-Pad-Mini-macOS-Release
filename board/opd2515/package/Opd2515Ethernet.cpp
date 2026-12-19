@@ -119,6 +119,19 @@ IOLock *awdlEventPipeLock() {
 void deriveBoardMac(uint8_t out[6]) {
     uint64_t seed = 0;
     if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+        // Prefer per-device /chosen/mac-address-wifi0 (matches NVRAM ROM and Absinthe NAC).
+        if (OSData *mac = OSDynamicCast(OSData, chosen->getProperty("mac-address-wifi0"))) {
+            if (mac->getLength() == 6u) {
+                uint8_t tmp[6];
+                memcpy(tmp, mac->getBytesNoCopy(), sizeof(tmp));
+                const bool nonZero = (tmp[0] | tmp[1] | tmp[2] | tmp[3] | tmp[4] | tmp[5]) != 0u;
+                if (nonZero && (tmp[0] & 0x01u) == 0u) {
+                    memcpy(out, tmp, sizeof(tmp));
+                    chosen->release();
+                    return;
+                }
+            }
+        }
         OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
         if (id && id->getLength() >= sizeof(seed)) {
             memcpy(&seed, id->getBytesNoCopy(), sizeof(seed));
@@ -543,6 +556,10 @@ public:
             char name[16];
             snprintf(name, sizeof(name), "%s%u", getNamePrefix(), getUnitNumber());
             setProperty("IOInterfaceName", name);
+            if (!fIsAwdl && getUnitNumber() == 0) {
+                setProperty("IOBuiltin", true);
+                setProperty("IOPrimaryInterface", true);
+            }
             if (fIsAwdl) {
                 ifnet_t ifp = getIfnet();
                 if (!ifp) {
@@ -738,6 +755,7 @@ bool Opd2515Ethernet::start(IOService *provider) {
         fInterface->setProperty("IO80211VirtualInterfaceRole", "AirLink");
     } else {
         fInterface->setProperty("IOBuiltin", true);
+        fInterface->setProperty("IOPrimaryInterface", true);
         fInterface->setProperty("IO80211InterfaceRole", "Infrastructure");
     }
     fInterface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd,wifip2pd,rapportd");

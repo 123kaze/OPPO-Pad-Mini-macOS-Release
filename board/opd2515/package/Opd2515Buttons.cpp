@@ -38,6 +38,7 @@ int  opd2515_touch_ctrl_active(void);
 
 extern "C" void opd2515_sensors_set_sleep(int sleeping);
 extern "C" void opd2515_penchg_set_screen_on(int on);
+extern "C" int  opd2515_lpm_is_sleeping(void);
 
 namespace {
 
@@ -385,7 +386,9 @@ void buttonPollThread(void *, wait_result_t) {
             gBtn.pressMask = stableMask;
             handleButtonTransition(prev, stableMask, comboUsed);
         }
-        IOSleep(25);
+        const bool sleeping = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u) ||
+                              (opd2515_lpm_is_sleeping() != 0);
+        IOSleep(sleeping ? 150u : 25u);
     }
     opd2515_hid_consumer_set(0);
     __atomic_store_n(&gBtn.running, 0u, __ATOMIC_RELEASE);

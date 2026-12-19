@@ -27,6 +27,8 @@
 
 #include "Opd2515PowerProto.h"
 #include "Opd2515HwMon.h"
+#include "Opd2515Lpm.h"
+#include "Opd2515LpmProto.h"
 
 using namespace opd2515_power;
 
@@ -61,6 +63,7 @@ void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
 void opd2515_dpu_set_panel_sleep(int sleep);
 void opd2515_touch_set_sleep(int sleep);
 void opd2515_sensors_set_sleep(int sleeping);
+void opd2515_penchg_set_screen_on(int on);
 uint32_t opd2515_sensors_get_cb_fsr(void);
 void opd2515_gpu_get_telemetry(Opd2515GpuTelemetry *out);
 void opd2515_gpu_set_dcvs(int on);
@@ -477,18 +480,24 @@ static bool ddrEnsureProbed() {
     return (gDdr.mcAddr != 0u && gDdr.shAddr != 0u);
 }
 
+static volatile uint32_t gDdrSleepMcKbps = 0u;
+
 __attribute__((noinline))
-static int ddrVoteKbps(uint32_t kbps, bool abEqIb, bool quiet) {
+static int ddrVotePairKbps(uint32_t mcKbps, uint32_t shKbps, bool abEqIb, bool quiet) {
     if (!ddrEnsureProbed()) return -2;
-    const uint32_t mcCmd = rpmhBcmVoteWord(kbps, gDdr.mcUnit, gDdr.mcWidth, 4u, abEqIb);
-    const uint32_t shCmd = rpmhBcmVoteWord(kbps, gDdr.shUnit, gDdr.shWidth, 16u, abEqIb);
+    const uint32_t mcCmd = rpmhBcmVoteWord(mcKbps, gDdr.mcUnit, gDdr.mcWidth, 4u, abEqIb);
+    const uint32_t shCmd = rpmhBcmVoteWord(shKbps, gDdr.shUnit, gDdr.shWidth, 16u, abEqIb);
     int r0 = opd2515_rpmh_bcm_vote("SH0", shCmd, quiet ? 1 : 0);
     int r1 = opd2515_rpmh_bcm_vote("MC0", mcCmd, quiet ? 1 : 0);
     if (r0 == 0 && r1 == 0) {
-        __atomic_store_n(&gDdr.curKbps, kbps, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDdr.curKbps, mcKbps, __ATOMIC_RELEASE);
         __atomic_fetch_add(&gDdr.changes, 1u, __ATOMIC_RELAXED);
     }
     return (r0 != 0) ? r0 : r1;
+}
+
+static int ddrVoteKbps(uint32_t kbps, bool abEqIb, bool quiet) {
+    return ddrVotePairKbps(kbps, kbps, abEqIb, quiet);
 }
 
 __attribute__((noinline))
@@ -787,7 +796,7 @@ static void govThreadMain(void *, wait_result_t) {
     sm8845_usbcon_printf("\r\n[s7] gov thread STARTED (freq=%u thermal=%u turbo=%u, 12ms tick)\r\n",
                          gGov.freqGovOn, gGov.thermGovOn, gGov.turboOn);
     while (__atomic_load_n(&gGov.runRequested, __ATOMIC_ACQUIRE) != 0u) {
-        IOSleep(12);
+        IOSleep(opd2515_lpm_is_sleeping() ? 250u : 12u);
         if (__atomic_load_n(&gGov.runRequested, __ATOMIC_ACQUIRE) == 0u) break;
         govTickOnce();
     }
@@ -1076,7 +1085,9 @@ static void runPmSleep(uint32_t sec, bool useChgSusp) {
     Opd2515GpuTelemetry gt0 = {};
     opd2515_gpu_get_telemetry(&gt0);
 
-    // 1. Pause Goodix GT9966 touch scan, ADSP SSC IMU stream, & put BOE XN254 OLED into DCS Sleep In (0x28 + 0x10)
+    // 1. Pause Goodix GT9966 touch scan, ADSP SSC IMU stream, pen charger fast scan & put OLED into Sleep In + ULPS
+    opd2515_lpm_set_sleeping(1);
+    opd2515_penchg_set_screen_on(0);
     opd2515_touch_set_sleep(1);
     opd2515_sensors_set_sleep(1);
     opd2515_dpu_set_panel_sleep(1);
@@ -1093,6 +1104,23 @@ static void runPmSleep(uint32_t sec, bool useChgSusp) {
     opd2515_gpu_set_ifpc(1);
     (void)opd2515_psci_idle_set_mode(prevIdleMode >= 1u ? prevIdleMode : 1u);
     opd2515_psci_idle_set_ui_until(0ULL);
+
+    // 2b. Optional DDR/LLCC paired sleep floor while display is dark (AB=IB, restored on wake)
+    const uint32_t sleepMc = __atomic_load_n(&gDdrSleepMcKbps, __ATOMIC_ACQUIRE);
+    uint32_t restoreDdr = 0u;
+    if (sleepMc != 0u && __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE) > 0u) {
+        const auto pair = opd2515_lpm::clampDdrSleepPair(sleepMc);
+        restoreDdr = __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE);
+        if (restoreDdr < opd2515_lpm::kDdrRestoreKbps) restoreDdr = opd2515_lpm::kDdrRestoreKbps;
+        const int drc = ddrVotePairKbps(pair.mcKbps, pair.shKbps, true, false);
+        sm8845_usbcon_printf("\r\n[pm] sleep ddr floor MC0=%u SH0=%u (AB=IB) rc=%d\r\n",
+                             pair.mcKbps, pair.shKbps, drc);
+    }
+
+    uint64_t w0 = 0, c0 = 0, l0 = 0, s0 = 0, wn0 = 0, cn0 = 0, ln0 = 0, sn0 = 0;
+    uint64_t ld0 = 0, sd0 = 0, fb0 = 0;
+    opd2515_psci_idle_get_stats(&w0, &c0, &l0, &s0, &wn0, &cn0, &ln0, &sn0, nullptr, nullptr, nullptr, nullptr);
+    opd2515_psci_idle_get_ext(&ld0, &sd0, &fb0, nullptr, nullptr, nullptr);
 
     // 3. Optional plugged-in INPUT_SUSPEND for true battery-only sleep_mw measurement
     bool didSusp = false;
@@ -1116,7 +1144,15 @@ static void runPmSleep(uint32_t sec, bool useChgSusp) {
     Opd2515GpuTelemetry gtSleep = {};
     opd2515_gpu_get_telemetry(&gtSleep);
 
-    // 5. Clean Wake: restore usbcon, USB charging, PSCI/CPU/GPU, touch, and BOE XN254 OLED (0x11 + 0x29 + BL)
+    // 5. Clean Wake: restore DDR floor, usbcon, USB charging, PSCI/CPU/GPU, touch, and BOE XN254 OLED (0x11 + 0x29 + BL)
+    uint64_t w1 = 0, c1 = 0, l1 = 0, s1 = 0, wn1 = 0, cn1 = 0, ln1 = 0, sn1 = 0;
+    uint64_t ld1 = 0, sd1 = 0, fb1 = 0;
+    opd2515_psci_idle_get_stats(&w1, &c1, &l1, &s1, &wn1, &cn1, &ln1, &sn1, nullptr, nullptr, nullptr, nullptr);
+    opd2515_psci_idle_get_ext(&ld1, &sd1, &fb1, nullptr, nullptr, nullptr);
+
+    if (restoreDdr != 0u) {
+        (void)ddrVoteKbps(restoreDdr, true, true);
+    }
     sm8845_usbcon_set_quiet(0u);
     if (didSusp) opd2515_battery_chg_resume();
     (void)opd2515_psci_idle_set_mode(prevIdleMode);
@@ -1133,11 +1169,20 @@ static void runPmSleep(uint32_t sec, bool useChgSusp) {
     opd2515_dpu_set_panel_sleep(0);
     opd2515_touch_set_sleep(0);
     opd2515_sensors_set_sleep(0);
+    opd2515_penchg_set_screen_on(1);
+    opd2515_lpm_set_sleeping(0);
 
+    const uint64_t dTot = (wn1 - wn0) + (cn1 - cn0) + (ln1 - ln0) + (sn1 - sn0);
     sm8845_usbcon_printf(
-        "\r\n[pm] sleep WAKE OK dur=%us sleep_mw=%d battery_mv=%d battery_ma=%d dischg=%u chg_susp=%u gpu_gx=%u ifpc=%u%%\r\n",
+        "\r\n[pm] sleep WAKE OK dur=%us sleep_mw=%d battery_mv=%d battery_ma=%d dischg=%u chg_susp=%u gpu_gx=%u ifpc=%u%% "
+        "idle(wfi=%u%% c4=%u%% cl5=%llu/%u%% ss3=%llu/%u%% den=%llu/%llu fb=%llu)\r\n",
         sec, btSleep.powerMw, btSleep.vbatMv, btSleep.ibatMa, btSleep.dischg,
-        didSusp ? 1u : 0u, gtSleep.gxOn, gtSleep.ifpcPct);
+        didSusp ? 1u : 0u, gtSleep.gxOn, gtSleep.ifpcPct,
+        dTot ? static_cast<uint32_t>(((wn1 - wn0) * 100ULL) / dTot) : 0u,
+        dTot ? static_cast<uint32_t>(((cn1 - cn0) * 100ULL) / dTot) : 0u,
+        (unsigned long long)(l1 - l0), dTot ? static_cast<uint32_t>(((ln1 - ln0) * 100ULL) / dTot) : 0u,
+        (unsigned long long)(s1 - s0), dTot ? static_cast<uint32_t>(((sn1 - sn0) * 100ULL) / dTot) : 0u,
+        (unsigned long long)(ld1 - ld0), (unsigned long long)(sd1 - sd0), (unsigned long long)(fb1 - fb0));
 }
 
 // ============================================================================
@@ -1295,14 +1340,15 @@ static void stage7Worker(void *, wait_result_t) {
         dumpDdrStatus();
         break;
     case kCmdDdrVote: {
-        if (a0 < 16500000u) {
+        const uint32_t swaps = __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE);
+        if (!opd2515_lpm::isLitDdrVoteAllowed(a0, swaps)) {
             sm8845_usbcon_printf(
-                "\r\n[ddr] REFUSED kbps=%u (<16500000): Boot #101/102 proved low MC0/SH0 vote without full CN0/SN0 ICC corrupts UFS/APFS reads\r\n",
-                a0);
+                "\r\n[ddr] REFUSED kbps=%u (need SwapEnd>0 cur=%u, range %u..%u kB/s; use `ddr sleep <mcKbps>` for panel-dark 547MHz)\r\n",
+                a0, swaps, opd2515_lpm::kDdrMinLitKbps, opd2515_lpm::kDdrMaxKbps);
             break;
         }
         int rc = ddrVoteKbps(a0, true, false);
-        sm8845_usbcon_printf("\r\n[ddr] vote kbps=%u rc=%d\r\n", a0, rc);
+        sm8845_usbcon_printf("\r\n[ddr] vote kbps=%u (AB=IB) rc=%d\r\n", a0, rc);
         break;
     }
     case kCmdDdrAutoOn:
@@ -1485,6 +1531,15 @@ static int parseStage7Cmd(const char *line) {
     if (strncmp(line, "ddr vote ", 9) == 0) {
         const char *p = line + 9;
         dispatchStage7(kCmdDdrVote, parseU32(p)); return 1;
+    }
+    if (strncmp(line, "ddr sleep ", 10) == 0) {
+        const char *p = line + 10;
+        const uint32_t req = parseU32(p);
+        const auto pair = opd2515_lpm::clampDdrSleepPair(req);
+        __atomic_store_n(&gDdrSleepMcKbps, pair.mcKbps, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[ddr] sleep floor MC0=%u SH0=%u kB/s (0=disabled; active during `pm sleep`)\r\n",
+                             pair.mcKbps, pair.shKbps);
+        return 1;
     }
     if (strcmp(line, "pm idle probe") == 0)  { dispatchStage7(kCmdPmIdleProbe); return 1; }
     if (strcmp(line, "pm idle status") == 0 || strcmp(line, "pm idle") == 0) {

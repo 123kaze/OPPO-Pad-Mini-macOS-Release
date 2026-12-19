@@ -33,6 +33,7 @@ static_assert(sizeof(IOEthernetController) == OPD2515_ETHERNET_CONTROLLER_SIZE,
               "IOEthernetController size must match 26C5035r collection");
 
 extern kmod_info_t g_kernel_kmod_info;
+extern "C" int opd2515_lpm_is_sleeping(void);
 extern "C" {
 void opd2515_usbnet_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515UsbNet.cpp");
 volatile int opd2515_usbnet_state = 0;
@@ -81,7 +82,7 @@ class Opd2515UsbNet : public IOEthernetController {
     void rxLoop() {
         while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
             if (!__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) || !fInterface || !fRxBuf || !sm8845_usbnet_active()) {
-                IOSleep(20);
+                IOSleep(opd2515_lpm_is_sleeping() ? 250u : 20u);
                 continue;
             }
             uint32_t batch = 0;
@@ -101,7 +102,7 @@ class Opd2515UsbNet : public IOEthernetController {
                 fRxDelivered++;
                 batch++;
             }
-            IOSleep(batch > 0 ? 1 : 4);
+            IOSleep(batch > 0 ? 1u : (opd2515_lpm_is_sleeping() ? 200u : 4u));
         }
     }
 

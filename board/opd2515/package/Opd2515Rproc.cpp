@@ -44,6 +44,7 @@ extern "C" {
 #include "Opd2515HwMon.h"
 #include "Opd2515Sensors.h"
 #include "Opd2515Usb.h"
+#include "Opd2515Lpm.h"
 #include "Opd2515WifiDiagProto.h"
 
 int opd2515_fw_open(const char *path, void **handle, uint64_t *size);
@@ -3874,6 +3875,7 @@ extern "C" void opd2515_rproc_init(void) {
     opd2515_sensors_init();
     opd2515_hwmon_init();
     opd2515_usb_init();
+    opd2515_lpm_init();
     thread_t th = nullptr;
     if (kernel_thread_start(rprocThread, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);

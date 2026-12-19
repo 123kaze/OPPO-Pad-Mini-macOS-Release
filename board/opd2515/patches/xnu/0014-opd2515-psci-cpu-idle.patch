@@ -11,31 +11,38 @@
  #endif
  
  #if defined(APPLETYPHOON)
-@@ -1310,4 +1311,183 @@ sleepTokenBuffer_init(void)
+@@ -1310,4 +1311,270 @@ sleepTokenBuffer_init(void)
  		sleepTokenBuffer = ml_io_map(((vm_offset_t const *)prop)[0], ((vm_size_t const *)prop)[1]);
  	}
  }
  #endif
 +
 +/*
-+ * OPPO Pad Mini (OPD2515 / SM8845P) Stage 7D.1: PSCI CPU_SUSPEND idle states.
++ * OPPO Pad Mini (OPD2515 / SM8845P) Stage 7D.1 + B5.1: PSCI CPU_SUSPEND idle states.
 + * Ground-truth DT idle-states (capture/live.dts):
 + *   - C4  (core retention, standby bit30=0): param=0x04, min-res 560us (Perf) / 686us (Prime)
-+ *   - CL5 (cluster domain retention):        param=0x1000054, min-res 9144us
-+ *   - SS3 (system domain retention):         param=0x200b354, min-res 10150us
++ *   - CL5 (cluster domain retention, lvl 1): param=0x01000054, min-res 9144us (6x Perf / 2x Prime)
++ *   - SS3 (system domain retention, lvl 2):  param=0x0200b354, min-res 10150us (all 8 CPUs; do NOT OR!)
 + *
-+ * Hot-toggle safety invariant: mode defaults to 0 (pure WFI) at boot.
-+ * Active UI/120Hz windows inhibit deep C-states via opd2515_idle_ui_until.
-+ * Repeated non-zero PSCI returns (>= 8) automatically downgrade to the safer lower mode.
++ * OSI last-man coordination (B5.1):
++ *   - opd_psci_idle_mask sets a CPU's bit ONLY while entering CPU_SUSPEND (never WFI / ui_until).
++ *   - CL5 / SS3 are requested ONLY when OSI is enabled, the full expected cluster (6/2/8) has been
++ *     seen and is simultaneously inside opd_psci_idle_mask, and min(next_pop) meets min-residency.
++ *   - PSCI_DENIED (-3) is a benign OSI TOCTOU race: count separately, do NOT downgrade mode, and
++ *     immediately retry C4 (0x04) before falling back to WFI.
 + */
 +#define OPD_PSCI_CPUS          8u
 +#define OPD_PSCI_STATE_C4      0x00000004u
 +#define OPD_PSCI_STATE_CL5     0x01000054u
 +#define OPD_PSCI_STATE_SS3     0x0200b354u
++#define OPD_PSCI_ERR_DENIED    (-3)
 +
 +static uint32_t opd_psci_mode; /* 0=WFI (default), 1=C4, 2=CL5, 3=SS3 */
 +static int32_t  opd_psci_last_err;
 +static uint32_t opd_psci_osi_enabled;
++static uint32_t opd_psci_idle_mask;
++static uint32_t opd_psci_cl_mask[2]; /* [0]=Perf Aff2=0 (6), [1]=Prime Aff2=1 (2) */
++static uint64_t opd_psci_next_pop[OPD_PSCI_CPUS];
 +static uint64_t opd_psci_res_c4[2];
 +static uint64_t opd_psci_res_cl5;
 +static uint64_t opd_psci_res_ss3;
@@ -48,8 +55,30 @@
 +static uint64_t opd_psci_c4_time[OPD_PSCI_CPUS];
 +static uint64_t opd_psci_cl5_time[OPD_PSCI_CPUS];
 +static uint64_t opd_psci_ss3_time[OPD_PSCI_CPUS];
++static uint64_t opd_psci_cl5_denied[OPD_PSCI_CPUS];
++static uint64_t opd_psci_ss3_denied[OPD_PSCI_CPUS];
++static uint64_t opd_psci_c4_fb[OPD_PSCI_CPUS];
 +static uint64_t opd_psci_fail[OPD_PSCI_CPUS];
 +static uint64_t opd_psci_ui_skips[OPD_PSCI_CPUS];
++
++static inline uint32_t
++opd_psci_pop8(uint32_t m)
++{
++	return (uint32_t)__builtin_popcount(m & 0xffu);
++}
++
++static inline uint64_t
++opd_psci_min_pop(uint32_t mask)
++{
++	uint64_t best = ~0ULL;
++	for (unsigned i = 0; i < OPD_PSCI_CPUS; ++i) {
++		if ((mask & (1u << i)) != 0u) {
++			const uint64_t p = __atomic_load_n(&opd_psci_next_pop[i], __ATOMIC_ACQUIRE);
++			if (p < best) best = p;
++		}
++	}
++	return best;
++}
 +
 +static int32_t
 +opd_psci_smc(uint64_t fn, uint64_t arg)
@@ -94,12 +123,19 @@
 +	if (mode >= 2u && !__atomic_load_n(&opd_psci_osi_enabled, __ATOMIC_ACQUIRE)) {
 +		const int32_t susp = opd_psci_smc(0x8400000au, 0xc4000001u);
 +		if (susp >= 0 && (susp & 1)) {
++			__atomic_store_n(&opd_psci_mode, 0u, __ATOMIC_RELEASE);
++			for (unsigned w = 0; w < 20000u && __atomic_load_n(&opd_psci_idle_mask, __ATOMIC_ACQUIRE) != 0u; ++w) {
++				__asm__ volatile("yield" ::: "memory");
++			}
 +			const int32_t r = opd_psci_smc(0x8400000fu, 1u); /* PSCI_SET_SUSPEND_MODE(OS_INITIATED) */
 +			if (r == 0) {
 +				__atomic_store_n(&opd_psci_osi_enabled, 1u, __ATOMIC_RELEASE);
 +			} else {
 +				opd_psci_last_err = r;
++				mode = 1u; /* clamp to C4 if OSI unavailable/busy */
 +			}
++		} else {
++			mode = 1u;
 +		}
 +	}
 +	for (unsigned i = 0; i < OPD_PSCI_CPUS; ++i) {
@@ -153,6 +189,26 @@
 +	if (osi)      *osi      = __atomic_load_n(&opd_psci_osi_enabled, __ATOMIC_ACQUIRE);
 +}
 +
++void opd2515_psci_idle_get_ext(uint64_t *cl5_denied, uint64_t *ss3_denied, uint64_t *c4_fallback,
++                               uint32_t *idle_mask, uint32_t *cl0_mask, uint32_t *cl1_mask);
++void
++opd2515_psci_idle_get_ext(uint64_t *cl5_denied, uint64_t *ss3_denied, uint64_t *c4_fallback,
++                          uint32_t *idle_mask, uint32_t *cl0_mask, uint32_t *cl1_mask)
++{
++	uint64_t ld = 0, sd = 0, fb = 0;
++	for (unsigned i = 0; i < OPD_PSCI_CPUS; ++i) {
++		ld += opd_psci_cl5_denied[i];
++		sd += opd_psci_ss3_denied[i];
++		fb += opd_psci_c4_fb[i];
++	}
++	if (cl5_denied)  *cl5_denied  = ld;
++	if (ss3_denied)  *ss3_denied  = sd;
++	if (c4_fallback) *c4_fallback = fb;
++	if (idle_mask)   *idle_mask   = __atomic_load_n(&opd_psci_idle_mask, __ATOMIC_ACQUIRE);
++	if (cl0_mask)    *cl0_mask    = __atomic_load_n(&opd_psci_cl_mask[0], __ATOMIC_RELAXED);
++	if (cl1_mask)    *cl1_mask    = __atomic_load_n(&opd_psci_cl_mask[1], __ATOMIC_RELAXED);
++}
++
 +void opd2515_psci_idle_wfi(unsigned cpu, uint64_t pop);
 +void
 +opd2515_psci_idle_wfi(unsigned cpu, uint64_t pop)
@@ -165,16 +221,47 @@
 +		} else if (pop > now) {
 +			const uint64_t rem = pop - now;
 +			const unsigned big = (unsigned)(((__builtin_arm_rsr64("MPIDR_EL1") >> 16) & 0xffULL) != 0ULL);
-+			uint32_t param = 0u, chosen = 0u;
-+			if (mode >= 3u && rem >= opd_psci_res_ss3) {
-+				param = OPD_PSCI_STATE_SS3; chosen = 3u;
-+			} else if (mode >= 2u && rem >= opd_psci_res_cl5) {
-+				param = OPD_PSCI_STATE_CL5; chosen = 2u;
-+			} else if (rem >= opd_psci_res_c4[big]) {
-+				param = OPD_PSCI_STATE_C4; chosen = 1u;
++			const uint32_t bit = 1u << cpu;
++			if ((__atomic_load_n(&opd_psci_cl_mask[big], __ATOMIC_RELAXED) & bit) == 0u) {
++				__atomic_fetch_or(&opd_psci_cl_mask[big], bit, __ATOMIC_RELAXED);
 +			}
-+			if (chosen != 0u) {
-+				const int32_t r = opd_psci_smc(0xc4000001u, param);
++			if (rem >= opd_psci_res_c4[big]) {
++				__atomic_store_n(&opd_psci_next_pop[cpu], pop, __ATOMIC_RELEASE);
++				const uint32_t idle = __atomic_fetch_or(&opd_psci_idle_mask, bit, __ATOMIC_ACQ_REL) | bit;
++				uint32_t param = OPD_PSCI_STATE_C4;
++				uint32_t chosen = 1u;
++				if (mode >= 2u && __atomic_load_n(&opd_psci_osi_enabled, __ATOMIC_ACQUIRE) != 0u) {
++					const uint32_t cl0 = __atomic_load_n(&opd_psci_cl_mask[0], __ATOMIC_RELAXED);
++					const uint32_t cl1 = __atomic_load_n(&opd_psci_cl_mask[1], __ATOMIC_RELAXED);
++					const uint32_t all = (cl0 | cl1) & 0xffu;
++					if (mode >= 3u && opd_psci_pop8(all) == OPD_PSCI_CPUS && (idle & all) == all) {
++						const uint64_t mp = opd_psci_min_pop(all);
++						if (mp > now && (mp - now) >= opd_psci_res_ss3) {
++							param = OPD_PSCI_STATE_SS3;
++							chosen = 3u;
++						}
++					}
++					if (chosen == 1u) {
++						const uint32_t cl = big ? cl1 : cl0;
++						const uint32_t need = big ? 2u : 6u;
++						if (opd_psci_pop8(cl) == need && (idle & cl) == cl) {
++							const uint64_t mp = opd_psci_min_pop(cl);
++							if (mp > now && (mp - now) >= opd_psci_res_cl5) {
++								param = OPD_PSCI_STATE_CL5;
++								chosen = 2u;
++							}
++						}
++					}
++				}
++				int32_t r = opd_psci_smc(0xc4000001u, param);
++				if (r == OPD_PSCI_ERR_DENIED && chosen >= 2u) {
++					if (chosen == 3u) opd_psci_ss3_denied[cpu]++;
++					else opd_psci_cl5_denied[cpu]++;
++					opd_psci_c4_fb[cpu]++;
++					chosen = 1u;
++					r = opd_psci_smc(0xc4000001u, OPD_PSCI_STATE_C4);
++				}
++				__atomic_fetch_and(&opd_psci_idle_mask, ~bit, __ATOMIC_RELEASE);
 +				const uint64_t dt = mach_absolute_time() - now;
 +				if (r == 0) {
 +					if (chosen == 3u) { opd_psci_ss3_cnt[cpu]++; opd_psci_ss3_time[cpu] += dt; }

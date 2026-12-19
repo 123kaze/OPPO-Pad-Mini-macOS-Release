@@ -115,6 +115,7 @@ constexpr uint32_t kWmiCmdVdevStop            = 0x00005006u; // send_vdev_stop_c
 constexpr uint32_t kWmiCmdVdevDown            = 0x00005007u; // send_vdev_down_cmd_tlv @ 0xe8e24
 constexpr uint32_t kWmiCmdVdevSetParam        = 0x00005008u; // send_vdev_set_param_cmd_tlv @ 0xeb068
 constexpr uint32_t kWmiCmdVdevInstallKey      = 0x00005009u; // send_setup_install_key_cmd_tlv @ 0xee930
+constexpr uint32_t kWmiCmdVdevSetWmmParams    = 0x0000500du; // WMI_VDEV_SET_WMM_PARAMS_CMD (stock seq 971)
 constexpr uint32_t kWmiCmdVdevTsfTstampAction = 0x00005012u; // send_vdev_tsf_tstamp_action_cmd_tlv @ 0xfedc4
 constexpr uint32_t kWmiCmdPeerCreate          = 0x00006001u; // send_peer_create_cmd_tlv @ 0xe9d08
 constexpr uint32_t kWmiCmdPeerDelete          = 0x00006002u; // send_peer_delete_cmd_tlv @ 0xe94c8
@@ -123,6 +124,10 @@ constexpr uint32_t kWmiCmdPeerAssoc           = 0x00006005u; // send_peer_assoc_
 constexpr uint32_t kWmiCmdPeerMultiReoSetup   = 0x00006026u; // send_peer_multi_rx_reorder_queue_setup_cmd_tlv @ 0xf7408
 constexpr uint32_t kWmiCmdMgmtTxSend          = 0x00007008u; // send_mgmt_cmd_tlv @ 0xed538
 constexpr uint32_t kWmiCmdOffchanDataTxSend   = 0x00007009u; // send_offchan_data_tx_cmd_tlv @ 0xed7b0
+constexpr uint32_t kWmiCmdStaPowersaveMode    = 0x00009001u; // WMI_STA_POWERSAVE_MODE_CMD (stock seq 1437)
+constexpr uint32_t kWmiCmdStaPowersaveParam   = 0x00009002u; // WMI_STA_POWERSAVE_PARAM_CMD (stock seq 1429-1436)
+constexpr uint32_t kWmiCmdStaKeepalive        = 0x0001c005u; // send_set_sta_keep_alive_cmd_tlv @ 0x5dc8f4
+constexpr uint32_t kWmiCmdDbglogCfg           = 0x0001d003u; // send_dbglog_cmd_tlv @ 0xeaf64
 constexpr uint32_t kWmiCmdSetCurrentCountry   = 0x0003a001u; // send_set_country_cmd_tlv @ 0xfb314
 constexpr uint32_t kWmiCmdSetInitCountry      = 0x0003a004u; // send_user_country_code_cmd_tlv @ 0xfb5a0
 
@@ -180,9 +185,15 @@ constexpr uint16_t kTlvPeerDeleteFixed        = 0x0062u;
 constexpr uint16_t kTlvPeerSetParamFixed      = 0x0064u;
 constexpr uint16_t kTlvPeerAssocFixed         = 0x0065u;
 constexpr uint16_t kTlvVhtRateSet             = 0x0066u;
+constexpr uint16_t kTlvStaPsModeFixed         = 0x006cu;
+constexpr uint16_t kTlvStaPsParamFixed        = 0x006du;
 constexpr uint16_t kTlvWowHostWakeupFixed     = 0x0078u;
+constexpr uint16_t kTlvStaKeepaliveFixed      = 0x007fu;
+constexpr uint16_t kTlvStaKeepaliveArpResp    = 0x0080u;
 constexpr uint16_t kTlvRequestStatsFixed      = 0x008fu;
 constexpr uint16_t kTlvPdevSetBaseMacaddrFixed= 0x00acu;
+constexpr uint16_t kTlvDbglogCfgFixed         = 0x00beu;
+constexpr uint16_t kTlvWmmParams              = 0x00c7u;
 constexpr uint16_t kTlvPdevGetTempFixed       = 0x0156u;
 constexpr uint16_t kTlvVdevTsfTstampActionFixed = 0x018au;
 constexpr uint16_t kTlvVdevTsfReportFixed     = 0x018bu;
@@ -434,37 +445,40 @@ inline uint32_t buildWmiStartScanCmd(uint8_t *out, uint32_t cap,
                                      uint32_t scanId, uint32_t vdevId,
                                      const uint32_t *freqs, uint32_t numFreqs,
                                      const uint8_t *targetSsid = nullptr, uint8_t targetSsidLen = 0u,
-                                     bool passive = false) {
+                                     bool passive = false, bool connected = false) {
     const uint32_t numSsids = (targetSsid && targetSsidLen > 0u && targetSsidLen <= 32u) ? 1u : 0u;
     const uint32_t total = 0xccu + numFreqs * 4u + numSsids * 36u + 8u;
     if (cap < total) return 0u;
     memset(out, 0, total);
+    const bool connActive = connected && !passive;
     wrLe32(out + 0x00u, makeTlvHdr(kTlvStartScanFixed, 0xa8u));
     wrLe32(out + 0x04u, scanId);
     wrLe32(out + 0x08u, 1u);
     wrLe32(out + 0x0cu, vdevId);
-    wrLe32(out + 0x10u, 2u);      // HIGH priority
+    wrLe32(out + 0x10u, connActive ? 1u : 2u); // stock seq 2224: prio=1 when connected, 2 (HIGH) cold
     wrLe32(out + 0x14u, 0x01ffu); // notify all scan events
-    // Stock wifi_live_state.txt: gActiveMaxChannelTime=60, active_max_channel_time_2g=80, gPassiveMaxChannelTime=110
-    wrLe32(out + 0x18u, passive ? 200u : 60u);  // dwell_time_active
-    wrLe32(out + 0x1cu, passive ? 200u : 110u); // dwell_time_passive
-    wrLe32(out + 0x20u, 25u);
-    wrLe32(out + 0x24u, 50u);
-    wrLe32(out + 0x28u, passive ? 0u : 20u);
-    wrLe32(out + 0x30u, 25u);
-    wrLe32(out + 0x34u, 12000u);  // max_scan_time
+    // Stock wifi_live_state.txt: cold active=60/80(2G), passive=110; connected seq 2224: active=40, rest=50..100
+    wrLe32(out + 0x18u, passive ? 200u : (connActive ? 40u : 60u));  // dwell_time_active
+    wrLe32(out + 0x1cu, passive ? 200u : 110u);                      // dwell_time_passive
+    wrLe32(out + 0x20u, connActive ? 50u : 25u);                     // min_rest_time
+    wrLe32(out + 0x24u, connActive ? 100u : 50u);                    // max_rest_time
+    wrLe32(out + 0x28u, passive ? 0u : 20u);                         // repeat_probe_time
+    wrLe32(out + 0x30u, 25u);                                        // idle_time
+    wrLe32(out + 0x34u, connActive ? 30000u : 12000u);               // max_scan_time
     // Stock send_scan_start_cmd_tlv @ 0xec640..0xeca30 (verified at 4 .ko sites):
     //   bit 0 (0x0001) = WMI_SCAN_FLAG_PASSIVE (0xec644: and w8, w8, #0x1)
     //   bit 1 (0x0002) = BCAST_PROBE_REQ, bit 2 (0x0004) = CCK, bit 3 (0x0008) = OFDM,
-    //   bit 5 (0x0020) = FILTER_PROBE_REQ, bit 10 (0x0400) = TPC_IE, bit 11 (0x0800) = DS_IE
-    const uint32_t ctrlFlags = passive ? 0x00000001u : (numSsids ? 0x00000c2cu : 0x00000c2eu);
+    //   bit 5 (0x0020) = FILTER_PROBE_REQ, bit 10 (0x0400) = TPC_IE, bit 11 (0x0800) = DS_IE,
+    //   bits 23:21 (0x00800000 = 4<<21) = adaptive_dwell_config STATIC (seq 2224: 0x00800c2e)
+    uint32_t ctrlFlags = passive ? 0x00000001u : (numSsids ? 0x00000c2cu : 0x00000c2eu);
+    if (connActive) ctrlFlags |= 0x00800000u;
     wrLe32(out + 0x3cu, ctrlFlags);
     wrLe32(out + 0x44u, numFreqs);
     wrLe32(out + 0x48u, 1u);      // num_bssid (broadcast)
     wrLe32(out + 0x4cu, numSsids);
     wrLe32(out + 0x54u, passive ? 0u : 2u); // n_probes
-    wrLe32(out + 0x90u, passive ? 200u : 80u);  // dwell_time_active_2g (send_scan_start_cmd_tlv @ 0xec6e0)
-    wrLe32(out + 0xa0u, passive ? 200u : 110u); // dwell_time_passive_2g (send_scan_start_cmd_tlv @ 0xec6f0)
+    wrLe32(out + 0x90u, passive ? 200u : (connActive ? 40u : 80u));  // dwell_time_active_2g (send_scan_start_cmd_tlv @ 0xec6e0)
+    wrLe32(out + 0xa0u, passive ? 200u : 110u);                      // dwell_time_passive_2g (send_scan_start_cmd_tlv @ 0xec6f0)
 
     uint32_t pos = 0xacu;
     // TLV1: chan_list
@@ -1108,6 +1122,74 @@ inline bool parseWmiDiagContainerNext(const uint8_t *tlvs, uint32_t tlvLen,
     out->payload    = base + cursor + 12u;
     cursor += 12u + plen;
     return true;
+}
+
+// ---- WMI_VDEV_SET_WMM_PARAMS_CMD (0x500d, 124 B, stock_trace.jsonl seq 971) ----
+// Outer TLV 0x00c7 len=120: vdev_id + 4x wmi_wmm_vparams (TLV 0x00c7 len=24) for BE/BK/VI/VO.
+inline uint32_t buildWmiVdevSetWmmParamsCmd(uint8_t out[124], uint32_t vdevId) {
+    static constexpr uint32_t kTxop[4] = { 0u, 0u, 0x5eu, 0x2fu }; // BE, BK, VI, VO
+    memset(out, 0, 124u);
+    wrLe32(out + 0x00u, makeTlvHdr(kTlvWmmParams, 0x78u));
+    wrLe32(out + 0x04u, vdevId);
+    for (uint32_t ac = 0u; ac < 4u; ++ac) {
+        const uint32_t off = 0x08u + ac * 0x1cu;
+        wrLe32(out + off + 0x00u, makeTlvHdr(kTlvWmmParams, 0x18u));
+        wrLe32(out + off + 0x04u, 3u);         // cwmin
+        wrLe32(out + off + 0x08u, 7u);         // cwmax
+        wrLe32(out + off + 0x0cu, 2u);         // aifs
+        wrLe32(out + off + 0x10u, kTxop[ac]);  // txoplimit
+        wrLe32(out + off + 0x14u, 0u);         // acm
+        wrLe32(out + off + 0x18u, 0u);         // no_ack
+    }
+    return 124u;
+}
+
+// ---- WMI_STA_POWERSAVE_PARAM_CMD (0x9002, 16 B, stock seq 1429-1436) ----
+inline uint32_t buildWmiStaPsParamCmd(uint8_t out[16], uint32_t vdevId, uint32_t paramId, uint32_t val) {
+    wrLe32(out + 0x00u, makeTlvHdr(kTlvStaPsParamFixed, 0x0cu));
+    wrLe32(out + 0x04u, vdevId);
+    wrLe32(out + 0x08u, paramId);
+    wrLe32(out + 0x0cu, val);
+    return 16u;
+}
+
+// ---- WMI_STA_POWERSAVE_MODE_CMD (0x9001, 12 B, stock seq 1437) ----
+inline uint32_t buildWmiStaPsModeCmd(uint8_t out[12], uint32_t vdevId, uint32_t mode) {
+    wrLe32(out + 0x00u, makeTlvHdr(kTlvStaPsModeFixed, 0x08u));
+    wrLe32(out + 0x04u, vdevId);
+    wrLe32(out + 0x08u, mode); // 1=enable, 0=disable
+    return 12u;
+}
+
+// ---- WMI_STA_KEEPALIVE_CMD (0x1c005, 40 B, send_set_sta_keep_alive_cmd_tlv @ 0x5dc8f4) ----
+// method: 1 = WMI_KEEPALIVE_NULL_FRAME, 5 = WMI_KEEPALIVE_MGMT_FRAME (0x50..).
+inline uint32_t buildWmiStaKeepaliveCmd(uint8_t out[40], uint32_t vdevId,
+                                        uint32_t method, uint32_t intervalSec) {
+    memset(out, 0, 40u);
+    wrLe32(out + 0x00u, makeTlvHdr(kTlvStaKeepaliveFixed, 0x10u));
+    wrLe32(out + 0x04u, vdevId);
+    wrLe32(out + 0x08u, intervalSec != 0u ? 1u : 0u);
+    wrLe32(out + 0x0cu, (method == 2u || method == 4u || method == 5u) ? method : 1u);
+    wrLe32(out + 0x10u, intervalSec);
+    wrLe32(out + 0x14u, makeTlvHdr(kTlvStaKeepaliveArpResp, 0x10u));
+    return 40u;
+}
+
+// ---- WMI_DBGLOG_CFG_CMD (0x1d003, 80 B, send_dbglog_cmd_tlv @ 0xeaf64) ----
+inline uint32_t buildWmiDbglogCfgCmd(uint8_t out[0x50], uint32_t cfgId, uint32_t val,
+                                     const uint32_t *bitmap = nullptr, uint32_t bitmapWords = 0u) {
+    memset(out, 0, 0x50u);
+    wrLe32(out + 0x00u, makeTlvHdr(kTlvDbglogCfgFixed, 0x08u));
+    wrLe32(out + 0x04u, cfgId);
+    wrLe32(out + 0x08u, val);
+    wrLe32(out + 0x0cu, makeTlvHdr(kTlvArrayUint32, 0x40u));
+    if (bitmap && bitmapWords > 0u) {
+        const uint32_t n = bitmapWords > 16u ? 16u : bitmapWords;
+        for (uint32_t i = 0u; i < n; ++i) {
+            wrLe32(out + 0x10u + i * 4u, bitmap[i]);
+        }
+    }
+    return 0x50u;
 }
 
 } // namespace opd2515_wmi

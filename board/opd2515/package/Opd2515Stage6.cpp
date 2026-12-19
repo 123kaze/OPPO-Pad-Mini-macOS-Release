@@ -3125,6 +3125,9 @@ int cmdS6(const char *line) {
                strcmp(arg, "wifi dp") == 0 || strncmp(arg, "wifi dp ", 8) == 0 ||
                strcmp(arg, "wifi trace") == 0 || strncmp(arg, "wifi trace ", 11) == 0 ||
                strcmp(arg, "wifi diag") == 0 || strncmp(arg, "wifi diag ", 10) == 0 ||
+               strcmp(arg, "wifi ps") == 0 || strncmp(arg, "wifi ps ", 8) == 0 ||
+               strncmp(arg, "wifi keepalive ", 15) == 0 ||
+               strcmp(arg, "wifi recover") == 0 ||
                strncmp(arg, "wifi pdev ", 10) == 0 || strncmp(arg, "wifi vdev ", 10) == 0 ||
                strncmp(arg, "wifi reg ", 9) == 0 || strncmp(arg, "wifi country ", 13) == 0 ||
                strncmp(arg, "wifi hwmode ", 12) == 0 || strncmp(arg, "wifi ant ", 9) == 0 ||
@@ -3228,6 +3231,15 @@ extern "C" bool opd2515_wifi_get_hw(struct Opd2515WifiHwInfo *out) {
     out->dmaSize   = gWifiSmmu.live ? kWifiDmaSize : 0u;
     out->inMission = gWifiInMission;
     return gWifiSmmu.live && gWifiInMission && gWifiBarAddr != 0u;
+}
+
+// Serialize runtime recovery with manual Stage 6 firmware operations.
+extern "C" bool opd2515_wifi_claim_recovery(void) {
+    return __atomic_exchange_n(&gS6Busy, 1u, __ATOMIC_ACQ_REL) == 0u;
+}
+
+extern "C" void opd2515_wifi_release_recovery(void) {
+    __atomic_store_n(&gS6Busy, 0u, __ATOMIC_RELEASE);
 }
 
 extern "C" bool opd2515_wifi_ensure_mission(void) {

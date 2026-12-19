@@ -26,6 +26,7 @@
 > **关键提醒（脱线双系统用户必看）**：
 > - 升级 `p17 unixnu_esp` 时，请同时替换 `EFI/UniXNU/Drivers/DarwinBoot.efi`（`prepare_esp_upgrade.py` 仅处理 5 个内核组件与 `unixnu.toml`，下方步骤 B.4 已包含替换命令）。
 > - 从 **`v0.1.0`** 跨版升级时，请务必保留 `--existing-toml` 以同步更新 `unixnu.toml` 的 `args`（从 `v0.2.0` / `v0.2.1` 升级时脚本会显示 `args` 无差异）。
+> - **存量旧 Data 分区修复 `xcode-select --install` / `.pkg` 安装（Issue #4，含 `0030` 补丁的内核）**：因 SIP 开启时 `rootless.conf` 会阻止用户态替换 `/Library/Apple` 软链，包含 `0030` 的内核会在早期启动（`native_owner_macos_data_prepare`）中**自动、幂等地**将旧版 `/System/Volumes/Data/Library/Apple` 软链拆分为与新版 Data seed 一致的目录布局（`Extensions` / `LaunchAgents` / `LaunchDaemons` / `Receipts` 实体化为真实目录，总计约 `2.2 MiB`，避免 `kernelmanagerd` 因 `Extensions` 为软链报 `ENOTDIR`；`InstallerSandboxes` 为可写实体目录；其余大体积只读目录 `Library` / `usr` / `CoreServices` / `PrivateFrameworks` 仍保持软链指向只读模板）。升级进桌面后可执行 `bash tools/tablet/opd-materialize-library-apple.sh --check` 确认返回 `OK`（如需在关闭 SIP / 恢复环境下离线完整实体化副本，亦可运行 `sudo bash tools/tablet/opd-materialize-library-apple.sh`）。
 
 ---
 

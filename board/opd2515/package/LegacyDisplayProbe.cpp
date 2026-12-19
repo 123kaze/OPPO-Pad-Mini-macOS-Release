@@ -271,6 +271,7 @@ volatile uint32_t native_legacy_vsync_events[6];
 volatile uint32_t native_legacy_vsync_hz;
 volatile uint32_t native_legacy_v_display;
 volatile uint64_t opd2515_ui_swap_abs;
+volatile uint64_t opd2515_ui_fast_swap_abs;
 extern "C" void opd2515_psci_idle_set_ui_until(uint64_t abs_deadline);
 
 void native_legacy_vsync_observed(unsigned event, unsigned hz) {
@@ -283,9 +284,26 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
         native_legacy_swap_accepted_count = native_legacy_swap_accepted_count + 1;
         const uint64_t nowAbs = mach_absolute_time();
         __atomic_store_n(&opd2515_ui_swap_abs, nowAbs, __ATOMIC_RELEASE);
-        uint64_t uiHold = 0ULL;
-        nanoseconds_to_absolutetime(120ULL * NSEC_PER_MSEC, &uiHold);
-        opd2515_psci_idle_set_ui_until(nowAbs + uiHold);
+        // Only mark fast-swap / suppress PSCI C4 on sustained high-cadence swaps (>= ~55 Hz, e.g. scrolling/120Hz bench),
+        // so low-rate background animations (4-30 Hz Electron/cursor) never mask all 8 cores' C4 residency.
+        static uint64_t sPrevSwapAbs = 0ULL;
+        static uint32_t sFastSwapStreak = 0u;
+        uint64_t deltaNs = 0ULL;
+        if (sPrevSwapAbs != 0ULL && nowAbs > sPrevSwapAbs) {
+            absolutetime_to_nanoseconds(nowAbs - sPrevSwapAbs, &deltaNs);
+        }
+        sPrevSwapAbs = nowAbs;
+        if (deltaNs > 0ULL && deltaNs <= 18ULL * NSEC_PER_MSEC) {
+            if (sFastSwapStreak < 16u) sFastSwapStreak++;
+            if (sFastSwapStreak >= 3u) {
+                __atomic_store_n(&opd2515_ui_fast_swap_abs, nowAbs, __ATOMIC_RELEASE);
+                uint64_t uiHold = 0ULL;
+                nanoseconds_to_absolutetime(20ULL * NSEC_PER_MSEC, &uiHold);
+                opd2515_psci_idle_set_ui_until(nowAbs + uiHold);
+            }
+        } else {
+            sFastSwapStreak = 0u;
+        }
     } else {
         native_legacy_swap_rejected_count = native_legacy_swap_rejected_count + 1;
         native_legacy_rej_reason = reason;

@@ -121,6 +121,14 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "gpu-addon",
                 "/Library/GPUBundles",
             ],
+            "0030-opd2515-rosv-shared-space-and-iokit-volgroup.patch": [
+                "native_union_apply_data_space",
+                "native_union_get_paired_bsd_names",
+                "native_rosv_copy_property",
+                "native_rosv_wrap_child_iterator",
+                "native_rosv_volgroup_excluded_proc",
+                "native_owner_macos_materialize_library_apple",
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")

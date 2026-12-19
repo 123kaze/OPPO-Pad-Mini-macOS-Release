@@ -32,7 +32,7 @@
 > **Not remote desktop. Not VNC. Not an emulator. Not a skin.**  
 > This is **native ARM64e macOS 27.3 (Golden Gate `26C5035r`)** running bare-metal on **Qualcomm Snapdragon 8 Gen 5 (SM8845P / 8-core Oryon) + Adreno 829 Metal GPU + 306 GiB UFS 4.0** — featuring **60/90/120/144Hz true OLED refresh switching**, **native AirDrop**, **AV1 10-bit 600fps hardware decoding**, **a complete iPadOS-inspired Liquid Glass touch / virtual keyboard / auto-rotation / PIN & pattern lockscreen suite**, and **untethered, lossless Android ↔ macOS dual-boot**.
 
-[AI One-Sentence Boot](#ai-agent-one-sentence-auto-boot) · [Downgrade, Unlock & Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [First-Time Setup (0→1)](docs/FIRST_TIME_INSTALL.md) · [Safe Upgrade (→v0.2.4)](docs/UPGRADE_GUIDE.md) · [Daily Boot](docs/BOOT_GUIDE.md) · [Untethered Dual-Boot](docs/DUALBOOT_GUIDE.md) · [Build from Source](docs/BUILD_FROM_SOURCE.md) · [Risk Warning](#risk-warning-and-disclaimer) · [SHA-256 Checksums](releases/SHA256SUMS.txt)
+[AI One-Sentence Boot](#ai-agent-one-sentence-auto-boot) · [Downgrade, Unlock & Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [First-Time Setup (0→1)](docs/FIRST_TIME_INSTALL.md) · [Safe Upgrade (→v0.2.5)](docs/UPGRADE_GUIDE.md) · [Daily Boot](docs/BOOT_GUIDE.md) · [Untethered Dual-Boot](docs/DUALBOOT_GUIDE.md) · [Build from Source](docs/BUILD_FROM_SOURCE.md) · [Risk Warning](#risk-warning-and-disclaimer) · [SHA-256 Checksums](releases/SHA256SUMS.txt)
 
 </div>
 
@@ -52,8 +52,8 @@ Clone this repository, open it in **Claude Code / Codex / Cursor / Antigravity /
 - **3. Deploy Untethered Lossless Dual-Boot**:
   > Please strictly follow `AGENTS.md` and `docs/DUALBOOT_GUIDE.md`: first run the read-only prerequisite check and full offline backup of the GPT and `efisp`, show me the exact partition plan and 1-minute rollback procedure for my explicit approval, and only after I confirm help me deploy the untethered `0700` FAT32 dual-boot setup.
 
-- **4. Safely Upgrade from `v0.1.0`–`v0.2.3` to `v0.2.4` (Keeps `SHNGROOT` & All `306 GiB` Data)**:
-  > Please strictly follow `AGENTS.md` and `docs/UPGRADE_GUIDE.md`, and NEVER pass `--init-data`. First verify and decompress the `v0.2.4` image and run a zero-write RAM-only canary boot; if I already have `p17 unixnu_esp` dual-boot, back up `unixnu_esp` first and use `scripts/prepare_esp_upgrade.py` to stage all 5 kernel payload files into the `next` slot (keeping `stable` untouched; also replace `DarwinBoot.efi` if upgrading from `v0.2.1` or earlier), asking for my explicit confirmation before writing or promoting; finally update companion apps as needed (`OPDTouchControl.app` with black-box diagnostics, optional `opd-colorspace` Display P3 LaunchDaemon, and optional `OPDInputMethod.app.tar.zst` from GitHub Release Assets) and verify.
+- **4. Safely Upgrade from `v0.1.0`–`v0.2.4` to `v0.2.5` (Keeps `SHNGROOT` & All `306 GiB` Data)**:
+  > Please strictly follow `AGENTS.md` and `docs/UPGRADE_GUIDE.md`, and NEVER pass `--init-data`. First verify and decompress the `v0.2.5` image and run a zero-write RAM-only canary boot; if I already have `p17 unixnu_esp` dual-boot, back up `unixnu_esp` first and use `scripts/prepare_esp_upgrade.py` to stage all 5 kernel payload files into the `next` slot (keeping `stable` untouched; also replace `DarwinBoot.efi` if upgrading from `v0.2.1` or earlier), asking for my explicit confirmation before writing or promoting; finally update companion apps as needed (`OPDTouchControl.app` with black-box diagnostics, optional `opd-colorspace` Display P3 LaunchDaemon, and optional `OPDInputMethod.app.tar.zst` from GitHub Release Assets) and verify.
 
 ---
 
@@ -203,7 +203,7 @@ All release binaries are covered by SHA-256 verification ([releases/SHA256SUMS.t
 
 | Path | Size | Description |
 |---|---:|---|
-| [`releases/opd2515-macos-27.3-boot.img.zst`](releases/opd2515-macos-27.3-boot.img.zst) | ~44.8 MiB | **Full Header v0 RAMDisk boot image (v0.2.4)** (`184 MiB` decompressed) with native 120Hz zero-throttle thermal & `AdrenoMetal` Phase 3 graphics stack optimizations, Wi-Fi WPSS self-recovery + WPA3 SAE + CoreLocation + RX BA REO/HE80, ROSV shared space & CLT/`.pkg` fix (#4), USB-C Host/OTG foundation, PSCI CL5 LPM foundation, and 512 KiB `klog` diagnostic ring |
+| [`releases/opd2515-macos-27.3-boot.img.zst`](releases/opd2515-macos-27.3-boot.img.zst) | ~44.8 MiB | **Full Header v0 RAMDisk boot image (v0.2.5)** (`184 MiB` decompressed) adding native macOS OLED brightness slider (#8), true panel DSI ULPS sleep & lock-screen pacing (#9, with responsive power-key wake & 3s lock-transition grace fix), and 3rd-party USB-PD PPS dual-CP direct charge + Fixed 9V/12V fallback (#14), plus all `v0.2.4` 120Hz thermal/graphics, Wi-Fi & ROSV #4 improvements |
 | [`releases/efi/UniXNU.efi`](releases/efi/UniXNU.efi) | 109 KiB | Untethered pure-UFS dual-boot EFI loader (with RAMDisk-first priority patch) |
 | [`releases/efi/DarwinBoot.efi`](releases/efi/DarwinBoot.efi) | 50 KiB | **Updated (v0.2.2)** DarwinBoot AArch64 EFI driver (adds patch `0002` to initialize Qualcomm UEFI USB controller on direct UFS cold boot) |
 | [`releases/efi/unixnu.toml.template`](releases/efi/unixnu.toml.template) | 1.5 KiB | Dual-kernel fallback menu template (`Stable` + `Next / Canary`) |

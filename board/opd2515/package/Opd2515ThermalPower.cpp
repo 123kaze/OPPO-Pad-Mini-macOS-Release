@@ -32,6 +32,7 @@
 
 using namespace opd2515_power;
 extern "C" int opd2515_buttons_is_screen_off(void);
+extern "C" int opd2515_buttons_is_sleep_paced(void);
 
 typedef struct processor *processor_t;
 #define OPD_PROCESSOR_NULL ((processor_t)0)
@@ -760,6 +761,7 @@ static void govTickOnce() {
                                      (hidAbs   != 0ULL && absDeltaMs(nowAbs, hidAbs)   < 400ULL);
         const bool fastSwapActive  = (fastSwapAbs != 0ULL && absDeltaMs(nowAbs, fastSwapAbs) < 60ULL);
         const bool off             = opd2515_buttons_is_screen_off() != 0;
+        const bool pacedOff        = opd2515_buttons_is_sleep_paced() != 0;
         const bool swapBoostOn     = (__atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u);
         const bool uiActive        = !off && (inputActive || (fastSwapActive && swapBoostOn));
         const bool swapMaskOn      = (__atomic_load_n(&opd2515_ui_swap_mask, __ATOMIC_ACQUIRE) != 0u);
@@ -781,9 +783,9 @@ static void govTickOnce() {
                     if (midx < effShellCap) effShellCap = midx;
                 }
             }
-            gGov.cfg[d].allowBoost = !off && (d == 1u) && turbo && !allCoreHot;
+            gGov.cfg[d].allowBoost = !pacedOff && (d == 1u) && turbo && !allCoreHot;
             const uint32_t tceil = screenOffCeiling(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
-                thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx, off);
+                thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx, pacedOff);
             const uint32_t prev  = gGov.dom[d].curIdx;
             const uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                                               gGov.cfg[d], gGov.dom[d],

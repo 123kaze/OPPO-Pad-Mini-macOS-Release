@@ -391,6 +391,7 @@ nld_patches = [
         'extern void opd2515_fb_perf_on_latch(uint64_t latchUs, uint32_t fenceWaitUs, uint32_t latchUsDur, uint64_t contentHash, bool pendingTimeout, bool readErr);\n'
         'extern void opd2515_fb_notify_blank_suppressed(void);\n'
         'extern int opd2515_buttons_is_screen_off(void);\n'
+        'extern int opd2515_buttons_is_sleep_paced(void);\n'
         'extern bool opd2515_gpu_agx_up(void);\n'
         'extern bool opd2515_dpu_direct_start(void);\n'
         'extern bool opd2515_dpu_flip(uint32_t iova, uint32_t stride);\n'
@@ -441,25 +442,25 @@ nld_patches = [
         '''    void tryStageNext() {
         // All three direct-scanout entry points share this check. A staged
         // frame would otherwise skip the screen-off pacing in kickOnce().
-        if(opd2515_buttons_is_screen_off())return;''',
+        if(opd2515_buttons_is_sleep_paced())return;''',
     ),
     (
         '    void armLatchTimer(bool initial) {',
         '''    void armLatchTimer(bool initial) {
         // With DSI asleep a flush can stay pending for the entire 50 ms
         // latch window. Keep the existing deadline and completion checks.
-        if(initial && latchTimer && opd2515_buttons_is_screen_off() &&
+        if(initial && latchTimer && opd2515_buttons_is_sleep_paced() &&
            latchTimer->setTimeoutUS(44000)==kIOReturnSuccess)return;''',
     ),
     (
         '        native_legacy_retirement_observed(this);',
-        '''        sleepRetiredUs=opd2515_buttons_is_screen_off()?nowUs():0;
+        '''        sleepRetiredUs=opd2515_buttons_is_sleep_paced()?nowUs():0;
         native_legacy_retirement_observed(this);''',
     ),
     (
         '        if(!surface) {',
         '''        if(surface && sleepFrameTimer && sleepRetiredUs) {
-            const auto waitUs=opd2515_disp::screenOffDelayUs(opd2515_buttons_is_screen_off(),sleepRetiredUs,nowUs());
+            const auto waitUs=opd2515_disp::screenOffDelayUs(opd2515_buttons_is_sleep_paced(),sleepRetiredUs,nowUs());
             if(waitUs && sleepFrameTimer->setTimeoutUS(opd2515_disp::screenOffTimerUs(waitUs))==kIOReturnSuccess)return;
             sleepRetiredUs=0;
         }

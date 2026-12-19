@@ -32,6 +32,7 @@
 
 extern "C" void opd2515_backlight_publish(int pct);
 extern "C" int opd2515_buttons_is_screen_off(void);
+extern "C" int opd2515_buttons_is_sleep_paced(void);
 
 extern "C" {
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
@@ -1193,6 +1194,12 @@ bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
 
 bool opd2515_dpu_flushed(void) {
     if (!gDir.live || !gDir.mdss) return true;
+    // While panel is in DSI ULPS during the initial 3 s lock-transition grace window,
+    // DPU scanout is halted (no TE to clear CTL_FLUSH), so retire immediately to let
+    // SACSwitchToLoginWindow() + OPDUnlockPlugin render the lock UI before wake.
+    if (__atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE) != 0u && !opd2515_buttons_is_sleep_paced()) {
+        return true;
+    }
     return (mmioRd32(gDir.mdss, kCtl0FlushOff) & kFlushMask) == 0u;
 }
 

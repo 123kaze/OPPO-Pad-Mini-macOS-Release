@@ -19,6 +19,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
@@ -79,6 +80,7 @@ enum PwrMode : uint32_t {
     kPwrBl     = 4, // Cycle OLED brightness
 };
 volatile uint32_t gScreenOff = 0;
+volatile uint64_t gScreenOffSinceAbs = 0ULL;
 IOLock *gScreenLock = nullptr;
 volatile uint32_t gSavedKeepalive = 45u;
 
@@ -248,6 +250,7 @@ uint32_t readLiveMask(uint8_t &ponSts, uint8_t &gpioSts, int &rcPon, int &rcGpio
 
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern "C" int  opd2515_buttons_is_screen_off(void);
+extern "C" int  opd2515_buttons_is_sleep_paced(void);
 
 void applyScreenOffState(bool wantOff, const char *reason) {
     // Hall and power events come from different threads. Complete one DSI
@@ -260,6 +263,7 @@ void applyScreenOffState(bool wantOff, const char *reason) {
     if (wantOff) {
         uint32_t ka = opd2515_kbd_get_keepalive();
         if (ka > 0) __atomic_store_n(&gSavedKeepalive, ka, __ATOMIC_RELEASE);
+        __atomic_store_n(&gScreenOffSinceAbs, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_store_n(&gScreenOff, 1u, __ATOMIC_RELEASE);
         opd2515_kbd_set_keepalive(0u);
         bool usedUnlockAction = (opd2515_touch_ctrl_active() != 0);
@@ -395,9 +399,17 @@ void buttonPollThread(void *, wait_result_t) {
             gBtn.pressMask = stableMask;
             handleButtonTransition(prev, stableMask, comboUsed);
         }
-        const bool sleeping = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u) ||
-                              (opd2515_lpm_is_sleeping() != 0);
-        IOSleep(sleeping ? 150u : 25u);
+        const bool lpmSleep = (opd2515_lpm_is_sleeping() != 0);
+        const bool screenOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
+        uint32_t pollMs = 25u;
+        if (candMask != stableMask) {
+            pollMs = 15u; // Fast debounce confirmation once any edge is seen
+        } else if (lpmSleep) {
+            pollMs = 150u; // B5 LPM sleep benchmark backoff
+        } else if (screenOff) {
+            pollMs = 30u; // Responsive enough to catch short ~50-120ms power taps while screen is off
+        }
+        IOSleep(pollMs);
     }
     opd2515_hid_consumer_set(0);
     __atomic_store_n(&gBtn.running, 0u, __ATOMIC_RELEASE);
@@ -653,6 +665,21 @@ extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason) {
 
 extern "C" int opd2515_buttons_is_screen_off(void) {
     return __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+// Delay aggressive 2 fps lock-screen pacing & 1.2 GHz CPU ceiling for 3 s after
+// power-button screen-off so SACSwitchToLoginWindow() + OPDUnlockPlugin finish
+// rendering the lock UI into the framebuffer while the OLED is dark (prevents
+// flashing the pre-lock desktop on quick wake). Active `pm sleep` paces immediately.
+extern "C" int opd2515_buttons_is_sleep_paced(void) {
+    if (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) == 0u) return 0;
+    if (opd2515_lpm_is_sleeping() != 0) return 1;
+    const uint64_t since = __atomic_load_n(&gScreenOffSinceAbs, __ATOMIC_ACQUIRE);
+    const uint64_t now = mach_absolute_time();
+    if (since == 0ULL || now <= since) return 0;
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(now - since, &ns);
+    return (ns >= 3000ULL * NSEC_PER_MSEC) ? 1 : 0;
 }
 
 extern "C" void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVol) {

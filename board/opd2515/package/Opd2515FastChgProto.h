@@ -110,6 +110,17 @@ static inline bool isValidFixedPdMv(uint32_t mv) {
     return mv == 5000u || mv == 9000u || mv == 12000u;
 }
 
+static inline bool isPdChargerType(uint32_t chgType) {
+    return chgType >= 6u && chgType <= 8u;
+}
+
+enum FastChgMode : uint8_t {
+    kFcModeIdle    = 0,
+    kFcModeSvooc   = 1,
+    kFcModeFixedPd = 2,
+    kFcModePps     = 3,
+};
+
 static inline void putLe32(uint8_t *p, uint32_t v) {
     p[0] = static_cast<uint8_t>(v);
     p[1] = static_cast<uint8_t>(v >> 8);
@@ -1149,6 +1160,220 @@ static inline SafetyReject checkFastChgSafety(bool usbOnline, uint32_t chgType,
     if (cpFaultMask != 0u) return kSafeRejectCpFault;
     if (limitPaused) return kSafeRejectLimitPaused;
     return kSafeOk;
+}
+
+// ============================================================================
+// 7. USB-PD Fixed (9V/12V Buck) & PPS Direct-Charge (Dual SC8547D 2:1 CP) Policy
+// ============================================================================
+constexpr uint32_t kPpsStepMv         = 20u;
+constexpr uint32_t kPpsStepMa         = 50u;
+constexpr uint32_t kPpsHardMaxMv      = 10500u; // >= 2.0V below SC8547D VBUS_OVP (~12.5V)
+constexpr uint32_t kPpsHardMaxMa      = 5000u;  // OPD2515 55W PPS ceiling
+constexpr uint32_t kPpsMinTargetMa    = 1000u;  // below 1.0A IBUS hand back to PMIC buck
+constexpr uint32_t kPpsExitVbatMv     = 4520u;  // CV handoff ceiling to PMIC buck
+constexpr uint32_t kPpsReenterVbatMv  = 4300u;  // re-enter PPS only after real discharge
+constexpr uint32_t kPpsReenterSocPct  = 80u;
+
+// Prevents 3s PPS <-> Fixed-PD bounce loops when OCV relaxes below kPpsExitVbatMv after CV handoff.
+struct PpsHandoffGate {
+    bool latched;
+};
+
+static inline void ppsHandoffOnExit(PpsHandoffGate &g) {
+    g.latched = true;
+}
+
+static inline bool ppsHandoffAllows(PpsHandoffGate &g, uint32_t vbatMv, uint32_t socPct) {
+    if (!g.latched) return true;
+    if (vbatMv <= kPpsReenterVbatMv && socPct < kPpsReenterSocPct) {
+        g.latched = false;
+        return true;
+    }
+    return false;
+}
+
+struct PdSelection {
+    bool     hasPps;
+    uint8_t  ppsIdx;
+    uint16_t ppsMinMv;
+    uint16_t ppsMaxMv;
+    uint16_t ppsMaxMa;
+    bool     hasFixedHv;
+    uint16_t fixedMv;     // 9000 preferred over 12000 for 1S PMIC buck efficiency
+    uint16_t fixedMaxMa;
+};
+
+static inline PdSelection selectBestPdProfile(const uint32_t pdos[kPpsMaxPdos], uint32_t count) {
+    PdSelection sel = {};
+    sel.fixedMv = 5000u;
+    if (!pdos || count == 0u) return sel;
+    const uint32_t n = (count > kPpsMaxPdos) ? kPpsMaxPdos : count;
+    uint16_t best5vMa = 0u, best9vMa = 0u, best12vMa = 0u;
+    bool bestPpsIs11v = false;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (pdos[i] == 0u) continue;
+        const PdoInfo p = decodePdo(pdos[i]);
+        if (p.type == 0u && p.maxMa >= 1000u) {
+            if (p.maxMv == 5000u && p.maxMa > best5vMa) best5vMa = p.maxMa;
+            else if (p.maxMv == 9000u && p.maxMa > best9vMa) best9vMa = p.maxMa;
+            else if (p.maxMv == 12000u && p.maxMa > best12vMa) best12vMa = p.maxMa;
+        } else if (p.type == 3u && p.minMv <= 5000u && p.maxMv >= 10000u && p.maxMa >= 2000u) {
+            // Prefer 11V-class PPS APDO (<= 11.5V hardware cap) over 20V-class APDO.
+            const bool is11v = (p.maxMv <= 11500u);
+            const uint16_t cappedMa = (p.maxMa > kPpsHardMaxMa)
+                ? static_cast<uint16_t>(kPpsHardMaxMa) : p.maxMa;
+            const bool better = !sel.hasPps ||
+                                (is11v && !bestPpsIs11v) ||
+                                (is11v == bestPpsIs11v && cappedMa > sel.ppsMaxMa);
+            if (better) {
+                sel.hasPps = true;
+                sel.ppsIdx = static_cast<uint8_t>(i);
+                sel.ppsMinMv = p.minMv;
+                sel.ppsMaxMv = p.maxMv;
+                sel.ppsMaxMa = cappedMa;
+                bestPpsIs11v = is11v;
+            }
+        }
+    }
+    if (best9vMa > 0u) {
+        sel.hasFixedHv = true;
+        sel.fixedMv = 9000u;
+        sel.fixedMaxMa = (best9vMa > 3000u) ? 3000u : best9vMa;
+    } else if (best12vMa > 0u) {
+        sel.hasFixedHv = true;
+        sel.fixedMv = 12000u;
+        sel.fixedMaxMa = (best12vMa > 3000u) ? 3000u : best12vMa;
+    } else if (best5vMa > 0u) {
+        sel.fixedMv = 5000u;
+        sel.fixedMaxMa = (best5vMa > 3000u) ? 3000u : best5vMa;
+    }
+    return sel;
+}
+
+struct PdBuckPlan {
+    bool     enableCharging; // true -> ensure kPropOutputSusp = 1
+    uint16_t fixedPdMv;      // 5000, 9000, or 12000
+    int32_t  iclUa;          // 1000000..3000000
+    int32_t  fccUa;          // 0..3300000
+    int32_t  fvMv;           // 4130..4490
+};
+
+static inline PdBuckPlan computePdBuckPlan(const PdSelection &sel, int32_t batCentiC,
+                                           bool screenOn, uint32_t armedLevel,
+                                           bool limitPaused) {
+    PdBuckPlan p = {};
+    if (limitPaused || batCentiC < 0 || batCentiC >= 5300) {
+        p.enableCharging = false;
+        p.fixedPdMv = 5000u;
+        p.iclUa = 2000000;
+        p.fccUa = 0;
+        p.fvMv = 4130;
+        return p;
+    }
+    p.enableCharging = true;
+    uint32_t iclMa = (sel.fixedMaxMa >= 1000u) ? sel.fixedMaxMa : 2000u;
+    if (iclMa > 3000u) iclMa = 3000u;
+    if (armedLevel > 0u && armedLevel * 100u < iclMa) {
+        iclMa = (armedLevel * 100u < 1000u) ? 1000u : (armedLevel * 100u);
+    }
+    if (batCentiC >= 4500) {
+        p.fixedPdMv = 5000u;
+        p.iclUa = static_cast<int32_t>((iclMa > 2000u ? 2000u : iclMa) * 1000u);
+        p.fccUa = screenOn ? 1000000 : 2000000;
+        p.fvMv = 4130;
+    } else if (batCentiC >= 4300) {
+        p.fixedPdMv = (armedLevel > 0u && sel.hasFixedHv) ? sel.fixedMv : 5000u;
+        p.iclUa = static_cast<int32_t>(iclMa * 1000u);
+        p.fccUa = screenOn ? 1500000 : 2000000;
+        p.fvMv = 4470;
+    } else if (batCentiC >= 4100) {
+        p.fixedPdMv = (armedLevel > 0u && sel.hasFixedHv) ? sel.fixedMv : 5000u;
+        p.iclUa = static_cast<int32_t>(iclMa * 1000u);
+        p.fccUa = screenOn ? 2000000 : 2500000;
+        p.fvMv = 4470;
+    } else {
+        p.fixedPdMv = (armedLevel > 0u && sel.hasFixedHv) ? sel.fixedMv : 5000u;
+        p.iclUa = static_cast<int32_t>(iclMa * 1000u);
+        p.fccUa = 3300000;
+        p.fvMv = 4490;
+    }
+    return p;
+}
+
+static inline uint32_t ppsAlignMv(uint32_t mv) {
+    return (mv / kPpsStepMv) * kPpsStepMv;
+}
+
+static inline uint32_t ppsAlignMa(uint32_t ma) {
+    return (ma / kPpsStepMa) * kPpsStepMa;
+}
+
+static inline uint32_t ppsClampMv(uint32_t mv, uint32_t floorMv, uint16_t ppsMinMv, uint16_t ppsMaxMv) {
+    uint32_t lo = (ppsMinMv > floorMv) ? static_cast<uint32_t>(ppsMinMv) : floorMv;
+    uint32_t hi = (ppsMaxMv < kPpsHardMaxMv) ? static_cast<uint32_t>(ppsMaxMv) : kPpsHardMaxMv;
+    if (lo > hi) lo = hi;
+    if (mv < lo) mv = lo;
+    if (mv > hi) mv = hi;
+    return ppsAlignMv(mv);
+}
+
+static inline uint32_t ppsComputePrePosMv(uint32_t vbatMv, uint16_t ppsMinMv, uint16_t ppsMaxMv) {
+    const uint32_t want = 2u * vbatMv + 200u;
+    const uint32_t floorMv = (2u * vbatMv > 6400u) ? (2u * vbatMv) : 6400u;
+    return ppsClampMv(want, floorMv, ppsMinMv, ppsMaxMv);
+}
+
+static inline bool ppsIsPrePosReady(uint32_t cpVbusMv, uint32_t vbatMv) {
+    const uint32_t twoVbat = 2u * vbatMv;
+    return cpVbusMv >= (twoVbat + 80u) && cpVbusMv <= (twoVbat + 450u);
+}
+
+static inline uint32_t ppsAdjustPrePosMv(uint32_t curReqMv, uint32_t cpVbusMv, uint32_t vbatMv,
+                                         uint16_t ppsMinMv, uint16_t ppsMaxMv) {
+    const uint32_t targetVbus = 2u * vbatMv + 220u;
+    uint32_t next = curReqMv;
+    if (cpVbusMv < 2u * vbatMv + 80u) {
+        uint32_t diff = targetVbus - cpVbusMv;
+        if (diff > 200u) diff = 200u;
+        if (diff < 40u) diff = 40u;
+        next = curReqMv + diff;
+    } else if (cpVbusMv > 2u * vbatMv + 450u) {
+        uint32_t diff = cpVbusMv - targetVbus;
+        if (diff > 200u) diff = 200u;
+        if (diff < 40u) diff = 40u;
+        next = (curReqMv > diff) ? (curReqMv - diff) : 0u;
+    }
+    return ppsClampMv(next, 6400u, ppsMinMv, ppsMaxMv);
+}
+
+static inline void ppsRegStep(uint32_t curReqMv, uint32_t totalIbusMa, uint32_t targetIbusMa,
+                              uint32_t vbatMv, uint32_t vbatCutoffMv,
+                              uint16_t ppsMinMv, uint16_t ppsMaxMv, uint16_t pdoMaxMa,
+                              uint32_t *outNewReqMv, uint32_t *outNewReqMa) {
+    uint32_t nextMv = curReqMv;
+    if (vbatMv >= vbatCutoffMv) {
+        nextMv = (curReqMv > 40u) ? (curReqMv - 40u) : 0u;
+    } else if (totalIbusMa > targetIbusMa + 350u) {
+        nextMv = (curReqMv > 80u) ? (curReqMv - 80u) : 0u;
+    } else if (totalIbusMa > targetIbusMa + 120u) {
+        nextMv = (curReqMv > 20u) ? (curReqMv - 20u) : 0u;
+    } else if (totalIbusMa + 400u < targetIbusMa && vbatMv + 30u < vbatCutoffMv) {
+        nextMv = curReqMv + 60u;
+    } else if (totalIbusMa + 120u < targetIbusMa && vbatMv + 20u < vbatCutoffMv) {
+        nextMv = curReqMv + 20u;
+    }
+    const uint32_t floorMv = (2u * vbatMv > 6400u) ? (2u * vbatMv) : 6400u;
+    nextMv = ppsClampMv(nextMv, floorMv, ppsMinMv, ppsMaxMv);
+
+    uint32_t maxCap = (pdoMaxMa < kPpsHardMaxMa) ? static_cast<uint32_t>(pdoMaxMa) : kPpsHardMaxMa;
+    uint32_t nextMa = targetIbusMa + 300u;
+    if (nextMa < 1500u) nextMa = 1500u;
+    if (nextMa > maxCap) nextMa = maxCap;
+    nextMa = ppsAlignMa(nextMa);
+    if (nextMa < 1500u && maxCap >= 1500u) nextMa = 1500u;
+
+    if (outNewReqMv) *outNewReqMv = nextMv;
+    if (outNewReqMa) *outNewReqMa = nextMa;
 }
 
 } // namespace opd2515_fastchg

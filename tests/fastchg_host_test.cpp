@@ -410,12 +410,111 @@ static void testThermalCgclTimeCurveAndBuck(void) {
     assert(svoocFilterTemp(tf, 3700, false) == 3700 && tf.offset == 0);   // CP off resets offset
 }
 
+static void testUsbPdAndPpsPolicy(void) {
+    assert(isPdChargerType(6u) && isPdChargerType(7u) && isPdChargerType(8u));
+    assert(!isPdChargerType(0u) && !isPdChargerType(1u) && !isPdChargerType(2u) &&
+           !isPdChargerType(3u) && !isPdChargerType(9u) && !isPdChargerType(13u));
+
+    // 1. Live-captured 100W USB-PD charger (7 PDOs: Fixed 5/9/12/15/20V + PPS 5-11V/5A + PPS 5-20V/5A)
+    const uint32_t live100w[kPpsMaxPdos] = {
+        0x0a01912cu, // 5V 3A
+        0x0002d12cu, // 9V 3A
+        0x0003c12cu, // 12V 3A
+        0x0004b12cu, // 15V 3A
+        0x000641f4u, // 20V 5A
+        0xc8dc3264u, // PPS 5..11V 5A
+        0xc9903264u, // PPS 5..20V 5A
+    };
+    const PdSelection s1 = selectBestPdProfile(live100w, 7u);
+    assert(s1.hasPps && s1.ppsIdx == 5u); // prefers 11V-class APDO over 20V-class APDO!
+    assert(s1.ppsMinMv == 5000u && s1.ppsMaxMv == 11000u && s1.ppsMaxMa == 5000u);
+    assert(s1.hasFixedHv && s1.fixedMv == 9000u && s1.fixedMaxMa == 3000u); // prefers 9V over 12V
+
+    // 2. Fixed-only PD charger (no PPS; 5V/3A, 9V/3A, 15V/3A, 20V/3.25A)
+    const uint32_t fixedOnly[kPpsMaxPdos] = {
+        (100u << 10) | 300u,
+        (180u << 10) | 300u,
+        (300u << 10) | 300u,
+        (400u << 10) | 325u,
+        0u, 0u, 0u
+    };
+    const PdSelection s2 = selectBestPdProfile(fixedOnly, 4u);
+    assert(!s2.hasPps && s2.hasFixedHv && s2.fixedMv == 9000u && s2.fixedMaxMa == 3000u);
+
+    // 3. 12V-only Fixed PD + underspec PPS (max 9V < 10V) -> Fixed 12V, PPS rejected
+    const uint32_t fixed12v[kPpsMaxPdos] = {
+        (100u << 10) | 300u,
+        (240u << 10) | 200u,                                     // 12V 2A
+        (3u << 30) | (90u << 17) | (33u << 8) | 60u,             // PPS 3.3..9V 3A (too low for 2:1 CP!)
+        0u, 0u, 0u, 0u
+    };
+    const PdSelection s3 = selectBestPdProfile(fixed12v, 3u);
+    assert(!s3.hasPps && s3.hasFixedHv && s3.fixedMv == 12000u && s3.fixedMaxMa == 2000u);
+
+    // 4. Empty PDOs -> safe 5V fallback
+    const PdSelection s0 = selectBestPdProfile(nullptr, 0u);
+    assert(!s0.hasPps && !s0.hasFixedHv && s0.fixedMv == 5000u);
+
+    // 5. Buck plan policy (cool / user-capped / warm / hot / 80% limit paused / disarmed)
+    const PdBuckPlan pCool = computePdBuckPlan(s1, 2300, true, 61u, false);
+    assert(pCool.enableCharging && pCool.fixedPdMv == 9000u &&
+           pCool.iclUa == 3000000 && pCool.fccUa == 3300000 && pCool.fvMv == 4490);
+    const PdBuckPlan pArmCap = computePdBuckPlan(s1, 2300, true, 15u, false);
+    assert(pArmCap.enableCharging && pArmCap.fixedPdMv == 9000u && pArmCap.iclUa == 1500000);
+    const PdBuckPlan pWarm = computePdBuckPlan(s1, 4200, true, 61u, false);
+    assert(pWarm.enableCharging && pWarm.fixedPdMv == 9000u && pWarm.fccUa == 2000000 && pWarm.fvMv == 4470);
+    const PdBuckPlan pHot = computePdBuckPlan(s1, 4600, true, 61u, false);
+    assert(pHot.enableCharging && pHot.fixedPdMv == 5000u && pHot.fccUa == 1000000 && pHot.fvMv == 4130);
+    const PdBuckPlan pLim = computePdBuckPlan(s1, 2300, true, 61u, true);
+    assert(!pLim.enableCharging && pLim.fixedPdMv == 5000u && pLim.fccUa == 0);
+    const PdBuckPlan pOff = computePdBuckPlan(s1, 2300, true, 0u, false);
+    assert(pOff.enableCharging && pOff.fixedPdMv == 5000u);
+
+    // 6. PPS pre-positioning & closed-loop voltage-step regulation
+    assert(ppsComputePrePosMv(4000u, 5000u, 11000u) == 8200u);
+    assert(ppsComputePrePosMv(4450u, 5000u, 20000u) == 9100u);
+    assert(ppsComputePrePosMv(5500u, 5000u, 20000u) == kPpsHardMaxMv - (kPpsHardMaxMv % kPpsStepMv)); // hard <= 10.5V
+    assert(!ppsIsPrePosReady(8050u, 4000u)); // too close to 2*VBAT (reverse current risk)
+    assert(ppsIsPrePosReady(8200u, 4000u));  // clean window [8080..8450]
+    assert(!ppsIsPrePosReady(8500u, 4000u)); // too high (inrush risk)
+    assert(ppsAdjustPrePosMv(8200u, 7900u, 4000u, 5000u, 11000u) == 8400u);
+    assert(ppsAdjustPrePosMv(8800u, 8600u, 4000u, 5000u, 11000u) == 8600u);
+
+    uint32_t outMv = 0u, outMa = 0u;
+    // Far below target -> +60mV smooth ramp
+    ppsRegStep(8200u, 1500u, 3000u, 4050u, kPpsExitVbatMv, 5000u, 11000u, 5000u, &outMv, &outMa);
+    assert(outMv == 8260u && outMa == 3300u);
+    // Inside +/-120mA deadband -> hold steady
+    ppsRegStep(8800u, 2950u, 3000u, 4100u, kPpsExitVbatMv, 5000u, 11000u, 5000u, &outMv, &outMa);
+    assert(outMv == 8800u && outMa == 3300u);
+    // Over-current (> +350mA) -> fast -80mV pullback
+    ppsRegStep(9000u, 3450u, 3000u, 4100u, kPpsExitVbatMv, 5000u, 11000u, 5000u, &outMv, &outMa);
+    assert(outMv == 8920u && outMa == 3300u);
+    // Approaching CV cutoff (vbat >= 4520mV) -> step down -40mV
+    ppsRegStep(9300u, 1800u, 3000u, 4525u, kPpsExitVbatMv, 5000u, 11000u, 5000u, &outMv, &outMa);
+    assert(outMv == 9260u);
+    // Hard ceiling clamp <= 10500mV and <= 5000mA even with 20V/5A APDO
+    ppsRegStep(10480u, 2000u, 5000u, 4200u, kPpsExitVbatMv, 5000u, 20000u, 5000u, &outMv, &outMa);
+    assert(outMv <= kPpsHardMaxMv && (outMv % kPpsStepMv) == 0u && outMa == 5000u);
+
+    // 7. CV-handoff hysteresis latch prevents PPS <-> Fixed-PD bounce after OCV relaxation
+    PpsHandoffGate hg = {};
+    assert(ppsHandoffAllows(hg, 4450u, 85u));
+    ppsHandoffOnExit(hg);
+    assert(hg.latched);
+    assert(!ppsHandoffAllows(hg, 4420u, 85u)); // OCV relaxed after CP off -> stays in Fixed PD buck
+    assert(!ppsHandoffAllows(hg, 4280u, 82u)); // SOC still >= 80% -> stays latched
+    assert(!ppsHandoffAllows(hg, 4350u, 75u)); // VBAT still > 4300mV -> stays latched
+    assert(ppsHandoffAllows(hg, 4300u, 79u) && !hg.latched); // real discharge -> re-allows PPS
+}
+
 int main(void) {
     testSoccpFramingAndPdo();
     testWas4783AndSc8547();
     testSuperVoocCodecAndIdent();
     testDualCpAndSafety();
     testThermalCgclTimeCurveAndBuck();
+    testUsbPdAndPpsPolicy();
     printf("fastchg_host_test: ALL PASSED\n");
     return 0;
 }

@@ -385,13 +385,24 @@ static void sampleFastChg(void *, Opd2515SubsysEntryV1 *e) {
     uint8_t active = 0, mOn = 0, sOn = 0;
     int32_t vbus = 0, ibus = 0;
     opd2515_fastchg_get_hwmon(&armed, &active, &mOn, &sOn, &vbus, &ibus);
+    if (active == 2u && (vbus <= 0 || ibus <= 0)) {
+        Opd2515BatteryTelemetry bt = {};
+        opd2515_battery_get_telemetry(&bt);
+        if (bt.usbOnline) {
+            vbus = bt.vbusMv;
+            ibus = bt.ibusMa;
+        }
+    }
     int32_t mw = (vbus > 0 && ibus > 0) ? static_cast<int32_t>((static_cast<int64_t>(vbus) * ibus) / 1000LL) : 0;
     if (active) e->health = OPD_SUBSYS_HEALTH_OK;
     else if (armed > 0u) e->health = OPD_SUBSYS_HEALTH_SLEEP;
     else e->health = OPD_SUBSYS_HEALTH_OFF;
+    const char *label = (active == 1u) ? "SuperVOOC 活跃"
+                      : (active == 2u) ? "PD 快充 活跃"
+                      : (active == 3u) ? "PD-PPS 活跃"
+                      : (armed ? "待命" : "OFF");
     snprintf(e->summary, sizeof(e->summary), "%s · armed=%u.%uA · %d.%dW",
-             active ? "SuperVOOC 活跃" : (armed ? "待命" : "OFF"),
-             armed / 10u, armed % 10u, mw / 1000, (mw % 1000) / 100);
+             label, armed / 10u, armed % 10u, mw / 1000, (mw % 1000) / 100);
     addKvU32(e, "active", active, "");
     addKvDeci(e, "armed", static_cast<int32_t>(armed), "A");
     addKvI32(e, "power", mw, "mW");
@@ -652,7 +663,7 @@ static void registerBuiltins() {
         { "gpu",      "Adreno 829 GPU",     OPD_SUBSYS_CAT_DISPLAY,   0, nullptr, sampleGpu },
         { "display",  "DPU13 OLED 显示",    OPD_SUBSYS_CAT_DISPLAY,   3, nullptr, sampleDisplay },
         { "battery",  "电池与电源",         OPD_SUBSYS_CAT_POWER,    -1, nullptr, sampleBattery },
-        { "fastchg",  "SuperVOOC 快充",     OPD_SUBSYS_CAT_POWER,    -1, nullptr, sampleFastChg },
+        { "fastchg",  "SuperVOOC / PD 快充", OPD_SUBSYS_CAT_POWER,    -1, nullptr, sampleFastChg },
         { "wifi",     "WCN7750 Wi-Fi/AWDL", OPD_SUBSYS_CAT_WIRELESS, 78, nullptr, sampleWifi },
         { "bt",       "WCN7750 蓝牙",       OPD_SUBSYS_CAT_WIRELESS, -1, nullptr, sampleBluetooth },
         { "video",    "Iris 4 视频引擎",    OPD_SUBSYS_CAT_MEDIA,     8, nullptr, sampleVideo },

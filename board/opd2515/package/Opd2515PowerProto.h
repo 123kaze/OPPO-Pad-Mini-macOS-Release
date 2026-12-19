@@ -1144,27 +1144,31 @@ inline uint32_t ddrAutoStep(const DdrAutoConfig &cfg,
 }
 
 // ============================================================================
-// 12. Wave 1 (docs/34 T1.2) CPU-Only Decoupled DDR/LLCC Auto-Scaling (12 ms tick)
+// 12. Wave 1 (docs/34 T1.2) + Wave 4 (T4.2) CPU-Only Decoupled DDR/LLCC Auto-Scaling (12 ms tick)
 //     Addresses docs/33 T-4.2 (+462.9 mW heavy-Metal regression when APPS coupled
 //     DDR voting to uiActive / gpuBusyPct):
-//     - Completely ignores touch/fast-swap (`uiActive`) and does NOT upshift on GPU busy.
+//     - Never upshifts on GPU busy or UI/touch activity (`uiActive`); in fact `uiActive`
+//       explicitly blocks single-core upshifts so 120 Hz Metal / UI frames stay on GMU DDR.
 //     - When GPU is active (`gpuBusyPct >= gpuDeferPct`), APPS defers DDR control to GMU
-//       unless total CPU demand is genuinely multi-core saturated (`sumBusyPm >= 3200`).
-//     - When GPU is quiet (`gpuBusyPct < gpuDeferPct`), sustained single/multi-core CPU
-//       heavy load (`max(perf, prime) >= 850` for 5 ticks = 60 ms) upshifts MC0/SH0 to
-//       16.5 GB/s AB=IB (E3-verified +37.4%..+44.0% CPU STREAM bandwidth).
+//       unless total CPU demand is genuinely multi-core saturated (`sumBusyPm >= 3200` x 5t).
+//     - When GPU is quiet (`gpuBusyPct < gpuDeferPct`), splits into two tracks:
+//       * Multi-core fast track: `sumBusyPm >= 1800` for 5 ticks (60 ms)
+//       * Single-core debounced track: `!uiActive && max(perf, prime) >= 900` for 10 ticks (120 ms)
+//       Upshifts MC0/SH0 to 16.5 GB/s AB=IB (E3-verified +37.4%..+44.0% CPU STREAM bandwidth).
 //     - Starts lazily (`state=-1` emits NO unsolicited vote at idle -> identical to ddr=0);
 //       after a high burst, leaky-bucket downshifts cleanly to safe lit floor 4.8 GB/s.
 // ============================================================================
 struct DdrCpuAutoConfig {
-    uint16_t upBusyPermille    = 850u;
-    uint16_t upSumBusyPermille = 3200u;
-    uint8_t  gpuDeferPct       = 25u;
-    uint8_t  upStreakTicks     = 5u;
-    uint8_t  downStreakTicks   = 40u;
-    uint32_t lowKbps           = 4800000u;
-    uint32_t highKbps          = 16500000u;
-    uint32_t acvPerfMask       = 4u; // ACV@0x50068 BIT(2) (0x60000004, signed-off in Opd2515GpuProbe.cpp)
+    uint16_t upBusyPermille          = 900u;  // Wave 4 T4.2: raised from 850 to filter idle jitter
+    uint16_t upMultiCpuOnlyPermille  = 1800u; // >=2 cores heavy when !gpuActive (fast 5-tick = 60 ms)
+    uint16_t upSumBusyPermille       = 3200u; // true CPU+GPU dual-burn threshold when gpuActive
+    uint8_t  gpuDeferPct             = 25u;
+    uint8_t  upStreakTicks           = 5u;    // 60 ms for multi-core / dual-burn
+    uint8_t  upSingleCoreStreakTicks = 10u;   // 120 ms sustained single-core (filters 60-108ms idle daemons)
+    uint8_t  downStreakTicks         = 40u;   // 480 ms cooldown
+    uint32_t lowKbps                 = 4800000u;
+    uint32_t highKbps                = 16500000u;
+    uint32_t acvPerfMask             = 4u;    // ACV@0x50068 BIT(2) (0x60000004, signed-off in Opd2515GpuProbe.cpp)
 };
 
 inline void ddrAutoSyncState(const DdrCpuAutoConfig &cfg,
@@ -1192,16 +1196,23 @@ inline uint32_t ddrAutoStepCpuOnly(const DdrCpuAutoConfig &cfg,
                                    uint32_t busiestPerf,
                                    uint32_t busiestPrime,
                                    uint32_t sumBusyPm,
-                                   uint32_t gpuBusyPct) {
-    const uint32_t maxBusy = (busiestPerf >= busiestPrime) ? busiestPerf : busiestPrime;
-    const bool gpuActive = (gpuBusyPct >= cfg.gpuDeferPct);
-    const bool heavyCpu = gpuActive
+                                   uint32_t gpuBusyPct,
+                                   bool uiActive = false) {
+    const uint32_t maxBusy   = (busiestPerf >= busiestPrime) ? busiestPerf : busiestPrime;
+    const bool gpuActive     = (gpuBusyPct >= cfg.gpuDeferPct);
+    const bool multiHeavy    = gpuActive
         ? (sumBusyPm >= cfg.upSumBusyPermille)
-        : (maxBusy >= cfg.upBusyPermille || sumBusyPm >= cfg.upSumBusyPermille);
+        : (sumBusyPm >= cfg.upMultiCpuOnlyPermille);
+    const bool singleHeavy   = (!gpuActive && !uiActive && maxBusy >= cfg.upBusyPermille);
+    const bool heavyCpu      = multiHeavy || singleHeavy;
+    const uint8_t needStreak = multiHeavy ? cfg.upStreakTicks : cfg.upSingleCoreStreakTicks;
+    const uint8_t streakCap  = (cfg.upSingleCoreStreakTicks > cfg.upStreakTicks)
+        ? cfg.upSingleCoreStreakTicks
+        : cfg.upStreakTicks;
 
     if (heavyCpu) {
-        if (st.upStreak < cfg.upStreakTicks) ++st.upStreak;
-        if (st.upStreak >= cfg.upStreakTicks) {
+        if (st.upStreak < streakCap) ++st.upStreak;
+        if (st.upStreak >= needStreak) {
             st.downStreak = 0u;
             if (st.state != 1) {
                 return cfg.highKbps;
@@ -1447,16 +1458,61 @@ inline int32_t selectChassisShellTempDeciC(bool ntcEnabled,
 }
 
 // ============================================================================
-// 14. Wave 3B (docs/34 T2.2) Alor (SM8845P) LLCC v6 & Gen8 6-bit SCID Helpers
-//     Verified against OPD2515 llcc-qcom.ko (alor_data) & msm_kgsl.ko (gen8_start).
+// 14. Wave 3B/4 (docs/34 T2.2 + T4.1) Alor (SM8845P) LLCC v6 & Gen8 6-bit SCID Helpers
+//     Verified byte-for-byte against OPD2515 llcc-qcom.ko (alor_data + llcc_v6_reg_offset)
+//     and msm_kgsl.ko (gen8_start):
+//       - 0x41000 + scid*0x40 = TRP_ATTR0 (res_ways = 0)
+//       - 0x41008 + scid*0x40 = TRP_ATTR2 (bonus_ways = 0x00ffffff, 24 ways = 6 MiB)
+//       - 0x41010 + scid*0x40 = TRP_ATTR1 (mode | probe<<4 | fixed<<8 | prio<<12)
+//       - 0x41014 + scid*0x40 = TRP_ATTR3 (((max_cap_kb << 10) / banks) >> 6)
 // ============================================================================
-constexpr uint32_t kAlorLlccCpussScid     = 1u;  // 4608 KiB, activate_on_init=1
-constexpr uint32_t kAlorLlccGpuScid       = 9u;  // UID 12, 4608 KiB, write_scid_cacheable_en=1
-constexpr uint32_t kAlorLlccGpuHtwScid    = 11u; // UID 11,  256 KiB, write_scid_cacheable_en=0
+constexpr uint32_t kAlorLlccCpussScid     = 1u;  // UID 1,  4608 KiB, fixed=0, wrEn=1, stl=1, activate_on_init=1
+constexpr uint32_t kAlorLlccGpuScid       = 9u;  // UID 12, 4608 KiB, fixed=1, wrC=1
+constexpr uint32_t kAlorLlccGpuHtwScid    = 11u; // UID 11,  256 KiB, fixed=1, wrC=0
+constexpr uint32_t kAlorLlccCpussMaxCapKb = 4608u;
 constexpr uint32_t kAlorLlccGpuMaxCapKb   = 4608u;
 constexpr uint32_t kAlorLlccHtwMaxCapKb   = 256u;
-constexpr uint32_t kAlorLlccAttr1Default  = 0x00001100u; // prio=1, fixed=1, mode=0, probe=0
-constexpr uint32_t kAlorLlccBonusAllWays  = 0x00ffffffu; // 24 ways
+constexpr uint32_t kAlorLlccResWaysNone   = 0u;
+constexpr uint32_t kAlorLlccBonusAllWays  = 0x00ffffffu; // 24 ways (6 MiB total across 4 banks)
+
+inline constexpr uint32_t llccV6Attr1(uint8_t priority,
+                                      bool fixedSize,
+                                      uint8_t cacheMode = 0u,
+                                      uint8_t probeTargetWays = 0u) {
+    return static_cast<uint32_t>(cacheMode & 0xfu) |
+           (static_cast<uint32_t>(probeTargetWays & 0xfu) << 4) |
+           (fixedSize ? (1u << 8) : 0u) |
+           (static_cast<uint32_t>(priority & 0xfu) << 12);
+}
+
+constexpr uint32_t kAlorLlccAttr1Cpuss    = llccV6Attr1(1u, false); // 0x00001000 (alor_data[0]: fixed_size=0)
+constexpr uint32_t kAlorLlccAttr1Default  = llccV6Attr1(1u, true);  // 0x00001100 (alor_data[5,6]: fixed_size=1)
+
+struct LlccV6SliceSpec {
+    uint32_t scid;
+    uint32_t maxCapKb;
+    uint32_t resWays;
+    uint32_t bonusWays;
+    uint32_t attr1;
+    bool     writeScidEn;
+    bool     writeScidCacheableEn;
+    bool     staleEn;
+    bool     mruUncapEn;
+    bool     victPrio;
+};
+
+constexpr LlccV6SliceSpec kAlorLlccCpussSpec = {
+    kAlorLlccCpussScid, kAlorLlccCpussMaxCapKb, kAlorLlccResWaysNone, kAlorLlccBonusAllWays,
+    kAlorLlccAttr1Cpuss, true, false, true, true, true
+};
+constexpr LlccV6SliceSpec kAlorLlccGpuSpec = {
+    kAlorLlccGpuScid, kAlorLlccGpuMaxCapKb, kAlorLlccResWaysNone, kAlorLlccBonusAllWays,
+    kAlorLlccAttr1Default, false, true, false, true, true
+};
+constexpr LlccV6SliceSpec kAlorLlccHtwSpec = {
+    kAlorLlccGpuHtwScid, kAlorLlccHtwMaxCapKb, kAlorLlccResWaysNone, kAlorLlccBonusAllWays,
+    kAlorLlccAttr1Default, false, false, false, true, true
+};
 
 // Gen8 uses 6-bit SCID fields (scid & 0x3f) across CNTL1 (5 slots) and CNTL0 (EN=BIT(8) + 3 slots).
 inline uint32_t gen8GbifScacheCntl1(uint32_t scid) {

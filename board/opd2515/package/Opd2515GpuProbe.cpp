@@ -222,11 +222,15 @@ constexpr uint32_t kActlrAdrenoGmu  = 0x303u;  // PREFETCH_DEEP | CPRE | CMTLB
 constexpr uint32_t kActlrAdrenoStock = 0x32bu; // capture/live.dts:872 GFX +15 deep PF (bits 3 & 5)
 constexpr unsigned kGpuProbeFlagAcd   = 0x10u; // boot-arg gpuprobe bit 4: enable HFI_FEATURE_ACD + AOP QMP
 constexpr unsigned kGpuProbeFlagActlr = 0x20u; // boot-arg gpuprobe bit 5: program CB_ACTLR = 0x32b
-constexpr unsigned kGpuProbeFlagLlcc  = 0x40u; // boot-arg gpuprobe bit 6: enable Alor GPU (SCID 9) + HTW (SCID 11) LLCC
+constexpr unsigned kGpuProbeFlagLlcc    = 0x40u; // boot-arg gpuprobe bit 6: enable Alor GPU (SCID 9) + HTW (SCID 11) LLCC
+constexpr unsigned kGpuProbeFlagCpuLlcc = 0x80u; // boot-arg gpuprobe bit 7: enable Alor CPUSS (SCID 1, 4.5 MiB) LLCC (Wave 4 T4.1)
 static volatile uint32_t gGpuActlrTarget = kActlrAdrenoGmu; // T-4.1b: 0x303 default; 0x32b when gpuprobe bit 0x20 set
 static volatile uint32_t gGpuLlccReq     = 0u;              // Wave 3B T2.2: gpuprobe bit 0x40 requested
 static volatile uint32_t gGpuLlccOn      = 0u;              // SCID 9 (4.5 MiB GPU LLCC) active + GBIF_SCACHE programmed
 static volatile uint32_t gGpuHtwLlccOn   = 0u;              // SCID 11 (256 KiB HTW LLCC) active
+static volatile uint32_t gCpuLlccReq     = 0u;              // Wave 4 T4.1: gpuprobe bit 0x80 requested
+static volatile uint32_t gCpuLlccOn      = 0u;              // SCID 1 (4.5 MiB CPUSS LLCC) active (one-way, never deactivated live)
+static volatile uint32_t gLlccActBusy    = 0u;              // serialize concurrent LLCC config/activate calls
 constexpr uint32_t kCbTcr2          = 0x10;
 constexpr uint32_t kCbTtbr0         = 0x20;
 constexpr uint32_t kCbTtbr1         = 0x28;
@@ -676,7 +680,7 @@ uint64_t gDcvsLastAbs       = 0ULL;
 uint32_t gDcvsLastFence     = 0u;
 uint32_t gDcvsThermCnt      = 0u;
 uint32_t gDcvsProfileGen    = 0u;
-// Wave 3B T1.3: CX-domain GBIF/GBIF_PWR counters & decoupled BW-DCVS (E3-verified -849..-1000 mW on gpu_bw_30s)
+// Wave 3B T1.3: CX-domain GBIF/GBIF_PWR counters & decoupled BW-DCVS (E3-verified -768.9 mW mean / -731.0 mW med on gpu_bw_30s)
 volatile uint32_t gGpuBwDcvsOn       = 1u;
 volatile uint32_t gGpuBwGxFloorOpp   = 10u; // 826 MHz (stock Android gpu_bw_30s freq)
 volatile uint32_t gCurGpuBwIdx       = 0u;
@@ -3131,40 +3135,45 @@ static inline void llccSetGlobalBit(uint32_t regOff, uint32_t scid, bool setBit)
 }
 
 __attribute__((noinline))
-static bool llccConfigAndActivate(uint32_t scid, uint32_t maxCapKb, bool wrScidCacheable) {
-    if (!gLlcc0 || !gLlccOr || !gLlccAnd || scid >= 64u) return false;
+static bool llccConfigAndActivate(const opd2515_power::LlccV6SliceSpec &spec) {
+    if (!gLlcc0 || !gLlccOr || !gLlccAnd || spec.scid >= 64u) return false;
+    if (__atomic_exchange_n(&gLlccActBusy, 1u, __ATOMIC_ACQ_REL) != 0u) return false;
+    const uint32_t scid   = spec.scid;
     const uint32_t hwInfo = rd32(gLlccOr + 0x64000u);
     const uint32_t banks  = rd32(gLlcc0  + 0x6400cu) >> 28;
     if ((hwInfo >> 25) < 3u || banks == 0u || banks > 8u) {
+        __atomic_store_n(&gLlccActBusy, 0u, __ATOMIC_RELEASE);
         IOLog("OPD2515-GPU: LLCC v6 guard failed (hwInfo=0x%08x banks=%u)\n", hwInfo, banks);
         return false;
     }
     const uint32_t actBase = (scid << 12);
     const uint32_t stBefore = rd32(gLlccOr + actBase + 0x4u);
     if ((stBefore & 3u) == 1u) {
+        __atomic_store_n(&gLlccActBusy, 0u, __ATOMIC_RELEASE);
         return true; // already active
     }
 
-    // 1. Per-slice TRP_ATTR1/0/2/3 config (stride 0x40)
+    // 1. Per-slice TRP_ATTR0/2/1/3 config (stride 0x40; exact llcc_v6_reg_offset order!)
+    //    +0x00 = res_ways, +0x08 = bonus_ways, +0x10 = TRP_ATTR1, +0x14 = TRP_ATTR3
     const uint32_t cfgBase = 0x41000u + scid * 0x40u;
-    wr32(gLlccOr + cfgBase + 0x00u, opd2515_power::kAlorLlccAttr1Default);
-    wr32(gLlccOr + cfgBase + 0x08u, opd2515_power::kAlorLlccBonusAllWays);
-    wr32(gLlccOr + cfgBase + 0x10u, 0u);
-    wr32(gLlccOr + cfgBase + 0x14u, opd2515_power::llccV6Attr3Cap(maxCapKb, banks));
+    wr32(gLlccOr + cfgBase + 0x00u, spec.resWays);
+    wr32(gLlccOr + cfgBase + 0x08u, spec.bonusWays);
+    wr32(gLlccOr + cfgBase + 0x10u, spec.attr1);
+    wr32(gLlccOr + cfgBase + 0x14u, opd2515_power::llccV6Attr3Cap(spec.maxCapKb, banks));
     settle();
 
-    // 2. Single-bit RMW on global per-SCID flag registers (NEVER clobbers SCID 1 CPUSS)
-    llccSetGlobalBit(0x42000u, scid, false);           // dis_cap_alloc
-    llccSetGlobalBit(0x42008u, scid, false);           // stale_en
-    llccSetGlobalBit(0x42010u, scid, false);           // stale_cap_en
-    llccSetGlobalBit(0x42018u, scid, true);            // mru_uncap_en
-    llccSetGlobalBit(0x42020u, scid, false);           // mru_rollover
-    llccSetGlobalBit(0x42028u, scid, false);           // alloc_oneway_en
-    llccSetGlobalBit(0x42030u, scid, false);           // ovcap_en
-    llccSetGlobalBit(0x42038u, scid, false);           // ovcap_prio
-    llccSetGlobalBit(0x42040u, scid, true);            // vict_prio
-    llccSetGlobalBit(0x42080u, scid, false);           // write_scid_en
-    llccSetGlobalBit(0x42088u, scid, wrScidCacheable); // write_scid_cacheable_en
+    // 2. Single-bit RMW on global per-SCID flag registers (exact stock alor_data per-SCID flags)
+    llccSetGlobalBit(0x42000u, scid, false);                    // dis_cap_alloc
+    llccSetGlobalBit(0x42008u, scid, spec.staleEn);             // stale_en (1 for CPUSS, 0 for GPU/HTW)
+    llccSetGlobalBit(0x42010u, scid, false);                    // stale_cap_en
+    llccSetGlobalBit(0x42018u, scid, spec.mruUncapEn);          // mru_uncap_en
+    llccSetGlobalBit(0x42020u, scid, false);                    // mru_rollover
+    llccSetGlobalBit(0x42028u, scid, false);                    // alloc_oneway_en
+    llccSetGlobalBit(0x42030u, scid, false);                    // ovcap_en
+    llccSetGlobalBit(0x42038u, scid, false);                    // ovcap_prio
+    llccSetGlobalBit(0x42040u, scid, spec.victPrio);            // vict_prio
+    llccSetGlobalBit(0x42080u, scid, spec.writeScidEn);         // write_scid_en (1 for CPUSS, 0 for GPU/HTW)
+    llccSetGlobalBit(0x42088u, scid, spec.writeScidCacheableEn);// write_scid_cacheable_en (1 for GPU)
 
     // 3. Exact llcc_update_act_ctrl activate sequence (opcode=0x2, trigger=0x1)
     wr32(gLlccOr + actBase + 0x0u, 0x3u);
@@ -3186,9 +3195,13 @@ static bool llccConfigAndActivate(uint32_t scid, uint32_t maxCapKb, bool wrScidC
     }
     wr32(gLlccOr + actBase + 0x8u, 0x1u); // TRP_ACT_CLEAR
     settle();
-    IOLog("OPD2515-GPU: LLCC activate SCID=%u (%u KiB, wrC=%u) -> done=%u active=%u st=0x%x/0x%x\n",
-          scid, maxCapKb, wrScidCacheable ? 1u : 0u, done ? 1u : 0u, active ? 1u : 0u,
-          rd32(gLlccOr + actBase + 0x4u), rd32(gLlccAnd + actBase + 0x4u));
+    const uint32_t stOr  = rd32(gLlccOr  + actBase + 0x4u);
+    const uint32_t stAnd = rd32(gLlccAnd + actBase + 0x4u);
+    __atomic_store_n(&gLlccActBusy, 0u, __ATOMIC_RELEASE);
+    IOLog("OPD2515-GPU: LLCC activate SCID=%u (%u KiB, attr1=0x%x, wrEn=%u wrC=%u stl=%u) -> done=%u active=%u st=0x%x/0x%x\n",
+          scid, spec.maxCapKb, spec.attr1, spec.writeScidEn ? 1u : 0u,
+          spec.writeScidCacheableEn ? 1u : 0u, spec.staleEn ? 1u : 0u,
+          done ? 1u : 0u, active ? 1u : 0u, stOr, stAnd);
     return done && active;
 }
 
@@ -3219,18 +3232,20 @@ static void llccDumpScidRo(const char *label, uint32_t scid) {
     const uint32_t cfgBase = 0x41000u + scid * 0x40u;
     const uint32_t stOr  = rd32(gLlccOr  + actBase + 0x4u);
     const uint32_t stAnd = rd32(gLlccAnd + actBase + 0x4u);
-    const uint32_t a1 = rd32(gLlccOr + cfgBase + 0x00u);
-    const uint32_t a0 = rd32(gLlccOr + cfgBase + 0x08u);
-    const uint32_t a2 = rd32(gLlccOr + cfgBase + 0x10u);
-    const uint32_t a3 = rd32(gLlccOr + cfgBase + 0x14u);
+    const uint32_t resW  = rd32(gLlccOr + cfgBase + 0x00u);
+    const uint32_t bonW  = rd32(gLlccOr + cfgBase + 0x08u);
+    const uint32_t attr1 = rd32(gLlccOr + cfgBase + 0x10u);
+    const uint32_t cap3  = rd32(gLlccOr + cfgBase + 0x14u);
     const uint32_t bit = scid & 31u;
     const uint32_t woff = (scid >> 5) * 4u;
+    const uint32_t wrEn = (rd32(gLlccOr + 0x42080u + woff) >> bit) & 1u;
     const uint32_t wrC  = (rd32(gLlccOr + 0x42088u + woff) >> bit) & 1u;
+    const uint32_t stl  = (rd32(gLlccOr + 0x42008u + woff) >> bit) & 1u;
     const uint32_t mruU = (rd32(gLlccOr + 0x42018u + woff) >> bit) & 1u;
     const uint32_t vicP = (rd32(gLlccOr + 0x42040u + woff) >> bit) & 1u;
     sm8845_usbcon_printf(
-        "[gpu]   %-7s SCID=%2u st=0x%x/0x%x attr=0x%08x/0x%08x/0x%x/0x%04x wrC=%u mruU=%u vicP=%u\r\n",
-        label, scid, stOr, stAnd, a1, a0, a2, a3, wrC, mruU, vicP);
+        "[gpu]   %-7s SCID=%2u st=0x%x/0x%x res=0x%x bonus=0x%06x attr1=0x%04x cap=0x%04x wrEn=%u wrC=%u stl=%u mruU=%u vicP=%u\r\n",
+        label, scid, stOr, stAnd, resW, bonW, attr1, cap3, wrEn, wrC, stl, mruU, vicP);
 }
 
 void coreProgramRegs(bool enableProtect) {
@@ -3295,7 +3310,7 @@ void coreProgramRegs(bool enableProtect) {
     // Wave 3B T2.2: Cold-init Alor GPU (SCID 9, 4.5 MiB) & HTW (SCID 11, 256 KiB) LLCC
     // Strictly gated by boot-arg `gpuprobe` bit 0x40 (exact gen8_start order: after CP_PROTECT, before SQE).
     if (__atomic_load_n(&gGpuLlccReq, __ATOMIC_ACQUIRE) != 0u) {
-        if (llccConfigAndActivate(opd2515_power::kAlorLlccGpuScid, opd2515_power::kAlorLlccGpuMaxCapKb, true)) {
+        if (llccConfigAndActivate(opd2515_power::kAlorLlccGpuSpec)) {
             const uint32_t cntl1 = opd2515_power::gen8GbifScacheCntl1(opd2515_power::kAlorLlccGpuScid);
             const uint32_t cntl0 = opd2515_power::gen8GbifScacheCntl0(opd2515_power::kAlorLlccGpuScid);
             W_G(GBIF_SCACHE_CNTL1, cntl1); // CNTL1 first
@@ -3303,7 +3318,7 @@ void coreProgramRegs(bool enableProtect) {
             __atomic_store_n(&gGpuLlccOn, 1u, __ATOMIC_RELEASE);
             IOLog("OPD2515-GPU: Alor GPU LLCC ON (SCID=9 CNTL1=0x%08x CNTL0=0x%08x)\n", cntl1, cntl0);
         }
-        if (llccConfigAndActivate(opd2515_power::kAlorLlccGpuHtwScid, opd2515_power::kAlorLlccHtwMaxCapKb, false)) {
+        if (llccConfigAndActivate(opd2515_power::kAlorLlccHtwSpec)) {
             __atomic_store_n(&gGpuHtwLlccOn, 1u, __ATOMIC_RELEASE);
         }
     }
@@ -3767,6 +3782,7 @@ void coreDown() {
     if (__atomic_exchange_n(&gGpuHtwLlccOn, 0u, __ATOMIC_ACQ_REL) != 0u) {
         llccDeactivate(opd2515_power::kAlorLlccGpuHtwScid);
     }
+    // NEVER deactivate CPUSS SCID=1 while CPUs are live (matches stock llcc-qcom.ko qcom_llcc_remove).
     gCoreSqeOn = false;
     if (gZapLoaded) {
         uint64_t answer = 0;
@@ -3983,14 +3999,16 @@ void runGpuProbe(void *arg, wait_result_t) {
     __atomic_store_n(&gGpuAcdReq, (flags & kGpuProbeFlagAcd) ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gGpuActlrTarget, (flags & kGpuProbeFlagActlr) ? kActlrAdrenoStock : kActlrAdrenoGmu, __ATOMIC_RELEASE);
     __atomic_store_n(&gGpuLlccReq, (flags & kGpuProbeFlagLlcc) ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gCpuLlccReq, (flags & kGpuProbeFlagCpuLlcc) ? 1u : 0u, __ATOMIC_RELEASE);
 
     // Give root/SystemOS/App mountroot time to settle cleanly before bringing up the GMU.
     if (mode >= 2) IOSleep(4500);
 
-    IOLog("OPD2515-GPU: === Stage 4 probe start (gpuprobe=0x%x mode=%u acd=%u actlr=0x%x llcc=%u) ===\n",
+    IOLog("OPD2515-GPU: === Stage 4 probe start (gpuprobe=0x%x mode=%u acd=%u actlr=0x%x llcc=%u cpullcc=%u) ===\n",
           rawLevel, mode, __atomic_load_n(&gGpuAcdReq, __ATOMIC_ACQUIRE),
           __atomic_load_n(&gGpuActlrTarget, __ATOMIC_ACQUIRE),
-          __atomic_load_n(&gGpuLlccReq, __ATOMIC_ACQUIRE));
+          __atomic_load_n(&gGpuLlccReq, __ATOMIC_ACQUIRE),
+          __atomic_load_n(&gCpuLlccReq, __ATOMIC_ACQUIRE));
     gScmLock = IOLockAlloc();
     gGcc = ml_io_map_unmappable(kGccPhys, kGccSize, VM_WIMG_IO);
     gGpu = ml_io_map_unmappable(kGpuPhys, kGpuSize, VM_WIMG_IO);
@@ -4000,6 +4018,13 @@ void runGpuProbe(void *arg, wait_result_t) {
     gLlcc0   = ml_io_map_unmappable(kLlcc0Phys,        kLlccMapSize, VM_WIMG_IO);
     gLlccOr  = ml_io_map_unmappable(kLlccBcastOrPhys,  kLlccMapSize, VM_WIMG_IO);
     gLlccAnd = ml_io_map_unmappable(kLlccBcastAndPhys, kLlccMapSize, VM_WIMG_IO);
+
+    // Wave 4 T4.1: Optional boot-arg activation of Alor CPUSS SCID=1 (4.5 MiB LLCC, no GPU/GMU dependency).
+    if (__atomic_load_n(&gCpuLlccReq, __ATOMIC_ACQUIRE) != 0u && gLlcc0 && gLlccOr && gLlccAnd) {
+        if (llccConfigAndActivate(opd2515_power::kAlorLlccCpussSpec)) {
+            __atomic_store_n(&gCpuLlccOn, 1u, __ATOMIC_RELEASE);
+        }
+    }
 
     if (!gGcc || !gGpu || !gSmmu || !gCmdDbVa) {
         IOLog("OPD2515-GPU: MMIO map failed (gcc=%p gpu=%p smmu=%p cmddb=%p)\n",
@@ -4939,8 +4964,21 @@ static int opd2515GpuUsbconCmd(const char *line) {
     if (strncmp(arg, "llcc", 4) == 0 && (arg[4] == '\0' || arg[4] == ' ')) {
         const char *p = arg + 4;
         while (*p == ' ') p++;
-        if (strcmp(p, "on") == 0 || strcmp(p, "off") == 0 || strcmp(p, "1") == 0 || strcmp(p, "0") == 0) {
-            sm8845_usbcon_printf("\r\n[gpu] llcc live toggle REFUSED: stock msm_kgsl requires cold power-cycle (use gpuprobe bit 0x40)\r\n");
+        if (strcmp(p, "cpu on") == 0 || strcmp(p, "cpu 1") == 0) {
+            if (gLlcc0 && gLlccOr && gLlccAnd) {
+                if (llccConfigAndActivate(opd2515_power::kAlorLlccCpussSpec)) {
+                    __atomic_store_n(&gCpuLlccOn, 1u, __ATOMIC_RELEASE);
+                    sm8845_usbcon_printf("\r\n[gpu] llcc CPUSS SCID=1 (4.5 MiB) ACTIVATED (one-way; matches stock llcc-qcom.ko)\r\n");
+                } else {
+                    sm8845_usbcon_printf("\r\n[gpu] llcc CPUSS SCID=1 activation FAILED\r\n");
+                }
+            } else {
+                sm8845_usbcon_printf("\r\n[gpu] llcc MMIO not mapped\r\n");
+            }
+        } else if (strcmp(p, "cpu off") == 0 || strcmp(p, "cpu 0") == 0) {
+            sm8845_usbcon_printf("\r\n[gpu] llcc cpu off REFUSED: live CPUSS SCID=1 deactivation is forbidden (matches stock qcom_llcc_remove)\r\n");
+        } else if (strcmp(p, "on") == 0 || strcmp(p, "off") == 0 || strcmp(p, "1") == 0 || strcmp(p, "0") == 0) {
+            sm8845_usbcon_printf("\r\n[gpu] llcc live toggle REFUSED: stock msm_kgsl requires cold power-cycle (use gpuprobe bit 0x40; for CPUSS use 'gpu llcc cpu on')\r\n");
         }
         uint32_t sc0 = 0u, sc1 = 0u, gxCfg = 0u, llccVer = 0u, banks = 0u;
         const bool cxOk = (gGpu && gmuReadable());
@@ -4955,8 +4993,10 @@ static int opd2515GpuUsbconCmd(const char *line) {
             banks   = rd32(gLlcc0  + 0x6400cu) >> 28;
         }
         sm8845_usbcon_printf(
-            "\r\n[gpu] llcc req=%u gpu=%u htw=%u ver=0x%08x banks=%u cx=%u SCACHE0=0x%08x SCACHE1=0x%08x gx=%u UCHE_GBIF=0x%08x\r\n",
+            "\r\n[gpu] llcc req=%u/%u cpu=%u gpu=%u htw=%u ver=0x%08x banks=%u cx=%u SCACHE0=0x%08x SCACHE1=0x%08x gx=%u UCHE_GBIF=0x%08x\r\n",
             __atomic_load_n(&gGpuLlccReq, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gCpuLlccReq, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gCpuLlccOn, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gGpuLlccOn, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gGpuHtwLlccOn, __ATOMIC_ACQUIRE),
             llccVer, banks, cxOk ? 1u : 0u, sc0, sc1, gxOk ? 1u : 0u, gxCfg);

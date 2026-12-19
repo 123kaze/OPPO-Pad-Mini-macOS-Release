@@ -602,7 +602,7 @@ static void applyThermalProfile(uint8_t p) {
 }
 
 __attribute__((noinline))
-static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t sumBusyPm) {
+static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t sumBusyPm, bool uiActive) {
     static constexpr DdrCpuAutoConfig kDdrCpuCfg = {};
     if (opd2515_lpm_is_sleeping()) return;
     const uint32_t swaps = __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE);
@@ -635,7 +635,7 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
     Opd2515GpuTelemetry gt = {};
     opd2515_gpu_get_telemetry(&gt);
     const uint32_t targetKbps = ddrAutoStepCpuOnly(kDdrCpuCfg, gDdr.autoSt,
-                                                   busiestPerf, busiestPrime, sumBusyPm, gt.busyPct);
+                                                   busiestPerf, busiestPrime, sumBusyPm, gt.busyPct, uiActive);
     if (targetKbps != 0u) {
         if (ddrVoteKbps(targetKbps, true, true) == 0) {
             const int8_t ns = (targetKbps >= kDdrCpuCfg.highKbps) ? 1 : 0;
@@ -992,8 +992,8 @@ static void govTickOnce() {
                 }
             }
         }
-        // 3b. Wave 1 (docs/34 T1.2) CPU-only decoupled DDR/LLCC bandwidth auto-scaling.
-        govTickDdrAuto(busiest[0], busiest[1], sumBusyPm);
+        // 3b. Wave 1/4 (docs/34 T1.2 + T4.2) CPU-only decoupled DDR/LLCC bandwidth auto-scaling.
+        govTickDdrAuto(busiest[0], busiest[1], sumBusyPm, uiActive);
     }
 }
 

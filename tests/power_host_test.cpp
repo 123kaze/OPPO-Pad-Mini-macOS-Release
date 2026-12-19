@@ -565,19 +565,40 @@ static void testWave1CpuOnlyDdrAuto() {
     }
     assert(st.state == -1);
 
-    // 4. Brief background daemon spike (4 ticks < 5 ticks = 60 ms) at GPU=0: ignored!
-    for (int i = 0; i < 4; ++i) {
-        assert(ddrAutoStepCpuOnly(cfg, st, 950u, 0u, 950u, 0u) == 0u);
+    // 4. Wave 4 T4.2: Brief single-core lit-idle daemon burst (9 ticks = 108 ms < 10 ticks = 120 ms)
+    //    or sub-900 permille busy at GPU=0: ignored! Eliminates false idle DDR upshifts.
+    for (int i = 0; i < 9; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, st, 920u, 0u, 920u, 0u, false) == 0u);
     }
-    assert(ddrAutoStepCpuOnly(cfg, st, 150u, 0u, 200u, 0u) == 0u && st.upStreak == 0u);
+    assert(ddrAutoStepCpuOnly(cfg, st, 150u, 0u, 200u, 0u, false) == 0u && st.upStreak == 0u);
+    for (int i = 0; i < 20; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, st, 880u, 0u, 880u, 0u, false) == 0u);
+    }
 
-    // 5. Pure CPU heavy / ddr_stream (GPU=0%, busiestPerf=920 for 5 ticks = 60 ms): upshifts to 16.5 GB/s!
-    uint32_t up = 0u;
-    for (int i = 0; i < 5; ++i) {
-        up = ddrAutoStepCpuOnly(cfg, st, 920u, 0u, 920u, 0u);
+    // 4b. Touch/fast-swap single-core UI spike (uiActive=true): strictly blocked from DDR upshift!
+    for (int i = 0; i < 50; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, st, 950u, 0u, 950u, 0u, true) == 0u);
     }
+    assert(st.state == -1);
+
+    // 5. Sustained single-core CPU memory sweep (GPU=0%, !uiActive, busiestPerf=920 for 10 ticks = 120 ms):
+    //    upshifts cleanly to 16.5 GB/s!
+    uint32_t up = 0u;
+    for (int i = 0; i < 9; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, st, 920u, 0u, 920u, 0u, false) == 0u);
+    }
+    up = ddrAutoStepCpuOnly(cfg, st, 920u, 0u, 920u, 0u, false);
     assert(up == 16500000u);
     st.state = 1;
+
+    // 5b. Multi-core pure CPU sweep (GPU=0%, sumBusy=2200 >= 1800) still upshifts fast in 5 ticks (60 ms)!
+    DdrAutoState stMc = {};
+    uint32_t mcUp = 0u;
+    for (int i = 0; i < 4; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, stMc, 800u, 600u, 2200u, 0u, false) == 0u);
+    }
+    mcUp = ddrAutoStepCpuOnly(cfg, stMc, 800u, 600u, 2200u, 0u, false);
+    assert(mcUp == 16500000u);
 
     // 6. Quiet cooldown (with periodic 1-tick spikes) converges down to safe lit floor 4.8 GB/s
     uint32_t dn = 0u;
@@ -726,12 +747,28 @@ static void testWave3BAdc5Gen3Ntc() {
 }
 
 static void testWave3BAlorLlccEncoding() {
-    // Verified byte-for-byte against OPD2515 msm_kgsl.ko gen8_start & llcc-qcom.ko alor_data
+    // Verified byte-for-byte against OPD2515 msm_kgsl.ko gen8_start & llcc-qcom.ko alor_data + llcc_v6_reg_offset
     assert(gen8GbifScacheCntl1(kAlorLlccGpuScid) == 0x09249249u);
     assert(gen8GbifScacheCntl0(kAlorLlccGpuScid) == 0x02492500u);
+    assert(llccV6Attr3Cap(kAlorLlccCpussMaxCapKb, 4u) == 0x4800u);
     assert(llccV6Attr3Cap(kAlorLlccGpuMaxCapKb, 4u) == 0x4800u);
     assert(llccV6Attr3Cap(kAlorLlccHtwMaxCapKb, 4u) == 0x0400u);
     assert(llccV6Attr3Cap(4608u, 0u) == 0u);
+
+    // Wave 4 T4.1: Exact TRP_ATTR1 (0x41010) & per-SCID global flag sign-off for CPUSS / GPU / GPUHTW
+    assert(llccV6Attr1(1u, false) == 0x00001000u); // CPUSS fixed_size=0
+    assert(llccV6Attr1(1u, true)  == 0x00001100u); // GPU & GPUHTW fixed_size=1
+    assert(kAlorLlccCpussSpec.scid == 1u && kAlorLlccCpussSpec.maxCapKb == 4608u);
+    assert(kAlorLlccCpussSpec.resWays == 0u && kAlorLlccCpussSpec.bonusWays == 0x00ffffffu);
+    assert(kAlorLlccCpussSpec.attr1 == 0x00001000u);
+    assert(kAlorLlccCpussSpec.writeScidEn && !kAlorLlccCpussSpec.writeScidCacheableEn && kAlorLlccCpussSpec.staleEn);
+    assert(kAlorLlccCpussSpec.mruUncapEn && kAlorLlccCpussSpec.victPrio);
+
+    assert(kAlorLlccGpuSpec.scid == 9u && kAlorLlccGpuSpec.attr1 == 0x00001100u);
+    assert(!kAlorLlccGpuSpec.writeScidEn && kAlorLlccGpuSpec.writeScidCacheableEn && !kAlorLlccGpuSpec.staleEn);
+
+    assert(kAlorLlccHtwSpec.scid == 11u && kAlorLlccHtwSpec.maxCapKb == 256u && kAlorLlccHtwSpec.attr1 == 0x00001100u);
+    assert(!kAlorLlccHtwSpec.writeScidEn && !kAlorLlccHtwSpec.writeScidCacheableEn && !kAlorLlccHtwSpec.staleEn);
 }
 
 static void testWave3BGen8BwDcvs() {

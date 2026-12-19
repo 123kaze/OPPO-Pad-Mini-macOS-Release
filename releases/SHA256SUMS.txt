@@ -1,13 +1,13 @@
-# OPPO Pad Mini (OPD2515) macOS 27.3 — Release v0.2.3 Checksums (SHA-256)
+# OPPO Pad Mini (OPD2515) macOS 27.3 — Release v0.2.4 Checksums (SHA-256)
 # Uncompressed boot image (opd2515-macos-27.3-boot.img, 193056768 bytes):
-#   3b5e40eb338a823470efa1ded88387c4264184b783e248adce5056cd566e931d  opd2515-macos-27.3-boot.img
+#   217a1a5989e1d4baa11d96d079bb9f80a1b823184141b8894e9f59b6a6699252  opd2515-macos-27.3-boot.img
 # Optional GitHub Release-only asset (OPDInputMethod.app.tar.zst, 40969370 bytes, Rime + rime-ice):
 #   bab4f62afee0c2d587e004dca2331088fe74c996404a171c45aa77b291b2b1fa  OPDInputMethod.app.tar.zst
-97abceec7487bb98504bba799225e5deb9df21b2d4d5246aa57441e53a195b53  opd2515-macos-27.3-boot.img.zst
+cd4833a6d4366d6bba8080d798bcd1f9175236df57274dacc3f9e5e1edf5563b  opd2515-macos-27.3-boot.img.zst
 765ef1b57ee54937ad8406c0f8924d7b1dd2b09c85d338ad3db1c7b233fbc137  efi/UniXNU.efi
 b2a49511b51f080c26dda32628b208265d3178e487d7ef9153bfdf5709dae45f  efi/DarwinBoot.efi
 26fd56f10fc9790b249ab6a06230085f95040ce8923c14789fde6168cb41f2f8  efi/unixnu.toml.template
-a7b80884fd01dccac558f9380fa8de092160ed85e3cbed0c2d34936de57fa928  companion/OPDTouchControl.app.tar.zst
+d633a68f8c21cd6211abb2bf1b777c33f70017683ff06de8b781a477e94a4701  companion/OPDTouchControl.app.tar.zst
 cbd75c6952c545b2a3590d5565737d6a4c617c26abb1dffb94a882f52ecf312f  companion/OPDUnlock-kit.tar.zst
 2e9091fd51dada5ff44587d67bd6a0f94cafabd68e3fd58e2f359c9786960ebc  companion/opd-hw-check.tar.zst
 b04f881256fac8addb7e42010bb7e027dedacfdfb8fff39bbc2ef0a0127d4034  companion/OPDPenBridge-kit.tar.zst

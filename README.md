@@ -32,7 +32,7 @@
 > **不是远程桌面，不是 VNC，不是模拟器，不是套壳。**  
 > 这是直接裸金属运行在高通 **骁龙 8 Gen 5（SM8845P / 8 核 Oryon）+ Adreno 829 Metal GPU + 306 GiB UFS 4.0** 上的**原生 ARM64e macOS 27.3（Golden Gate `26C5035r`）**——支持 **60/90/120/144Hz OLED 真高刷**、**原生 AirDrop 隔空投送**、**AV1 10-bit 600fps 硬件解码**、**全套类 iPadOS 液态玻璃触控/软键盘/自动旋屏/PIN 手势锁屏**，以及**脱离电脑线的无损 Android ↔ macOS 真双系统**！
 
-[AI 一句话自动引导](#ai-agent-一句话自动引导启动) · [降级解锁与 Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [从零装机教程 (0→1)](docs/FIRST_TIME_INSTALL.md) · [安全升级指南 (→v0.2.3)](docs/UPGRADE_GUIDE.md) · [日常启动](docs/BOOT_GUIDE.md) · [无损双系统](docs/DUALBOOT_GUIDE.md) · [从源码构建](docs/BUILD_FROM_SOURCE.md) · [风险说明](#风险说明与免责声明) · [校验清单](releases/SHA256SUMS.txt)
+[AI 一句话自动引导](#ai-agent-一句话自动引导启动) · [降级解锁与 Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [从零装机教程 (0→1)](docs/FIRST_TIME_INSTALL.md) · [安全升级指南 (→v0.2.4)](docs/UPGRADE_GUIDE.md) · [日常启动](docs/BOOT_GUIDE.md) · [无损双系统](docs/DUALBOOT_GUIDE.md) · [从源码构建](docs/BUILD_FROM_SOURCE.md) · [风险说明](#风险说明与免责声明) · [校验清单](releases/SHA256SUMS.txt)
 
 </div>
 
@@ -52,8 +52,8 @@
 - **③ 部署脱离电脑线无损双系统**：
   > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/DUALBOOT_GUIDE.md`，先执行只读前置条件体检和离线分区/efisp 完整备份，核对无误并向我展示精确变更清单与 1 分钟回滚方案、经我明确确认后，再协助我部署脱离电脑线的 `0700` FAT32 双系统引导。
 
-- **④ 从 `v0.1.0` / `v0.2.0` / `v0.2.1` / `v0.2.2` 无损升级至 `v0.2.3`（保留 `SHNGROOT` 与全部 `306 GiB` 数据）**：
-  > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/UPGRADE_GUIDE.md`，绝不要使用 `--init-data`。先校验并解压 `v0.2.3` 镜像，带我完成纯内存 RAM 试跑；若我已部署 `p17 unixnu_esp` 脱线双系统，先完整备份 `unixnu_esp` 并用 `scripts/prepare_esp_upgrade.py` 优先写入 `next` 槽位（含全部 5 个内核组件，从 `v0.2.1` 及更早版本升级时同步替换 `DarwinBoot.efi`，保持 `stable` 不动），经我明确确认后再写入与升格；最后按需更新随行套件（推荐更新 `OPDTouchControl.app` 与可选 GitHub Release 中的 `OPDInputMethod.app.tar.zst` 雾凇拼音输入法）并完成验收。
+- **④ 从 `v0.1.0`–`v0.2.3` 无损升级至 `v0.2.4`（保留 `SHNGROOT` 与全部 `306 GiB` 数据）**：
+  > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/UPGRADE_GUIDE.md`，绝不要使用 `--init-data`。先校验并解压 `v0.2.4` 镜像，带我完成纯内存 RAM 试跑；若我已部署 `p17 unixnu_esp` 脱线双系统，先完整备份 `unixnu_esp` 并用 `scripts/prepare_esp_upgrade.py` 优先写入 `next` 槽位（含全部 5 个内核组件，从 `v0.2.1` 及更早版本升级时同步替换 `DarwinBoot.efi`，保持 `stable` 不动），经我明确确认后再写入与升格；最后按需更新随行套件（推荐更新含黑匣子日志的 `OPDTouchControl.app`、安装 `opd-colorspace` Display P3 持久化守护进程与可选 `OPDInputMethod.app.tar.zst`）并完成验收。
 
 - **⑤ 遇到问题？一键采集脱敏日志并自动定位原因（100% 只读）**：
   > 请严格遵守本仓库的 `AGENTS.md`（仅执行只读操作，绝不写盘或刷写分区）。运行 `python3 scripts/collect_logs.py` 自动探测我这台 OPPO Pad Mini 当前处于 SSH / USB-C 串口 / Fastboot 还是 Android 模式并生成脱敏诊断包 `opd2515-diag-*.zip`；如果我已把平板桌面导出的诊断包路径发给你，请先阅读其中的 `SUMMARY.md`、`hardware.json`、`sysctls.txt`、`firmware.json`、`ips-summary.txt` 与 `klog-current.log` 尾部，告诉我最可能的根因和最小安全排查步骤。
@@ -206,11 +206,11 @@
 
 | 路径 | 体积 | 说明 |
 |---|---:|---|
-| [`releases/opd2515-macos-27.3-boot.img.zst`](releases/opd2515-macos-27.3-boot.img.zst) | ~44.8 MiB | **完整 Header v0 RAMDisk 启动镜像（v0.2.3）**（解压后 `184 MiB`），含上游 UniXNU P0 内核补丁（`0024`–`0029`）、`0023` CS/UPL 修复、Iris 4 64-bit SMMU `TLBIVAL`、Wi-Fi 启动竞态修复、SuperVOOC 温控闭环与 `Weather.app` Metal 修复 |
+| [`releases/opd2515-macos-27.3-boot.img.zst`](releases/opd2515-macos-27.3-boot.img.zst) | ~44.8 MiB | **完整 Header v0 RAMDisk 启动镜像（v0.2.4）**（解压后 `184 MiB`），含全程 120 Hz 零降帧深度降温与 `AdrenoMetal` Phase 3 图形栈减负、Wi-Fi WPSS 故障自愈 + WPA3 SAE + CoreLocation 定位 + RX BA REO/HE80、ROSV 共享空间与 CLT/.pkg 修复（#4）、USB-C Host/OTG 底座、PSCI CL5 深度休眠底座与 512 KiB `klog` 诊断环 |
 | [`releases/efi/UniXNU.efi`](releases/efi/UniXNU.efi) | 109 KiB | 脱离电脑线纯 UFS 双系统引导器（带联机 RAMDisk 优先防回归补丁） |
 | [`releases/efi/DarwinBoot.efi`](releases/efi/DarwinBoot.efi) | 50 KiB | **更新（v0.2.2）** DarwinBoot AArch64 EFI 驱动（新增 `0002` 纯 UFS 冷启自动初始化高通 UEFI USB 控制器） |
 | [`releases/efi/unixnu.toml.template`](releases/efi/unixnu.toml.template) | 1.5 KiB | 双内核保底菜单模板（`Stable` + `Next / Canary`） |
-| [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 782 KiB | **更新（v0.2.3）** 清透 Liquid Glass 控制中心 + 6 枚原生 ControlWidget + 独立硬件监控 + Apple HI 虚拟键盘（新增菜单栏独立开关、修复冷启 `EX_CONFIG` 退出循环与双击唤起）+ 旋屏窗口适配 + 双系统切换 App |
+| [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 853 KiB | **更新（v0.2.4）** 清透 Liquid Glass 控制中心 + 6 枚原生 ControlWidget + 独立硬件监控 + Apple HI 虚拟键盘 + **后台轻量黑匣子日志记录与脱敏诊断包导出 UI** + 旋屏窗口适配 + 双系统切换 App |
 | [`releases/companion/opd-hw-check.tar.zst`](releases/companion/opd-hw-check.tar.zst) | 7.3 KiB | 零依赖硬件体检终端 CLI（`opd-hw-check --doctor` / `--json`，核验 13 子系统、49 路 TSENS 与 `smmu_err`） |
 | [`releases/companion/OPDUnlock-kit.tar.zst`](releases/companion/OPDUnlock-kit.tar.zst) | 203 KiB | **更新（v0.2.2）** 8.8 寸大按钮 Liquid Glass PIN & 3×3 手势锁屏解锁插件（新增 `#+=` 二级符号层）+ 守护进程 + 1 秒紧急恢复脚本 |
 | [`releases/companion/OPDPenBridge-kit.tar.zst`](releases/companion/OPDPenBridge-kit.tar.zst) | 30.7 KiB | OPPO Pencil 3 随行伴侣包（已签名 `OPDPenBridge.app` + LaunchAgent plist）：液态玻璃灵动岛 HUD、BLE 电量/磁吸态与双击侧键桥接 |

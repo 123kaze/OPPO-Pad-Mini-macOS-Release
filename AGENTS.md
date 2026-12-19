@@ -66,9 +66,9 @@
 3. 执行只读备份（导出 `sda-gpt-primary.bin`、`sda-gpt-backup.bin`、`efisp-sde88.bin`、`BOOTENTRIES.orig` 并校验 SHA-256），同时运行 `python3 scripts/extract_esp_kit.py releases/opd2515-macos-27.3-boot.img --out esp-stage` 在本地准备好双内核 ESP 文件树。
 4. **向用户展示精确分区规划与 1 分钟回滚方案，获得用户明确同意后**，再按 `docs/DUALBOOT_GUIDE.md` 创建 `0700` FAT32 `p17 unixnu_esp`、拷贝 `/EFI/`、追加 `/mnt/vendor/persist/efisp/BOOTENTRIES` 并验证重启。
 
-### 模式 C：从旧版（`v0.1.0` / `v0.2.0` / `v0.2.1` / `v0.2.2`）安全升级至新版（`v0.2.3`）
+### 模式 C：从旧版（`v0.1.0` / `v0.2.0` / `v0.2.1` / `v0.2.2` / `v0.2.3`）安全升级至新版（`v0.2.4`）
 
-1. **严禁使用 `--init-data`**：`v0.2.3` 的 `kernel.macho.vroot`、`scratch-data.img` 与 `UniXNU.efi` 与所有旧版逐字节一致（`DarwinBoot.efi` 与 `unixnu.toml` `args` 与 `v0.2.2` 一致；但 **`kernel.macho.gpuaddon` 与 `kernel.macho.trustcache` 已随 `Weather.app` Metal 修复更新**），**绝不能**在升级时执行 `boot_macos.sh --init-data`（会清空 `306 GiB SHNGDATA`）。
+1. **严禁使用 `--init-data`**：`v0.2.4` 的 `kernel.macho.vroot`、`scratch-data.img` 与 `UniXNU.efi` 与所有旧版逐字节一致（`DarwinBoot.efi` 与 `unixnu.toml` `args` 与 `v0.2.2`/`v0.2.3` 一致；但 **`kernel.macho.gpuaddon` 与 `kernel.macho.trustcache` 已随 `AdrenoMetal` Phase 3 图形栈优化更新**），**绝不能**在升级时执行 `boot_macos.sh --init-data`（会清空 `306 GiB SHNGDATA`）。
 2. 完整通读 [docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)，先执行 `bash scripts/boot_macos.sh --decompress-only` 与 `bash scripts/check_prereqs.sh`。
 3. 强制先走 **零写盘 RAM 试跑**（`bash scripts/boot_macos.sh`）；若用户已部署 `p17 unixnu_esp` 脱线双系统，先整分区备份 `unixnu_esp`（512 MiB）与 `unixnu.toml`，再用 `scripts/prepare_esp_upgrade.py --slot next --existing-toml ...` 更新 `next` 槽位的**全部 5 个内核组件**（含新版 `.gpuaddon` 与 `.trustcache`，保持 `stable` 不动；从 `v0.2.1` 及更早版本升级时同步替换 `EFI/UniXNU/Drivers/DarwinBoot.efi`；**写入前须征得用户明确确认**）。
 4. 实机验证 `next` 启动无误后，再征得用户确认升格至 `stable`（`--slot stable --promote-stable`）。

@@ -32,7 +32,7 @@
 > **Not remote desktop. Not VNC. Not an emulator. Not a skin.**  
 > This is **native ARM64e macOS 27.3 (Golden Gate `26C5035r`)** running bare-metal on **Qualcomm Snapdragon 8 Gen 5 (SM8845P / 8-core Oryon) + Adreno 829 Metal GPU + 306 GiB UFS 4.0** — featuring **60/90/120/144Hz true OLED refresh switching**, **native AirDrop**, **AV1 10-bit 600fps hardware decoding**, **a complete iPadOS-inspired Liquid Glass touch / virtual keyboard / auto-rotation / PIN & pattern lockscreen suite**, and **untethered, lossless Android ↔ macOS dual-boot**.
 
-[AI One-Sentence Boot](#ai-agent-one-sentence-auto-boot) · [Downgrade, Unlock & Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [First-Time Setup (0→1)](docs/FIRST_TIME_INSTALL.md) · [Safe Upgrade (→v0.2.3)](docs/UPGRADE_GUIDE.md) · [Daily Boot](docs/BOOT_GUIDE.md) · [Untethered Dual-Boot](docs/DUALBOOT_GUIDE.md) · [Build from Source](docs/BUILD_FROM_SOURCE.md) · [Risk Warning](#risk-warning-and-disclaimer) · [SHA-256 Checksums](releases/SHA256SUMS.txt)
+[AI One-Sentence Boot](#ai-agent-one-sentence-auto-boot) · [Downgrade, Unlock & Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [First-Time Setup (0→1)](docs/FIRST_TIME_INSTALL.md) · [Safe Upgrade (→v0.2.4)](docs/UPGRADE_GUIDE.md) · [Daily Boot](docs/BOOT_GUIDE.md) · [Untethered Dual-Boot](docs/DUALBOOT_GUIDE.md) · [Build from Source](docs/BUILD_FROM_SOURCE.md) · [Risk Warning](#risk-warning-and-disclaimer) · [SHA-256 Checksums](releases/SHA256SUMS.txt)
 
 </div>
 
@@ -52,8 +52,8 @@ Clone this repository, open it in **Claude Code / Codex / Cursor / Antigravity /
 - **3. Deploy Untethered Lossless Dual-Boot**:
   > Please strictly follow `AGENTS.md` and `docs/DUALBOOT_GUIDE.md`: first run the read-only prerequisite check and full offline backup of the GPT and `efisp`, show me the exact partition plan and 1-minute rollback procedure for my explicit approval, and only after I confirm help me deploy the untethered `0700` FAT32 dual-boot setup.
 
-- **4. Safely Upgrade from `v0.1.0` / `v0.2.0` / `v0.2.1` / `v0.2.2` to `v0.2.3` (Keeps `SHNGROOT` & All `306 GiB` Data)**:
-  > Please strictly follow `AGENTS.md` and `docs/UPGRADE_GUIDE.md`, and NEVER pass `--init-data`. First verify and decompress the `v0.2.3` image and run a zero-write RAM-only canary boot; if I already have `p17 unixnu_esp` dual-boot, back up `unixnu_esp` first and use `scripts/prepare_esp_upgrade.py` to stage all 5 kernel payload files into the `next` slot (keeping `stable` untouched; also replace `DarwinBoot.efi` if upgrading from `v0.2.1` or earlier), asking for my explicit confirmation before writing or promoting; finally update companion apps as needed (`OPDTouchControl.app`, and optional `OPDInputMethod.app.tar.zst` from GitHub Release Assets) and verify.
+- **4. Safely Upgrade from `v0.1.0`–`v0.2.3` to `v0.2.4` (Keeps `SHNGROOT` & All `306 GiB` Data)**:
+  > Please strictly follow `AGENTS.md` and `docs/UPGRADE_GUIDE.md`, and NEVER pass `--init-data`. First verify and decompress the `v0.2.4` image and run a zero-write RAM-only canary boot; if I already have `p17 unixnu_esp` dual-boot, back up `unixnu_esp` first and use `scripts/prepare_esp_upgrade.py` to stage all 5 kernel payload files into the `next` slot (keeping `stable` untouched; also replace `DarwinBoot.efi` if upgrading from `v0.2.1` or earlier), asking for my explicit confirmation before writing or promoting; finally update companion apps as needed (`OPDTouchControl.app` with black-box diagnostics, optional `opd-colorspace` Display P3 LaunchDaemon, and optional `OPDInputMethod.app.tar.zst` from GitHub Release Assets) and verify.
 
 ---
 
@@ -203,11 +203,11 @@ All release binaries are covered by SHA-256 verification ([releases/SHA256SUMS.t
 
 | Path | Size | Description |
 |---|---:|---|
-| [`releases/opd2515-macos-27.3-boot.img.zst`](releases/opd2515-macos-27.3-boot.img.zst) | ~44.8 MiB | **Full Header v0 RAMDisk boot image (v0.2.3)** (`184 MiB` decompressed) with upstream UniXNU P0 kernel patches (`0024`–`0029`), `0023` CS/UPL fix, Iris 4 64-bit SMMU `TLBIVAL`, Wi-Fi boot race fixes, SuperVOOC thermal loop, and `Weather.app` Metal fix |
+| [`releases/opd2515-macos-27.3-boot.img.zst`](releases/opd2515-macos-27.3-boot.img.zst) | ~44.8 MiB | **Full Header v0 RAMDisk boot image (v0.2.4)** (`184 MiB` decompressed) with native 120Hz zero-throttle thermal & `AdrenoMetal` Phase 3 graphics stack optimizations, Wi-Fi WPSS self-recovery + WPA3 SAE + CoreLocation + RX BA REO/HE80, ROSV shared space & CLT/`.pkg` fix (#4), USB-C Host/OTG foundation, PSCI CL5 LPM foundation, and 512 KiB `klog` diagnostic ring |
 | [`releases/efi/UniXNU.efi`](releases/efi/UniXNU.efi) | 109 KiB | Untethered pure-UFS dual-boot EFI loader (with RAMDisk-first priority patch) |
 | [`releases/efi/DarwinBoot.efi`](releases/efi/DarwinBoot.efi) | 50 KiB | **Updated (v0.2.2)** DarwinBoot AArch64 EFI driver (adds patch `0002` to initialize Qualcomm UEFI USB controller on direct UFS cold boot) |
 | [`releases/efi/unixnu.toml.template`](releases/efi/unixnu.toml.template) | 1.5 KiB | Dual-kernel fallback menu template (`Stable` + `Next / Canary`) |
-| [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 782 KiB | **Updated (v0.2.3)** translucent Liquid Glass Control Center + 6 native ControlWidgets + Hardware Monitor + Apple HI virtual keyboard (menu bar toggle, cold-boot `EX_CONFIG` fix, improved double-tap summoning) + rotation window adapter + dual-boot switch app |
+| [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 853 KiB | **Updated (v0.2.4)** translucent Liquid Glass Control Center + 6 native ControlWidgets + Hardware Monitor + Apple HI virtual keyboard + **background black-box log recorder & redacted diagnostics export UI** + rotation window adapter + dual-boot switch app |
 | [`releases/companion/opd-hw-check.tar.zst`](releases/companion/opd-hw-check.tar.zst) | 7.3 KiB | Zero-dependency hardware health CLI (`opd-hw-check --doctor` / `--json`, checks 13 subsystems, 49 TSENS & `smmu_err`) |
 | [`releases/companion/OPDUnlock-kit.tar.zst`](releases/companion/OPDUnlock-kit.tar.zst) | 203 KiB | **Updated (v0.2.2)** 8.8" large-button Liquid Glass PIN & 3×3 Pattern lockscreen plugin (adds `#+=` secondary symbol layer) + daemon + 1-second recovery script |
 | [`releases/companion/OPDPenBridge-kit.tar.zst`](releases/companion/OPDPenBridge-kit.tar.zst) | 30.7 KiB | OPPO Pencil 3 companion kit (signed `OPDPenBridge.app` + LaunchAgent plist): Liquid Glass Dynamic Island HUD, BLE battery/dock state & double-tap bridge |

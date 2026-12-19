@@ -396,6 +396,8 @@ nld_patches = [
         'extern bool opd2515_dpu_flushed(void);\n'
         'extern bool opd2515_dpu_set_fps(uint32_t hz);\n'
         'extern uint32_t opd2515_dpu_get_fps(void);\n'
+        'extern uint32_t opd2515_disp_idle_pace_ns(uint64_t nowAbs);\n'
+        'extern volatile uint32_t opd2515_ui_vrr_en;\n'
         '}',
     ),
     (
@@ -433,6 +435,10 @@ nld_patches = [
         '            if(addedFence && fenceTimer){loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}\n'
         '            if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}\n'
         '            return;\n'
+        '        }\n'
+        '        if(!idlePaceTimer) {\n'
+        '            idlePaceTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::idlePaceFired);\n'
+        '            if(idlePaceTimer && loop->addEventSource(idlePaceTimer)!=kIOReturnSuccess){OSSafeReleaseNULL(idlePaceTimer);}\n'
         '        }',
     ),
     (
@@ -753,6 +759,60 @@ nld_patches = [
         # Display product name descriptor (0xFC): "OPPO Pad Mini" is exactly the 13-byte payload, so no LF terminator;
         # both EDID block checksums are recomputed after this descriptor is written.
         "        static const uint8_t name[18]={0,0,0,0xfc,0,'O','P','P','O',' ','P','a','d',' ','M','i','n','i'};",
+    ),
+    (
+        '    IOTimerEventSource *latchTimer=nullptr;',
+        '    IOTimerEventSource *latchTimer=nullptr;\n'
+        '    IOTimerEventSource *idlePaceTimer=nullptr;\n'
+        '    uint64_t lastIdlePaceAbs=0;\n'
+        '    bool idlePaceArmed=false;\n'
+        '    static void idlePaceFired(OSObject *owner,IOTimerEventSource *) {\n'
+        '        auto *d=static_cast<NativeLegacyDisplay *>(owner);\n'
+        '        d->idlePaceArmed=false;\n'
+        '        d->kickSwapQueue();\n'
+        '    }\n'
+        '    bool idlePaceDefer() {\n'
+        '        if(!idlePaceTimer)return false;\n'
+        '        const uint64_t now=mach_absolute_time();\n'
+        '        const uint32_t paceNs=opd2515_disp_idle_pace_ns(now);\n'
+        '        if(paceNs==0u || lastIdlePaceAbs==0ULL || now<=lastIdlePaceAbs)return false;\n'
+        '        uint64_t paceAbs=0ULL;\n'
+        '        nanoseconds_to_absolutetime(paceNs,&paceAbs);\n'
+        '        const uint64_t due=lastIdlePaceAbs+paceAbs;\n'
+        '        if(now>=due)return false;\n'
+        '        if(!idlePaceArmed){idlePaceArmed=true;idlePaceTimer->wakeAtTime(due);}\n'
+        '        return true;\n'
+        '    }',
+    ),
+    (
+        '        if(presentNotDue(next))return;',
+        '        if(presentNotDue(next))return;\n'
+        '        if(opd2515_disp_idle_pace_ns(mach_absolute_time())!=0u)return;',
+    ),
+    (
+        '        if(presentNotDue(request))return;',
+        '        if(presentNotDue(request))return;\n'
+        '        if(idlePaceDefer())return;',
+    ),
+    (
+        '        if(!retireSwap(request,true,confirmedTime))return;',
+        '        if(!retireSwap(request,true,confirmedTime))return;\n'
+        '        if(confirmedTime)lastIdlePaceAbs=confirmedTime;',
+    ),
+    (
+        '        if(hz<=60 || hz>240)return true;\n'
+        '        unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));\n'
+        '        const uint64_t interval=(1ull<<32)/hz;\n'
+        '        uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);\n'
+        '        words[0]=interval;words[1]=machTime;\n'
+        '        if(fixed || locked==1){words[2]=interval;words[3]=machTime;}',
+        '        if(hz<24 || hz>240)return true;\n'
+        '        unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));\n'
+        '        const uint32_t vrr=__atomic_load_n(&opd2515_ui_vrr_en,__ATOMIC_ACQUIRE);\n'
+        '        const uint64_t interval=(1ull<<32)/hz;\n'
+        '        uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);\n'
+        '        words[0]=interval;words[1]=machTime;\n'
+        '        if(fixed || (locked==1 && vrr==0u)){words[2]=interval;words[3]=machTime;}',
     ),
     (
         '    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {\n'

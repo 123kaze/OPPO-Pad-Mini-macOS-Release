@@ -82,12 +82,17 @@ void opd2515_psci_idle_get_stats(uint64_t *wfi_cnt, uint64_t *c4_cnt, uint64_t *
 
 extern volatile uint64_t opd2515_ui_swap_abs;
 extern volatile uint64_t opd2515_ui_fast_swap_abs;
+extern volatile uint32_t opd2515_ui_swap_mask;
+extern volatile uint32_t opd2515_ui_swap_boost;
 extern volatile uint64_t opd2515_ui_touch_abs;
 extern volatile uint64_t opd2515_ui_hid_abs;
 extern volatile uint32_t native_legacy_swap_accepted_count;
 }
 
 namespace {
+
+static volatile uint32_t gUserCpuCapKhz[2] = { 0u, 0u };             // runtime `freq cap <perf_mhz> <prime_mhz>` (0=off)
+static volatile uint32_t gMcHotCapKhz[2]   = { 2500000u, 2400000u }; // all-core cap when both clusters >=75% & die >=65C (`freq mcap`)
 
 // Strict Gunyah EL2 ISV=1 single-instruction 32-bit aligned MMIO accessors
 static inline uint32_t mmioRd32(volatile uint8_t *base, uint32_t off) {
@@ -733,6 +738,13 @@ static void govTickOnce() {
                 }
             }
         }
+        for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
+            const uint32_t ucap = __atomic_load_n(&gUserCpuCapKhz[d], __ATOMIC_ACQUIRE);
+            if (ucap > 0u) {
+                const uint32_t uidx = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, ucap);
+                if (uidx < shellCapIdx[d]) shellCapIdx[d] = uidx;
+            }
+        }
     }
 
     // 3. CPU Dynamic Governor (7B.2)
@@ -743,8 +755,10 @@ static void govTickOnce() {
         const bool inputActive     = (touchAbs != 0ULL && absDeltaMs(nowAbs, touchAbs) < 400ULL) ||
                                      (hidAbs   != 0ULL && absDeltaMs(nowAbs, hidAbs)   < 400ULL);
         const bool fastSwapActive  = (fastSwapAbs != 0ULL && absDeltaMs(nowAbs, fastSwapAbs) < 60ULL);
-        const bool uiActive        = inputActive || fastSwapActive;
-        if (inputActive || fastSwapActive) {
+        const bool swapBoostOn     = (__atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u);
+        const bool uiActive        = inputActive || (fastSwapActive && swapBoostOn);
+        const bool swapMaskOn      = (__atomic_load_n(&opd2515_ui_swap_mask, __ATOMIC_ACQUIRE) != 0u);
+        if (inputActive || (fastSwapActive && swapMaskOn)) {
             uint64_t uiHold = 0ULL;
             nanoseconds_to_absolutetime((inputActive ? 30ULL : 24ULL) * NSEC_PER_MSEC, &uiHold);
             opd2515_psci_idle_set_ui_until(nowAbs + uiHold);
@@ -752,13 +766,22 @@ static void govTickOnce() {
         const uint8_t p = __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
         const bool turbo = (__atomic_load_n(&gGov.turboOn, __ATOMIC_ACQUIRE) != 0u);
 
+        const bool allCoreHot = (busiest[0] >= 750u && busiest[1] >= 750u && ts.overallMaxDeciC >= 650);
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
-            gGov.cfg[d].allowBoost = (d == 1u) && turbo;
+            uint32_t effShellCap = shellCapIdx[d];
+            if (allCoreHot) {
+                const uint32_t mcap = __atomic_load_n(&gMcHotCapKhz[d], __ATOMIC_ACQUIRE);
+                if (mcap > 0u) {
+                    const uint32_t midx = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, mcap);
+                    if (midx < effShellCap) effShellCap = midx;
+                }
+            }
+            gGov.cfg[d].allowBoost = (d == 1u) && turbo && !allCoreHot;
             const uint32_t tceil = thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx;
             const uint32_t prev  = gGov.dom[d].curIdx;
             const uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                                               gGov.cfg[d], gGov.dom[d],
-                                              busiest[d], domTemp[d], tceil, shellCapIdx[d],
+                                              busiest[d], domTemp[d], tceil, effShellCap,
                                               p, uiActive, gGov.shutdown.latchedReason != 0u);
             if (next != prev) {
                 if (scmiFastSet(d, next)) {
@@ -1555,6 +1578,73 @@ static int parseStage7Cmd(const char *line) {
         while (*p == ' ') p++;
         uint32_t useChg = (strncmp(p, "chg", 3) == 0) ? 1u : 0u;
         dispatchStage7(kCmdPmSleep, sec ? sec : 18u, useChg);
+        return 1;
+    }
+    if (strncmp(line, "pm ui_swap_mask", 15) == 0 && (line[15] == '\0' || line[15] == ' ')) {
+        const char *p = line + 15;
+        while (*p == ' ') p++;
+        if (strcmp(p, "on") == 0 || strcmp(p, "1") == 0) {
+            __atomic_store_n(&opd2515_ui_swap_mask, 1u, __ATOMIC_RELEASE);
+        } else if (strcmp(p, "off") == 0 || strcmp(p, "0") == 0) {
+            __atomic_store_n(&opd2515_ui_swap_mask, 0u, __ATOMIC_RELEASE);
+        }
+        sm8845_usbcon_printf("\r\n[pm] ui_swap_mask=%u\r\n",
+                             __atomic_load_n(&opd2515_ui_swap_mask, __ATOMIC_ACQUIRE));
+        return 1;
+    }
+    if (strncmp(line, "pm ui_swap_boost", 16) == 0 && (line[16] == '\0' || line[16] == ' ')) {
+        const char *p = line + 16;
+        while (*p == ' ') p++;
+        if (strcmp(p, "on") == 0 || strcmp(p, "1") == 0) {
+            __atomic_store_n(&opd2515_ui_swap_boost, 1u, __ATOMIC_RELEASE);
+        } else if (strcmp(p, "off") == 0 || strcmp(p, "0") == 0) {
+            __atomic_store_n(&opd2515_ui_swap_boost, 0u, __ATOMIC_RELEASE);
+        }
+        sm8845_usbcon_printf("\r\n[pm] ui_swap_boost=%u\r\n",
+                             __atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE));
+        return 1;
+    }
+    if (strncmp(line, "freq cap", 8) == 0 && (line[8] == '\0' || line[8] == ' ')) {
+        const char *p = line + 8;
+        while (*p == ' ') p++;
+        if (*p != '\0') {
+            uint32_t p0 = parseU32(p);
+            uint32_t p1 = parseU32(p);
+            __atomic_store_n(&gUserCpuCapKhz[0], (p0 > 0u && p0 < 4000u) ? p0 * 1000u : 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gUserCpuCapKhz[1], (p1 > 0u && p1 < 4000u) ? p1 * 1000u : 0u, __ATOMIC_RELEASE);
+        }
+        sm8845_usbcon_printf("\r\n[freq] cap perf=%u MHz prime=%u MHz (0=off)\r\n",
+                             __atomic_load_n(&gUserCpuCapKhz[0], __ATOMIC_ACQUIRE) / 1000u,
+                             __atomic_load_n(&gUserCpuCapKhz[1], __ATOMIC_ACQUIRE) / 1000u);
+        return 1;
+    }
+    if (strncmp(line, "freq mcap", 9) == 0 && (line[9] == '\0' || line[9] == ' ')) {
+        const char *p = line + 9;
+        while (*p == ' ') p++;
+        if (*p != '\0') {
+            uint32_t p0 = parseU32(p);
+            uint32_t p1 = parseU32(p);
+            __atomic_store_n(&gMcHotCapKhz[0], (p0 > 0u && p0 < 4000u) ? p0 * 1000u : 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gMcHotCapKhz[1], (p1 > 0u && p1 < 4000u) ? p1 * 1000u : 0u, __ATOMIC_RELEASE);
+        }
+        sm8845_usbcon_printf("\r\n[freq] mcap perf=%u MHz prime=%u MHz (both>=75%% & die>=65C, 0=off)\r\n",
+                             __atomic_load_n(&gMcHotCapKhz[0], __ATOMIC_ACQUIRE) / 1000u,
+                             __atomic_load_n(&gMcHotCapKhz[1], __ATOMIC_ACQUIRE) / 1000u);
+        return 1;
+    }
+    if (strncmp(line, "freq headroom", 13) == 0 && (line[13] == '\0' || line[13] == ' ')) {
+        const char *p = line + 13;
+        while (*p == ' ') p++;
+        if (*p != '\0') {
+            uint32_t v = parseU32(p);
+            if (v >= 105u && v <= 160u) {
+                for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
+                    __atomic_store_n(&gGov.cfg[d].headroomPct, v, __ATOMIC_RELEASE);
+                }
+            }
+        }
+        sm8845_usbcon_printf("\r\n[freq] headroom=%u%% (105..160%%)\r\n",
+                             __atomic_load_n(&gGov.cfg[0].headroomPct, __ATOMIC_ACQUIRE));
         return 1;
     }
     if (strncmp(line, "bench ", 6) == 0) {

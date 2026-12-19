@@ -29,68 +29,58 @@
   <sub><b>ADSP 6 轴 IMU 四向自动旋屏动态演示</b>（实机帧缓冲直出：横屏 90° ↔ 竖屏 0° 零拷贝硬件直出 + 竖屏 Liquid Glass 虚拟键盘无缝适配）</sub>
 </p>
 
-> **不是远程桌面，不是 VNC，不是模拟器，不是套壳。**  
-> 这是直接裸金属运行在高通 **骁龙 8 Gen 5（SM8845P / 8 核 Oryon）+ Adreno 829 Metal GPU + 306 GiB UFS 4.0** 上的**原生 ARM64e macOS 27.3（Golden Gate `26C5035r`）**——支持 **60/90/120/144Hz OLED 真高刷**、**原生 AirDrop 隔空投送**、**AV1 10-bit 600fps 硬件解码**、**全套类 iPadOS 液态玻璃触控/软键盘/自动旋屏/PIN 手势锁屏**，以及**脱离电脑线的无损 Android ↔ macOS 真双系统**！
+> **不是远程桌面、VNC 或模拟器。**  
+> 这是直接裸金属运行在高通 **骁龙 8 Gen 5（SM8845P / 8 核 Oryon）+ Adreno 829 Metal GPU + 306 GiB UFS 4.0** 上的**原生 ARM64e macOS 27.3（Golden Gate `26C5035r`）**——支持 **60/90/120/144Hz OLED 真高刷与原生亮度滑块**、**原生 AirDrop**、**AV1 10-bit 硬解**、**SuperVOOC 67W + 第三方 USB-PD PPS 快充**、**OPPO Pencil 3 主动笔**、**类 iPadOS 触控/软键盘/自动旋屏/锁屏套件**，以及**脱线无损 Android ↔ macOS 双系统**。
 
-[AI 一句话自动引导](#ai-agent-一句话自动引导启动) · [降级解锁与 Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [从零装机教程 (0→1)](docs/FIRST_TIME_INSTALL.md) · [安全升级指南 (→v0.2.5)](docs/UPGRADE_GUIDE.md) · [日常启动](docs/BOOT_GUIDE.md) · [无损双系统](docs/DUALBOOT_GUIDE.md) · [从源码构建](docs/BUILD_FROM_SOURCE.md) · [风险说明](#风险说明与免责声明) · [校验清单](releases/SHA256SUMS.txt)
+[近期版本 (v0.2.5)](#近期版本更新) · [AI 一句话引导](#ai-agent-一句话自动引导启动) · [降级解锁与 Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [从零装机 (0→1)](docs/FIRST_TIME_INSTALL.md) · [安全升级 (→v0.2.5)](docs/UPGRADE_GUIDE.md) · [日常启动](docs/BOOT_GUIDE.md) · [无损双系统](docs/DUALBOOT_GUIDE.md) · [从源码构建](docs/BUILD_FROM_SOURCE.md) · [风险说明](#风险说明与免责声明) · [校验清单](releases/SHA256SUMS.txt)
 
 </div>
 
 ---
 
-## AI Agent 一句话自动引导启动
+## 近期版本更新
 
-本仓库已内置面向 AI 助手的安全操作规范 **[AGENTS.md](AGENTS.md)**（强制只读体检先行、严禁盲刷关键分区、严禁 `EF00` 误设、自动核验 SHA-256 与机型）。  
-克隆本仓库后，直接用 **Claude Code / Codex / Cursor / Antigravity / T3 Code** 打开本目录，复制下面**任意一句话**发给你的 AI 助手即可全自动带你完成体检与启动：
+完整更新日志与二进制包见 [GitHub Releases](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases)，从任意旧版本升级均保留全部数据（详见 [docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)）：
 
-- **① 全新 OPPO Pad Mini 从零装机（0→1，构建 16.4 GiB macOS 根盘 + 提取本机固件 + 首次 `--init-data` 引导）**：
-  > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/FIRST_TIME_INSTALL.md`，先运行 `scripts/check_prereqs.sh` 只读体检我这台 OPPO Pad Mini (`OPD2515`) 还缺少哪些前置条件（GBL、`p16 unixnu` 分区、`16.4 GiB SHNGROOT v2` 根镜像、本机固件或首次 `SHNGDATA` 初始化）；用 `scripts/build_shngroot.py` 和 `scripts/extract_vendor_fw.sh` 带我一步步补齐（涉及分区/写盘的步骤必须先备份并征得我明确确认），全部就绪后帮我完成首次 `--init-data` 引导并部署外置固件与随行触控套件。
-
-- **② 已完成装机后的日常零写盘纯内存启动**：
-  > 请严格阅读并遵守本仓库的 `AGENTS.md`，先运行 `scripts/check_prereqs.sh` 只读检查我的电脑环境和 OPPO Pad Mini (`OPD2515`) 状态，确认 `p16 unixnu`、`SHNGROOT` 与 `GBL (canoe)` 全部就绪后，用 `scripts/boot_macos.sh` 帮我纯内存零写盘引导启动原生 macOS 27.3。
-
-- **③ 部署脱离电脑线无损双系统**：
-  > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/DUALBOOT_GUIDE.md`，先执行只读前置条件体检和离线分区/efisp 完整备份，核对无误并向我展示精确变更清单与 1 分钟回滚方案、经我明确确认后，再协助我部署脱离电脑线的 `0700` FAT32 双系统引导。
-
-- **④ 从 `v0.1.0`–`v0.2.4` 无损升级至 `v0.2.5`（保留 `SHNGROOT` 与全部 `306 GiB` 数据）**：
-  > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/UPGRADE_GUIDE.md`，绝不要使用 `--init-data`。先校验并解压 `v0.2.5` 镜像，带我完成纯内存 RAM 试跑；若我已部署 `p17 unixnu_esp` 脱线双系统，先完整备份 `unixnu_esp` 并用 `scripts/prepare_esp_upgrade.py` 优先写入 `next` 槽位（含全部 5 个内核组件，从 `v0.2.1` 及更早版本升级时同步替换 `DarwinBoot.efi`，保持 `stable` 不动），经我明确确认后再写入与升格；最后按需更新随行套件（推荐更新含黑匣子日志的 `OPDTouchControl.app`、安装 `opd-colorspace` Display P3 持久化守护进程与可选 `OPDInputMethod.app.tar.zst`）并完成验收。
-
-- **⑤ 遇到问题？一键采集脱敏日志并自动定位原因（100% 只读）**：
-  > 请严格遵守本仓库的 `AGENTS.md`（仅执行只读操作，绝不写盘或刷写分区）。运行 `python3 scripts/collect_logs.py` 自动探测我这台 OPPO Pad Mini 当前处于 SSH / USB-C 串口 / Fastboot 还是 Android 模式并生成脱敏诊断包 `opd2515-diag-*.zip`；如果我已把平板桌面导出的诊断包路径发给你，请先阅读其中的 `SUMMARY.md`、`hardware.json`、`sysctls.txt`、`firmware.json`、`ips-summary.txt` 与 `klog-current.log` 尾部，告诉我最可能的根因和最小安全排查步骤。
+- **`v0.2.5`（当前最新）**：原生 macOS 控制中心 / 系统设置 OLED 亮度滑块（#8）；息屏面板真休眠（`0x28/0x10` + 5-lane DSI ULPS）与锁屏节流、修复快速按电源键秒醒零闪屏（#9）；第三方 **USB-PD PPS 双电荷泵直充 + Fixed 9V/12V 回退**（#14）。
+- **`v0.2.4`**：**120 Hz 全栈深度降温**（AGX RT-NC 零 `dc civac`、0.3 ms GMU IFPC、触控 SPI 智能休眠、`AdrenoMetal` `IOSurface` 缓存与 Display P3 持久化守护进程）；Wi-Fi 全面增强（WPSS 崩溃自恢复 #10、WPA3 SAE H2E #7、CoreLocation 定位 #13、RX Block Ack REO & HE80 #12）；**ROSV 共享空间 + `/Library/Apple` 自动迁移**（#4，支持 `xcode-select --install` / `.pkg`）；`512 KiB klog` 黑匣子与 `scripts/collect_logs.py` 一键诊断；USB-C Host/OTG 5V 与 PSCI CL5 深睡底座（默认关闭）。
+- **`v0.2.0` – `v0.2.3`**：**SuperVOOC v5 原厂快充**（最高 67W）与 80% 护电池上限；**OPPO Pencil 3 主动笔**（HID + 磁吸无线充 + 灵动岛 HUD）；自包含 **Rime `rime-ice` 中文输入法**（`OPDInputMethod.app`）；`OPDTouchControl` v3.0（iPadOS 27 虚拟键盘 / 6 ControlWidget / 13 子系统硬件监控）；纯 UFS 冷启自动初始化高通 UEFI USB 控制器（`DarwinBoot.efi`）。
 
 ---
 
-## 核心亮点：告别蓝牙键鼠，裸机纯触控玩转满血 2K 144Hz 掌上 macOS！
+## AI Agent 一句话自动引导启动
 
-1. **无需外接蓝牙键鼠——把 iPadOS 的灵魂交互焊进桌面级 macOS 27.3，纯手指搞定全部日常操作！**
-   - **裸机即满血移动生产力**：得益于全栈自研的类 iPadOS 触控生态，出门**根本不需要多背一套蓝牙键盘和鼠标**——单靠双手握持这台 8.8 寸小平板，网页浏览、多窗口办公、文件管理、AirDrop 传图、写代码敲终端、锁屏解锁与双系统切换全部指尖丝滑直达！
-   - **原生 5 点电容直触 + 虚拟触控板双模秒切**：激活 macOS 27.3 原生触控体系（36pt 隐形热区、红黄绿交通灯放大、触控加宽菜单），并**解锁原生「系统设置 → 触控板」全部 11 项多指手势**，四指双击在「直触点按」与「精准触控板」之间毫秒级无缝热切！
-   - **比 iPadOS 更懂生产力的 Liquid Glass 虚拟键盘**：零延迟 6 键无冲（6KRO）、停靠全宽 / 悬浮迷你双形态自由切换、Key Flicks 上划输入符号、顶部专属**日常 & 终端快捷键栏（`⌘C/V`、`^C/^D/^L/^R/Home/End`）**、任意按键长按变身 **2D 触控板精准移动光标**、密码框零权限自动弹出！
-   - **四向全自动硬件旋屏（`0° / 90° / 180° / 270°`）**：ADSP SSC 6 轴 IMU 驱动，四向 100% 零拷贝硬件直出，**触控坐标 + 实体音量键方向随握持角度自动对齐**，附带清透液态玻璃旋转提示 HUD！
-   - **8.8 寸大按钮 Liquid Glass PIN & 九宫格手势锁屏解锁**：原生覆盖冷开机与电源键锁屏，支持左/中/右单手偏置与手势隐私模式，解锁即自动解锁系统登录钥匙串！
-   - **1:1 Apple 原厂级清透 Liquid Glass 控制中心（`OPDTouchControl.app`）**：无边框悬浮液态玻璃面板，一键掌控触控、软键盘、锁屏、旋屏、手势与双系统重启！
+本仓库内置面向 AI 助手的安全规范 **[AGENTS.md](AGENTS.md)**（只读体检先行、严禁盲刷关键分区与 `EF00` 误设、自动核验 SHA-256 与机型）。用 **Claude Code / Codex / Cursor / Antigravity / T3 Code** 打开本仓库，直接发送以下任意一句话即可自动执行：
 
-2. **2.5K 144Hz OLED 掌上视网膜神屏——丝滑到犯规**
-   - 8.8 英寸 BOE XN254 OLED，`1680×2520 / 2520×1680` 点对点 `2.0× / 2.5×` 原生 Retina HiDPI。
-   - **原生系统设置可选 `60 / 90 / 120 / 144 Hertz` 四档真硬件高刷动态热切**！
-   - 原生 **DCI-P3 广色域（`OPPO Pad Mini 8.8 Retina`）+ True Tone + HBM 高亮模式 + 3nm DSI PHY v7.2 硬件 ULPS（息屏待机功耗低至 `539 mW`）**。
+- **① 全新从零装机（0→1，构建 16.4 GiB 根盘 + 提取本机固件 + 首次 `--init-data`）**：
+  > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/FIRST_TIME_INSTALL.md`，先运行 `scripts/check_prereqs.sh` 只读体检我这台 OPPO Pad Mini (`OPD2515`) 还缺少哪些前置条件，用 `scripts/build_shngroot.py` 和 `scripts/extract_vendor_fw.sh` 带我一步步补齐（涉及写盘的步骤必须先备份并征得我明确确认），就绪后完成首次 `--init-data` 引导并部署外置固件与随行套件。
 
-3. **满血旗舰硬件全家桶——不是能开机，是能当主力机猛干活**
-   - **CPU**：高通骁龙 8 Gen 5（SM8845P）8 核 Oryon 异构 SMP（最高 `3.80 GHz` 睿频 + **ARMv8 硬件加密 ISA `AES / PMULL / SHA1 / SHA256`** + PSCI C4 + TSENS 49 路温控）。
-   - **GPU**：**Adreno 829** 原生 Metal 硬件加速桌面 + DCVS 动态调频 + IFPC 智能休眠。
-   - **视频引擎**：**Iris 4 全格式电影级硬件编解码**——H.264 / HEVC / VP9 / **AV1 8-bit & 10-bit P010 零拷贝硬解飙至 `480–630 fps`** + H.264/HEVC 硬件编码 + **HDR10 PQ / HLG BT.2020** 色彩元数据透传！
-   - **高速存储**：UFS 4.0 `QD=16` GIC 中断并发，实测 **`73,648 IOPS` / `1,079 MB/s`**，独占 **`306 GiB` 持久化 APFS `Data` 卷**！
-   - **苹果生态打通**：WCN7750 2.4/5 GHz 38 信道（全 DFS + 802.11ax HE80/HE160 + WPA3-SAE/PMF）+ **真·原生 AirDrop 隔空投送（`awdl0`）** + 原生蓝牙（A2DP AAC + **HFP 16 kHz mSBC 通话麦**）+ 双 TFA9866 立体声扬声器 + WCD9378 内置麦克风！
-   - **贴心硬件细节**：PMIC-GLINK 真实电池遥测 + **80% 充电上限滞回护电池** + 屏下光感 `tcs3720` 自动亮度 + 霍尔磁吸皮套合盖息屏/开盖唤醒 + PMK8550 硬件 RTC 跨重启精准时钟！
+- **② 日常零写盘纯内存启动**：
+  > 请严格阅读并遵守本仓库的 `AGENTS.md`，先运行 `scripts/check_prereqs.sh` 只读检查环境与 GBL (`canoe`) 状态，全部就绪后用 `scripts/boot_macos.sh` 纯内存零写盘启动原生 macOS 27.3。
 
-4. **脱离电脑线真·无损双系统**
-   - 既支持 **`fastboot boot` 零写盘纯内存启动**（一条命令 10 秒尝鲜，重启秒回原厂 Android），也支持 **LUN0 独立 `512 MiB` 双内核 ESP 无损双系统**——出门不带一根线，开机按住「音量上键」即可在 **macOS 27.3** 与 **原厂 Android** 之间自由穿梭！
+- **③ 部署脱离电脑线无损双系统**：
+  > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/DUALBOOT_GUIDE.md`，先做只读体检和 GPT/`efisp` 完整备份，展示变更清单与 1 分钟回滚方案并经我明确确认后，再部署 `0700` FAT32 双系统引导。
+
+- **④ 从 `v0.1.0`–`v0.2.4` 无损升级至 `v0.2.5`（保留全部 306 GiB 数据）**：
+  > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/UPGRADE_GUIDE.md`，绝不要使用 `--init-data`。先校验解压 `v0.2.5` 镜像并完成纯内存试跑；若已部署 `p17 unixnu_esp`，先备份并用 `scripts/prepare_esp_upgrade.py` 写入 `next` 槽位（从 `v0.2.1` 及更早版本升级时同步更新 `DarwinBoot.efi`，保持 `stable` 不动），经我确认后再写入升格；最后按需更新随行套件（`OPDTouchControl.app`、`opd-colorspace` 与可选 `OPDInputMethod.app`）。
+
+- **⑤ 一键采集脱敏诊断包排查问题（100% 只读）**：
+  > 请严格遵守 `AGENTS.md`（仅只读，绝不写盘）。运行 `python3 scripts/collect_logs.py` 自动探测平板状态并生成脱敏诊断包 `opd2515-diag-*.zip`（或阅读我提供的桌面导出包中的 `SUMMARY.md`、`hardware.json`、`sysctls.txt` 与 `klog-current.log`），给出最可能的根因和最小安全排查步骤。
+
+---
+
+## 核心亮点
+
+1. **纯触控 + 主动笔的掌上 macOS 生态（无需外接键鼠）**：原生 5 点直触 + 解锁原生「系统设置 → 触控板」11 项多指手势（四指双击毫秒切换）；Liquid Glass 虚拟键盘（6KRO / 悬浮迷你 / 竖屏全宽 / 终端快捷键栏 / 长按变 2D 光标板）+ Rime 中文输入法 + **OPPO Pencil 3 主动笔与磁吸无线充** + 大按钮 PIN / 3×3 手势锁屏 + 四向 IMU 零拷自动旋屏。
+2. **2.5K 144Hz OLED 视网膜屏 + 真息屏休眠**：`60/90/120/144 Hz` 动态热切、原生控制中心 OLED 亮度滑块、Display P3 广色域持久化 + True Tone + HBM，以及 DSI PHY v7.2 5-lane ULPS 真息屏（息屏低至 `539 mW`）与零闪屏电源键秒醒。
+3. **满血旗舰硬件 + 苹果生态**：骁龙 8 Gen 5（8 核 Oryon + ARMv8 硬件加密）、Adreno 829 Metal（120 Hz 深度降温稳帧）、Iris 4 全格式含 AV1 10-bit 600 fps 硬解、UFS 4.0（`73,648 IOPS` / `1,079 MB/s`，306 GiB 持久 Data 卷 + ROSV 原生支持 Xcode CLT）、WCN7750 Wi-Fi（WPA3 H2E / HE80 / 定位 / 自恢复）+ **原生 AirDrop** + 原生蓝牙 + **SuperVOOC 67W & 第三方 USB-PD PPS 双快充**。
+4. **零写盘尝鲜 + 脱线无损双系统**：支持 `fastboot boot` 零写盘纯内存体验，也支持 LUN0 独立 `512 MiB` 双槽位 ESP——出门不带线，开机按住「音量上键」即可在 macOS 27.3 与原厂 Android 间自由切换。
 
 ---
 
 ## 全量适配硬件与功能 · 100% 实机直出截图画廊
 
-> 以下 **20+ 张实机截图全部采集自最新 `06ddc4a` 实机运行的 OPPO Pad Mini（BOE 2.5K 144Hz OLED 帧缓冲原生直出，无刘海、无裁剪、零 P 图）**，逐一印证每一项已适配的硬件与 iPadOS 级交互能力。
+> 以下 **20+ 张实机截图全部采集自实机运行的 OPPO Pad Mini（BOE 2.5K 144Hz OLED 帧缓冲原生直出，无裁剪、零 P 图）**。
 
 ### 1. 原生系统身份与旗舰算力基座（Snapdragon 8 Gen 5 · 8 核 Oryon · 10.31 GB LPDDR5X）
 
@@ -181,48 +171,40 @@
 
 ## 硬件与系统能力适配总览表
 
-| 子系统 | 芯片 / 硬件规格 | 当前状态 | 实机实证亮点 |
+| 子系统 | 芯片 / 硬件规格 | 状态 | 实机实证能力 |
 |---|---|:-:|---|
-| **CPU & 安全加密** | Qualcomm SM8845P（8 核 Oryon，最高 `3.80 GHz`） | 已完备 | 8 核 SMP、SCMI 调频、PSCI C4、**ARMv8 `AES/PMULL/SHA1/SHA256` 硬件指令**、TSENS 49 路温控 |
-| **内存** | 12 GB LPDDR5X | 已完备 | macOS 可用 **`10.31 GiB`**，完整识别 `LPDDR5X` |
-| **GPU 图形加速** | Qualcomm Adreno 829 (`gen80900`) | 已完备 | 原生 Metal 硬件加速桌面、`NativeAdrenoMetal`（IO 一致性 `cc=7`、零 `dladdr` 缓存、231 条 `primelist` 共享 Shader Cache）、全场景稳锁 **120 Hz**（`glass_blur 118.3 fps`）、DCVS + IFPC |
-| **屏幕显示** | BOE XN254 8.8" `1680×2520` OLED | 已完备 | **`60/90/120/144 Hz` 动态热切**、DCI-P3 广色域、True Tone、HBM、`2.0×/2.5×` Retina HiDPI、四向零拷旋屏、**DSI PHY v7.2 ULPS 息屏 `539 mW`** |
-| **视频硬解 / 硬编** | Qualcomm Iris 4 (`vpu40_1v`) | 已完备 | **H.264 / HEVC / VP9 / AV1 8&10-bit P010 硬解（`480–630 fps`）** + H.264/HEVC 硬编 + **HDR10 PQ / HLG BT.2020** 透传 |
-| **触控与手势** | Goodix GT9966 32×48 互电容 HBP | 已完备 | **10 MHz SPI `122 Hz` 轮询** + 分水岭/椭圆掌托与边缘误触抑制 + **原生 macOS 27.3 5 点直触** + 解锁原生触控板设置（11 项手势）+ 四指双击双模热切 |
-| **iPadOS 交互套件** | `OPDTouchControl.app` v3.0 + `OPDUnlock` + `opd-hw-check` | 已完备 | **iPadOS 27 物理级虚拟键盘**（QuickType / 分裂键盘 / 82 变体 / 28 Flick / 36 键桌面组合键）+ **6 枚原生 ControlWidget** + **13 子系统硬件监控主窗口** + **大按钮 PIN & 3×3 手势锁屏** |
-| **Wi-Fi & AirDrop** | Qualcomm WCN7750 | 已完备 | 2.4/5 GHz 38 信道（含全 16 个 DFS）+ 802.11ax HE80/HE160 + WPA3-SAE/PMF + **真·原生 AirDrop (`awdl0`)** |
-| **蓝牙** | Qualcomm WCN7750 BT | 已完备 | 原生 `bluetoothd`、A2DP AAC 立体声 + **HFP 16 kHz mSBC 通话麦** + 跨重启自动回连 |
-| **扬声器与麦克风** | 双 TFA9866 功放 + WCD9378 | 已完备 | 原生立体声外放 + 内置麦克风 + 实体音量/电源键（含 `Power+Vol±` 硬件调光） |
-| **传感器中枢** | ADSP SSC（`icm456xx` / `tcs3720` / `bu52053nvx` / `ak09919`） | 已完备 | **四向自动旋屏** + 屏下光感自动亮度 + **霍尔磁吸皮套合盖息屏/唤醒** + 3 轴地磁 |
-| **电池、快充与时钟** | PMIC-GLINK + 双 `SC8547D` / `WAS4783` + PMK8550 RTC | 已完备 | **SuperVOOC v5 原厂快充**（默认 `opd-fastchg=61`，最高 67W 单调降流曲线 + 主机 fail-closed 护栏）+ **80% 充电上限滞回护电池** + 跨冷启硬件实时时钟 |
-| **存储与双系统** | 512 GB UFS 4.0（LUN0） | 已完备 | `QD=16` GIC 中断并发（**`73,648 IOPS` / `1,079 MB/s`**）+ 306 GiB 持久 Data 卷 + **脱离电脑线无损双系统** |
-| **后续路线图** | USB-C Host/DP、真深度休眠、USB-PD/PPS、主动笔、摄像头 | 规划中 | 详见 [FAQ 与路线图](docs/FAQ_AND_RECOVERY.md) |
+| **CPU & 安全加密** | Qualcomm SM8845P（8 核 Oryon，最高 `3.80 GHz`） | 已完备 | 8 核 SMP、SCMI 调频、PSCI C4（+ CL5 深睡底座，默认关）、ARMv8 `AES/PMULL/SHA1/SHA256`、TSENS 49 路温控 |
+| **内存** | 12 GB LPDDR5X | 已完备 | macOS 可用 **`10.31 GiB`**，原生识别 `LPDDR5X` |
+| **GPU 图形加速** | Qualcomm Adreno 829 (`gen80900`) | 已完备 | 原生 Metal 桌面、`NativeAdrenoMetal`（`IOSurface` 500 ms 缓存 + 内联编码 + 231 条共享 Shader Cache）、AGX RT-NC 零 `dc civac`、0.3 ms GMU IFPC，稳锁 **120 Hz** 深度降温 |
+| **屏幕与亮度** | BOE XN254 8.8" `1680×2520` OLED | 已完备 | **`60/90/120/144 Hz` 动态热切**、**原生控制中心/系统设置 OLED 亮度滑块（#8）**、Display P3 持久化 + True Tone + HBM、四向零拷旋屏、**息屏面板真休眠 `0x28/0x10` + 5-lane DSI ULPS（`539 mW`）与零闪屏唤醒（#9）** |
+| **视频硬解 / 硬编** | Qualcomm Iris 4 (`vpu40_1v`) | 已完备 | H.264 / HEVC / VP9 / **AV1 8&10-bit P010 硬解（`480–630 fps`）** + H.264/HEVC 硬编 + **HDR10 PQ / HLG BT.2020** 透传 |
+| **触控、主动笔与交互** | Goodix GT9966 + OPPO Pencil 3 + `OPDTouchControl` v3 | 已完备 | 10 MHz SPI 智能休眠 + 5 点直触 + 解锁原生触控板 11 手势；**OPPO Pencil 3 主动笔 HID + MT5806 磁吸无线充 + 灵动岛 HUD**；Liquid Glass 虚拟键盘、Rime 中文输入法、6 ControlWidget、PIN/3×3 手势锁屏 |
+| **Wi-Fi & AirDrop** | Qualcomm WCN7750 | 已完备 | 2.4/5 GHz 38 信道（全 DFS）、802.11ax HE80/HE160 + **RX Block Ack REO（#12）**、**WPA3-SAE H2E/PMF（#7）**、**CoreLocation 定位（#13）**、**WPSS 自恢复（#10）** + **原生 AirDrop (`awdl0`)** |
+| **蓝牙与音频** | WCN7750 BT + 双 TFA9866 + WCD9378 | 已完备 | 原生 `bluetoothd`（A2DP AAC + HFP 16 kHz mSBC 通话麦）、立体声外放、内置麦克风、实体电源/动态音量键 |
+| **传感器中枢** | ADSP SSC（IMU / ALS / 霍尔 / 地磁） | 已完备 | 四向自动旋屏 + 屏下光感自动亮度 + 霍尔磁吸皮套合盖息屏/唤醒 + 3 轴地磁 |
+| **电池、双协议快充与 RTC** | PMIC-GLINK + 双 `SC8547D` + PMK8550 RTC | 已完备 | **SuperVOOC v5 原厂快充（最高 67W）+ 第三方 USB-PD PPS 双电荷泵直充 / Fixed 9V/12V 回退（#14）** + 80% 护电池上限 + 跨重启硬件 RTC |
+| **存储、系统与诊断** | 512 GB UFS 4.0（LUN0） | 已完备 | `QD=16` GIC 并发（**`73,648 IOPS` / `1,079 MB/s`**）、306 GiB 持久 Data 卷、**ROSV 共享空间 + `/Library/Apple` 自动迁移（#4，支持 Xcode CLT / `.pkg`）**、脱线双系统、`512 KiB klog` 黑匣子与 `collect_logs.py` |
+| **实验性 / 路线图** | USB-C Host/OTG、PSCI CL5、DP AltMode、摄像头 | 演进中 | USB-C Host/UCSI/OTG 5V 与 PSCI CL5 深睡已落盘底座（默认关闭，串口热启）；DP AltMode 视频输出、完整 SS3 深睡与摄像头规划中，见 [FAQ 与路线图](docs/FAQ_AND_RECOVERY.md) |
 
 ---
 
 ## 仓库发布物清单
 
-所有二进制发布件均附带完整 SHA-256 校验（见 [releases/SHA256SUMS.txt](releases/SHA256SUMS.txt)）：
+所有二进制发布件均附带 SHA-256 校验（[releases/SHA256SUMS.txt](releases/SHA256SUMS.txt)）：
 
 | 路径 | 体积 | 说明 |
 |---|---:|---|
-| [`releases/opd2515-macos-27.3-boot.img.zst`](releases/opd2515-macos-27.3-boot.img.zst) | ~44.8 MiB | **完整 Header v0 RAMDisk 启动镜像（v0.2.5）**（解压后 `184 MiB`），新增原生 macOS OLED 亮度滑块（#8）、息屏面板真休眠 DSI ULPS 与锁屏节流（#9，含电源键秒醒与 3 s 锁屏过渡修复）、第三方 USB-PD PPS 双电荷泵直充与 Fixed 9V/12V 回退（#14），并包含 `v0.2.4` 全套 120 Hz 深度降温、Wi-Fi 全链路增强与 ROSV #4 修复 |
-| [`releases/efi/UniXNU.efi`](releases/efi/UniXNU.efi) | 109 KiB | 脱离电脑线纯 UFS 双系统引导器（带联机 RAMDisk 优先防回归补丁） |
-| [`releases/efi/DarwinBoot.efi`](releases/efi/DarwinBoot.efi) | 50 KiB | **更新（v0.2.2）** DarwinBoot AArch64 EFI 驱动（新增 `0002` 纯 UFS 冷启自动初始化高通 UEFI USB 控制器） |
-| [`releases/efi/unixnu.toml.template`](releases/efi/unixnu.toml.template) | 1.5 KiB | 双内核保底菜单模板（`Stable` + `Next / Canary`） |
-| [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 853 KiB | **更新（v0.2.4）** 清透 Liquid Glass 控制中心 + 6 枚原生 ControlWidget + 独立硬件监控 + Apple HI 虚拟键盘 + **后台轻量黑匣子日志记录与脱敏诊断包导出 UI** + 旋屏窗口适配 + 双系统切换 App |
-| [`releases/companion/opd-hw-check.tar.zst`](releases/companion/opd-hw-check.tar.zst) | 7.3 KiB | 零依赖硬件体检终端 CLI（`opd-hw-check --doctor` / `--json`，核验 13 子系统、49 路 TSENS 与 `smmu_err`） |
-| [`releases/companion/OPDUnlock-kit.tar.zst`](releases/companion/OPDUnlock-kit.tar.zst) | 203 KiB | **更新（v0.2.2）** 8.8 寸大按钮 Liquid Glass PIN & 3×3 手势锁屏解锁插件（新增 `#+=` 二级符号层）+ 守护进程 + 1 秒紧急恢复脚本 |
-| [`releases/companion/OPDPenBridge-kit.tar.zst`](releases/companion/OPDPenBridge-kit.tar.zst) | 30.7 KiB | OPPO Pencil 3 随行伴侣包（已签名 `OPDPenBridge.app` + LaunchAgent plist）：液态玻璃灵动岛 HUD、BLE 电量/磁吸态与双击侧键桥接 |
-| `OPDInputMethod.app.tar.zst`（仅 GitHub Release Assets） | 39.1 MiB | **更新（v0.2.3）** 自包含 `InputMethodKit` + `librime` + 预编译 `rime-ice`（雾凇拼音）中文输入法（新增输入法菜单「显示/隐藏虚拟键盘」开关，与新版虚拟键盘 IPC 联动） |
-| [`scripts/check_prereqs.sh`](scripts/check_prereqs.sh) | — | **100% 只读前置条件一键体检脚本**（核验宿主机工具、SHA-256、机型 `OPD2515`、解锁状态、GBL `canoe`、`p16 unixnu` 容量/`SHNGROOT`/`SHNGDATA` 就绪度） |
-| [`scripts/build_shngroot.py`](scripts/build_shngroot.py) | — | **零依赖 `16.395 GiB SHNGROOT v2` 根系统镜像一键构建与哈希强校验脚本**（直接对接 Apple 官方 `26C5035r` IPSW，自动校验 6 项 `kernel.macho.vroot` 签名哈希） |
-| [`scripts/extract_vendor_fw.sh`](scripts/extract_vendor_fw.sh) | — | **只读本机外置固件一键提取脚本**（从你自己的原厂 Android 提取 `vpu40_1v.mbn` 视频硬解固件并调用 [`pack_sensors_registry.py`](scripts/pack_sensors_registry.py) 打包含原厂校准的 `sensors_registry.bin`） |
-| [`scripts/boot_macos.sh`](scripts/boot_macos.sh) | — | 一键校验 SHA-256 + 解压 + 检测 GBL Fastboot 就绪 + 纯内存 `fastboot boot` 脚本（支持首次建盘专用 `--init-data`，由 [`patch_bootimg_args.py`](scripts/patch_bootimg_args.py) 安全生成临时 `data-reset=1` 镜像） |
-| [`scripts/extract_esp_kit.py`](scripts/extract_esp_kit.py) | — | 零依赖 Python 提取脚本：从启动镜像一键拆出脱线双系统 `UniXNU.efi` 与 FAT32 Payloads |
-| [`scripts/prepare_esp_upgrade.py`](scripts/prepare_esp_upgrade.py) | — | **双槽位 ESP 安全升级准备脚本**（纯宿主机 0 写盘：拆出 `kernel-next/stable` 5 件套、生成 `SHA256SUMS` 并仅更新目标槽位的 `unixnu.toml` `args`） |
-| [`scripts/usb_console.py`](scripts/usb_console.py) | — | USB-C CDC-ACM 串口日志监控与热调试工具 |
-| [`AGENTS.md`](AGENTS.md) | — | AI Agent 专属安全操作规范（配合上方「一句话提示词」实现全自动只读体检、从零装机与安全引导） |
+| [`releases/opd2515-macos-27.3-boot.img.zst`](releases/opd2515-macos-27.3-boot.img.zst) | ~45 MiB | **完整 Header v0 RAMDisk 启动镜像（`v0.2.5`，解压 `184 MiB`）**：含全量驱动与 `v0.2.5` 全部更新 |
+| [`releases/efi/UniXNU.efi`](releases/efi/UniXNU.efi) / [`DarwinBoot.efi`](releases/efi/DarwinBoot.efi) / [`unixnu.toml.template`](releases/efi/unixnu.toml.template) | 109K / 50K / 1.5K | 脱线双系统 EFI 套件（`DarwinBoot.efi` `v0.2.2+` 含纯 UFS 冷启 USB 控制器自动初始化补丁） |
+| [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 853 KiB | **v0.2.4+** Liquid Glass 控制中心 + 6 ControlWidget + 硬件监控 + 虚拟键盘 + 黑匣子日志导出 + 双系统切换 |
+| [`releases/companion/OPDUnlock-kit.tar.zst`](releases/companion/OPDUnlock-kit.tar.zst) | 203 KiB | 8.8 寸大按钮 Liquid Glass PIN & 3×3 手势锁屏解锁插件（含 `#+=` 符号层与 1 秒恢复脚本） |
+| [`releases/companion/OPDPenBridge-kit.tar.zst`](releases/companion/OPDPenBridge-kit.tar.zst) | 31 KiB | OPPO Pencil 3 随行套件：液态玻璃灵动岛 HUD、BLE 电量/磁吸态与双击侧键桥接 |
+| [`releases/companion/opd-hw-check.tar.zst`](releases/companion/opd-hw-check.tar.zst) | 7.3 KiB | 零依赖硬件体检终端 CLI（`opd-hw-check --doctor` / `--json`） |
+| `OPDInputMethod.app.tar.zst`（GitHub Release Assets） | 39.1 MiB | 自包含 `InputMethodKit` + `librime` + `rime-ice` 雾凇拼音中文输入法 |
+| [`scripts/check_prereqs.sh`](scripts/check_prereqs.sh) · [`boot_macos.sh`](scripts/boot_macos.sh) | — | 100% 只读前置体检脚本；一键校验解压并纯内存 `fastboot boot`（首次建盘支持 `--init-data`） |
+| [`scripts/build_shngroot.py`](scripts/build_shngroot.py) · [`extract_vendor_fw.sh`](scripts/extract_vendor_fw.sh) | — | 0→1 装机工具：从 Apple 官方 `26C5035r` IPSW 构建校验 `SHNGROOT v2`；从本机 Android 提取视频/传感器固件 |
+| [`scripts/extract_esp_kit.py`](scripts/extract_esp_kit.py) · [`prepare_esp_upgrade.py`](scripts/prepare_esp_upgrade.py) | — | 脱线双系统 EFI 拆包与双槽位 ESP 宿主机 0 写盘安全升级准备脚本 |
+| [`scripts/collect_logs.py`](scripts/collect_logs.py) · [`usb_console.py`](scripts/usb_console.py) · [`AGENTS.md`](AGENTS.md) | — | 一键多通道脱敏诊断包采集工具、USB-C 串口调试终端、AI Agent 安全操作规范 |
 
 ---
 
@@ -338,6 +320,6 @@ bash scripts/boot_macos.sh
 3. **数据丢失风险（务必先备份）**：
    - 任何涉及调整 LUN0 GPT 分区表的脱线双系统部署，均存在因断电、命令输错或扇区边界误判引发 Android `userdata` 或 macOS `Data` 卷数据丢失的风险；操作前**必须**把重要个人数据及原始 GPT/`efisp` 备份到外部电脑。
 4. **研究型移植系统稳定性与硬件边界提醒**：
-   - 本项目属于社区底层的硬件移植与前沿探索，不提供任何商业级稳定性承诺；尽管已实机通过长时间压测与 `smmu_err=0` 验收，仍可能在极端场景下出现偶发重启、应用兼容差异或耗电偏高（真深度休眠、快充协议与 USB-C Host 仍在持续演进中，长时间高负载请注意机身散热与电量，切勿将其用于关键任务或唯一主力数据盘）。
+   - 本项目属于社区底层硬件移植，不提供商业级稳定性承诺；尽管已通过长时间压测与 `smmu_err=0` 验收，极端场景下仍可能偶发重启、应用兼容差异或耗电偏高（DP AltMode 视频输出、完整 SS3 深度休眠、摄像头与 USB-C Host 仍在演进中，长时间高负载请注意机身散热与电量，切勿作为唯一主力数据盘）。
 5. **知识产权与免责声明**：
    - 本仓库为独立技术研究与个人极客分享，与 **Apple Inc.**、**OPPO** 及 **Qualcomm** 均无任何官方关联、授权或背书。所有脚本、文档与引导件均按“现状（AS IS）”提供，不对任何直接或间接的设备损坏、数据丢失或收益损失承担责任。

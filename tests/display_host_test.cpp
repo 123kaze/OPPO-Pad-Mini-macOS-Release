@@ -4,6 +4,7 @@
 #include <string.h>
 #include "../board/opd2515/package/Opd2515DisplayProto.h"
 
+#include "../board/opd2515/package/Opd2515Backlight.h"
 using namespace opd2515_disp;
 
 static void test_fps_modes_and_batches() {
@@ -106,7 +107,22 @@ static void test_dci_p3_edid_chromaticity() {
     assert(wx == 320u && wy == 337u);   // 0.3125, 0.3291
 }
 
+static void testNativeBrightness() {
+    using namespace opd2515_bl;
+    assert(pctFromFixedNits(-1) == 5 && pctFromFixedNits(0) == 5);
+    assert(pctFromFixedNits(300 << 16) == 50 && pctFromFixedNits(INT32_MAX) == 100);
+    assert(pctFromSlider(0) == 5 && pctFromSlider(65536) == 100);
+    assert(pctFromSlider(UINT32_MAX) == 100 && dbv(100) == kDsiBlNormalMax);
+    for (int p = 5; p <= 100; ++p) {
+        assert(pctFromSlider(slider(p)) == static_cast<unsigned>(p));
+        assert(pctFromFixedNits((6 * p) << 16) == static_cast<unsigned>(p));
+        assert(dbv(p) > 0 && dbv(p) <= kDsiBlNormalMax);
+        if (p > 5) assert(dbv(p) > dbv(p-1));
+    }
+}
+
 int main() {
+    testNativeBrightness();
     test_fps_modes_and_batches();
     test_ulps_helpers();
     test_dci_p3_edid_chromaticity();

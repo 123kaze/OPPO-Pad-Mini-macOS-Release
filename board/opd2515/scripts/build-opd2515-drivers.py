@@ -997,6 +997,47 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
      keyevents / 'NativeKeyStoreEvents.o', keyevents_late])
 
+# 26C5035r AppleARMPlatform. The first 272 entries have the same IOService
+# discriminators as the display fixture. Entry 272 is handlePCCUpdate(int,int).
+require(BASE == 272 and abi['kernelcache_sha256'] ==
+        'd1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9',
+        'Backlight requires the reviewed 26C5035r kernel collection')
+bl_obj = BOARD_OUT / 'Opd2515Backlight.o'
+compile_cpp(KITS / 'Opd2515Backlight.cpp', bl_obj,
+            ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), werror=True)
+bl_raw = bl_obj.read_bytes()
+bl_symbols = object_symbols(bl_raw)
+bl_entries = object_vtable(bl_raw, bl_symbols, '__ZTV16Opd2515Backlight', BASE + 2)
+require(all(bl_entries[:-1]) and bl_entries[-1] is None, 'Backlight must have 273 slots')
+for index, (name, word) in enumerate(bl_entries[:-1]):
+    div = slots[index][1] if index < BASE else 0x652d
+    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == div,
+            f'Backlight ABI mismatch at {index} ({name})')
+    require('17AppleARMBacklight' not in name, f'Unexpected Apple hardware method {name}')
+bl_imports = {
+    '__ZN17AppleARMBacklight10gMetaClassE': 0xfffffe000cb11440,
+    '__ZN17AppleARMBacklight9metaClassE': 0xfffffe0007faf5e8,
+    '__ZN17AppleARMBacklightC2EPK11OSMetaClass': 0xfffffe0008ce9e74,
+    '__ZN17AppleARMBacklightD2Ev': 0xfffffe0008ce9f04,
+}
+bl_text, bl_addresses = '.text\n.p2align 2\n', ''
+for name in sorted(n for n, _, k in bl_symbols if k == 1 and '17AppleARMBacklight' in n):
+    require(name in bl_imports, f'Unqualified backlight import {name}')
+    va = bl_imports[name] + slide
+    if name.endswith(('10gMetaClassE', '9metaClassE')):
+        bl_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        bl_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        bl_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+for stem, source in [('bl-bindings', bl_text), ('bl-addresses', bl_addresses)]:
+    write_if_changed(BOARD_OUT / f'{stem}.S', source)
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c',
+         BOARD_OUT / f'{stem}.S', '-o', BOARD_OUT / f'{stem}.o'])
+bl_late = BOARD_OUT / 'Opd2515Backlight.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_Opd2515Backlight.cpp', bl_obj, bl_late])
+print('OPD2515 AppleARMBacklight: 273 ABI slots verified')
+
 # 4. SoftwareAES (NativeAES + SoftwareAesProbe bound to software-aes-26C5035r.json)
 AES_OUT = BOARD_OUT / 'software-aes'
 AES_OUT.mkdir(parents=True, exist_ok=True)
@@ -1785,6 +1826,7 @@ objects = [
     BOARD_OUT / 'Opd2515WifiAwdl.o',
     BOARD_OUT / 'Opd2515BtService.o',
     BOARD_OUT / 'Opd2515Bluetooth.o',
+    bl_late, BOARD_OUT / 'bl-bindings.o', BOARD_OUT / 'bl-addresses.o',
     battery_late,
     BOARD_OUT / 'Opd2515ThermalPower.o',
     BOARD_OUT / 'Opd2515HwMon.o',
@@ -1902,6 +1944,7 @@ sources = [
     hwmon_src,
     KITS / 'Opd2515HwMon.h',
     KITS / 'Opd2515TelemetryProto.h',
+    KITS / 'Opd2515Backlight.cpp', KITS / 'Opd2515Backlight.h',
     KITS / 'Opd2515PowerProto.h',
     audio_dev_src,
     KITS / 'Opd2515AudioVolume.h',

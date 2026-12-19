@@ -33,6 +33,7 @@ extern "C" void opd2515_ethernet_probe(void);
 extern "C" void opd2515_gpu_probe(void);
 extern "C" void opd2515_touch_probe(void);
 extern "C" void opd2515_dpu_probe_init(void);
+extern "C" void opd2515_backlight_attach(IOService *);
 extern "C" void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
 extern "C" volatile uint32_t native_legacy_scan_return[3];
 extern "C" volatile uint32_t native_legacy_frame_lag[8];
@@ -1265,6 +1266,7 @@ void native_legacy_display_late_probe(void) {
                             }
                         }
                         finishUnitScalePolicy(true);
+                        opd2515_backlight_attach(display);
                         OSSafeReleaseNULL(displayTreeParent);
                         native_legacy_display_checkpoint();
                         return;

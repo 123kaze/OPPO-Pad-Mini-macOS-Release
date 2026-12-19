@@ -427,10 +427,16 @@ struct ApSecurityInfo {
     bool    mfpr;
     bool    hasH2e;
     bool    hasVht80;
-    bool    hasHe;
-    bool    hasHe160;
-    uint8_t vhtCcfs0;
-    uint8_t vhtCcfs1;
+    bool     hasHe;
+    bool     hasHe160;
+    bool     hasHeCap;
+    bool     hasHeOp;
+    uint32_t heMacCap0;  // AP HE MAC Cap Info bytes 0..3
+    uint16_t heMacCap1;  // AP HE MAC Cap Info bytes 4..5
+    uint32_t hePhyCap[3];// AP HE PHY Cap Info bytes 0..10 (11B packed LE)
+    uint32_t heOps;      // AP HE Operation Parameters (24b) + BSS Color Info (8b)
+    uint8_t  vhtCcfs0;
+    uint8_t  vhtCcfs1;
 };
 
 inline ApSecurityInfo parseApSecurity(const uint8_t *ies, uint32_t ieLen) {
@@ -482,10 +488,23 @@ inline ApSecurityInfo parseApSecurity(const uint8_t *ies, uint32_t ieLen) {
                 if (diff == 8 || diff == -8) hasVhtOp160 = true;
             }
         } else if (tag == 255u && elen >= 1u) {
-            if (b[0] == 35u && elen >= 22u) { // HE Capabilities
-                info.hasHe = true;
+            if (b[0] == 35u && elen >= 22u) { // HE Capabilities (1B ext + 6B MAC + 11B PHY + >=4B MCS)
+                info.hasHe    = true;
+                info.hasHeCap = true;
+                info.heMacCap0 = static_cast<uint32_t>(b[1]) | (static_cast<uint32_t>(b[2]) << 8) |
+                                 (static_cast<uint32_t>(b[3]) << 16) | (static_cast<uint32_t>(b[4]) << 24);
+                info.heMacCap1 = static_cast<uint16_t>(static_cast<uint16_t>(b[5]) | (static_cast<uint16_t>(b[6]) << 8));
+                info.hePhyCap[0] = static_cast<uint32_t>(b[7]) | (static_cast<uint32_t>(b[8]) << 8) |
+                                   (static_cast<uint32_t>(b[9]) << 16) | (static_cast<uint32_t>(b[10]) << 24);
+                info.hePhyCap[1] = static_cast<uint32_t>(b[11]) | (static_cast<uint32_t>(b[12]) << 8) |
+                                   (static_cast<uint32_t>(b[13]) << 16) | (static_cast<uint32_t>(b[14]) << 24);
+                info.hePhyCap[2] = static_cast<uint32_t>(b[15]) | (static_cast<uint32_t>(b[16]) << 8) |
+                                   (static_cast<uint32_t>(b[17]) << 16);
                 // HE PHY Cap Info byte 0 (at b+7): bit 3 (0x08) = 160 MHz in 5 GHz
                 if (b[7] & 0x08u) hasHeCap160 = true;
+            } else if (b[0] == 36u && elen >= 7u) { // HE Operation
+                info.hasHeOp = true;
+                info.heOps = static_cast<uint32_t>(b[1]) | (static_cast<uint32_t>(b[2]) << 8) | (static_cast<uint32_t>(b[3]) << 16) | (static_cast<uint32_t>(b[4]) << 24);
             }
         }
         o += 2u + elen;
@@ -685,14 +704,21 @@ inline uint32_t buildAssocReqFrame(uint8_t *out, uint32_t cap,
         }
     }
 
-    // IE 255 ext 35: HE Capabilities (802.11ax 2x2 MCS 0..11, <=80 MHz + optional 160 MHz)
+    // IE 255 ext 35: HE Capabilities (IEEE 802.11ax Table 9-322b/c, 2x2 MCS 0..11, <=80 MHz + optional 160 MHz)
     if (he) {
-        static const uint8_t kHeMac[6] = { 0x05u, 0x00u, 0x18u, 0x00u, 0x00u, 0x00u };
+        // HE MAC Cap (6B): B0 (+HTC HE) | B19..B20=1 (Max A-MPDU Length Exponent Ext)
+        static const uint8_t kHeMac[6] = { 0x01u, 0x00u, 0x08u, 0x00u, 0x00u, 0x00u };
+        // HE PHY Cap (11B):
+        //   byte 0: B1=40M(2.4G), B2=40/80M(5G), B3=160M(5G)
+        //   byte 1: B13 (0x20) = LDPC Coding in Payload (required for >20 MHz / MCS 10..11 HE PPDUs),
+        //           B14 (0x40) = HE SU PPDU with 1x HE-LTF + 0.8 us GI
+        //   byte 2: B17 (0x02) = NDP with 4x HE-LTF + 3.2 us GI
+        //   byte 4: B32 (0x01) = SU Beamformee
         uint8_t hePhy[11] = {
-            static_cast<uint8_t>(useHe160 ? 0x0eu : (is5Ghz ? 0x04u : 0x02u)), // ch width: 40/80/160MHz 5G or 40MHz 2G
-            0x02u, // LDPC coding in payload
-            0x22u, // HE SU PPDU 1x LTF + 0.8us GI
-            0x80u, 0x02u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+            static_cast<uint8_t>(useHe160 ? 0x0cu : (is5Ghz ? 0x04u : 0x02u)),
+            0x60u,
+            0x02u,
+            0x00u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
         };
         const uint8_t mcsBytes = useHe160 ? 8u : 4u;
         out[p++] = 255u;

@@ -340,7 +340,7 @@ static void testCeHtcWmiWire() {
     assert(buildWmiVdevStartCmd(vs80, 1u, 5745u, kWmiPhyMode11acVht80, nullptr, 0u, 100u, 0u, 5775u) == 0xc0u);
     assert(opd2515_wmi::rdLe32(vs80 + 0x90u) == 5745u);
     assert(opd2515_wmi::rdLe32(vs80 + 0x94u) == 5775u);
-    assert(opd2515_wmi::rdLe32(vs80 + 0x9cu) == kWmiPhyMode11acVht80);
+    assert((opd2515_wmi::rdLe32(vs80 + 0x9cu) & 0x3fu) == kWmiPhyMode11acVht80);
     uint8_t pa80[512] = {};
     const uint8_t peerMac[6] = { 0x26, 0xd8, 0x41, 0x39, 0x58, 0xbe };
     uint32_t paLen = buildWmiPeerAssocCmd(pa80, sizeof(pa80), 1u, peerMac, 1u, 0x0421u, true, false, true, true);
@@ -357,6 +357,74 @@ static void testCeHtcWmiWire() {
 }
 
 static void testDpAndHttCodecs() {
+    assert(rxBaWindow(256, 0) == 0);
+    assert(rxBaWindow(256, 8) == 8);
+    assert(rxBaWindow(4, 16) == 4);
+    assert(rxBaWindow(0, 32) == 32);
+    assert(rxBaWindow(256, 256) == 256);
+    assert(rxBaWindow(256, 512) == 256);
+    assert(rxBaWindow(1, 64) == 0);
+
+    // Non-overlapping REO queue descriptor pool (17 active TIDs across 200 slots, 10,000 wrap iterations)
+    {
+        ReoQdescPool pool;
+        assert(pool.allocForTid(0u) == 0u);
+        assert(pool.offsetForTid(0u) == 0u);
+        pool.init(0x167000u, 512u, 17u); // capacity <= kNumTids rejected (need spare slot for renegotiation)
+        assert(pool.allocForTid(0u) == 0u);
+        pool.init(0x167000u, 512u, 200u);
+        assert(pool.allocForTid(17u) == 0u);
+        for (uint32_t t = 0u; t < 17u; ++t) {
+            uint32_t off = pool.allocForTid(t);
+            assert(off == 0x167000u + t * 512u);
+            assert(pool.offsetForTid(t) == off);
+        }
+        assert(pool.activeCount() == 17u);
+        for (uint32_t step = 0u; step < 10000u; ++step) {
+            uint32_t tid = (step * 7u) % 16u;
+            uint32_t prev = pool.offsetForTid(tid);
+            uint32_t next = pool.allocForTid(tid);
+            assert(next >= 0x167000u && next < 0x167000u + 200u * 512u);
+            assert((next - 0x167000u) % 512u == 0u);
+            assert(next != prev); // Never overwrites TID's own previous slot
+            for (uint32_t other = 0u; other < 17u; ++other) {
+                if (other != tid) assert(pool.offsetForTid(other) != next); // Never collides with any live TID
+            }
+        }
+        // 500 disconnect/join cycles: releaseAll preserves cursor rotation so next join avoids just-deleted slots
+        for (uint32_t j = 0u; j < 500u; ++j) {
+            uint32_t prevTid0 = pool.offsetForTid(0u);
+            pool.releaseAll();
+            assert(pool.activeCount() == 0u && pool.offsetForTid(0u) == 0u);
+            uint32_t newTid16 = pool.allocForTid(16u);
+            uint32_t newTid0  = pool.allocForTid(0u);
+            assert(newTid16 != 0u && newTid0 != 0u && newTid0 != prevTid0);
+            for (uint32_t t = 1u; t <= 15u; ++t) assert(pool.allocForTid(t) != 0u);
+            assert(pool.activeCount() == 17u);
+        }
+        pool.reset();
+        assert(pool.cursor == 0u && pool.activeCount() == 0u);
+    }
+
+    // WMI_PEER_REORDER_QUEUE_SETUP_CMDID (0x6013) + HAL_REO_GET_QUEUE_STATS (0x119)
+    {
+        const uint8_t bssid[6] = { 0x80, 0xaf, 0xca, 0xb5, 0x2e, 0x47 };
+        uint8_t single[40] = {};
+        assert(buildWmiPeerReoSetupSingleCmd(single, 0u, bssid, 0u, 0x00000001b016e200ULL, 0u, 64u, 1u) == 40u);
+        assert(opd2515_wmi::rdLe32(single + 0x00u) == opd2515_wmi::makeTlvHdr(kTlvPeerReoSetupSingle, 0x24u));
+        assert(opd2515_wmi::rdLe32(single + 0x10u) == 0u);
+        assert(opd2515_wmi::rdLe32(single + 0x14u) == 0xb016e200u);
+        assert(opd2515_wmi::rdLe32(single + 0x18u) == 1u);
+        assert(opd2515_wmi::rdLe32(single + 0x20u) == 1u);
+        assert(opd2515_wmi::rdLe32(single + 0x24u) == 64u);
+
+        uint32_t qs[10] = {};
+        encodeReoCmdGetQueueStatsBe(qs, 42u, 0x00000001b016e200ULL, true);
+        assert(qs[0] == 0x00009232u);
+        assert(qs[1] == (42u | 0x00010000u));
+        assert(qs[2] == 0xb016e200u);
+        assert(qs[3] == (1u | 0x100u));
+    }
     uint32_t head = 0;
     assert(readRingHead(8, 16, 0, 32, 8, head) && head == 8);
     assert(readRingHead(24, 0, 24, 32, 8, head) && head == 0);
@@ -474,7 +542,8 @@ static void testDpAndHttCodecs() {
 
     uint32_t qdesc[128] = {};
     encodeReoQdescBe(qdesc, 0u, 1u, 0u);
-    assert(qdesc[0] == 0xddbeef84u && qdesc[1] == 0u && qdesc[2] == 0x08000103u && qdesc[0x20] == 0xadbeefa4u);
+    // QoS TID 0 uses min win=2 (BA_WIN=1, RETRY=0), matching ath12k hal_reo_qdesc_setup
+    assert(qdesc[0] == 0xddbeef84u && qdesc[1] == 0u && qdesc[2] == 0x08000803u && qdesc[0x20] == 0xadbeefa4u);
     encodeReoQdescBe(qdesc, 16u, 1u, 0u);
     assert(qdesc[0] == 0xddbeef84u && qdesc[1] == 16u && qdesc[2] == 0x08000163u);
 
@@ -749,18 +818,24 @@ static void testHttAddbaAndReoCmd() {
     assert(cmd[0] == 0x000092a6u);
     assert(cmd[1] == 0x00010007u);
     assert(cmd[2] == 0xab240000u);
-    assert(cmd[3] == 0x02040001u);
-    assert(cmd[4] == 0u);
+    // UPD_RETRY(15) | UPD_BA_WINDOW_SIZE(18) | UPD_SEQ_2K_ERR(27) | UPD_PN_ERR(28) | addrHi=1
+    assert(cmd[3] == 0x18048001u);
+    assert(cmd[4] == 0u); // RETRY=0
     assert(cmd[5] == 255u);
     assert(cmd[6] == 0u && cmd[9] == 0u);
 
     // 4b. REO_UPDATE_RX_REO_QUEUE with SSN=2 (ADDBA_REQ) & DELBA reset (baWinSize=1)
+    // SVLD=0 (bit 12 clear) per qca-wifi-host-cmn dp_rx_tid_update_wifi3 dp_set_ssn_valid_flag(0)
     encodeReoCmdUpdateRxQueueBe(cmd, 8u, 0x00be7ac800ULL, 64u, true, 2u);
-    assert(cmd[3] == 0x06040000u); // update_ba_win(18) | update_ignore_ampdu(25) | update_ssn(26)
+    assert(cmd[3] == 0x1e048000u); // UPD_RETRY(15)|UPD_BA_WIN(18)|UPD_SVLD(25)|UPD_SSN(26)|UPD_2K(27)|UPD_PN(28)
     assert(cmd[5] == (63u | (2u << 13)));
+    encodeReoCmdUpdateRxQueueBe(cmd, 8u, 0x00be7ac800ULL, 64u, true, 0u);
+    assert(cmd[5] == 63u);
+    encodeReoCmdUpdateRxQueueBe(cmd, 8u, 0x00be7ac800ULL, 64u, true, 4095u);
+    assert(cmd[5] == (63u | (4095u << 13)));
     encodeReoCmdUpdateRxQueueBe(cmd, 9u, 0x00be7ac800ULL, 1u, true);
-    assert(cmd[3] == 0x02040000u);
-    assert(cmd[5] == (1u << 12)); // ignore_ampdu_flag=1, ba_win-1=0
+    assert(cmd[3] == 0x1a048000u);
+    assert(cmd[5] == 1u); // DELBA resets QoS window to min 2 (win-1=1), SVLD=0, RETRY=0
 
     // 5. Stock OPD2515 trace seq=1764 (ADDBA_REQ) -> seq=1766 (ADDBA_RESP) byte-for-byte match!
     const uint8_t stockAddbaReq[33] = {
@@ -1090,31 +1165,63 @@ static void testWpa3SaePmfAndHe160() {
         // VHT Cap + VHT Op (80MHz)
         191u, 12u, 0xf4,0x01,0xc0,0x31, 0xfa,0xff,0x0c,0x03, 0xfa,0xff,0x0c,0x03,
         192u, 5u, 1u, 42u, 50u, 0xfc, 0xff,
-        // HE Capabilities (ID 255 ext 35, PHY byte0 = 0x0e -> 160 MHz bit 3 set!)
-        255u, 22u, 35u,  0x05,0,0x18,0,0,0,  0x0e,0x02,0x22,0x80,0x02,0,0,0,0,0,0,  0xfa,0xff,0xfa,0xff,
+        // HE Capabilities (ID 255 ext 35, PHY byte0 = 0x0e -> 160 MHz bit 3 set, B55 PPE_THRESHOLD_PRESENT set!)
+        255u, 22u, 35u,  0x01,0x00,0x08,0x1a,0x44,0x10,  0x0e,0x60,0x02,0x92,0x6e,0x12,0xaf,0x10,0x00,0x0c,0x00,  0xfa,0xff,0xfa,0xff,
+        // HE Operation (ID 255 ext 36, params=0x003ff4, BSS Color=7)
+        255u, 7u, 36u,   0xf4,0x3f,0x00,0x07, 0xfc,0xff,
     };
     auto sec = parseApSecurity(wpa3He160Ies, sizeof(wpa3He160Ies));
-    assert(sec.hasRsn && sec.hasAkmSae && !sec.hasAkmPsk && sec.mfpc && sec.mfpr && sec.hasH2e && sec.hasVht80 && sec.hasHe && sec.hasHe160);
+    assert(sec.hasRsn && sec.hasAkmSae && !sec.hasAkmPsk && sec.mfpc && sec.mfpr && sec.hasH2e &&
+           sec.hasVht80 && sec.hasHe && sec.hasHe160 && sec.hasHeCap && sec.hasHeOp);
+    assert(sec.heOps == 0x07003ff4u);
+    assert(sec.heMacCap0 == 0x1a080001u && sec.heMacCap1 == 0x1044u);
+    assert(sec.hePhyCap[0] == 0x9202600eu && sec.hePhyCap[1] == 0x10af126eu && sec.hePhyCap[2] == 0x00000c00u);
 
     uint8_t assocHe160[256] = {};
     uint32_t aLen = buildAssocReqFrame(assocHe160, sizeof(assocHe160), staMac, apMac, ssid, 12u,
                                        true, true, 5u, kRsnCipherCcmp, true, kRsnAkmSae, true, true, true, true);
     assert(aLen > 140u && aLen < 224u);
+    // Verify IEEE 802.11ax Table 9-322c HE Capabilities IE bits in AssocReq (LDPC B13=1, 1xLTF+0.8GI B14=1,
+    // no Punctured Preamble RX B8..11, no Doppler RX B21, no SU/MU Beamformer, SU Beamformee B32=1)
+    bool foundHeIe = false;
+    for (uint32_t o = 28u; o + 2u <= aLen; ) {
+        uint8_t tag = assocHe160[o], elen = assocHe160[o + 1u];
+        assert(o + 2u + elen <= aLen);
+        if (tag == 255u && elen >= 22u && assocHe160[o + 2u] == 35u) {
+            const uint8_t *phy = assocHe160 + o + 9u;
+            assert(phy[0] == 0x0cu);             // 40/80/160 MHz 5 GHz
+            assert((phy[1] & 0x20u) == 0x20u);   // B13: LDPC Coding in Payload
+            assert((phy[1] & 0x40u) == 0x40u);   // B14: HE SU PPDU 1x HE-LTF + 0.8 us GI
+            assert((phy[1] & 0x0fu) == 0x00u);   // B8..B11: no Punctured Preamble RX
+            assert((phy[2] & 0x20u) == 0x00u);   // B21: no Doppler RX
+            assert((phy[3] & 0x80u) == 0x00u);   // B31: not SU Beamformer
+            assert((phy[4] & 0x03u) == 0x01u);   // B32: SU Beamformee=1, B33: MU Beamformer=0
+            foundHeIe = true;
+        }
+        o += 2u + elen;
+    }
+    assert(foundHeIe);
 
     // HE160 center freqs & stock seq=584 VDEV_START (5280 / cf1=5290 / cf2=5250 / mode=20)
+    assert(kWmiPhyMode11axHe20 == 16u && kWmiPhyMode11axHe40 == 17u &&
+           kWmiPhyMode11axHe80 == 18u && kWmiPhyMode11axHe160 == 20u);
     assert(he160CenterFreqMhz(5180u) == 5250u && he160CenterFreqMhz(5280u) == 5250u);
     assert(he160CenterFreqMhz(5500u) == 5570u && he160CenterFreqMhz(5745u) == 0u);
     uint8_t vs160[0xc0] = {};
-    assert(buildWmiVdevStartCmd(vs160, 0u, 5280u, kWmiPhyMode11axHe160, ssid, 12u, 100u, 0u, 5290u, 5250u) == 0xc0u);
+    assert(buildWmiVdevStartCmd(vs160, 0u, 5280u, kWmiPhyMode11axHe160, ssid, 12u, 100u, 0u, 5290u, 5250u,
+                                sec.heOps, true) == 0xc0u);
+    assert(opd2515_wmi::rdLe32(vs160 + 0x14u) == 0x0000000au); // LDPC_RX_ENABLED | PMF_ENABLED
+    assert(opd2515_wmi::rdLe32(vs160 + 0x54u) == 0x07003ff4u); // he_ops (BSS color 7)
     assert(opd2515_wmi::rdLe32(vs160 + 0x90u) == 5280u);
     assert(opd2515_wmi::rdLe32(vs160 + 0x94u) == 5290u);
     assert(opd2515_wmi::rdLe32(vs160 + 0x98u) == 5250u);
-    assert(opd2515_wmi::rdLe32(vs160 + 0x9cu) == kWmiPhyMode11axHe160);
+    assert(opd2515_wmi::rdLe32(vs160 + 0x9cu) == (kWmiPhyMode11axHe160 | 0x00021800u));
 
     // WMI_PEER_ASSOC HE160 + PMF (matching stock seq=861 fixed offsets +0x7c..+0x94 & 2 x TLV 0x0285)
     uint8_t pa160[512] = {};
+    PeerHeCap parsedHe = { sec.heMacCap0, sec.heMacCap1, { sec.hePhyCap[0], sec.hePhyCap[1], sec.hePhyCap[2] } };
     uint32_t p160Len = buildWmiPeerAssocCmd(pa160, sizeof(pa160), 0u, apMac, 3u, 0x0431u,
-                                            true, true, true, true, true, true, true);
+                                            true, true, true, true, true, true, true, sec.heOps, &parsedHe);
     assert(p160Len == 0x190u + 8u + 16u + 24u);
     auto tlvs = walkTlvs(pa160, p160Len);
     assert(tlvs.size() == 9u && tlvs[4] == std::make_pair(kTlvArrayStruc, uint16_t(24u)));
@@ -1122,7 +1229,27 @@ static void testWpa3SaePmfAndHe160() {
     assert((pf160 & (kPeerFlagPmf | kPeerFlagHe | kPeerFlag160Mhz)) == (kPeerFlagPmf | kPeerFlagHe | kPeerFlag160Mhz));
     assert(opd2515_wmi::rdLe32(pa160 + 0x3cu) == kWmiPhyMode11axHe160);
     assert(opd2515_wmi::rdLe32(pa160 + 0x7cu) == 0x1a080001u);
+    assert(opd2515_wmi::rdLe32(pa160 + 0x80u) == 0x07003ff4u);
+    assert(opd2515_wmi::rdLe32(pa160 + 0x84u) == 0x9202600cu); // 5G 40/80/160 width intersected (0x0e & 0x0c)
+    assert(opd2515_wmi::rdLe32(pa160 + 0x88u) == 0x102f126eu); // B55 PPE_THRESHOLD_PRESENT stripped
+    assert(opd2515_wmi::rdLe32(pa160 + 0x8cu) == 0x00000c00u);
     assert(opd2515_wmi::rdLe32(pa160 + 0x90u) == 2u);
+    assert(opd2515_wmi::rdLe32(pa160 + 0x94u) == 0x00001044u);
+
+    // Independent WMI_PEER_HE (0x400) vs WMI_PEER_PMF (0x08000000) check (catches bit-swap regressions)
+    uint8_t paVhtPmf[512] = {}, paHeNoPmf[512] = {};
+    assert(buildWmiPeerAssocCmd(paVhtPmf, sizeof(paVhtPmf), 0u, apMac, 3u, 0x0431u,
+                                true, true, true, true, true, false, false) > 0u);
+    uint32_t pfVhtPmf = opd2515_wmi::rdLe32(paVhtPmf + 0x18u);
+    assert((pfVhtPmf & 0x08000000u) == 0x08000000u); // WMI_PEER_PMF set
+    assert((pfVhtPmf & 0x00000400u) == 0u);          // WMI_PEER_HE clear
+    assert(buildWmiPeerAssocCmd(paHeNoPmf, sizeof(paHeNoPmf), 0u, apMac, 3u, 0x0431u,
+                                true, true, true, true, false, true, false, sec.heOps, &parsedHe) > 0u);
+    uint32_t pfHeNoPmf = opd2515_wmi::rdLe32(paHeNoPmf + 0x18u);
+    assert((pfHeNoPmf & 0x00000400u) == 0x00000400u); // WMI_PEER_HE set
+    assert((pfHeNoPmf & 0x08000000u) == 0u);          // WMI_PEER_PMF clear
+    assert(opd2515_wmi::rdLe32(paHeNoPmf + 0x3cu) == kWmiPhyMode11axHe80);
+    assert((opd2515_wmi::rdLe32(paHeNoPmf + 0x84u) & 0xffu) == 0x04u); // 80 MHz only (not 160 MHz)
 }
 
 static void testWifiDiagAndVrmAgg() {

@@ -20,6 +20,87 @@
 
 namespace opd2515_dp {
 
+// 0 disables STA aggregation. Keep the advertised and programmed windows equal.
+inline uint16_t rxBaWindow(uint16_t requested, uint16_t limit) {
+    if (limit < 2u || requested == 1u) return 0u;
+    if (limit > 256u) limit = 256u;
+    return requested && requested < limit ? requested : limit;
+}
+
+// Non-overlapping REO RX queue descriptor slot pool for STA TIDs 0..15 + TID 16 (non-QoS).
+// Never overwrites a slot still bound to any active TID and rotates monotonically across
+// the full pool so retired descriptors age through at least (capacity - 17) allocations.
+struct ReoQdescPool {
+    static constexpr uint32_t kNumTids     = 17u;
+    static constexpr uint16_t kInvalidSlot = 0xffffu;
+
+    uint32_t baseOffset = 0u;
+    uint32_t stride     = 512u;
+    uint32_t capacity   = 0u;
+    uint32_t cursor     = 0u;
+    uint16_t activeSlot[kNumTids] = {
+        kInvalidSlot, kInvalidSlot, kInvalidSlot, kInvalidSlot,
+        kInvalidSlot, kInvalidSlot, kInvalidSlot, kInvalidSlot,
+        kInvalidSlot, kInvalidSlot, kInvalidSlot, kInvalidSlot,
+        kInvalidSlot, kInvalidSlot, kInvalidSlot, kInvalidSlot,
+        kInvalidSlot,
+    };
+
+    void init(uint32_t baseOff, uint32_t slotStride, uint32_t numSlots) {
+        baseOffset = baseOff;
+        stride     = slotStride;
+        capacity   = numSlots;
+        cursor     = 0u;
+        releaseAll();
+    }
+
+    // Clear active bindings after WMI_PEER_DELETE completes, preserving cursor rotation.
+    void releaseAll() {
+        for (uint32_t i = 0u; i < kNumTids; ++i) activeSlot[i] = kInvalidSlot;
+    }
+
+    // Full reset on WPSS restart (all target REO cache cleared).
+    void reset() {
+        cursor = 0u;
+        releaseAll();
+    }
+
+    bool isSlotActive(uint32_t slot) const {
+        for (uint32_t i = 0u; i < kNumTids; ++i) {
+            if (activeSlot[i] == slot) return true;
+        }
+        return false;
+    }
+
+    uint32_t activeCount() const {
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < kNumTids; ++i) {
+            if (activeSlot[i] != kInvalidSlot) ++n;
+        }
+        return n;
+    }
+
+    // Allocate a fresh unused slot for `tid` (0..16), skipping every active slot
+    // (including the previous slot of `tid`). Returns DMA byte offset, or 0 on error.
+    uint32_t allocForTid(uint32_t tid) {
+        if (tid >= kNumTids || capacity <= kNumTids || stride == 0u) return 0u;
+        for (uint32_t probe = 0u; probe < capacity; ++probe) {
+            uint32_t cand = (cursor + probe) % capacity;
+            if (!isSlotActive(cand)) {
+                activeSlot[tid] = static_cast<uint16_t>(cand);
+                cursor = (cand + 1u) % capacity;
+                return baseOffset + cand * stride;
+            }
+        }
+        return 0u;
+    }
+
+    uint32_t offsetForTid(uint32_t tid) const {
+        if (tid >= kNumTids || activeSlot[tid] == kInvalidSlot) return 0u;
+        return baseOffset + static_cast<uint32_t>(activeSlot[tid]) * stride;
+    }
+};
+
 // SRNG pointers are word offsets. An unreachable head would replay the ring.
 inline bool validRingOffset(uint32_t offset, uint32_t words, uint32_t stride) {
     return stride != 0 && offset < words && offset % stride == 0;
@@ -399,8 +480,10 @@ inline void encodeReoQdescBe(uint32_t *desc, uint32_t tid, uint32_t baWinSize = 
         else if ((tid & ~1u) == 4u) acBits = 0x40u;
         else                        acBits = 0x60u;
     }
-    uint32_t win = (baWinSize < 2u) ? 1u : baWinSize;
-    uint32_t w2 = acBits | ((baWinSize > 1u) ? 0x03u : 0x103u);
+    // Match ath12k hal_reo_qdesc_setup: QoS TIDs (0..15) never use win=1 / RETRY=1.
+    uint32_t win = (baWinSize < 1u) ? 1u : baWinSize;
+    if (win == 1u && tid != 16u) win = 2u;
+    uint32_t w2 = acBits | ((win > 1u) ? 0x03u : 0x103u);
     w2 = (w2 & 0xffe007fbu) | ((win - 1u) * 0x800u);
     desc[2] = (w2 & 0xf1dffffbu) | 0x08000000u;
     desc[3] = (startSeq <= 0xfffu) ? (startSeq << 1) : 0u;
@@ -554,34 +637,49 @@ inline HttRxAddbaInfo decodeHttT2hRxAddba(const uint8_t *htt, uint32_t len) {
 }
 
 // REO_UPDATE_RX_REO_QUEUE descriptor (40 B = 10 words) on REO_CMD SRNG (ring_id=20, esz=10).
-// Bit-exact against stock hal_reo_send_cmd_be @ 0x423354..0x42366c & dp_rx_tid_update_wifi3 @ 0x3f1a90..0x3f1b34:
+// Use the ath12k Wi-Fi 7 HAL_REO_UPD_RX_QUEUE layout. SVLD is distinct
+// from IGNORE_AMPDU, which belongs to INFO1 and is set at queue creation.
 //   desc[0] = 0x4953 << 1 = 0x000092a6 (TLV tag=0x53 REO_UPDATE_RX_REO_QUEUE)
 //   desc[1] = cmdNum | (statusReq << 16)
 //   desc[2] = qdescIova[31:0]
-//   desc[3] = qdescIova[39:32] | update_ba_window_size(bit 18) | update_ignore_ampdu_flag(bit 25)
+//   desc[3] = qdescIova[39:32] | update_ba_window_size(bit 18) | update_svld(bit 25)
 //                              | [update_ssn(bit 26) if ssn <= 0xfff && baWinSize >= 2]
 //   desc[4] = 0
-//   desc[5] = ((clampedWin - 1) & 0x3ff) | (ignoreAmpdu << 12) | ((ssn & 0xfff) << 13)
-//             (bits 0..9 = ba_win-1, bit 12 = ignore_ampdu_flag, bits 13..24 = ssn per 423628..423658)
+//   desc[5] = BA window minus one, SVLD (bit 12), SSN (bits 13..24)
 inline void encodeReoCmdUpdateRxQueueBe(uint32_t desc[10], uint16_t cmdNum, uint64_t qdescIova,
                                         uint32_t baWinSize, bool statusReq = true,
-                                        uint16_t ssn = 0xffffu) {
+                                        uint16_t ssn = 0xffffu, bool setSvld = false) {
     memset(desc, 0, 40u);
     const bool enableBa = (baWinSize >= 2u);
     const bool hasSsn   = enableBa && (ssn <= 0xfffu);
-    uint32_t win = baWinSize;
-    if (enableBa && win > 1024u) win = 1024u;
-    uint32_t updFlags = 0x02040000u | (hasSsn ? 0x04000000u : 0u);
+    // Match ath12k hal_reo_cmd_update_rx_queue: QoS BA window is at least 2 (win-1 >= 1), RETRY=0.
+    uint32_t win = enableBa ? baWinSize : 2u;
+    if (win > 1024u) win = 1024u;
+    // Clear RETRY(15), update BA_WINDOW_SIZE(18), and clear stale SEQ_2K_ERR(27)/PN_ERR(28).
+    // On ADDBA/DELBA (hasSsn || !enableBa), set UPD_SVLD(25) with SVLD=0 (matching qca-wifi-host-cmn
+    // dp_rx_tid_update_wifi3 dp_set_ssn_valid_flag(&params, 0)) so REO learns SSN cleanly without
+    // triggering FRAME_2K_JUMP (5) / FRAME_OOR (7).
+    uint32_t updFlags = (1u << 15) | (1u << 18) | (1u << 27) | (1u << 28);
+    if (hasSsn || !enableBa) updFlags |= (1u << 25);
+    if (hasSsn) updFlags |= (1u << 26);
     desc[0] = 0x000092a6u;
     desc[1] = static_cast<uint32_t>(cmdNum) | (statusReq ? 0x00010000u : 0u);
     desc[2] = static_cast<uint32_t>(qdescIova);
     desc[3] = static_cast<uint32_t>((qdescIova >> 32) & 0xffu) | updFlags;
-    desc[4] = 0u;
-    if (!enableBa) {
-        desc[5] = (1u << 12); // ignore_ampdu_flag=1, ba_window_size-1=0 (DELBA reset)
-    } else {
-        desc[5] = ((win - 1u) & 0x3ffu) | (hasSsn ? (static_cast<uint32_t>(ssn & 0xfffu) << 13) : 0u);
-    }
+    desc[4] = 0u; // info1: RETRY(bit24)=0
+    desc[5] = (win - 1u) | ((hasSsn && setSvld) ? (1u << 12) : 0u); // info2: SVLD(bit12), SEQ_2K_ERR(bit25)=0, PN_ERR(bit26)=0
+    if (hasSsn) desc[5] |= (static_cast<uint32_t>(ssn) << 13);
+}
+
+
+inline void encodeReoCmdGetQueueStatsBe(uint32_t desc[10], uint16_t cmdNum, uint64_t qdescIova,
+                                        bool clearStats = false) {
+    memset(desc, 0, 40u);
+    // HAL_REO_GET_QUEUE_STATS (0x119), 36B body -> (0x119 << 1) | (36 << 10) = 0x00009232
+    desc[0] = 0x00009232u;
+    desc[1] = static_cast<uint32_t>(cmdNum) | 0x00010000u;
+    desc[2] = static_cast<uint32_t>(qdescIova);
+    desc[3] = static_cast<uint32_t>((qdescIova >> 32) & 0xffu) | (clearStats ? 0x100u : 0u);
 }
 
 } // namespace opd2515_dp

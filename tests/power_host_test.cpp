@@ -559,9 +559,9 @@ static void testWave1CpuOnlyDdrAuto() {
     }
     assert(st.state == -1);
 
-    // 3. WorkBuddy 120 Hz (GPU 65%, 1 core hot 920, sumBusy 1700 < 2400): defers to GMU!
+    // 3. WorkBuddy / 120 Hz heavy Metal (GPU 65%, 1 core hot 920, sumBusy 2800 < 3200): defers to GMU!
     for (int i = 0; i < 100; ++i) {
-        assert(ddrAutoStepCpuOnly(cfg, st, 920u, 150u, 1700u, 65u) == 0u);
+        assert(ddrAutoStepCpuOnly(cfg, st, 920u, 150u, 2800u, 65u) == 0u);
     }
     assert(st.state == -1);
 
@@ -588,7 +588,7 @@ static void testWave1CpuOnlyDdrAuto() {
     }
     assert(dn == 4800000u && st.state == 0);
 
-    // 7. True CPU+GPU dual-burn (GPU 90% + 8-core CPU sumBusy 6500 >= 2400): upshifts to 16.5 GB/s!
+    // 7. True CPU+GPU dual-burn (GPU 90% + 8-core CPU sumBusy 6500 >= 3200): upshifts to 16.5 GB/s!
     uint32_t dualUp = 0u;
     for (int i = 0; i < 5; ++i) {
         dualUp = ddrAutoStepCpuOnly(cfg, st, 950u, 950u, 6500u, 90u);
@@ -609,6 +609,19 @@ static void testWave1CpuOnlyDdrAuto() {
     DdrAutoState stIdle = { -1, 0u, 0u };
     ddrAutoSyncState(cfg, stIdle, 0u);
     assert(stIdle.state == -1);
+
+    // 9. Wave 2 T2.1 one-hot BCM mask encoding & continuous ACV reconciliation
+    assert(cfg.acvPerfMask == 4u && cfg.upSumBusyPermille == 3200u);
+    assert(rpmhBcmMaskVoteWord(cfg.acvPerfMask, true)  == 0x60000004u);
+    assert(rpmhBcmMaskVoteWord(0x8u, true)  == 0x60000008u);
+    assert(rpmhBcmMaskVoteWord(0x4u, true)  == 0x60000004u);
+    assert(rpmhBcmMaskVoteWord(0x8u, false) == 0x40000000u);
+    assert(rpmhBcmMaskVoteWord(0x0u, true)  == 0x40000000u);
+    assert(ddrAcvDesiredMask(1, 4u) == 4u);
+    assert(ddrAcvDesiredMask(1, 0u) == 0u); // hot-disable `ddr acv auto 0` while state==1
+    assert(ddrAcvDesiredMask(1, 8u) == 8u); // live mask switch 4 -> 8 while state==1
+    assert(ddrAcvDesiredMask(0, 4u) == 0u); // released at 4.8G low floor
+    assert(ddrAcvDesiredMask(-1, 4u) == 0u); // released at unvoted idle
 }
 
 int main() {

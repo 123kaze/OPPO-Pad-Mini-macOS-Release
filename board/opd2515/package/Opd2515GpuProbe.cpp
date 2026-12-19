@@ -1815,11 +1815,11 @@ void gpuDcvsTick() {
     absolutetime_to_nanoseconds(nowAbs, &nowNs);
     const bool uiActive = gpuIsUiActive(nowAbs);
 
+    const uint32_t profGen = opd2515_thermal_get_profile_gen();
     uint8_t press = 0u;
     int32_t passiveDeci = 1050, coolDeci = 1000;
     const uint32_t *capTable = nullptr;
     opd2515_thermal_get_gpu_policy(&press, &passiveDeci, &coolDeci, &capTable);
-    const uint32_t profGen = opd2515_thermal_get_profile_gen();
     const bool profSwitched = opd2515_power::gpuDcvsSyncProfileGen(gDcvs, gDcvsProfileGen, profGen);
 
     const bool checkTherm = profSwitched || (++gDcvsThermCnt >= 6u);

@@ -938,6 +938,13 @@ inline uint32_t rpmhBcmVoteWord(uint32_t kbps, uint32_t unit, uint32_t width,
     return (1u << 30) | (1u << 29) | ((ab & 0x3fffu) << 14) | (v & 0x3fffu);
 }
 
+// Compute one-hot bitmask BCM_TCS_CMD (e.g. ACV@0x50068, unit=1, width=0, vcd=0x0d):
+// matches Linux qcom bcm_aggregate_mask (enable_mask in vote_y; release = commit|!valid).
+inline uint32_t rpmhBcmMaskVoteWord(uint32_t mask, bool enable) {
+    if (!enable || (mask & 0x3fffu) == 0u) return (1u << 30); // commit=1, valid=0 -> release
+    return (1u << 30) | (1u << 29) | (mask & 0x3fffu);
+}
+
 struct SysTraceSample {
     uint32_t uptimeMs;
     uint16_t cpuPerfMhz;
@@ -1138,7 +1145,7 @@ inline uint32_t ddrAutoStep(const DdrAutoConfig &cfg,
 //     DDR voting to uiActive / gpuBusyPct):
 //     - Completely ignores touch/fast-swap (`uiActive`) and does NOT upshift on GPU busy.
 //     - When GPU is active (`gpuBusyPct >= gpuDeferPct`), APPS defers DDR control to GMU
-//       unless total CPU demand is genuinely multi-core saturated (`sumBusyPm >= 2400`).
+//       unless total CPU demand is genuinely multi-core saturated (`sumBusyPm >= 3200`).
 //     - When GPU is quiet (`gpuBusyPct < gpuDeferPct`), sustained single/multi-core CPU
 //       heavy load (`max(perf, prime) >= 850` for 5 ticks = 60 ms) upshifts MC0/SH0 to
 //       16.5 GB/s AB=IB (E3-verified +37.4%..+44.0% CPU STREAM bandwidth).
@@ -1147,12 +1154,13 @@ inline uint32_t ddrAutoStep(const DdrAutoConfig &cfg,
 // ============================================================================
 struct DdrCpuAutoConfig {
     uint16_t upBusyPermille    = 850u;
-    uint16_t upSumBusyPermille = 2400u;
+    uint16_t upSumBusyPermille = 3200u;
     uint8_t  gpuDeferPct       = 25u;
     uint8_t  upStreakTicks     = 5u;
     uint8_t  downStreakTicks   = 40u;
     uint32_t lowKbps           = 4800000u;
     uint32_t highKbps          = 16500000u;
+    uint32_t acvPerfMask       = 4u; // ACV@0x50068 BIT(2) (0x60000004, signed-off in Opd2515GpuProbe.cpp)
 };
 
 inline void ddrAutoSyncState(const DdrCpuAutoConfig &cfg,
@@ -1169,6 +1177,10 @@ inline void ddrAutoSyncState(const DdrCpuAutoConfig &cfg,
         st.upStreak = 0u;
         st.downStreak = 0u;
     }
+}
+
+inline uint32_t ddrAcvDesiredMask(int8_t ddrState, uint32_t acvAutoMask) {
+    return (ddrState == 1) ? (acvAutoMask & 0xfu) : 0u;
 }
 
 inline uint32_t ddrAutoStepCpuOnly(const DdrCpuAutoConfig &cfg,

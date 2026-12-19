@@ -470,26 +470,45 @@ static Stage7GovState gGov = {};
 // 3b. Stage 7B.4 DDR / LLCC BCM Voting (MC0 + SH0 via apps_rsc DRV2, DEFAULT OFF!)
 // ============================================================================
 struct DdrBcmState {
-    bool              probed;
+    volatile uint32_t probed;
     uint32_t          mcAddr, mcUnit, mcWidth;
     uint32_t          shAddr, shUnit, shWidth;
+    uint32_t          acvAddr;
+    uint32_t          mc4Addr, mc4Unit, mc4Width;
+    uint32_t          sh5Addr, sh5Unit, sh5Width;
     volatile uint32_t autoOn;
     volatile uint32_t pendingOffDownshift; // set on auto=0 so govTickOnce releases 16.5G -> 4.8G race-free
+    volatile uint32_t acvAutoMask;         // optional ACV one-hot bitmask paired with 16.5G (0=off, 0x4=BIT2, 0x8=APPS)
+    volatile uint32_t acvCurMask;          // currently active APPS DRV2 ACV mask (0=released)
     volatile uint32_t curKbps;
     volatile uint32_t changes;
     volatile int      state;      // -1=unvoted, 0=low(4.8G), 1=high(16.5G); mutated solely by govTickOnce
     DdrAutoState      autoSt;     // mutated solely by govTickOnce
 };
 
-static DdrBcmState gDdr = { false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, { -1, 0u, 0u } };
+static DdrBcmState gDdr = {
+    0u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, { -1, 0u, 0u }
+};
 
 __attribute__((noinline))
 static bool ddrEnsureProbed() {
-    if (gDdr.probed) return (gDdr.mcAddr != 0u && gDdr.shAddr != 0u);
-    gDdr.probed = true;
-    (void)opd2515_rpmh_bcm_info("MC0", &gDdr.mcAddr, &gDdr.mcUnit, &gDdr.mcWidth);
-    (void)opd2515_rpmh_bcm_info("SH0", &gDdr.shAddr, &gDdr.shUnit, &gDdr.shWidth);
-    return (gDdr.mcAddr != 0u && gDdr.shAddr != 0u);
+    if (__atomic_load_n(&gDdr.probed, __ATOMIC_ACQUIRE) != 0u) {
+        return (gDdr.mcAddr != 0u && gDdr.shAddr != 0u);
+    }
+    uint32_t mcA = 0u, mcU = 0u, mcW = 0u, shA = 0u, shU = 0u, shW = 0u;
+    uint32_t acvA = 0u, mc4A = 0u, mc4U = 0u, mc4W = 0u, sh5A = 0u, sh5U = 0u, sh5W = 0u;
+    (void)opd2515_rpmh_bcm_info("MC0", &mcA, &mcU, &mcW);
+    (void)opd2515_rpmh_bcm_info("SH0", &shA, &shU, &shW);
+    (void)opd2515_rpmh_bcm_info("ACV", &acvA, nullptr, nullptr);
+    (void)opd2515_rpmh_bcm_info("MC4", &mc4A, &mc4U, &mc4W);
+    (void)opd2515_rpmh_bcm_info("SH5", &sh5A, &sh5U, &sh5W);
+    gDdr.mcAddr = mcA; gDdr.mcUnit = mcU; gDdr.mcWidth = mcW;
+    gDdr.shAddr = shA; gDdr.shUnit = shU; gDdr.shWidth = shW;
+    gDdr.acvAddr = acvA;
+    gDdr.mc4Addr = mc4A; gDdr.mc4Unit = mc4U; gDdr.mc4Width = mc4W;
+    gDdr.sh5Addr = sh5A; gDdr.sh5Unit = sh5U; gDdr.sh5Width = sh5W;
+    __atomic_store_n(&gDdr.probed, 1u, __ATOMIC_RELEASE);
+    return (mcA != 0u && shA != 0u);
 }
 
 static volatile uint32_t gDdrSleepMcKbps = 0u;
@@ -513,16 +532,44 @@ static int ddrVoteKbps(uint32_t kbps, bool abEqIb, bool quiet) {
 }
 
 __attribute__((noinline))
+static int ddrVoteAcv(uint32_t mask, bool quiet) {
+    if (!ddrEnsureProbed() || gDdr.acvAddr == 0u) return -2;
+    const uint32_t m = mask & 0xfu;
+    const uint32_t cmd = rpmhBcmMaskVoteWord(m, m != 0u);
+    const int rc = opd2515_rpmh_bcm_vote("ACV", cmd, quiet ? 1 : 0);
+    if (rc == 0) {
+        __atomic_store_n(&gDdr.acvCurMask, m, __ATOMIC_RELEASE);
+    }
+    return rc;
+}
+
+__attribute__((noinline))
+static int ddrVoteFastPathKbps(uint32_t kbps, bool quiet) {
+    if (!ddrEnsureProbed() || gDdr.mc4Addr == 0u || gDdr.sh5Addr == 0u) return -2;
+    const uint32_t mcCmd = (kbps == 0u) ? (1u << 30)
+                                        : rpmhBcmVoteWord(kbps, gDdr.mc4Unit, gDdr.mc4Width, 4u, true);
+    const uint32_t shCmd = (kbps == 0u) ? (1u << 30)
+                                        : rpmhBcmVoteWord(kbps, gDdr.sh5Unit, gDdr.sh5Width, 16u, true);
+    const int r0 = opd2515_rpmh_bcm_vote("SH5", shCmd, quiet ? 1 : 0);
+    const int r1 = opd2515_rpmh_bcm_vote("MC4", mcCmd, quiet ? 1 : 0);
+    return (r0 != 0) ? r0 : r1;
+}
+
+__attribute__((noinline))
 static void dumpDdrStatus() {
     (void)ddrEnsureProbed();
     sm8845_usbcon_printf(
-        "\r\n[ddr] auto=%u cur_kbps=%u state=%d changes=%u mode=cpu_only MC0@0x%x(u=%u,w=%u) SH0@0x%x(u=%u,w=%u)\r\n",
+        "\r\n[ddr] auto=%u cur_kbps=%u state=%d changes=%u mode=cpu_only acv=0x%x(acv_auto=0x%x,@0x%x) MC0@0x%x(u=%u,w=%u) SH0@0x%x(u=%u,w=%u) MC4@0x%x SH5@0x%x\r\n",
         __atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gDdr.state, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gDdr.changes, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gDdr.acvAutoMask, __ATOMIC_ACQUIRE),
+        gDdr.acvAddr,
         gDdr.mcAddr, gDdr.mcUnit, gDdr.mcWidth,
-        gDdr.shAddr, gDdr.shUnit, gDdr.shWidth);
+        gDdr.shAddr, gDdr.shUnit, gDdr.shWidth,
+        gDdr.mc4Addr, gDdr.sh5Addr);
 }
 
 static const char *thermalProfileName(uint8_t p) {
@@ -548,11 +595,15 @@ static void applyThermalProfile(uint8_t p) {
 __attribute__((noinline))
 static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t sumBusyPm) {
     static constexpr DdrCpuAutoConfig kDdrCpuCfg = {};
+    if (opd2515_lpm_is_sleeping()) return;
     const uint32_t swaps = __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE);
     if (swaps == 0u) return;
 
     if (__atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) == 0u) {
         if (__atomic_exchange_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            if (__atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) != 0u) {
+                (void)ddrVoteAcv(0u, true);
+            }
             const uint32_t curK = __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE);
             if (gDdr.autoSt.state == 1 || curK >= kDdrCpuCfg.highKbps) {
                 if (ddrVoteKbps(kDdrCpuCfg.lowKbps, true, true) == 0) {
@@ -582,6 +633,13 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
             gDdr.autoSt.state = ns;
             __atomic_store_n(&gDdr.state, ns, __ATOMIC_RELEASE);
         }
+    }
+    // Continuously reconcile ACV with current ddrAuto state + acvAutoMask so hot-disable
+    // (`ddr acv auto 0`) or live mask changes take effect within 12 ms even during sustained load.
+    const uint32_t wantAcv = ddrAcvDesiredMask(gDdr.autoSt.state,
+                                               __atomic_load_n(&gDdr.acvAutoMask, __ATOMIC_ACQUIRE));
+    if (wantAcv != __atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE)) {
+        (void)ddrVoteAcv(wantAcv, true);
     }
 }
 
@@ -1196,8 +1254,11 @@ static void runPmSleep(uint32_t sec, bool useChgSusp) {
     opd2515_sensors_set_sleep(1);
     opd2515_dpu_set_panel_sleep(1);
 
-    // 2. Lock CPU Perf+Prime to 384 MHz (pause dynamic gov briefly so it stays at floor), enable GPU IFPC & PSCI C4
-    if (prevFreqGov) __atomic_store_n(&gGov.freqGovOn, 0u, __ATOMIC_RELEASE);
+    // 2. Lock CPU Perf+Prime to 384 MHz (pause dynamic gov & wait 20ms so any in-flight govTickOnce exits)
+    if (prevFreqGov) {
+        __atomic_store_n(&gGov.freqGovOn, 0u, __ATOMIC_RELEASE);
+        IOSleep(20);
+    }
     if (scmiProbeReadOnly()) {
         (void)scmiFastSet(0u, 0u);
         (void)scmiFastSet(1u, 0u);
@@ -1209,7 +1270,11 @@ static void runPmSleep(uint32_t sec, bool useChgSusp) {
     (void)opd2515_psci_idle_set_mode(prevIdleMode >= 1u ? prevIdleMode : 1u);
     opd2515_psci_idle_set_ui_until(0ULL);
 
-    // 2b. Optional DDR/LLCC paired sleep floor while display is dark (AB=IB, restored on wake)
+    // 2b. Explicitly release APPS ACV perfmode before dark sleep, plus optional DDR/LLCC paired sleep floor
+    if (__atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) != 0u &&
+        __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE) > 0u) {
+        (void)ddrVoteAcv(0u, true);
+    }
     const uint32_t sleepMc = __atomic_load_n(&gDdrSleepMcKbps, __ATOMIC_ACQUIRE);
     uint32_t restoreDdr = 0u;
     if (sleepMc != 0u && __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE) > 0u) {
@@ -1326,6 +1391,8 @@ enum Stage7Cmd : uint32_t {
     kCmdRtcDump        = 30,
     kCmdRtcSync        = 31,
     kCmdSysHealth      = 32,
+    kCmdDdrAcv         = 33,
+    kCmdDdrFpVote      = 34,
 };
 
 static volatile uint32_t gPendingCmd = kCmdNone;
@@ -1388,6 +1455,19 @@ static void stage7Worker(void *, wait_result_t) {
     case kCmdFreqGovOff:
         __atomic_store_n(&gGov.freqGovOn, 0u, __ATOMIC_RELEASE);
         maybeStopGovThread();
+        IOSleep(20); // fence any in-flight govTickOnce before releasing DDR/ACV
+        if (__atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE) > 0u) {
+            if (__atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) != 0u) {
+                (void)ddrVoteAcv(0u, true);
+            }
+            if (__atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) != 0u &&
+                __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE) >= 16500000u) {
+                if (ddrVoteKbps(4800000u, true, true) == 0) {
+                    gDdr.autoSt = { 0, 0u, 0u };
+                    __atomic_store_n(&gDdr.state, 0, __ATOMIC_RELEASE);
+                }
+            }
+        }
         // Restore safe UEFI-equivalent 1651 MHz on both domains when stopping governor
         if (gScmi.ok) {
             const uint32_t safe0 = scmiLevelAtLeastKhz(gScmi.dom[0].levels, gScmi.dom[0].numLevels, 1651200u);
@@ -1455,6 +1535,28 @@ static void stage7Worker(void *, wait_result_t) {
         sm8845_usbcon_printf("\r\n[ddr] vote kbps=%u (AB=IB) rc=%d\r\n", a0, rc);
         break;
     }
+    case kCmdDdrAcv: {
+        const uint32_t swaps = __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE);
+        if (swaps == 0u || a0 > 0xfu) {
+            sm8845_usbcon_printf("\r\n[ddr] acv REFUSED mask=0x%x (need SwapEnd>0 cur=%u, mask<=0xf)\r\n", a0, swaps);
+            break;
+        }
+        const int rc = ddrVoteAcv(a0, false);
+        sm8845_usbcon_printf("\r\n[ddr] acv mask=0x%x cmd=0x%08x rc=%d\r\n",
+                             a0, rpmhBcmMaskVoteWord(a0, a0 != 0u), rc);
+        break;
+    }
+    case kCmdDdrFpVote: {
+        const uint32_t swaps = __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE);
+        if (swaps == 0u || (a0 != 0u && !opd2515_lpm::isLitDdrVoteAllowed(a0, swaps))) {
+            sm8845_usbcon_printf("\r\n[ddr] fp REFUSED kbps=%u (need SwapEnd>0 cur=%u, 0 or %u..%u)\r\n",
+                                 a0, swaps, opd2515_lpm::kDdrMinLitKbps, opd2515_lpm::kDdrMaxKbps);
+            break;
+        }
+        const int rc = ddrVoteFastPathKbps(a0, false);
+        sm8845_usbcon_printf("\r\n[ddr] fp(MC4+SH5) kbps=%u rc=%d\r\n", a0, rc);
+        break;
+    }
     case kCmdDdrAutoOn: {
         const uint32_t swaps = __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE);
         if (swaps == 0u || !ddrEnsureProbed()) {
@@ -1475,9 +1577,12 @@ static void stage7Worker(void *, wait_result_t) {
             __atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) != 0u) {
             IOSleep(20); // allow govTickOnce() to cleanly release 16.5G -> 4.8G race-free
         } else if (__atomic_exchange_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_ACQ_REL) != 0u &&
-                   __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE) >= 16500000u &&
                    __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE) > 0u) {
-            if (ddrVoteKbps(4800000u, true, true) == 0) {
+            if (__atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) != 0u) {
+                (void)ddrVoteAcv(0u, true);
+            }
+            if (__atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE) >= 16500000u &&
+                ddrVoteKbps(4800000u, true, true) == 0) {
                 gDdr.autoSt = { 0, 0u, 0u };
                 __atomic_store_n(&gDdr.state, 0, __ATOMIC_RELEASE);
             }
@@ -1681,6 +1786,21 @@ static int parseStage7Cmd(const char *line) {
         const char *p = line + 9;
         dispatchStage7(kCmdDdrVote, parseU32(p)); return 1;
     }
+    if (strncmp(line, "ddr acv auto ", 13) == 0) {
+        const char *p = line + 13;
+        const uint32_t m = parseU32(p) & 0xfu;
+        __atomic_store_n(&gDdr.acvAutoMask, m, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[ddr] acv auto mask=0x%x (0=off, 8=APPS BIT3, 4=GPU BIT2)\r\n", m);
+        return 1;
+    }
+    if (strncmp(line, "ddr acv ", 8) == 0) {
+        const char *p = line + 8;
+        dispatchStage7(kCmdDdrAcv, parseU32(p)); return 1;
+    }
+    if (strncmp(line, "ddr fp ", 7) == 0) {
+        const char *p = line + 7;
+        dispatchStage7(kCmdDdrFpVote, parseU32(p)); return 1;
+    }
     if (strncmp(line, "ddr sleep ", 10) == 0) {
         const char *p = line + 10;
         const uint32_t req = parseU32(p);
@@ -1854,9 +1974,12 @@ extern "C" int opd2515_ddr_set_auto(uint32_t on) {
         if (__atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) == 0u ||
             __atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) == 0u) {
             if (__atomic_exchange_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_ACQ_REL) != 0u &&
-                __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE) >= 16500000u &&
                 __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE) > 0u) {
-                if (ddrVoteKbps(4800000u, true, true) == 0) {
+                if (__atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) != 0u) {
+                    (void)ddrVoteAcv(0u, true);
+                }
+                if (__atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE) >= 16500000u &&
+                    ddrVoteKbps(4800000u, true, true) == 0) {
                     gDdr.autoSt = { 0, 0u, 0u };
                     __atomic_store_n(&gDdr.state, 0, __ATOMIC_RELEASE);
                 }
@@ -1952,8 +2075,9 @@ static void stage7AutoEnableThread(void *, wait_result_t) {
     if (lvl >= 2u) {
         opd2515_gpu_set_ifpc(1);
         (void)opd2515_psci_idle_set_mode(1u); // C4 core retention
-        // Wave 1 T1.2: enable CPU-only decoupled DDR auto (lazy idle until heavy CPU burst)
+        // Wave 1 T1.2 + Wave 2 T2.1: enable CPU-only decoupled DDR auto + ACV BIT(2) perfmode
         if (ddrEnsureProbed()) {
+            __atomic_store_n(&gDdr.acvAutoMask, DdrCpuAutoConfig{}.acvPerfMask, __ATOMIC_RELEASE);
             __atomic_store_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&gDdr.autoOn, 1u, __ATOMIC_RELEASE);
         }

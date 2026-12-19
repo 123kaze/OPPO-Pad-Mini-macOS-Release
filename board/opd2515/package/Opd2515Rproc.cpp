@@ -3495,19 +3495,23 @@ struct RpmhBcmCacheEntry {
     uint32_t unit;
     uint32_t width;
 };
-static RpmhBcmCacheEntry gBcmCache[4] = {};
+static constexpr uint32_t kBcmCacheCap = 12u;
+static RpmhBcmCacheEntry gBcmCache[kBcmCacheCap] = {};
 static uint32_t gBcmCacheCount = 0u;
 
 extern "C" int opd2515_rpmh_bcm_info(const char *name, uint32_t *out_addr, uint32_t *out_unit, uint32_t *out_width) {
     if (!name) return -22;
+    if (gRpmhLock) IOLockLock(gRpmhLock);
     for (uint32_t i = 0; i < gBcmCacheCount; ++i) {
         if (strncmp(gBcmCache[i].name, name, 8u) == 0) {
             if (out_addr)  *out_addr  = gBcmCache[i].addr;
             if (out_unit)  *out_unit  = gBcmCache[i].unit;
             if (out_width) *out_width = gBcmCache[i].width;
+            if (gRpmhLock) IOLockUnlock(gRpmhLock);
             return 0;
         }
     }
+    if (gRpmhLock) IOLockUnlock(gRpmhLock);
     uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
     if (!db) return -12;
     int rc = -5;
@@ -3517,14 +3521,21 @@ extern "C" int opd2515_rpmh_bcm_info(const char *name, uint32_t *out_addr, uint3
         if (rc == QcomRpmhOk && r.address != 0u) {
             const uint32_t unit  = static_cast<uint32_t>(r.levels[0]) | (static_cast<uint32_t>(r.levels[1]) << 16);
             const uint32_t width = static_cast<uint32_t>(r.levels[2]);
-            if (gBcmCacheCount < 4u) {
-                RpmhBcmCacheEntry &e = gBcmCache[gBcmCacheCount++];
+            if (gRpmhLock) IOLockLock(gRpmhLock);
+            bool dup = false;
+            for (uint32_t i = 0; i < gBcmCacheCount; ++i) {
+                if (strncmp(gBcmCache[i].name, name, 8u) == 0) { dup = true; break; }
+            }
+            if (!dup && gBcmCacheCount < kBcmCacheCap) {
+                RpmhBcmCacheEntry &e = gBcmCache[gBcmCacheCount];
                 memset(e.name, 0, sizeof(e.name));
                 strlcpy(e.name, name, sizeof(e.name));
                 e.addr  = r.address;
                 e.unit  = unit;
                 e.width = width;
+                gBcmCacheCount++;
             }
+            if (gRpmhLock) IOLockUnlock(gRpmhLock);
             if (out_addr)  *out_addr  = r.address;
             if (out_unit)  *out_unit  = unit;
             if (out_width) *out_width = width;

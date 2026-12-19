@@ -857,7 +857,7 @@ struct Wpa2Session {
     uint8_t akmSuite;     // kRsnAkmPsk (2), kRsnAkmPskSha256 (6), or kRsnAkmSae (8)
     bool    pmfEnabled;
     bool    h2eEnabled;
-    bool    useSha256;    // true for AKM 6 (PSK-SHA256) or AKM 8 (WPA3-SAE)
+    bool    useSha256;    // PTK derivation only; the EAPOL MIC is selected by AKM
     uint8_t gtkRsc[8];
     uint8_t igtk[16];     // 16B BIP-CMAC-128 IGTK (802.11w PMF)
     uint8_t igtkKeyIdx;   // 4 or 5
@@ -879,7 +879,7 @@ struct EapolAction {
 };
 
 // Key Info bit definitions (IEEE 802.11i)
-constexpr uint16_t kKeyInfoVerMask  = 0x0007u; // 2 = HMAC-SHA1-128, 3 = AES-128-CMAC, 0 = AKM-defined (SAE=HMAC-SHA256-128)
+constexpr uint16_t kKeyInfoVerMask  = 0x0007u; // 2 = HMAC-SHA1-128, 3 = AES-128-CMAC, 0 = AKM-defined (SAE=AES-128-CMAC)
 constexpr uint16_t kKeyInfoPairwise = 0x0008u;
 constexpr uint16_t kKeyInfoInstall  = 0x0040u;
 constexpr uint16_t kKeyInfoAck      = 0x0080u;
@@ -933,12 +933,43 @@ inline bool extractIgtkFromKeyData(const uint8_t *kd, size_t kdLen, uint8_t igtk
     return false;
 }
 
-inline void computeEapolMic(bool useSha256, const uint8_t kck[16],
+// RFC 4493, sections 2.3 and 2.4. Double a big-endian CMAC subkey.
+inline void cmacDouble(uint8_t block[16]) {
+    unsigned carry = 0;
+    for (int i = 15; i >= 0; --i) {
+        const unsigned v = (static_cast<unsigned>(block[i]) << 1) | carry;
+        block[i] = static_cast<uint8_t>(v);
+        carry = v >> 8;
+    }
+    block[15] ^= static_cast<uint8_t>(0x87u & (0u - carry));
+}
+
+__attribute__((noinline))
+inline void aes128Cmac(const uint8_t key[16], const uint8_t *data, size_t len, uint8_t out[16]) {
+    uint8_t rk[176], subkey[16] = {}, state[16] = {};
+    aes128ExpandKey(key, rk);
+    aes128EncryptBlock(rk, subkey, subkey);
+    cmacDouble(subkey);  // K1
+    while (len > 16u) {
+        for (unsigned i = 0; i < 16u; ++i) state[i] ^= data[i];
+        aes128EncryptBlock(rk, state, state);
+        data += 16u;
+        len -= 16u;
+    }
+    for (size_t i = 0; i < len; ++i) state[i] ^= data[i];
+    if (len < 16u) {
+        state[len] ^= 0x80u;
+        cmacDouble(subkey);  // K2 for a padded final block, including empty input
+    }
+    for (unsigned i = 0; i < 16u; ++i) state[i] ^= subkey[i];
+    aes128EncryptBlock(rk, state, out);
+}
+
+inline void computeEapolMic(uint8_t akmSuite, const uint8_t kck[16],
                             const uint8_t *eapol, size_t len, uint8_t micOut[16]) {
-    if (useSha256) {
-        uint8_t d[32];
-        opd2515_sae::hmacSha256(kck, 16u, eapol, len, nullptr, 0u, d);
-        memcpy(micOut, d, 16u);
+    // SAE (descriptor version 0) and PSK-SHA256 (version 3) use AES-CMAC.
+    if (akmSuite == kRsnAkmSae || akmSuite == kRsnAkmPskSha256) {
+        aes128Cmac(kck, eapol, len, micOut);
     } else {
         uint8_t d[20];
         hmacSha1(kck, 16u, eapol, len, nullptr, 0u, d);
@@ -1050,7 +1081,7 @@ inline EapolAction wpa2ProcessEapol(Wpa2Session *s, const uint8_t *ethIn, uint32
         memcpy(eo + 99u, scratch, ieLen);
 
         uint8_t mic[16];
-        computeEapolMic(s->useSha256, s->ptk, eo, 4u + 95u + ieLen, mic);
+        computeEapolMic(s->akmSuite, s->ptk, eo, 4u + 95u + ieLen, mic);
         memcpy(eo + 81u, mic, 16u);
 
         act.sendReply = true;
@@ -1065,7 +1096,7 @@ inline EapolAction wpa2ProcessEapol(Wpa2Session *s, const uint8_t *ethIn, uint32
         memcpy(scratch, eapol, eapolTotal);
         memset(scratch + 81u, 0, 16u); // zero MIC field before verifying
         uint8_t expectMic[16];
-        computeEapolMic(s->useSha256, s->ptk, scratch, eapolTotal, expectMic);
+        computeEapolMic(s->akmSuite, s->ptk, scratch, eapolTotal, expectMic);
         uint8_t diff = 0u;
         for (unsigned k = 0; k < 16u; ++k) diff |= static_cast<uint8_t>(expectMic[k] ^ eapol[81u + k]);
         if (diff != 0u) {
@@ -1120,7 +1151,7 @@ inline EapolAction wpa2ProcessEapol(Wpa2Session *s, const uint8_t *ethIn, uint32
         wrBe16(eo + 97u, 0u);            // Key Data Length = 0
 
         uint8_t mic[16];
-        computeEapolMic(s->useSha256, s->ptk, eo, 4u + 95u, mic);
+        computeEapolMic(s->akmSuite, s->ptk, eo, 4u + 95u, mic);
         memcpy(eo + 81u, mic, 16u);
 
         act.sendReply = true;

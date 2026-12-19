@@ -719,7 +719,7 @@ inline uint32_t gpuOppForMhz(const uint32_t *oppMhz, uint32_t maxOpp, uint64_t t
 inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
                             uint64_t busyNs, uint64_t spanNs, bool fenceMoved,
                             bool uiActive, int32_t gpuTempDeciC, bool checkThermal100ms,
-                            uint8_t pressure, uint64_t nowMs) {
+                            uint8_t pressure, uint64_t nowMs, uint32_t targetUtilPct = 50u) {
     if (spanNs == 0u || st.maxOpp < 1u) return st.curOpp;
     if (busyNs > spanNs) busyNs = spanNs;
     const uint64_t spanMs = (spanNs + 500000ULL) / 1000000ULL;
@@ -734,18 +734,27 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
     }
     st.fullRunMs = (busyPct >= 95u) ? (st.fullRunMs + spanMs) : 0u;
 
+    const uint64_t util = (targetUtilPct >= 25u && targetUtilPct <= 95u) ? targetUtilPct : 50u;
     const uint64_t curMhz = oppMhz[st.curOpp];
-    const uint64_t needMhz = (busyNs * curMhz * 2ULL) / spanNs; // MHz for ~50% utilization
+    const uint64_t needMhz = (busyNs * curMhz * 100ULL) / (spanNs * util); // MHz for ~util% utilization
 
     uint32_t want = st.curOpp;
-    if (busyPct > 85u || st.fullRunMs >= 50ULL) {
+    if (st.fullRunMs >= 50ULL || (uiActive && busyPct > 85u)) {
         want = st.maxOpp;
     } else if (gpuOppForMhz(oppMhz, st.maxOpp, (needMhz * 11ULL) / 10ULL) > st.curOpp) {
-        want = gpuOppForMhz(oppMhz, st.maxOpp, (needMhz * 11ULL) / 10ULL);
+        uint32_t up = gpuOppForMhz(oppMhz, st.maxOpp, (needMhz * 11ULL) / 10ULL);
+        // Non-touch anti-sawtooth: cap single-tick climb to +2 OPPs so 1-frame spikes don't jump to 1.22 GHz
+        if (!uiActive && up > st.curOpp + 2u) up = st.curOpp + 2u;
+        want = up;
     } else if (active) {
         if (st.curOpp > 1u && (needMhz * 10ULL) <= static_cast<uint64_t>(oppMhz[st.curOpp - 1u]) * 8ULL) {
-            if (++st.downStreak >= static_cast<uint8_t>(4u + st.holdTicks)) {
-                want = st.curOpp - 1u;
+            const uint8_t needStreak = uiActive ? static_cast<uint8_t>(4u + st.holdTicks) : 2u;
+            if (++st.downStreak >= needStreak) {
+                uint32_t step = (!uiActive && st.curOpp > 2u &&
+                                 (needMhz * 10ULL) <= static_cast<uint64_t>(oppMhz[st.curOpp - 2u]) * 8ULL)
+                                    ? 2u
+                                    : 1u;
+                want = st.curOpp - step;
             }
         } else {
             st.downStreak = 0u;

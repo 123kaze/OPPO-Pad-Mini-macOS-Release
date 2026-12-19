@@ -271,6 +271,35 @@ volatile uint32_t native_legacy_vsync_hz;
 volatile uint32_t native_legacy_v_display;
 volatile uint64_t opd2515_ui_swap_abs;
 volatile uint64_t opd2515_ui_fast_swap_abs;
+extern "C" volatile uint32_t opd2515_ui_swap_mask  = 0u; // 0=decoupled (E3 verified), 1=fastSwap sets ui_until C4 mask
+extern "C" volatile uint32_t opd2515_ui_swap_boost = 0u; // 0=touch/HID only (E3 verified), 1=fastSwap sets CPU/GPU floors
+extern "C" volatile uint32_t opd2515_fb_idle_fps   = 0u; // 0=off (native 120Hz always, product default); 24..90=experiment-only pacing
+extern "C" volatile uint32_t opd2515_ui_vrr_en     = 0u; // 0=obey vsync-fixed, 1=expose 24..hz VRR range
+extern "C" volatile uint64_t opd2515_ui_touch_abs;
+extern "C" volatile uint64_t opd2515_ui_hid_abs;
+extern "C" void opd2515_video_get_hwmon(uint8_t *outReady, uint8_t *outPowered, uint8_t *outSuspended,
+                                        uint32_t *outDecSessions, uint32_t *outEncSessions,
+                                        uint64_t *outFramesOut, uint64_t *outErrors, uint32_t *outCbFsr);
+
+extern "C" uint32_t opd2515_disp_idle_pace_ns(uint64_t nowAbs) {
+    uint32_t fps = __atomic_load_n(&opd2515_fb_idle_fps, __ATOMIC_RELAXED);
+    if (fps < 15u || fps >= 120u) return 0u;
+    const uint64_t touchAbs = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
+    const uint64_t hidAbs   = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
+    auto recent = [&](uint64_t t, uint64_t ms) -> bool {
+        if (t == 0ULL || nowAbs <= t) return false;
+        uint64_t ns = 0ULL;
+        absolutetime_to_nanoseconds(nowAbs - t, &ns);
+        return ns < ms * NSEC_PER_MSEC;
+    };
+    if (recent(touchAbs, 800ULL) || recent(hidAbs, 800ULL)) return 0u;
+    uint32_t dec = 0u, enc = 0u;
+    opd2515_video_get_hwmon(nullptr, nullptr, nullptr, &dec, &enc, nullptr, nullptr, nullptr);
+    if ((dec > 0u || enc > 0u) && fps < 60u) fps = 60u;
+    const uint32_t periodNs = 1000000000u / fps;
+    // Wake ~4.17 ms (half a 120 Hz TE) before target so DPU latches cleanly on the exact harmonic TE.
+    return (periodNs > 5000000u) ? (periodNs - 4166667u) : 0u;
+}
 extern "C" void opd2515_psci_idle_set_ui_until(uint64_t abs_deadline);
 
 void native_legacy_vsync_observed(unsigned event, unsigned hz) {
@@ -296,9 +325,11 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
             if (sFastSwapStreak < 16u) sFastSwapStreak++;
             if (sFastSwapStreak >= 3u) {
                 __atomic_store_n(&opd2515_ui_fast_swap_abs, nowAbs, __ATOMIC_RELEASE);
-                uint64_t uiHold = 0ULL;
-                nanoseconds_to_absolutetime(20ULL * NSEC_PER_MSEC, &uiHold);
-                opd2515_psci_idle_set_ui_until(nowAbs + uiHold);
+                if (__atomic_load_n(&opd2515_ui_swap_mask, __ATOMIC_ACQUIRE) != 0u) {
+                    uint64_t uiHold = 0ULL;
+                    nanoseconds_to_absolutetime(20ULL * NSEC_PER_MSEC, &uiHold);
+                    opd2515_psci_idle_set_ui_until(nowAbs + uiHold);
+                }
             }
         } else {
             sFastSwapStreak = 0u;
@@ -829,6 +860,29 @@ static int opd2515FbUsbconCmd(const char *line) {
             native_legacy_rej_geom[4], native_legacy_rej_geom[5], native_legacy_rej_geom[6], native_legacy_rej_geom[7],
             native_legacy_rej_geom[8], native_legacy_rej_geom[9], native_legacy_rej_geom[10],
             native_legacy_rej_geom[11], native_legacy_rej_geom[12]);
+        return 1;
+    }
+    if (strncmp(arg, "idle_fps", 8) == 0 && (arg[8] == '\0' || arg[8] == ' ')) {
+        const char *p = arg + 8;
+        while (*p == ' ') p++;
+        if (*p != '\0') {
+            uint32_t v = 0u;
+            while (*p >= '0' && *p <= '9') { v = v * 10u + static_cast<uint32_t>(*p - '0'); p++; }
+            if (v == 0u || (v >= 24u && v <= 90u)) {
+                __atomic_store_n(&opd2515_fb_idle_fps, v, __ATOMIC_RELEASE);
+            }
+        }
+        sm8845_usbcon_printf("\r\n[fb] idle_fps=%u (0=off/120Hz, 24..90=non-touch pacing)\r\n",
+                             __atomic_load_n(&opd2515_fb_idle_fps, __ATOMIC_ACQUIRE));
+        return 1;
+    }
+    if (strncmp(arg, "vrr", 3) == 0 && (arg[3] == '\0' || arg[3] == ' ')) {
+        const char *p = arg + 3;
+        while (*p == ' ') p++;
+        if (*p == '0' || strcmp(p, "off") == 0) __atomic_store_n(&opd2515_ui_vrr_en, 0u, __ATOMIC_RELEASE);
+        else if (*p == '1' || strcmp(p, "on") == 0) __atomic_store_n(&opd2515_ui_vrr_en, 1u, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[fb] vrr=%u (takes effect on next refresh-property update)\r\n",
+                             __atomic_load_n(&opd2515_ui_vrr_en, __ATOMIC_ACQUIRE));
         return 1;
     }
     if (strncmp(arg, "direct ", 7) == 0) {

@@ -247,7 +247,28 @@ void geniIoWr(void *ctx, uint32_t reg, uint32_t v) {
     __asm__ volatile("str %w0, [%1]\n\tdsb sy" : : "r"(v), "r"(addr) : "memory");
 }
 
+static volatile uint32_t gSpiSleepUs      = 250u;  // 0=cntpct_el0 spin, 50..2000=tail sleep during frame DMA
+static volatile uint32_t gSpiFirstSleepUs = 2000u; // first-poll sleep when >=2KB @ >=9.6MHz (0=use gSpiSleepUs)
+static volatile uint32_t gInFrameDma      = 0u;    // 1 only while touchBringupThread executes full-frame geni_spi_transfer
+static volatile uint32_t gFrameDmaSleeps  = 0u;    // cap so error recovery never sleeps past 64 polls
+static volatile uint32_t gFrameDmaFirstUs = 0u;    // active first-poll sleep for current transfer
+
 void geniDelayUs(void *, unsigned us) {
+    if (us <= 50u && __atomic_load_n(&gInFrameDma, __ATOMIC_RELAXED) != 0u) {
+        const uint32_t slp = __atomic_load_n(&gSpiSleepUs, __ATOMIC_RELAXED);
+        if (slp >= 50u) {
+            const uint32_t n = __atomic_load_n(&gFrameDmaSleeps, __ATOMIC_RELAXED);
+            if (n < 64u) {
+                __atomic_store_n(&gFrameDmaSleeps, n + 1u, __ATOMIC_RELAXED);
+                const uint32_t firstUs = (n == 0u) ? __atomic_load_n(&gFrameDmaFirstUs, __ATOMIC_RELAXED) : 0u;
+                const uint32_t useUs = (firstUs >= 50u) ? firstUs : slp;
+                uint64_t stepAbs = 0ULL;
+                nanoseconds_to_absolutetime(static_cast<uint64_t>(useUs) * 1000ULL, &stepAbs);
+                clock_delay_until(mach_absolute_time() + stepAbs);
+                return;
+            }
+        }
+    }
     if (us > 50) { IODelay(us); return; }
     uint64_t freq = 0, start = 0, now = 0;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
@@ -1194,10 +1215,32 @@ static int opd2515TouchUsbconCmd(const char *line) {
         return 1;
     }
     if (strncmp(arg, "hz", 2) == 0 && parseIntArg(arg + 2, &val)) {
-        if (val >= 60 && val <= 240) {
+        if (val >= 30 && val <= 240) {
             gTargetPeriodUs = 1000000u / static_cast<uint32_t>(val);
         }
         sm8845_usbcon_printf("\r\n[touch] target_us=%u (~%u Hz)\r\n", gTargetPeriodUs, gTargetPeriodUs ? (1000000u / gTargetPeriodUs) : 0u);
+        return 1;
+    }
+    if (strncmp(arg, "spi_sleep", 9) == 0 && (arg[9] == '\0' || arg[9] == ' ' || arg[9] == '\t')) {
+        const char *m = skipSpaces(arg + 9);
+        if (strcmp(m, "off") == 0) {
+            __atomic_store_n(&gSpiSleepUs, 0u, __ATOMIC_RELEASE);
+        } else if (strncmp(m, "first", 5) == 0 && (m[5] == ' ' || m[5] == '\t') && parseIntArg(m + 5, &val)) {
+            if (val <= 0) __atomic_store_n(&gSpiFirstSleepUs, 0u, __ATOMIC_RELEASE);
+            else if (val >= 50 && val <= 3000) __atomic_store_n(&gSpiFirstSleepUs, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+        } else if (strncmp(m, "on", 2) == 0 && (m[2] == '\0' || m[2] == ' ' || m[2] == '\t')) {
+            uint32_t usVal = (parseIntArg(m + 2, &val) && val >= 50 && val <= 2000) ? static_cast<uint32_t>(val) : 250u;
+            __atomic_store_n(&gSpiSleepUs, usVal, __ATOMIC_RELEASE);
+        } else if (*m != '\0' && parseIntArg(m, &val)) {
+            if (val <= 0) {
+                __atomic_store_n(&gSpiSleepUs, 0u, __ATOMIC_RELEASE);
+            } else if (val >= 50 && val <= 2000) {
+                __atomic_store_n(&gSpiSleepUs, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+            }
+        }
+        sm8845_usbcon_printf("\r\n[touch] spi_sleep=%u us first=%u us (0=spin, 50..2000=sleep)\r\n",
+                             __atomic_load_n(&gSpiSleepUs, __ATOMIC_ACQUIRE),
+                             __atomic_load_n(&gSpiFirstSleepUs, __ATOMIC_ACQUIRE));
         return 1;
     }
     if (strncmp(arg, "sim", 3) == 0 && (arg[3] == ' ' || arg[3] == '\t')) {
@@ -2289,7 +2332,14 @@ void touchBringupThread(void *, wait_result_t) {
         s->frameTx[4] = static_cast<uint8_t>(s->frameDataAddr);
         for (unsigned i = 0; i < s->dummyLen; ++i) s->frameTx[5 + i] = 0xFF;
 
+        const uint32_t firstUs = (totalLen >= 2000u && gSpiActiveKhz >= 9600u)
+                                     ? __atomic_load_n(&gSpiFirstSleepUs, __ATOMIC_RELAXED)
+                                     : 0u;
+        __atomic_store_n(&gFrameDmaFirstUs, firstUs, __ATOMIC_RELAXED);
+        __atomic_store_n(&gFrameDmaSleeps, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gInFrameDma, 1u, __ATOMIC_RELEASE);
         int frc = geni_spi_transfer(&s->spi, s->frameTx, s->frameRx, totalLen, 0);
+        __atomic_store_n(&gInFrameDma, 0u, __ATOMIC_RELEASE);
         if (frc != 0) {
             gTouchSpiErr = gTouchSpiErr + 1;
             IOSleep(4);

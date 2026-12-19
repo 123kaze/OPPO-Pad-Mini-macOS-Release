@@ -120,6 +120,7 @@ constexpr uint32_t GPU_GMU_AO_GPU_CX_BUSY_STATUS2     = 0x23b0d;
 constexpr uint32_t GPU_GMU_AO_GPU_CX_BUSY_MASK        = 0x23b0e;
 constexpr uint32_t GMU_AO_AHB_FENCE_CTRL              = 0x23b10;
 constexpr uint32_t GMU_AHB_FENCE_RANGE_0              = 0x23b11;
+constexpr uint32_t GMU_AHB_FENCE_STATUS               = 0x23b13;
 constexpr uint32_t GMU_AHB_FENCE_STATUS_CLR           = 0x23b14;
 
 // ---- RSCC registers (dword offsets from GPU + 0x50000 = 0x03d50000) ----

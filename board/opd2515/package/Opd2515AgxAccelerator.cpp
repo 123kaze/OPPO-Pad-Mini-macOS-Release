@@ -1556,6 +1556,21 @@ AGXDeviceUserClient::renderRows(void)
 
 extern "C" void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 
+static volatile uint32_t gAgxRtNc = 1u; /* 1=treat VM_WIMG_RT (0x17/0x16) as CPU non-cacheable (zero dc civac) */
+
+extern "C" void opd2515_agx_set_rt_nc(uint32_t on);
+extern "C" uint32_t opd2515_agx_get_rt_nc(void);
+extern "C" void
+opd2515_agx_set_rt_nc(uint32_t on)
+{
+	__atomic_store_n(&gAgxRtNc, on ? 1u : 0u, __ATOMIC_RELEASE);
+}
+extern "C" uint32_t
+opd2515_agx_get_rt_nc(void)
+{
+	return __atomic_load_n(&gAgxRtNc, __ATOMIC_ACQUIRE);
+}
+
 __attribute__((noinline))
 void
 AGXDeviceUserClient::usbconDump(void)
@@ -1565,8 +1580,9 @@ AGXDeviceUserClient::usbconDump(void)
 		return;
 	}
 	uint32_t total = 0, busy = 0;
-	sm8845_usbcon_printf("\r\n[agx] nolock=%u impclean=%u impinval=%u\r\n",
-	    agx_nolock() ? 1u : 0u, agx_impclean() ? 1u : 0u, agx_impinval() ? 1u : 0u);
+	sm8845_usbcon_printf("\r\n[agx] nolock=%u impclean=%u impinval=%u rtnc=%u\r\n",
+	    agx_nolock() ? 1u : 0u, agx_impclean() ? 1u : 0u, agx_impinval() ? 1u : 0u,
+	    __atomic_load_n(&gAgxRtNc, __ATOMIC_ACQUIRE));
 	IOLockLock(agx_clients_lock);
 	for (AGXDeviceUserClient * c = agx_clients; c != NULL; c = c->link_) {
 		total++;
@@ -2660,7 +2676,22 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 #endif
 							allWb = false;
 						}
-						if (wimg != VM_WIMG_WCOMB && wimg != VM_WIMG_IO) {
+						bool isCpuNc = (wimg == VM_WIMG_WCOMB || wimg == VM_WIMG_IO);
+#ifdef VM_WIMG_RT
+						if (!isCpuNc && __atomic_load_n(&gAgxRtNc, __ATOMIC_RELAXED) != 0u) {
+							/* VM_WIMG_RT (0x17 or 0x16) includes VM_MEM_NOT_CACHEABLE (memory_types.h:43-47):
+							 * 100% CPU non-cacheable, used by macOS 27 CAMetalLayer drawables. */
+							if (wimg == VM_WIMG_RT
+#ifdef VM_MEM_RT
+							    || wimg == (VM_WIMG_WCOMB | VM_MEM_RT)
+							    || wimg == (VM_WIMG_IO | VM_MEM_RT)
+#endif
+							    ) {
+								isCpuNc = true;
+							}
+						}
+#endif
+						if (!isCpuNc) {
 							allCpuNc = false;
 						}
 					}

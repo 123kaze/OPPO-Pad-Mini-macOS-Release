@@ -43,6 +43,7 @@ uint8_t opd2515_thermal_get_pressure(void);
 int32_t opd2515_thermal_get_gpu_deci(void);
 extern volatile uint64_t opd2515_ui_swap_abs;
 extern volatile uint64_t opd2515_ui_fast_swap_abs;
+extern volatile uint32_t opd2515_ui_swap_boost;
 extern volatile uint64_t opd2515_ui_touch_abs;
 extern volatile uint64_t opd2515_ui_hid_abs;
 
@@ -65,6 +66,8 @@ void     opd2515_gpu_register_display_wake(void (*cb)(void *ctx), void *ctx);
 void     opd2515_gpu_arm_display_watch(uint32_t r0Target, uint32_t r1Target, uint32_t globalTarget, bool useSurface);
 void     opd2515_gpu_disarm_display_watch(void);
 void     opd2515_agx_usbcon_dump(void);
+void     opd2515_agx_set_rt_nc(uint32_t on);
+uint32_t opd2515_agx_get_rt_nc(void);
 int      gpuAgxMapAttr(uint32_t id, uint64_t va, const uint64_t *pa, uint32_t pages, bool read_only, uint64_t pteAttr);
 
 // Weak hidden empty defaults overridden by SHA-pinned Opd2515GpuFirmware.o when inputs/gpu-firmware/ is present.
@@ -1597,14 +1600,25 @@ volatile uint32_t gGpuMinbwWant    = 0u;
 volatile uint32_t gGpuMinbwActive  = 0u;
 volatile uint32_t gGpuIfpcWant     = 0u;
 volatile uint32_t gGpuIfpcOn       = 0u;
+volatile uint32_t gGpuIfpcFast     = 1u; // 1=stock-KGSL per-frame autonomous IFPC (OOB_GPU_CLEAR always released), 0=legacy 120ms hold
 volatile uint32_t gIfpcCollapses   = 0u;
 volatile uint32_t gIfpcWakeups     = 0u;
+volatile uint32_t gIfpcFastWakeups = 0u;
+volatile uint32_t gIfpcFenceRetries = 0u;
+volatile uint32_t gIfpcFenceFallback = 0u;
 volatile uint64_t gIfpcSamples     = 0ULL;
 volatile uint64_t gIfpcOffSamples  = 0ULL;
-volatile uint32_t gIfpcPct         = 0u;
-volatile uint32_t gIfpcSavedOpp    = 5u;
+volatile uint32_t gIfpcPct         = 0u; // ~1s sliding-window (64 x 16ms) instantaneous IFPC%
+volatile uint32_t gIfpcCumPct      = 0u; // cumulative IFPC% since enable
+uint64_t          gIfpcWinBits     = 0ULL;
+uint32_t          gIfpcWinCount    = 0u;
+uint32_t          gIfpcWinIdx      = 0u;
+volatile uint32_t gIfpcSavedOpp    = 1u;
 uint64_t          gIfpcIdleSinceNs = 0ULL;
 uint32_t          gIfpcLastFence   = 0u;
+
+static volatile uint32_t gGpuIdleUtilPct = 85u; // non-touch GPU DCVS target utilization (50..90%, E3 ABBA default 85 avoids ACV perfmode trap)
+static volatile uint32_t gGpuDcvsWakeLow = 0u;  // 0=normal 16ms DCVS tick (no sub-OPP-5 submit wakeup storm), 1=legacy wakeup
 
 static bool gpuIsUiActive(uint64_t nowAbs) {
     const uint64_t fastSwapAbs = __atomic_load_n(&opd2515_ui_fast_swap_abs, __ATOMIC_ACQUIRE);
@@ -1613,7 +1627,8 @@ static bool gpuIsUiActive(uint64_t nowAbs) {
     uint64_t uiNs = 0ULL;
     if (fastSwapAbs != 0ULL && nowAbs > fastSwapAbs) {
         absolutetime_to_nanoseconds(nowAbs - fastSwapAbs, &uiNs);
-        if (uiNs < 50ULL * NSEC_PER_MSEC) return true;
+        if (uiNs < 50ULL * NSEC_PER_MSEC &&
+            __atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u) return true;
     }
     if (touchAbs != 0ULL && nowAbs > touchAbs) {
         absolutetime_to_nanoseconds(nowAbs - touchAbs, &uiNs);
@@ -1728,8 +1743,9 @@ void gpuDcvsTick() {
     const uint8_t press   = opd2515_thermal_get_pressure();
 
     const uint32_t prevOpp = gDcvs.curOpp;
+    const uint32_t utilPct = uiActive ? 50u : __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE);
     const uint32_t nextOpp = opd2515_power::gpuDcvsStep(
-        gGpuMhz, gDcvs, busyNs, spanNs, fenceMoved, uiActive, gpuDeci, checkTherm, press, nowNs / 1000000ULL);
+        gGpuMhz, gDcvs, busyNs, spanNs, fenceMoved, uiActive, gpuDeci, checkTherm, press, nowNs / 1000000ULL, utilPct);
     __atomic_store_n(&gGpuBusyPct, gDcvs.lastBusyPct, __ATOMIC_RELEASE);
     if (nextOpp != prevOpp) {
         if (!gpuVoteOpp(nextOpp, true, false)) {
@@ -2274,6 +2290,37 @@ static void checkDisplayWatchRetired() {
 
 void gpuIrqHandler(void *) {
     if (!__atomic_load_n(&gIrqActive, __ATOMIC_ACQUIRE) || !gGpu) return;
+    const bool guardKeepalive = !gCoreOob ||
+        (__atomic_load_n(&gGpuIfpcOn, __ATOMIC_RELAXED) != 0u &&
+         __atomic_load_n(&gGpuIfpcFast, __ATOMIC_RELAXED) != 0u);
+    bool fenceOpen = true;
+    if (guardKeepalive) {
+        // Exact stock msm_kgsl.ko gen8_irq_handler (0x5492c-0x54ae8): assert KEEPALIVE and
+        // wait for GMU_AO_AHB_FENCE_CTRL == 0 (up to 100 x 1us) before reading GX RBBM_INT_0_STATUS.
+        wr32(gGpu + 4UL * GMU_GMU_PWR_COL_KEEPALIVE, 1u);
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (rd32(gGpu + 4UL * GMU_AO_AHB_FENCE_CTRL) != 0u) {
+            fenceOpen = false;
+            for (uint32_t i = 0; i < 100u; ++i) {
+                const uint64_t t0 = mach_absolute_time();
+                while ((mach_absolute_time() - t0) < 24ULL) {
+                    __asm__ volatile("yield" ::: "memory");
+                }
+                if (rd32(gGpu + 4UL * GMU_AO_AHB_FENCE_CTRL) == 0u) {
+                    fenceOpen = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!fenceOpen) {
+        wr32(gGpu + 4UL * GMU_GMU_PWR_COL_KEEPALIVE, 0u);
+        // GX already collapsed after firing IRQ: still publish & wake fence/display waiters (zero lost wakeup).
+        statPublish();
+        thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
+        checkDisplayWatchRetired();
+        return;
+    }
     const uint32_t st = rd32(gGpu + 4UL * RBBM_INT_0_STATUS);
     if (st != 0) {
         wr32(gGpu + 4UL * RBBM_INT_CLEAR_CMD, st);
@@ -2289,6 +2336,10 @@ void gpuIrqHandler(void *) {
             (void)armcpu_spi_mask(kGpuIntId, true);
             __atomic_store_n(&gIrqMasked, 1u, __ATOMIC_RELEASE);
         }
+    }
+    if (guardKeepalive) {
+        __asm__ volatile("dmb ishld" ::: "memory");
+        wr32(gGpu + 4UL * GMU_GMU_PWR_COL_KEEPALIVE, 0u);
     }
 }
 
@@ -2347,15 +2398,66 @@ inline void ringPush(uint32_t w) {
     gRingAt = (gRingAt + 1u) % kRingWords;
 }
 
+bool coreOobGet();
+
+// Exact stock msm_kgsl.ko gen8_fenced_write (0x4fe88-0x4ff60): write CP_RB_WPTR inside
+// GMU_AHB_FENCE_RANGE_0 (0x80c808c0), check GMU_AHB_FENCE_STATUS bit 0 (WRITEDROPPED0);
+// if GX was in autonomous IFPC, the fenced write wakes GMU/GX — retry every 10us up to 2ms.
+__attribute__((noinline))
+bool gen8FencedWriteWptr(uint32_t wptr) {
+    wr32(gGpu + 4UL * CP_RB_WPTR, wptr);
+    __asm__ volatile("dsb sy" ::: "memory");
+    if ((rd32(gGpu + 4UL * GMU_AHB_FENCE_STATUS) & 1u) == 0u) {
+        return true;
+    }
+    __atomic_fetch_add(&gIfpcFastWakeups, 1u, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i < 200u; ++i) {
+        IODelay(10);
+        wr32(gGpu + 4UL * CP_RB_WPTR, wptr);
+        __asm__ volatile("dsb sy" ::: "memory");
+        __atomic_fetch_add(&gIfpcFenceRetries, 1u, __ATOMIC_RELAXED);
+        if ((rd32(gGpu + 4UL * GMU_AHB_FENCE_STATUS) & 1u) == 0u) {
+            return true;
+        }
+    }
+    // Defensive fallback: pulse OOB_GPU_SET to force GX wake, rewrite WPTR, then release OOB_GPU_CLEAR.
+    const uint32_t fb = __atomic_add_fetch(&gIfpcFenceFallback, 1u, __ATOMIC_RELAXED);
+    if (fb <= 4u) {
+        IOLog("OPD2515-GPU: gen8FencedWriteWptr timeout (fb=%u fence_st=0x%x ctrl=0x%x pwr=0x%x); pulsing OOB\n",
+              fb, rd32(gGpu + 4UL * GMU_AHB_FENCE_STATUS), rd32(gGpu + 4UL * GMU_AO_AHB_FENCE_CTRL),
+              rd32(gGpu + 4UL * GMU_PWR_CLK_STATUS));
+    }
+    const bool prevQ = gWlogQuiet;
+    gWlogQuiet = true;
+    const bool ok = coreOobGet();
+    if (ok) {
+        wr32(gGpu + 4UL * CP_RB_WPTR, wptr);
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (__atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u &&
+            __atomic_load_n(&gGpuIfpcFast, __ATOMIC_ACQUIRE) != 0u) {
+            W_G(GMU_HOST2GMU_INTR_SET, kOobGpuClear);
+            gCoreOob = false;
+        }
+    }
+    gWlogQuiet = prevQ;
+    return ok;
+}
+
 inline void ringKick() {
     if (!gRingView) toMemory(gCoreRing.va, kRingSize);
     settle();
-    wr32(gGpu + 4UL * CP_RB_WPTR, gRingAt);
+    if (!gCoreOob) {
+        (void)gen8FencedWriteWptr(gRingAt);
+    } else {
+        wr32(gGpu + 4UL * CP_RB_WPTR, gRingAt);
+    }
     ++gWriteCount;
 }
 
 inline bool ringRoom(uint32_t need) {
-    const uint32_t rptr = rdG(CP_RB_RPTR);
+    // Stock adreno_get_rptr reads the CP_RB_RPTR_ADDR shared-memory shadow (kScratchIova+0),
+    // avoiding GX MMIO while GX is collapsed in autonomous IFPC.
+    const uint32_t rptr = gFenceView ? (gFenceView[0] & (kRingWords - 1u)) : rdG(CP_RB_RPTR);
     const uint32_t freeWords = (rptr + kRingWords - gRingAt - 1u) % kRingWords;
     return freeWords >= need;
 }
@@ -2444,7 +2546,7 @@ bool coreEnsureOobLocked() {
         __atomic_fetch_add(&gIfpcWakeups, 1u, __ATOMIC_RELAXED);
         if (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u) {
             uint32_t opp = __atomic_load_n(&gIfpcSavedOpp, __ATOMIC_ACQUIRE);
-            if (opp < gFixedGpuOpp) opp = gFixedGpuOpp;
+            if (opp < 1u) opp = 1u;
             if (opp >= gNumGpu) opp = gFixedGpuOpp;
             if (gpuVoteOpp(opp, true, false)) {
                 gDcvs.curOpp = opp;
@@ -2540,40 +2642,96 @@ void gpuIfpcTick() {
         gIfpcLastFence = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
         __atomic_store_n(&gIfpcSamples, 0ULL, __ATOMIC_RELAXED);
         __atomic_store_n(&gIfpcOffSamples, 0ULL, __ATOMIC_RELAXED);
+        gIfpcWinBits  = 0ULL;
+        gIfpcWinCount = 0u;
+        gIfpcWinIdx   = 0u;
         __atomic_store_n(&gIfpcPct, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gIfpcCumPct, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gGpuIfpcOn, 1u, __ATOMIC_RELEASE);
-        sm8845_usbcon_printf("\r\n[gpu] ifpc ON (idle>=80ms releases OOB_GPU_CLEAR + MINBW)\r\n");
+        const bool fast = (__atomic_load_n(&gGpuIfpcFast, __ATOMIC_ACQUIRE) != 0u);
+        if (fast) {
+            IOLockLock(gSubmitLock);
+            if (gCoreOob) {
+                const bool prevQ = gWlogQuiet;
+                gWlogQuiet = true;
+                W_G(GMU_HOST2GMU_INTR_SET, kOobGpuClear);
+                gWlogQuiet = prevQ;
+                gCoreOob = false;
+                __atomic_fetch_add(&gIfpcCollapses, 1u, __ATOMIC_RELAXED);
+            }
+            IOLockUnlock(gSubmitLock);
+        }
+        sm8845_usbcon_printf("\r\n[gpu] ifpc ON (mode=%s)\r\n", fast ? "fast-autonomous-0.3ms" : "legacy-120ms");
     } else if (!want && isOn) {
         IOLockLock(gSubmitLock);
         (void)coreEnsureOobLocked();
         IOLockUnlock(gSubmitLock);
         __atomic_store_n(&gGpuIfpcOn, 0u, __ATOMIC_RELEASE);
-        sm8845_usbcon_printf("\r\n[gpu] ifpc OFF (collapses=%u wakeups=%u ifpc_pct=%u%% gx=%u)\r\n",
-                             gIfpcCollapses, gIfpcWakeups, gIfpcPct,
-                             ((rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u) ? 1u : 0u);
+        sm8845_usbcon_printf("\r\n[gpu] ifpc OFF (collapses=%u wakeups=%u fast_wakes=%u retries=%u fb=%u win=%u%% cum=%u%% gx=%u)\r\n",
+                             gIfpcCollapses, gIfpcWakeups, gIfpcFastWakeups, gIfpcFenceRetries, gIfpcFenceFallback,
+                             gIfpcPct, gIfpcCumPct, ((rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u) ? 1u : 0u);
         return;
     }
     if (!__atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE)) return;
 
+    const bool fastMode = (__atomic_load_n(&gGpuIfpcFast, __ATOMIC_ACQUIRE) != 0u);
     const uint32_t issued  = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
     const uint32_t retired = gFenceView ? gFenceView[kFenceOff / 4u] : 0u;
     const uint64_t nowAbs  = mach_absolute_time();
     uint64_t nowNs = 0ULL;
     absolutetime_to_nanoseconds(nowAbs, &nowNs);
 
-    if (issued != retired || issued != gIfpcLastFence || gpuIsUiActive(nowAbs)) {
-        gIfpcLastFence = issued;
-        gIfpcIdleSinceNs = 0ULL;
-    } else {
-        if (gIfpcIdleSinceNs == 0ULL) gIfpcIdleSinceNs = nowNs;
-        if (gCoreOob && (nowNs - gIfpcIdleSinceNs) >= 120ULL * NSEC_PER_MSEC) {
+    if (fastMode) {
+        // Stock-KGSL autonomous per-frame IFPC: ensure OOB_GPU_CLEAR stays released so GMU
+        // collapses GX 0.3ms after every frame; after 80ms full idle drop to OPP 1 + MINBW.
+        if (gCoreOob) {
             IOLockLock(gSubmitLock);
-            const uint32_t iss2 = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
-            const uint32_t ret2 = gFenceView ? gFenceView[kFenceOff / 4u] : 0u;
-            if (gCoreOob && iss2 == ret2 && (rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u) {
-                if (rdG(CP_RB_RPTR) == rdG(CP_RB_WPTR) && (rdG(RBBM_STATUS) & ~1u) == 0u) {
+            if (gCoreOob) {
+                const bool prevQ = gWlogQuiet;
+                gWlogQuiet = true;
+                W_G(GMU_HOST2GMU_INTR_SET, kOobGpuClear);
+                gWlogQuiet = prevQ;
+                gCoreOob = false;
+                __atomic_fetch_add(&gIfpcCollapses, 1u, __ATOMIC_RELAXED);
+            }
+            IOLockUnlock(gSubmitLock);
+        }
+        if (issued != retired || issued != gIfpcLastFence || gpuIsUiActive(nowAbs)) {
+            gIfpcLastFence = issued;
+            gIfpcIdleSinceNs = 0ULL;
+        } else {
+            if (gIfpcIdleSinceNs == 0ULL) gIfpcIdleSinceNs = nowNs;
+            if (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) == 0u &&
+                (nowNs - gIfpcIdleSinceNs) >= 80ULL * NSEC_PER_MSEC) {
+                IOLockLock(gSubmitLock);
+                const uint32_t iss2 = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
+                const uint32_t ret2 = gFenceView ? gFenceView[kFenceOff / 4u] : 0u;
+                if (iss2 == ret2 && (rdG(GPU_GMU_AO_GPU_CX_BUSY_STATUS) & kCxBusyGpu) == 0u &&
+                    __atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) == 0u) {
                     uint32_t cur = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
-                    if (cur < gFixedGpuOpp) cur = gFixedGpuOpp;
+                    if (cur < 1u || cur >= gNumGpu) cur = 1u;
+                    __atomic_store_n(&gIfpcSavedOpp, cur, __ATOMIC_RELEASE);
+                    (void)gpuVoteOpp(1u, true, true); // 195 MHz + bus level 0 (MINBW)
+                }
+                IOLockUnlock(gSubmitLock);
+            }
+        }
+    } else {
+        // Legacy 120ms idle OOB_GPU_SET hold mode (retained for single-variable E3 A/B).
+        if (issued != retired || issued != gIfpcLastFence || gpuIsUiActive(nowAbs)) {
+            gIfpcLastFence = issued;
+            gIfpcIdleSinceNs = 0ULL;
+        } else {
+            if (gIfpcIdleSinceNs == 0ULL) gIfpcIdleSinceNs = nowNs;
+            if (gCoreOob && (nowNs - gIfpcIdleSinceNs) >= 120ULL * NSEC_PER_MSEC) {
+                IOLockLock(gSubmitLock);
+                const uint32_t iss2 = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
+                const uint32_t ret2 = gFenceView ? gFenceView[kFenceOff / 4u] : 0u;
+                const uint32_t rptr2 = gFenceView ? (gFenceView[0] & (kRingWords - 1u)) : gRingAt;
+                if (gCoreOob && iss2 == ret2 && rptr2 == gRingAt &&
+                    (rdG(GPU_GMU_AO_GPU_CX_BUSY_STATUS) & kCxBusyGpu) == 0u) {
+                    uint32_t cur = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
+                    if (cur < 1u || cur >= gNumGpu) cur = 1u;
                     __atomic_store_n(&gIfpcSavedOpp, cur, __ATOMIC_RELEASE);
                     (void)gpuVoteOpp(1u, true, true); // 195 MHz + bus level 0 (MINBW)
                     const bool prevQ = gWlogQuiet;
@@ -2583,8 +2741,8 @@ void gpuIfpcTick() {
                     gCoreOob = false;
                     __atomic_fetch_add(&gIfpcCollapses, 1u, __ATOMIC_RELAXED);
                 }
+                IOLockUnlock(gSubmitLock);
             }
-            IOLockUnlock(gSubmitLock);
         }
     }
 
@@ -2593,8 +2751,16 @@ void gpuIfpcTick() {
     const uint64_t off = gxOn ? __atomic_load_n(&gIfpcOffSamples, __ATOMIC_RELAXED)
                               : __atomic_add_fetch(&gIfpcOffSamples, 1ULL, __ATOMIC_RELAXED);
     if (tot > 0ULL) {
-        __atomic_store_n(&gIfpcPct, static_cast<uint32_t>((off * 100ULL) / tot), __ATOMIC_RELEASE);
+        __atomic_store_n(&gIfpcCumPct, static_cast<uint32_t>((off * 100ULL) / tot), __ATOMIC_RELEASE);
     }
+    // 64-sample (~1.02s @ 16ms) sliding-window instantaneous IFPC duty cycle.
+    const uint64_t bit = 1ULL << gIfpcWinIdx;
+    if (gxOn) gIfpcWinBits &= ~bit;
+    else      gIfpcWinBits |= bit;
+    gIfpcWinIdx = (gIfpcWinIdx + 1u) & 63u;
+    if (gIfpcWinCount < 64u) gIfpcWinCount++;
+    const uint32_t winOff = static_cast<uint32_t>(__builtin_popcountll(gIfpcWinBits));
+    __atomic_store_n(&gIfpcPct, (winOff * 100u) / gIfpcWinCount, __ATOMIC_RELEASE);
 }
 
 bool coreSmmuOn() {
@@ -3250,6 +3416,9 @@ bool coreUp(unsigned level) {
 }
 
 void coreDown() {
+    if (!gCoreOob && gCoreSqeOn && gmuReadable()) {
+        (void)coreOobGet();
+    }
     coreIrqOff();
     if (gCoreSqeOn && gmuReadable() && (rdG(GMU_PWR_CLK_STATUS) & 3u) == 0) {
         IOLog("OPD2515-GPU: core down (GBIF halt + SQE off)\n");
@@ -3597,12 +3766,17 @@ void runGpuProbe(void *arg, wait_result_t) {
                         if (issued != retired) {
                             if (retired == stallFence) {
                                 if (++stallTicks == 5u) {
+                                    const bool gxOnW = (gGpu && gmuReadable()) && ((rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u) && gCoreOob;
+                                    const uint32_t rptrW = gxOnW ? rdG(CP_RB_RPTR) : (gFenceView ? (gFenceView[0] & (kRingWords - 1u)) : 0u);
+                                    const uint32_t wptrW = gxOnW ? rdG(CP_RB_WPTR) : gRingAt;
+                                    const uint32_t rbbmW = gxOnW ? rdG(RBBM_STATUS) : 0u;
+                                    const uint32_t int0W = gxOnW ? rdG(RBBM_INT_0_STATUS) : 0u;
+                                    const uint32_t cpIntW = gxOnW ? rdG(CP_INTERRUPT_STATUS_GLOBAL) : 0u;
                                     sm8845_usbcon_printf(
-                                        "\r\n[gpu] WATCHDOG STALL >10s: issued=%u retired=%u irqs=%u rptr=%u wptr=%u rbbm=0x%x int0=0x%x cpInt=0x%x fsr=0x%x curSpace=%u\r\n",
-                                        issued, retired, gIrqCount,
-                                        rdG(CP_RB_RPTR), rdG(CP_RB_WPTR), rdG(RBBM_STATUS),
-                                        rdG(RBBM_INT_0_STATUS), rdG(CP_INTERRUPT_STATUS_GLOBAL), fsr, gCurSpace);
-                                    coreDumpState("watchdog");
+                                        "\r\n[gpu] WATCHDOG STALL >10s: issued=%u retired=%u irqs=%u gx=%u oob=%u rptr=%u wptr=%u rbbm=0x%x int0=0x%x cpInt=0x%x fsr=0x%x curSpace=%u\r\n",
+                                        issued, retired, gIrqCount, gxOnW ? 1u : 0u, gCoreOob ? 1u : 0u,
+                                        rptrW, wptrW, rbbmW, int0W, cpIntW, fsr, gCurSpace);
+                                    if (gxOnW) coreDumpState("watchdog");
                                 }
                             } else {
                                 stallFence = retired;
@@ -3762,7 +3936,9 @@ void opd2515_gpu_space_destroy(uint32_t space) {
 
     // Ensure the GPU is no longer pointing CB0 TTBR0 at this space before freeing its L1.
     IOLockLock(gSubmitLock);
-    if (opd2515_gpu_agx_up() && gCurSpace == space && ringRoom(24)) {
+    if (opd2515_gpu_agx_up() && gCurSpace == space && ringRoom(28)) {
+        ringPkt7(kCpSetMarker, 1);
+        ringPush(0x101u);  // IFPC off
         ringTableSwitch(gTablePa[0], 0);
         const uint32_t f = __atomic_add_fetch(&gLastFence, 1u, __ATOMIC_ACQ_REL);
         ringPkt7(kCpEventWrite7, 4);
@@ -3770,6 +3946,8 @@ void opd2515_gpu_space_destroy(uint32_t space) {
         ringPush(kScratchIova + kFenceOff);
         ringPush(0);
         ringPush(f);
+        ringPkt7(kCpSetMarker, 1);
+        ringPush(0x100u);  // IFPC on
         gCurSpace = kSpaceKernel;
         ringKick();
         statPublish();
@@ -3944,9 +4122,22 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
         IOLockUnlock(gSubmitLock);
         return -1;
     }
-    if (!coreEnsureOobLocked()) {
-        IOLockUnlock(gSubmitLock);
-        return -1;
+    const bool fastIfpc = (__atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u &&
+                           __atomic_load_n(&gGpuIfpcFast, __ATOMIC_ACQUIRE) != 0u);
+    if (!fastIfpc) {
+        if (!coreEnsureOobLocked()) {
+            IOLockUnlock(gSubmitLock);
+            return -1;
+        }
+    } else if (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u) {
+        uint32_t opp = __atomic_load_n(&gIfpcSavedOpp, __ATOMIC_ACQUIRE);
+        if (opp < 1u) opp = 1u;
+        if (opp >= gNumGpu) opp = gFixedGpuOpp;
+        if (gpuVoteOpp(opp, true, false)) {
+            gDcvs.curOpp = opp;
+            gDcvs.idleMs = 0ULL;
+            gDcvs.downStreak = 0u;
+        }
     }
     if (!ringRoom(need)) {
         IOLockUnlock(gSubmitLock);
@@ -4007,8 +4198,9 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     ringKick();
     statPublish();
     IOLockUnlock(gSubmitLock);
-    // Only wake DCVS immediately if GPU was parked below UI floor (avoid sub-ms OPP thrashing on steady submits!)
+    // Only wake DCVS immediately if legacy sub-OPP-5 wakeup mode is explicitly requested.
     if (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u &&
+        __atomic_load_n(&gGpuDcvsWakeLow, __ATOMIC_ACQUIRE) != 0u &&
         __atomic_load_n(&gCurGpuOpp, __ATOMIC_RELAXED) < gFixedGpuOpp) {
         thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
     }
@@ -4225,6 +4417,26 @@ static int opd2515GpuUsbconCmd(const char *line) {
         thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
         return 1;
     }
+    if (strcmp(arg, "ifpc fast") == 0) {
+        __atomic_store_n(&gGpuIfpcFast, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGpuIfpcWant, 1u, __ATOMIC_RELEASE);
+        thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+        sm8845_usbcon_printf("\r\n[gpu] ifpc mode -> fast (autonomous 0.3ms per-frame IFPC)\r\n");
+        return 1;
+    }
+    if (strcmp(arg, "ifpc legacy") == 0) {
+        __atomic_store_n(&gGpuIfpcFast, 0u, __ATOMIC_RELEASE);
+        if (gSubmitLock && __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) {
+            IOLockLock(gSubmitLock);
+            (void)coreEnsureOobLocked();
+            IOLockUnlock(gSubmitLock);
+        }
+        gIfpcIdleSinceNs = 0ULL;
+        __atomic_store_n(&gGpuIfpcWant, 1u, __ATOMIC_RELEASE);
+        thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+        sm8845_usbcon_printf("\r\n[gpu] ifpc mode -> legacy (120ms idle OOB hold)\r\n");
+        return 1;
+    }
     if (strcmp(arg, "ifpc off") == 0) {
         __atomic_store_n(&gGpuIfpcWant, 0u, __ATOMIC_RELEASE);
         thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
@@ -4232,10 +4444,37 @@ static int opd2515GpuUsbconCmd(const char *line) {
     }
     if (strcmp(arg, "ifpc status") == 0 || strcmp(arg, "ifpc") == 0) {
         const bool gxOn = (gGpu && gmuReadable()) ? ((rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u) : false;
-        sm8845_usbcon_printf("\r\n[gpu] ifpc armed=%u on=%u oob=%u gx=%u collapses=%u wakeups=%u ifpc_pct=%u%%\r\n",
+        sm8845_usbcon_printf("\r\n[gpu] ifpc armed=%u on=%u mode=%s oob=%u gx=%u collapses=%u wakeups=%u fast_wakes=%u retries=%u fb=%u win=%u%% cum=%u%%\r\n",
                              gIfpcArmed ? 1u : 0u, __atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE),
+                             __atomic_load_n(&gGpuIfpcFast, __ATOMIC_ACQUIRE) ? "fast" : "legacy",
                              gCoreOob ? 1u : 0u, gxOn ? 1u : 0u, gIfpcCollapses, gIfpcWakeups,
-                             __atomic_load_n(&gIfpcPct, __ATOMIC_ACQUIRE));
+                             gIfpcFastWakeups, gIfpcFenceRetries, gIfpcFenceFallback,
+                             __atomic_load_n(&gIfpcPct, __ATOMIC_ACQUIRE),
+                             __atomic_load_n(&gIfpcCumPct, __ATOMIC_ACQUIRE));
+        return 1;
+    }
+    if (strcmp(arg, "dcvs_wake 0") == 0 || strcmp(arg, "dcvs_wake off") == 0) {
+        __atomic_store_n(&gGpuDcvsWakeLow, 0u, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[gpu] dcvs_wake=0\r\n");
+        return 1;
+    }
+    if (strcmp(arg, "dcvs_wake 1") == 0 || strcmp(arg, "dcvs_wake on") == 0) {
+        __atomic_store_n(&gGpuDcvsWakeLow, 1u, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[gpu] dcvs_wake=1\r\n");
+        return 1;
+    }
+    if (strcmp(arg, "rtnc on") == 0 || strcmp(arg, "rtnc 1") == 0) {
+        opd2515_agx_set_rt_nc(1u);
+        sm8845_usbcon_printf("\r\n[agx] rtnc=1 (VM_WIMG_RT CPU-NC zero dc civac)\r\n");
+        return 1;
+    }
+    if (strcmp(arg, "rtnc off") == 0 || strcmp(arg, "rtnc 0") == 0) {
+        opd2515_agx_set_rt_nc(0u);
+        sm8845_usbcon_printf("\r\n[agx] rtnc=0 (legacy VM_WIMG_RT dc civac fallback)\r\n");
+        return 1;
+    }
+    if (strcmp(arg, "rtnc status") == 0 || strcmp(arg, "rtnc") == 0) {
+        sm8845_usbcon_printf("\r\n[agx] rtnc=%u\r\n", opd2515_agx_get_rt_nc());
         return 1;
     }
     if (strcmp(arg, "agx") == 0) {
@@ -4280,7 +4519,19 @@ static int opd2515GpuUsbconCmd(const char *line) {
             gCcProbeK[0], gCcProbeK[1], gCcProbeK[2], gCcProbeK[3]);
         return 1;
     }
-    sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu agx | gpu opp <1..17> | gpu dcvs|ifpc <on|off|status>\r\n");
+    if (strncmp(line, "gpu idle_util", 13) == 0 && (line[13] == '\0' || line[13] == ' ')) {
+        const char *p = line + 13;
+        while (*p == ' ') p++;
+        if (*p != '\0') {
+            uint32_t v = 0u;
+            while (*p >= '0' && *p <= '9') { v = v * 10u + static_cast<uint32_t>(*p - '0'); p++; }
+            if (v >= 50u && v <= 90u) __atomic_store_n(&gGpuIdleUtilPct, v, __ATOMIC_RELEASE);
+        }
+        sm8845_usbcon_printf("\r\n[gpu] idle_util=%u%% (50..90%%)\r\n",
+                             __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE));
+        return 1;
+    }
+    sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu agx | gpu opp <1..17> | gpu dcvs|ifpc <on|off|status> | gpu idle_util <50..90>\r\n");
     return 1;
 }
 

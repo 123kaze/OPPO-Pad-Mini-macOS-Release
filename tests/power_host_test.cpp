@@ -291,6 +291,27 @@ static void testGpuDcvs() {
 
     // 5. GPU die >= 115 C forces opp=1 (195 MHz)
     assert(gpuDcvsStep(kOppMhz, g, 14400000ULL, 16000000ULL, true, true, 1150, true, 0u, 228ULL) == 1u);
+
+    // 6. Configurable non-touch target utilization (75% vs 50%): 38% busy at 1075 MHz
+    //    needMhz@50% = 817 MHz -> opp 10 (826 MHz), while needMhz@75% = 545 MHz -> steps down after hold
+    GpuDcvsState g50 = {}, g75 = {};
+    g50.init(5u, 17u, 5u);
+    g75.init(5u, 17u, 5u);
+    // At 589 MHz & 50% busy: needMhz@50%=589 (1.1x=647 -> ramps to opp 7/714), needMhz@75%=392 (no ramp!)
+    uint32_t o50 = gpuDcvsStep(kOppMhz, g50, 8000000ULL, 16000000ULL, true, false, 500, false, 0u, 100ULL, 50u);
+    uint32_t o75 = gpuDcvsStep(kOppMhz, g75, 8000000ULL, 16000000ULL, true, false, 500, false, 0u, 100ULL, 75u);
+    assert(o50 > 5u && o75 == 5u);
+
+    // 7. Non-touch anti-sawtooth: single 16 ms 90% busy tick without uiActive climbs <= +2 OPPs (not 17!),
+    //    while sustained fullRunMs >= 50 ms (>=95% for 4 ticks) still unlocks max OPP 17!
+    GpuDcvsState gSaw = {};
+    gSaw.init(5u, 17u, 5u);
+    uint32_t s1 = gpuDcvsStep(kOppMhz, gSaw, 14400000ULL, 16000000ULL, true, false, 500, false, 0u, 100ULL, 75u);
+    assert(s1 == 7u); // +2 OPPs max instead of jumping straight to 17
+    for (int i = 0; i < 4; ++i) {
+        s1 = gpuDcvsStep(kOppMhz, gSaw, 15500000ULL, 16000000ULL, true, false, 500, false, 0u, 116ULL + i * 16ULL, 75u);
+    }
+    assert(s1 == 17u); // sustained >=95% for >=50 ms unlocks max OPP 17
 }
 
 static void testDdrBcmVoting() {

@@ -41,6 +41,9 @@ void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 int  opd2515_qmp_send(const char *msg);
 uint8_t opd2515_thermal_get_pressure(void);
+void    opd2515_thermal_get_gpu_policy(uint8_t *outPressure, int32_t *outPassiveDeciC,
+                                       int32_t *outCoolDeciC, const uint32_t **outCapTable);
+uint32_t opd2515_thermal_get_profile_gen(void);
 int32_t opd2515_thermal_get_gpu_deci(void);
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern volatile uint64_t opd2515_ui_swap_abs;
@@ -662,6 +665,7 @@ uint64_t gDcvsLastBusyTicks = 0ULL;
 uint64_t gDcvsLastAbs       = 0ULL;
 uint32_t gDcvsLastFence     = 0u;
 uint32_t gDcvsThermCnt      = 0u;
+uint32_t gDcvsProfileGen    = 0u;
 uint32_t gPerfMsg[5 + 3 * kGxMax + 2 + 2 * kCxMax];
 unsigned gPerfWords = 0;
 uint32_t gBwMsg[kBwWords];
@@ -1765,6 +1769,7 @@ void gpuDcvsEnable() {
     gDcvsLastAbs       = mach_absolute_time();
     gDcvsLastFence     = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
     gDcvsThermCnt      = 0u;
+    gDcvsProfileGen    = opd2515_thermal_get_profile_gen();
     __atomic_store_n(&gGpuDcvsOn, 1u, __ATOMIC_RELEASE);
     sm8845_usbcon_printf("\r\n[gpu] dcvs ON: opps=1..%u (%u..%u MHz) cur=%u(%uMHz) saved=0x%x/0x%x/0x%x\r\n",
                          gNumGpu - 1u, gGpuMhz[1], gGpuMhz[gNumGpu - 1u], cur, gGpuMhz[cur],
@@ -1810,15 +1815,22 @@ void gpuDcvsTick() {
     absolutetime_to_nanoseconds(nowAbs, &nowNs);
     const bool uiActive = gpuIsUiActive(nowAbs);
 
-    const bool checkTherm = (++gDcvsThermCnt >= 6u);
+    uint8_t press = 0u;
+    int32_t passiveDeci = 1050, coolDeci = 1000;
+    const uint32_t *capTable = nullptr;
+    opd2515_thermal_get_gpu_policy(&press, &passiveDeci, &coolDeci, &capTable);
+    const uint32_t profGen = opd2515_thermal_get_profile_gen();
+    const bool profSwitched = opd2515_power::gpuDcvsSyncProfileGen(gDcvs, gDcvsProfileGen, profGen);
+
+    const bool checkTherm = profSwitched || (++gDcvsThermCnt >= 6u);
     if (checkTherm) gDcvsThermCnt = 0u;
     const int32_t gpuDeci = checkTherm ? opd2515_thermal_get_gpu_deci() : opd2515_power::kTsensInvalidDeciC;
-    const uint8_t press   = opd2515_thermal_get_pressure();
 
     const uint32_t prevOpp = gDcvs.curOpp;
     const uint32_t utilPct = uiActive ? 50u : __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE);
     const uint32_t nextOpp = opd2515_power::gpuDcvsStep(
-        gGpuMhz, gDcvs, busyNs, spanNs, fenceMoved, uiActive, gpuDeci, checkTherm, press, nowNs / 1000000ULL, utilPct);
+        gGpuMhz, gDcvs, busyNs, spanNs, fenceMoved, uiActive, gpuDeci, checkTherm, press,
+        nowNs / 1000000ULL, utilPct, passiveDeci, coolDeci, capTable);
     __atomic_store_n(&gGpuBusyPct, gDcvs.lastBusyPct, __ATOMIC_RELEASE);
     if (nextOpp != prevOpp) {
         if (!gpuVoteOpp(nextOpp, true, false)) {

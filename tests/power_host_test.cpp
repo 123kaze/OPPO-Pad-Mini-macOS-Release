@@ -459,6 +459,158 @@ static void testAdrenoPhase4HfiAndAbq() {
     assert(gpuUp == 16500000u);
 }
 
+static void testWave1ThermalProfiles() {
+    // 1. Verify Balanced / Perf / Legacy presets
+    const auto &bal = thermalPolicyParams(kThermalProfileBalanced);
+    const auto &prf = thermalPolicyParams(kThermalProfilePerf);
+    const auto &leg = thermalPolicyParams(kThermalProfileLegacy);
+    assert(bal.gpuDecoupleDie && bal.gpuPassiveDeciC == 860 && bal.gpuCoolDeciC == 810);
+    assert(bal.dieSoftDeciC == 800 && bal.dieHotDeciC == 920 && bal.mcHotCapKhz[0] == 2800000u && bal.mcHotCapKhz[1] == 2500000u);
+    assert(prf.gpuDecoupleDie && prf.gpuPassiveDeciC == 980 && prf.gpuCoolDeciC == 930 && prf.shellOffsetDeciC == -20);
+    assert(prf.dieSoftDeciC == 840 && prf.dieHotDeciC == 950 && prf.mcHotCapKhz[0] == 0u && prf.mcHotCapKhz[1] == 0u);
+    assert(!leg.gpuDecoupleDie && leg.dieSoftDeciC == 750 && leg.mcHotCapKhz[0] == 2500000u && leg.mcHotCapKhz[1] == 2400000u);
+
+    // 2. Profile diePressure hysteresis: Balanced stays p=0 at 85 C (no 75 C cliff!)
+    uint8_t dp = 0u;
+    dp = diePressureStepProfile(850, dp, bal); assert(dp == 0u);
+    dp = diePressureStepProfile(880, dp, bal); assert(dp == 1u);
+    dp = diePressureStepProfile(840, dp, bal); assert(dp == 1u); // >= 83 C hyst
+    dp = diePressureStepProfile(820, dp, bal); assert(dp == 0u); // < 83 C
+    dp = diePressureStepProfile(920, 0u, prf); assert(dp == 0u); // Perf stays p=0 at 92 C
+    dp = diePressureStepProfile(940, 0u, prf); assert(dp == 1u);
+
+    // 3. CPU ThermalDomainCap with Balanced (80/86/92 C) vs Legacy (75/85/90 C):
+    //    At steady 79 C, Balanced stays fully uncapped (topSustained=20), while Legacy drops!
+    ThermalDomainCap tcBal = {}, tcLeg = {};
+    tcBal.init(20u, 11u);
+    tcLeg.init(20u, 11u);
+    for (int i = 0; i < 6; ++i) {
+        tcBal.step20ms(790, (i % 5) == 0, static_cast<uint64_t>(i) * 20ULL,
+                       bal.dieSoftDeciC, bal.dieCoolDeciC, bal.dieHotDeciC);
+        tcLeg.step20ms(790, (i % 5) == 0, static_cast<uint64_t>(i) * 20ULL,
+                       leg.dieSoftDeciC, leg.dieCoolDeciC, leg.dieHotDeciC);
+    }
+    assert(tcBal.effectiveCeiling() == 20u);
+    assert(tcLeg.effectiveCeiling() < 20u);
+    // Safety net preserved in Perf: 114 C hard floor still forces capIdx=0
+    ThermalDomainCap tcSafe = {};
+    tcSafe.init(20u, 11u);
+    tcSafe.step20ms(1140, true, 100ULL, prf.dieSoftDeciC, prf.dieCoolDeciC, prf.dieHotDeciC);
+    assert(tcSafe.effectiveCeiling() == 0u);
+
+    // 4. GPU DCVS decoupling: NO 75 C / 795 MHz sawtooth; smooth 1-OPP glide in deadband
+    static constexpr uint32_t kOppMhz[18] = {
+        0, 195, 301, 403, 500, 589, 646, 714, 732, 795, 826, 891, 925, 975, 1025, 1075, 1150, 1225
+    };
+    GpuDcvsState g = {};
+    g.init(17u, 17u, 5u);
+    // At 83 C GPU die with shellPressure=0 (Balanced decoupled), GPU holds 1225 MHz (OPP 17)
+    uint32_t opp = gpuDcvsStep(kOppMhz, g, 15500000ULL, 16000000ULL, true, false, 830, true,
+                               0u, 100ULL, 85u, bal.gpuPassiveDeciC, bal.gpuCoolDeciC, bal.gpuShellCapMhz);
+    assert(opp == 17u);
+    // At 86 C GPU die (Balanced passive trip): steps down smoothly 1 OPP per 100ms (17 -> 16 -> 15)
+    opp = gpuDcvsStep(kOppMhz, g, 15500000ULL, 16000000ULL, true, false, 860, true,
+                      0u, 200ULL, 85u, bal.gpuPassiveDeciC, bal.gpuCoolDeciC, bal.gpuShellCapMhz);
+    assert(opp == 16u);
+    opp = gpuDcvsStep(kOppMhz, g, 15500000ULL, 16000000ULL, true, false, 865, true,
+                      0u, 300ULL, 85u, bal.gpuPassiveDeciC, bal.gpuCoolDeciC, bal.gpuShellCapMhz);
+    assert(opp == 15u);
+    // Inside 81..86 C deadband (83.5 C): holds steady at OPP 15 with ZERO sawtooth oscillation!
+    for (uint64_t t = 400ULL; t <= 5000ULL; t += 100ULL) {
+        opp = gpuDcvsStep(kOppMhz, g, 15500000ULL, 16000000ULL, true, false, 835, true,
+                          0u, t, 85u, bal.gpuPassiveDeciC, bal.gpuCoolDeciC, bal.gpuShellCapMhz);
+        assert(opp == 15u);
+    }
+    // 5. Runtime profile switch Balanced -> Perf inside 93..98 C deadband MUST reset thermalCapOpp
+    uint32_t gpuGen = 0u;
+    assert(!gpuDcvsSyncProfileGen(g, gpuGen, 0u));
+    assert(g.thermalCapOpp == 15u);
+    assert(gpuDcvsSyncProfileGen(g, gpuGen, 1u)); // switched to Perf!
+    assert(g.thermalCapOpp == 17u && gpuGen == 1u);
+    // At 95.0 C (inside Perf 93..98 C deadband), GPU immediately runs uncapped OPP 17 instead of trapping at OPP 15
+    opp = gpuDcvsStep(kOppMhz, g, 15500000ULL, 16000000ULL, true, false, 950, true,
+                      0u, 5100ULL, 85u, prf.gpuPassiveDeciC, prf.gpuCoolDeciC, prf.gpuShellCapMhz);
+    assert(opp == 17u);
+
+    // 6. Stage 2 shellPressure=1 caps Balanced to 826 MHz (OPP 10) vs Perf to 891 MHz (OPP 11)
+    GpuDcvsState gB = {}, gP = {};
+    gB.init(17u, 17u, 5u);
+    gP.init(17u, 17u, 5u);
+    assert(gpuDcvsStep(kOppMhz, gB, 15500000ULL, 16000000ULL, true, false, 700, false,
+                       1u, 100ULL, 85u, bal.gpuPassiveDeciC, bal.gpuCoolDeciC, bal.gpuShellCapMhz) == 10u);
+    assert(gpuDcvsStep(kOppMhz, gP, 15500000ULL, 16000000ULL, true, false, 700, false,
+                       1u, 100ULL, 85u, prf.gpuPassiveDeciC, prf.gpuCoolDeciC, prf.gpuShellCapMhz) == 11u);
+}
+
+static void testWave1CpuOnlyDdrAuto() {
+    DdrCpuAutoConfig cfg{};
+    DdrAutoState st{};
+
+    // 1. Lazy idle: emits ZERO unsolicited RPMh votes at idle (bit-for-bit identical to ddr=0)
+    for (int i = 0; i < 50; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, st, 200u, 50u, 400u, 0u) == 0u);
+    }
+    assert(st.state == -1);
+
+    // 2. 120 Hz heavy full-screen Metal (opd-bench-120hz: GPU 75%, WS ~65% -> sumBusy 1100):
+    //    MUST NOT upshift (zero +462.9 mW docs/33 T-4.2 regression!)
+    for (int i = 0; i < 100; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, st, 650u, 100u, 1100u, 75u) == 0u);
+    }
+    assert(st.state == -1);
+
+    // 3. WorkBuddy 120 Hz (GPU 65%, 1 core hot 920, sumBusy 1700 < 2400): defers to GMU!
+    for (int i = 0; i < 100; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, st, 920u, 150u, 1700u, 65u) == 0u);
+    }
+    assert(st.state == -1);
+
+    // 4. Brief background daemon spike (4 ticks < 5 ticks = 60 ms) at GPU=0: ignored!
+    for (int i = 0; i < 4; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, st, 950u, 0u, 950u, 0u) == 0u);
+    }
+    assert(ddrAutoStepCpuOnly(cfg, st, 150u, 0u, 200u, 0u) == 0u && st.upStreak == 0u);
+
+    // 5. Pure CPU heavy / ddr_stream (GPU=0%, busiestPerf=920 for 5 ticks = 60 ms): upshifts to 16.5 GB/s!
+    uint32_t up = 0u;
+    for (int i = 0; i < 5; ++i) {
+        up = ddrAutoStepCpuOnly(cfg, st, 920u, 0u, 920u, 0u);
+    }
+    assert(up == 16500000u);
+    st.state = 1;
+
+    // 6. Quiet cooldown (with periodic 1-tick spikes) converges down to safe lit floor 4.8 GB/s
+    uint32_t dn = 0u;
+    for (int i = 0; i < 60; ++i) {
+        bool spike = (i % 15 == 7);
+        uint32_t v = ddrAutoStepCpuOnly(cfg, st, spike ? 900u : 150u, 0u, spike ? 900u : 200u, 0u);
+        if (v != 0u) { dn = v; st.state = 0; break; }
+    }
+    assert(dn == 4800000u && st.state == 0);
+
+    // 7. True CPU+GPU dual-burn (GPU 90% + 8-core CPU sumBusy 6500 >= 2400): upshifts to 16.5 GB/s!
+    uint32_t dualUp = 0u;
+    for (int i = 0; i < 5; ++i) {
+        dualUp = ddrAutoStepCpuOnly(cfg, st, 950u, 950u, 6500u, 90u);
+    }
+    assert(dualUp == 16500000u);
+
+    // 8. State sync after redundant auto=1 or manual 16.5G vote prevents permanent 16.5G pinning
+    DdrAutoState stSync = { -1, 0u, 0u };
+    ddrAutoSyncState(cfg, stSync, 16500000u);
+    assert(stSync.state == 1);
+    uint32_t syncDn = 0u;
+    for (int i = 0; i < 45; ++i) {
+        uint32_t v = ddrAutoStepCpuOnly(cfg, stSync, 100u, 50u, 200u, 0u);
+        if (v != 0u) { syncDn = v; break; }
+    }
+    assert(syncDn == 4800000u);
+    // Sync at 0 kbps preserves lazy idle state=-1
+    DdrAutoState stIdle = { -1, 0u, 0u };
+    ddrAutoSyncState(cfg, stIdle, 0u);
+    assert(stIdle.state == -1);
+}
+
 int main() {
     ScmiPerfLevel opp[4] = {};
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;
@@ -473,6 +625,8 @@ int main() {
     testDdrBcmVoting();
     testChgSuspendGuardrails();
     testAdrenoPhase4HfiAndAbq();
-    std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
+    testWave1ThermalProfiles();
+    testWave1CpuOnlyDdrAuto();
+    std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
     return 0;
 }

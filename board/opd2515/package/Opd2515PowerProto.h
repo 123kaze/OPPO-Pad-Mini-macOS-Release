@@ -425,7 +425,7 @@ inline uint8_t shellGearPressure(int32_t gear) {
     return 0u;                 // Nominal
 }
 
-// Generic hysteresis pressure step (0..3) for die temperature (75/88/98 C, 5 C hyst)
+// Generic hysteresis pressure step (0..3) for die temperature (legacy 75/88/98 C, 5 C hyst)
 inline uint8_t diePressureStep(int32_t dieDeciC, uint8_t curLevel) {
     static constexpr int32_t kTrip[3] = { 750, 880, 980 };
     static constexpr int32_t kHyst[3] = {  50,  50,  50 };
@@ -433,6 +433,82 @@ inline uint8_t diePressureStep(int32_t dieDeciC, uint8_t curLevel) {
     uint8_t crossed = 0u;
     for (uint8_t t = 0u; t < 3u; ++t) {
         const int32_t thr = (curLevel > t) ? (kTrip[t] - kHyst[t]) : kTrip[t];
+        if (dieDeciC < thr) break;
+        crossed = static_cast<uint8_t>(t + 1u);
+    }
+    return crossed;
+}
+
+// ============================================================================
+// 5b. Wave 1 (docs/34 T1.1) Two-Stage Thermal Profiles (Balanced / Perf / Legacy)
+//     Decouples Stage 1 silicon Die protection (up to stock 96-105 C smooth 1-OPP
+//     control, eliminating the 75 C / 795 MHz 30-cycle GPU sawtooth) from Stage 2
+//     chassis shell thermal equilibrium (Balanced ~7.5-8.5 W vs Perf ~10 W).
+// ============================================================================
+enum ThermalProfile : uint8_t {
+    kThermalProfileBalanced = 0u,
+    kThermalProfilePerf     = 1u,
+    kThermalProfileLegacy   = 2u,
+};
+
+struct ThermalPolicyParams {
+    int32_t  dieSoftDeciC;        // CPU predictive ceiling start (deci-C)
+    int32_t  dieCoolDeciC;        // CPU hard-cap recovery threshold (deci-C)
+    int32_t  dieHotDeciC;         // CPU active step-down threshold (deci-C)
+    int32_t  dieTripDeciC[3];     // Die pressure levels 1..3 (deci-C, 5 C hyst)
+    int32_t  boostMaxTempDeciC;   // Prime 3.80 GHz boost max die temp (deci-C)
+    uint32_t mcHotCapKhz[2];      // Default all-core hot cap (0 = disabled)
+    int32_t  shellOffsetDeciC;    // Offset added to shell temp before gear lookup (-20 = +2.0 C headroom)
+    bool     gpuDecoupleDie;      // true: GPU ignores diePressure (uses smooth thermalCapOpp + shellPressure only)
+    int32_t  gpuPassiveDeciC;     // GPU 1-OPP step-down threshold (deci-C)
+    int32_t  gpuCoolDeciC;        // GPU +1-OPP/s recovery threshold (deci-C)
+    uint32_t gpuShellCapMhz[4];   // GPU MHz ceiling for pressure 0..3 (0 = uncapped)
+};
+
+inline const ThermalPolicyParams &thermalPolicyParams(uint8_t profile) {
+    // Calibrated from real OPD2515 Wave 1 runs:
+    // - GPU smooth 1-OPP thermalCapOpp settles with 0 sawtooth: Balanced 86/81 C (~7.89 W,
+    //   975 MHz flat, 1951.7 GFLOPS) vs Perf 98/93 C (~9.06 W, 1053 MHz avg, 2104.7 GFLOPS).
+    // - CPU two-stage soft/hot caps sit at 80/86/92 C (mcap 2800/2500 MHz) in Balanced and
+    //   84/89/95 C (mcap disabled) in Perf, while keeping 105/112/114 C safety floors intact.
+    static constexpr ThermalPolicyParams kBalanced = {
+        800, 860, 920,
+        { 880, 960, 1060 },
+        860,
+        { 2800000u, 2500000u },
+        0,
+        true, 860, 810,
+        { 0u, 826u, 646u, 403u },
+    };
+    static constexpr ThermalPolicyParams kPerf = {
+        840, 890, 950,
+        { 940, 1020, 1080 },
+        920,
+        { 0u, 0u },
+        -20,
+        true, 980, 930,
+        { 0u, 891u, 732u, 403u },
+    };
+    static constexpr ThermalPolicyParams kLegacy = {
+        kThermalSoftDeciC, kThermalCoolDeciC, kThermalHotDeciC,
+        { 750, 880, 980 },
+        750,
+        { 2500000u, 2400000u },
+        0,
+        false, 1050, 1000,
+        { 0u, 795u, 646u, 403u },
+    };
+    if (profile == kThermalProfilePerf)   return kPerf;
+    if (profile == kThermalProfileLegacy) return kLegacy;
+    return kBalanced;
+}
+
+inline uint8_t diePressureStepProfile(int32_t dieDeciC, uint8_t curLevel, const ThermalPolicyParams &pol) {
+    static constexpr int32_t kHyst = 50;
+    if (dieDeciC <= kTsensInvalidDeciC) return curLevel;
+    uint8_t crossed = 0u;
+    for (uint8_t t = 0u; t < 3u; ++t) {
+        const int32_t thr = (curLevel > t) ? (pol.dieTripDeciC[t] - kHyst) : pol.dieTripDeciC[t];
         if (dieDeciC < thr) break;
         crossed = static_cast<uint8_t>(t + 1u);
     }
@@ -517,23 +593,26 @@ struct ThermalDomainCap {
     }
 
     // Called every 20 ms tick; isBase100ms is true every 5th tick (100 ms)
-    void step20ms(int32_t tempDeciC, bool isBase100ms, uint64_t nowMs) {
+    void step20ms(int32_t tempDeciC, bool isBase100ms, uint64_t nowMs,
+                  int32_t softDeciC = kThermalSoftDeciC,
+                  int32_t coolDeciC = kThermalCoolDeciC,
+                  int32_t hotDeciC  = kThermalHotDeciC) {
         if (tempDeciC <= kTsensInvalidDeciC) return;
 
-        // 1. Hard step-trip cap (matches OPD2515 DT 105/112/114 C + 90/85 C hysteresis)
+        // 1. Hard step-trip cap (matches OPD2515 DT 105/112/114 C + profile hot/cool hysteresis)
         if (tempDeciC >= kThermalFloorTripDeciC) {
             capIdx = 0u;
         } else if (tempDeciC >= kThermalAlertDeciC) {
             capIdx = (capIdx > 2u) ? (capIdx - 2u) : 0u;
         } else if (isBase100ms) {
-            if (tempDeciC > kThermalHotDeciC) {
+            if (tempDeciC > hotDeciC) {
                 capIdx = (capIdx > 2u) ? (capIdx - 2u) : 0u;
-            } else if (tempDeciC < kThermalCoolDeciC && capIdx < topSustainedIdx &&
+            } else if (tempDeciC < coolDeciC && capIdx < topSustainedIdx &&
                        (nowMs >= lastCapRiseMs + 1000ULL)) {
                 capIdx++;
                 lastCapRiseMs = nowMs;
             }
-        } else if (tempDeciC > kThermalHotDeciC && prevTempDeciC > kTsensInvalidDeciC &&
+        } else if (tempDeciC > hotDeciC && prevTempDeciC > kTsensInvalidDeciC &&
                    tempDeciC > prevTempDeciC) {
             uint32_t rise = static_cast<uint32_t>(tempDeciC - prevTempDeciC);
             uint32_t step = 1u + (rise / 20u > 3u ? 3u : rise / 20u);
@@ -546,7 +625,7 @@ struct ThermalDomainCap {
         }
         prevTempDeciC = tempDeciC;
 
-        // 2. 100 ms predictive slope ceiling (75.0 C -> 90.0 C linearly to ceilFloorIdx)
+        // 2. 100 ms predictive slope ceiling (softDeciC -> hotDeciC linearly to ceilFloorIdx)
         const int32_t t100 = (histCount >= kThermalCeilTicks) ? hist[histAt] : tempDeciC;
         hist[histAt] = tempDeciC;
         histAt = static_cast<uint8_t>((histAt + 1u) % kThermalCeilTicks);
@@ -555,13 +634,13 @@ struct ThermalDomainCap {
         const int32_t slope = (t100 > kTsensInvalidDeciC && tempDeciC > t100) ? (tempDeciC - t100) : 0;
         const int32_t pred  = tempDeciC + slope;
         uint32_t want = topSustainedIdx;
-        if (pred <= kThermalSoftDeciC) {
+        if (pred <= softDeciC) {
             want = topSustainedIdx;
-        } else if (pred >= kThermalHotDeciC) {
+        } else if (pred >= hotDeciC || hotDeciC <= softDeciC) {
             want = ceilFloorIdx;
         } else {
-            const uint32_t span = static_cast<uint32_t>(kThermalHotDeciC - kThermalSoftDeciC);
-            const uint32_t over = static_cast<uint32_t>(pred - kThermalSoftDeciC);
+            const uint32_t span = static_cast<uint32_t>(hotDeciC - softDeciC);
+            const uint32_t over = static_cast<uint32_t>(pred - softDeciC);
             const uint32_t drop = (over * (topSustainedIdx - ceilFloorIdx) + span - 1u) / span;
             want = (drop < topSustainedIdx - ceilFloorIdx) ? (topSustainedIdx - drop) : ceilFloorIdx;
         }
@@ -741,10 +820,20 @@ inline uint32_t gpuOppForMhz(const uint32_t *oppMhz, uint32_t maxOpp, uint64_t t
     return l;
 }
 
+inline bool gpuDcvsSyncProfileGen(GpuDcvsState &st, uint32_t &lastGen, uint32_t curGen) {
+    if (curGen == lastGen) return false;
+    lastGen = curGen;
+    st.thermalCapOpp = st.maxOpp;
+    st.lastThermRiseMs = 0ULL;
+    return true;
+}
+
 inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
                             uint64_t busyNs, uint64_t spanNs, bool fenceMoved,
                             bool uiActive, int32_t gpuTempDeciC, bool checkThermal100ms,
-                            uint8_t pressure, uint64_t nowMs, uint32_t targetUtilPct = 50u) {
+                            uint8_t pressure, uint64_t nowMs, uint32_t targetUtilPct = 50u,
+                            int32_t gpuPassiveDeciC = 1050, int32_t gpuCoolDeciC = 1000,
+                            const uint32_t *pressureCapMhz = nullptr) {
     if (spanNs == 0u || st.maxOpp < 1u) return st.curOpp;
     if (busyNs > spanNs) busyNs = spanNs;
     const uint64_t spanMs = (spanNs + 500000ULL) / 1000000ULL;
@@ -793,13 +882,13 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
         want = st.uiFloorOpp;
     }
 
-    // GPU thermal cap (every ~100 ms): 105 C passive, 115 C floor, <100 C +1/s
+    // GPU thermal cap (every ~100 ms): smooth 1-OPP step-down at gpuPassiveDeciC, 115 C floor, <gpuCoolDeciC +1/s
     if (checkThermal100ms && gpuTempDeciC > kTsensInvalidDeciC) {
         if (gpuTempDeciC >= 1150) {
             st.thermalCapOpp = 1u;
-        } else if (gpuTempDeciC >= 1050) {
+        } else if (gpuTempDeciC >= gpuPassiveDeciC) {
             if (st.thermalCapOpp > 1u) st.thermalCapOpp--;
-        } else if (gpuTempDeciC < 1000 && st.thermalCapOpp < st.maxOpp &&
+        } else if (gpuTempDeciC < gpuCoolDeciC && st.thermalCapOpp < st.maxOpp &&
                    nowMs >= st.lastThermRiseMs + 1000ULL) {
             st.thermalCapOpp++;
             st.lastThermRiseMs = nowMs;
@@ -807,14 +896,19 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
     }
     if (want > st.thermalCapOpp) want = st.thermalCapOpp;
 
-    // Global thermal pressure cap (matches OPD2515 8.8" chassis): p1<=795, p2<=646, p3<=403 MHz
+    // Chassis / profile pressure cap (legacy default: p1<=795, p2<=646, p3<=403 MHz)
     if (pressure >= 1u) {
-        const uint32_t capMhz = (pressure >= 3u) ? 403u : (pressure == 2u) ? 646u : 795u;
-        uint32_t pcap = 1u;
-        for (uint32_t k = 1u; k <= st.maxOpp; ++k) {
-            if (oppMhz[k] <= capMhz) pcap = k;
+        const uint8_t pidx = (pressure >= 3u) ? 3u : pressure;
+        const uint32_t capMhz = pressureCapMhz
+            ? pressureCapMhz[pidx]
+            : ((pidx >= 3u) ? 403u : (pidx == 2u) ? 646u : 795u);
+        if (capMhz > 0u) {
+            uint32_t pcap = 1u;
+            for (uint32_t k = 1u; k <= st.maxOpp; ++k) {
+                if (oppMhz[k] <= capMhz) pcap = k;
+            }
+            if (want > pcap) want = pcap;
         }
-        if (want > pcap) want = pcap;
     }
 
     if (want != st.curOpp) {
@@ -1034,6 +1128,79 @@ inline uint32_t ddrAutoStep(const DdrAutoConfig &cfg,
     }
     if (want >= 0 && want != st.state) {
         return (want == 1) ? cfg.highKbps : cfg.lowKbps;
+    }
+    return 0u;
+}
+
+// ============================================================================
+// 12. Wave 1 (docs/34 T1.2) CPU-Only Decoupled DDR/LLCC Auto-Scaling (12 ms tick)
+//     Addresses docs/33 T-4.2 (+462.9 mW heavy-Metal regression when APPS coupled
+//     DDR voting to uiActive / gpuBusyPct):
+//     - Completely ignores touch/fast-swap (`uiActive`) and does NOT upshift on GPU busy.
+//     - When GPU is active (`gpuBusyPct >= gpuDeferPct`), APPS defers DDR control to GMU
+//       unless total CPU demand is genuinely multi-core saturated (`sumBusyPm >= 2400`).
+//     - When GPU is quiet (`gpuBusyPct < gpuDeferPct`), sustained single/multi-core CPU
+//       heavy load (`max(perf, prime) >= 850` for 5 ticks = 60 ms) upshifts MC0/SH0 to
+//       16.5 GB/s AB=IB (E3-verified +37.4%..+44.0% CPU STREAM bandwidth).
+//     - Starts lazily (`state=-1` emits NO unsolicited vote at idle -> identical to ddr=0);
+//       after a high burst, leaky-bucket downshifts cleanly to safe lit floor 4.8 GB/s.
+// ============================================================================
+struct DdrCpuAutoConfig {
+    uint16_t upBusyPermille    = 850u;
+    uint16_t upSumBusyPermille = 2400u;
+    uint8_t  gpuDeferPct       = 25u;
+    uint8_t  upStreakTicks     = 5u;
+    uint8_t  downStreakTicks   = 40u;
+    uint32_t lowKbps           = 4800000u;
+    uint32_t highKbps          = 16500000u;
+};
+
+inline void ddrAutoSyncState(const DdrCpuAutoConfig &cfg,
+                             DdrAutoState &st,
+                             uint32_t curKbps) {
+    if (curKbps >= cfg.highKbps) {
+        if (st.state != 1) {
+            st.state = 1;
+            st.upStreak = 0u;
+            st.downStreak = 0u;
+        }
+    } else if (curKbps > 0u && st.state != 0) {
+        st.state = 0;
+        st.upStreak = 0u;
+        st.downStreak = 0u;
+    }
+}
+
+inline uint32_t ddrAutoStepCpuOnly(const DdrCpuAutoConfig &cfg,
+                                   DdrAutoState &st,
+                                   uint32_t busiestPerf,
+                                   uint32_t busiestPrime,
+                                   uint32_t sumBusyPm,
+                                   uint32_t gpuBusyPct) {
+    const uint32_t maxBusy = (busiestPerf >= busiestPrime) ? busiestPerf : busiestPrime;
+    const bool gpuActive = (gpuBusyPct >= cfg.gpuDeferPct);
+    const bool heavyCpu = gpuActive
+        ? (sumBusyPm >= cfg.upSumBusyPermille)
+        : (maxBusy >= cfg.upBusyPermille || sumBusyPm >= cfg.upSumBusyPermille);
+
+    if (heavyCpu) {
+        if (st.upStreak < cfg.upStreakTicks) ++st.upStreak;
+        if (st.upStreak >= cfg.upStreakTicks) {
+            st.downStreak = 0u;
+            if (st.state != 1) {
+                return cfg.highKbps;
+            }
+        } else {
+            st.downStreak = (st.downStreak > 2u) ? static_cast<uint16_t>(st.downStreak - 2u) : 0u;
+        }
+    } else {
+        st.upStreak = 0u;
+        if (st.state == 1) {
+            if (++st.downStreak >= cfg.downStreakTicks) {
+                st.downStreak = 0u;
+                return cfg.lowKbps;
+            }
+        }
     }
     return 0u;
 }

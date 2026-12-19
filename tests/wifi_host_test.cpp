@@ -1241,7 +1241,83 @@ static void testWifiDiagAndVrmAgg() {
     }
 }
 
+static void testScanCacheRefresh() {
+    static_assert(kEvScanDone == 10 && kEvScanCacheUpdated == 15, "26C5035r event codes");
+    ScanCacheRefresh r = {};
+    r.noteBss(); // unrelated beacon outside a sweep
+    assert(!r.finish(1, true));
+    r.begin(1);
+    assert(!r.finish(1, true)); // no BSS refreshed
+    r.begin(2);
+    r.noteBss();
+    r.noteBss(); // same BSS or several BSS, one event
+    assert(!r.finish(1, true)); // stale completion
+    assert(r.finish(2, true));
+    assert(!r.finish(2, true));
+    r.begin(3);
+    r.noteBss();
+    assert(!r.finish(3, false));
+    assert(!r.finish(3, true));
+    r.begin(4);
+    r.noteBss();
+    r.cancel(); // power off, abort, timeout or recovery
+    r.noteBss();
+    assert(!r.finish(4, true));
+    r.begin(5);
+    r.noteBss();
+    r.begin(6);
+    assert(!r.finish(6, true));
+}
+
+static void testScanCoverage() {
+    ScanCoverage h = {};
+    const uint32_t ch1[] = {2412};
+    const uint32_t ch11[] = {2462};
+    const uint32_t pair[] = {2462, 2412};
+    const uint32_t lowBand[] = {2412, 2437, 2462};
+    const uint32_t high[] = {5180, 5805};
+    const uint32_t unknown[] = {9999};
+    h.begin(ch1, 1, true);
+    assert(!h.covers(ch1, 1, 101)); // queued or in progress
+    h.finish(true, 105);
+    assert(h.covers(ch1, 1, 106));
+    assert(!h.covers(ch11, 1, 106)); // same band is not enough
+    assert(!h.covers(pair, 2, 106));
+    assert(!h.covers(nullptr, 0, 106)); // wildcard full sweep
+    h.begin(ch11, 1, false); // directed probe or passive
+    h.finish(true, 107);
+    assert(!h.covers(ch11, 1, 108));
+    h.begin(ch11, 1, true);
+    h.finish(false, 109); // WMI failure, cancellation, timeout
+    h.finish(true, 110);  // late completion cannot resurrect the cancelled sweep
+    assert(!h.covers(ch11, 1, 111));
+    h.begin(ch11, 1, true);
+    h.finish(true, 112);
+    assert(h.covers(pair, 2, 113));
+    assert(!h.covers(lowBand, 3, 113));
+    assert(!h.covers(high, 2, 113));
+    assert(!h.covers(ch11, 1, 111)); // clock went backwards
+    assert(h.covers(pair, 2, 20104));
+    assert(!h.covers(pair, 2, 20105));
+    assert(h.covers(ch11, 1, 20105));
+    h.begin(kDefaultScanFreqs, kDefaultScanFreqCount, true);
+    h.clear(); // power off or cache invalidated during scan
+    h.finish(true, 21000);
+    assert(!h.covers(ch11, 1, 21001));
+    h.begin(kDefaultScanFreqs, kDefaultScanFreqCount, true);
+    h.finish(true, 22000);
+    assert(h.covers(nullptr, 0, 22001));
+    assert(h.covers(lowBand, 3, 22001) && h.covers(high, 2, 22001));
+    assert(!h.covers(unknown, 1, 22001));
+    assert(!h.covers(nullptr, 1, 22001));
+    assert(!h.covers(ch1, kScanMaxFreqs + 1, 22001));
+    h.clear();
+    assert(!h.covers(nullptr, 0, 22001));
+}
+
 int main() {
+    testScanCacheRefresh();
+    testScanCoverage();
     testCeHtcWmiWire();
     testDpAndHttCodecs();
     testWpa2And80211Loopback();

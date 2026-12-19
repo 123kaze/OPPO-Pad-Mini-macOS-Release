@@ -71,7 +71,7 @@ struct Opd2515WifiStatus {
 };
 
 struct Opd2515WifiNetCallbacks {
-    void (*onScanDone)(void);
+    void (*onScanDone)(bool cacheUpdated);
     void (*onConnectDone)(int result);
     void (*onLinkLost)(int reason);
     void (*onRxEth)(const uint8_t *frame, uint32_t len);
@@ -111,6 +111,8 @@ bool opd2515_wifi_get_country(char out[3]);
 int  opd2515_wifi_bss_count(void);
 bool opd2515_wifi_bss_get(int idx, struct Opd2515WifiBss *out);
 int  opd2515_wifi_req_scan(const uint8_t *ssid, uint8_t ssidLen, const uint32_t *freqs, uint32_t numFreqs);
+bool opd2515_wifi_scan_covers(const uint32_t *freqs, uint32_t count, uint64_t now);
+void opd2515_wifi_forget_scan_coverage(void);
 void opd2515_wifi_req_abort_scan(void);
 int  opd2515_wifi_req_connect(const uint8_t *ssid, uint8_t ssidLen, const uint8_t *bssid,
                               const char *pass, uint32_t passLen);

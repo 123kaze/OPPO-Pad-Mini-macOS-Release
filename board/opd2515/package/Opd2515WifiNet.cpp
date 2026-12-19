@@ -58,9 +58,6 @@ struct WifiNetState {
     uint32_t connectionId = 0u;
     uint32_t lastCleanedConnId = 0u;
     uint32_t powerSaveMode = 0u;
-    uint64_t lastScanAirMs = 0u;
-    uint64_t lastScan2gMs = 0u;
-    uint64_t lastScan5gMs = 0u;
     uint64_t linkUpMs = 0u;
     uint32_t loggedGetBits[20] = {}; // tracks first-seen Apple80211 GET types 0..639
     uint32_t loggedSetBits[20] = {}; // tracks first-seen Apple80211 SET types 0..639
@@ -227,17 +224,20 @@ void noteArpDhcp(const uint8_t *e, uint32_t n, bool out) {
 }
 
 // ---- Callbacks from Opd2515Wifi.cpp ----
-void onScanDone() {
+void onScanDone(bool cacheUpdated) {
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
     __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
     gNet.scanStartMs = 0u;
     gNet.scanCursor = 0u;
+    const bool publish = cacheUpdated && gNet.power;
     IOLockUnlock(gNet.ioctlLock);
     postEvent(kEvScanDone, nullptr, 0u);
+    // Notify cache observers after releasing the lock. No auto-join payload.
+    if (publish) postEvent(kEvScanCacheUpdated, nullptr, 0u);
 }
 
-void cachedScanDoneCb(thread_call_param_t, thread_call_param_t) { onScanDone(); }
+void cachedScanDoneCb(thread_call_param_t, thread_call_param_t) { onScanDone(false); }
 
 void onConnectDone(int result) {
     ensureLocks();
@@ -297,6 +297,7 @@ void onConnectDone(int result) {
 }
 
 void onLinkLost(int reason) {
+    opd2515_wifi_forget_scan_coverage();
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
     const bool pending = __atomic_exchange_n(&gNet.joinPending, false, __ATOMIC_ACQ_REL);
@@ -533,6 +534,7 @@ void detectCountry(char cc[3]) {
 }
 
 void disconnectUser() {
+    opd2515_wifi_forget_scan_coverage();
     const bool pending = __atomic_exchange_n(&gNet.joinPending, false, __ATOMIC_ACQ_REL);
     gNet.expectedJoinGen = 0u;
     __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
@@ -656,16 +658,10 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
                     break;
                 }
             }
-            bool ask2g = (nFreqs == 0u), ask5g = (nFreqs == 0u);
-            for (uint32_t i = 0; i < nFreqs; ++i) {
-                if (gNet.scanFreqsTmp[i] < 4900u) ask2g = true;
-                else ask5g = true;
-            }
             bool joining = (st.state >= OPD_STA_AUTH && st.state < OPD_STA_UP);
             bool freshLink = (st.state == OPD_STA_UP && gNet.linkUpMs && (now - gNet.linkUpMs) < 15000ULL);
-            bool recent2g = (!ask2g || (gNet.lastScan2gMs && (now - gNet.lastScan2gMs) < 20000ULL));
-            bool recent5g = (!ask5g || (gNet.lastScan5gMs && (now - gNet.lastScan5gMs) < 20000ULL));
-            bool recentScan = (st.state == OPD_STA_UP && bssCnt > 0 && ssidLen == 0u && recent2g && recent5g);
+            bool recentScan = st.state == OPD_STA_UP && bssCnt > 0 && ssidLen == 0u &&
+                              opd2515_wifi_scan_covers(gNet.scanFreqsTmp, nFreqs, now);
             if (joining || freshLink || recentScan) {
                 if (!gNet.cachedScanCall) gNet.cachedScanCall = thread_call_allocate(cachedScanDoneCb, nullptr);
                 if (gNet.cachedScanCall) {
@@ -685,9 +681,6 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             __atomic_store_n(&gNet.scanning, 1u, __ATOMIC_RELEASE);
             gNet.scanStartMs = now;
             gNet.scanCursor = 0u;
-            gNet.lastScanAirMs = now;
-            if (ask2g) gNet.lastScan2gMs = now;
-            if (ask5g) gNet.lastScan5gMs = now;
             rc = opd2515_wifi_req_scan((ssid && ssidLen && ssidLen <= 32u) ? ssid : nullptr,
                                        static_cast<uint8_t>(ssidLen <= 32u ? ssidLen : 0u),
                                        nFreqs ? gNet.scanFreqsTmp : nullptr, nFreqs);
@@ -804,11 +797,18 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             break;
         case kRsnIe:
         case kWpaIe:
-        case kScanCacheClear:
         case kLocale:
         case kCountryCode:
         case kAuthType:
         case kCipherKey:
+            // Configuration setters are not cancellation requests.
+            rc = 0;
+            break;
+        case kScanCacheClear:
+            opd2515_wifi_forget_scan_coverage();
+            gNet.scanCursor = 0u;
+            rc = 0;
+            break;
         case kAbortScan:
             __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
             gNet.scanStartMs = 0u;

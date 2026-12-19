@@ -23,6 +23,8 @@ INIT_DATA=0
 ASSUME_YES=0
 CUSTOM_SEED=""
 CUSTOM_IMAGE=""
+LOG_CAPTURE=0
+LOG_FILE=""
 
 usage() {
     cat <<'EOF'
@@ -40,6 +42,8 @@ Options:
                       to initialize (or wipe & recreate) the SHNGDATA persistent Data
                       volume on p16 unixnu. Never use on normal daily boots!
   --yes               Skip interactive confirmation for --init-data
+  --log [FILE]        After booting, automatically attach USB-C serial console
+                      and save the boot log (default: ./opd2515-boot-<ts>.log)
   -h, --help          Show this help
 EOF
 }
@@ -56,6 +60,13 @@ while [[ $# -gt 0 ]]; do
             CUSTOM_IMAGE="$2"; shift 2 ;;
         --init-data) INIT_DATA=1; shift ;;
         --yes) ASSUME_YES=1; shift ;;
+        --log)
+            LOG_CAPTURE=1
+            if [[ $# -ge 2 && "$2" != -* ]]; then
+                LOG_FILE="$2"; shift 2
+            else
+                shift
+            fi ;;
         -h|--help) usage; exit 0 ;;
         *) echo "ERROR: unknown option: $1" >&2; usage; exit 2 ;;
     esac
@@ -239,3 +250,19 @@ else
     echo "[4/4] Booting macOS 27.3 in RAM (zero writes to boot_a/efisp/GPT)..."
 fi
 fastboot boot "$BOOT_IMG"
+
+if [[ "$LOG_CAPTURE" -eq 1 ]]; then
+    if [[ -z "$LOG_FILE" ]]; then
+        LOG_FILE="opd2515-boot-$(date +%Y%m%d-%H%M%S).log"
+    fi
+    echo ""
+    echo "[log] Waiting for USB-C CDC-ACM console -> $LOG_FILE (Ctrl+C to stop)..."
+    if [[ "$(uname -s)" == "Darwin" && -f "${REPO_DIR}/scripts/usb_console.py" ]]; then
+        python3 "${REPO_DIR}/scripts/usb_console.py" --wait 30 --log "$LOG_FILE" || true
+    elif [[ -f "${REPO_DIR}/scripts/collect_logs.py" ]]; then
+        sleep 8
+        python3 "${REPO_DIR}/scripts/collect_logs.py" --serial-only --watch 60 --out "${LOG_FILE%.log}.zip" || true
+    else
+        echo "[log] WARN: no serial console helper found under ${REPO_DIR}/scripts/" >&2
+    fi
+fi

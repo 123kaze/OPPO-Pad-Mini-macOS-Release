@@ -53,23 +53,39 @@ final class OPDTelemetryStore: ObservableObject {
         }
     }
 
+    // Low-power background flight recorder (10s interval when windows closed, pauses on sleep).
+    @Published var blackBoxEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(blackBoxEnabled, forKey: "OPDBlackBoxEnabled")
+            reconcilePolling()
+        }
+    }
+    @Published var recorderStatus = OPDDiagRecorderStatus(hasPreviousBoot: false, autoEventCount: 0, klogAvailable: false)
+    @Published var requestExportSheet: Bool = false
+
     var onMenuBarMetricsChanged: ((OPDTelemetryStore) -> Void)?
     var onControlSwitchesChanged: (() -> Void)?
 
     private var popoverVisible = false
     private var mainWindowVisible = false
-    private var currentMode: Int = 0 // 0=off, 1=menubar(3s), 2=popover(1s), 3=window(1s+subsys)
+    private var currentMode: Int = 0 // 0=off, 1=blackbox(10s), 2=menubar(3s), 3=popover(1s), 4=window(1s+subsys)
     private var fbPerfOwned = false
     private var fbPerfAppliedMode: Int32 = -1
 
     init() {
         self.showMenuBarMetrics = UserDefaults.standard.bool(forKey: "OPDShowMenuBarMetrics")
+        if let stored = UserDefaults.standard.object(forKey: "OPDBlackBoxEnabled") as? Bool {
+            self.blackBoxEnabled = stored
+        } else {
+            self.blackBoxEnabled = true
+        }
         bridge.onSampleUpdated = { [weak self] s, subs in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.sample = s
                 self.subsystems = subs
                 self.reloadHistory()
+                OPDLogRecorder.shared.recordTick(sample: s, bridge: self.bridge, enabled: self.blackBoxEnabled)
                 if s.kernelAvailable {
                     let changed = (self.alsEnable != s.alsAutoOn) ||
                                   (self.chargeLimitOn != s.chgLimitOn) ||
@@ -91,6 +107,16 @@ final class OPDTelemetryStore: ObservableObject {
             }
         }
         refreshSwitchesFromKernel()
+        refreshRecorderStatus()
+        reconcilePolling()
+    }
+
+    func refreshRecorderStatus() {
+        OPDLogRecorder.shared.fetchStatus(bridge: bridge) { [weak self] st in
+            Task { @MainActor [weak self] in
+                self?.recorderStatus = st
+            }
+        }
     }
 
     func refreshSwitchesFromKernel() {
@@ -174,21 +200,24 @@ final class OPDTelemetryStore: ObservableObject {
 
     func reconcilePolling() {
         let desired: Int
-        if mainWindowVisible { desired = 3 }
-        else if popoverVisible { desired = 2 }
-        else if showMenuBarMetrics { desired = 1 }
+        if mainWindowVisible { desired = 4 }
+        else if popoverVisible { desired = 3 }
+        else if showMenuBarMetrics { desired = 2 }
+        else if blackBoxEnabled { desired = 1 }
         else { desired = 0 }
 
         reconcileFbPerf()
         guard desired != currentMode else { return }
         currentMode = desired
         switch desired {
-        case 3:
+        case 4:
             bridge.startPolling(withInterval: 1.0, includeSubsystems: true)
-        case 2:
+        case 3:
             bridge.startPolling(withInterval: 1.0, includeSubsystems: false)
-        case 1:
+        case 2:
             bridge.startPolling(withInterval: 3.0, includeSubsystems: false)
+        case 1:
+            bridge.startPolling(withInterval: 10.0, includeSubsystems: false)
         default:
             bridge.stopPolling()
         }
@@ -553,6 +582,21 @@ struct OPDPopoverView: View {
             }
             .buttonStyle(.plain)
             .glassEffect(.clear.tint(kCCGlassTint).interactive(), in: .capsule)
+
+            Button {
+                telemetry.requestExportSheet = true
+                onDismiss()
+                onOpenMainWindow(.overview)
+            } label: {
+                Image(systemName: "doc.text.below.ecg")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.clear.tint(kCCGlassTint).interactive(), in: .circle)
+            .help("保存脱敏诊断日志包 (.zip)")
 
             Button {
                 onDismiss()

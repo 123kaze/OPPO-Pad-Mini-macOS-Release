@@ -453,18 +453,110 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
 - (int32_t)readFbPerfMode { return readSysctlInt("kern.opd2515.fb_perf", -1); }
 - (BOOL)setFbPerfMode:(int32_t)mode { return writeSysctlInt("kern.opd2515.fb_perf", mode); }
 
-- (nullable NSString *)exportSanitizedReportWithError:(NSError *_Nullable *_Nullable)error {
+- (uint64_t)readKlogHead {
+    uint64_t v = 0;
+    size_t sz = sizeof(v);
+    if (sysctlbyname("kern.opd2515.klog_head", &v, &sz, NULL, 0) != 0 || sz != sizeof(v)) {
+        return 0;
+    }
+    return v;
+}
+
+- (uint32_t)readKlogRingSize {
+    int32_t v = readSysctlInt("kern.opd2515.klog_size", 0);
+    return (v > 0) ? (uint32_t)v : 0;
+}
+
+- (nullable NSData *)readKlogTailBytes:(NSUInteger)maxBytes {
+    size_t sz = 0;
+    if (maxBytes == 0) {
+        if (sysctlbyname("kern.opd2515.klog", NULL, &sz, NULL, 0) != 0 || sz <= 1) {
+            return nil;
+        }
+        if (sz > (1024u * 1024u + 1u)) sz = 1024u * 1024u + 1u;
+    } else {
+        NSUInteger clamped = MIN(maxBytes, (NSUInteger)(1024u * 1024u));
+        sz = (size_t)clamped + 1u;
+    }
+    NSMutableData *buf = [NSMutableData dataWithLength:sz];
+    if (!buf) return nil;
+    size_t got = sz;
+    if (sysctlbyname("kern.opd2515.klog", buf.mutableBytes, &got, NULL, 0) != 0 || got == 0) {
+        return nil;
+    }
+    const uint8_t *bytes = (const uint8_t *)buf.bytes;
+    while (got > 0 && bytes[got - 1] == 0) {
+        got--;
+    }
+    buf.length = got;
+    return buf;
+}
+
+- (nullable NSString *)readSysctlString:(NSString *)name maxBytes:(NSUInteger)maxBytes {
+    if (name.length == 0) return nil;
+    size_t sz = 0;
+    const char *cname = name.UTF8String;
+    if (sysctlbyname(cname, NULL, &sz, NULL, 0) != 0 || sz == 0) {
+        return nil;
+    }
+    NSUInteger cap = (maxBytes > 0) ? maxBytes : (64u * 1024u);
+    if (sz > cap) sz = cap;
+    NSMutableData *buf = [NSMutableData dataWithLength:sz + 1u];
+    if (!buf) return nil;
+    size_t got = sz;
+    if (sysctlbyname(cname, buf.mutableBytes, &got, NULL, 0) != 0) {
+        return nil;
+    }
+    uint8_t *b = (uint8_t *)buf.mutableBytes;
+    b[MIN(got, sz)] = 0;
+    return [NSString stringWithUTF8String:(const char *)b]
+        ?: [[NSString alloc] initWithBytes:b length:MIN(got, sz) encoding:NSISOLatin1StringEncoding];
+}
+
+- (NSArray<NSString *> *)recentIpsPathsWithLimit:(NSUInteger)limit {
+    NSUInteger maxCount = (limit > 0) ? limit : 5;
+    NSString *userDir = [@"~/Library/Logs/DiagnosticReports" stringByExpandingTildeInPath];
+    NSArray<NSString *> *dirs = @[ @"/Library/Logs/DiagnosticReports", userDir ?: @"" ];
+    NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *dir in dirs) {
+        if (dir.length == 0 || [seen containsObject:dir]) continue;
+        [seen addObject:dir];
+        for (NSString *fn in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+            if (![fn hasSuffix:@".ips"]) continue;
+            NSString *full = [dir stringByAppendingPathComponent:fn];
+            NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
+            NSDate *mt = attrs[NSFileModificationDate] ?: [NSDate distantPast];
+            [items addObject:@{ @"path": full, @"mtime": mt }];
+        }
+    }
+    [items sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [b[@"mtime"] compare:a[@"mtime"]];
+    }];
+    NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:MIN(items.count, maxCount)];
+    for (NSUInteger i = 0; i < items.count && i < maxCount; ++i) {
+        [out addObject:items[i][@"path"]];
+    }
+    return out;
+}
+
+- (uint64_t)readBootTimeEpochSec {
+    struct timeval tv = {};
+    size_t sz = sizeof(tv);
+    if (sysctlbyname("kern.boottime", &tv, &sz, NULL, 0) != 0 || tv.tv_sec <= 0) {
+        return 0;
+    }
+    return (uint64_t)tv.tv_sec;
+}
+
+- (NSDictionary<NSString *, id> *)buildSanitizedSnapshotDictionary {
     [self sampleNowIncludeSubsystems:YES];
     [self refreshIpsCacheIfNeededWithUptimeMs:_latestSample.uptimeMs force:YES];
 
     NSDateFormatter *df = [[NSDateFormatter alloc] init];
     df.dateFormat = @"yyyyMMdd-HHmmss";
     NSString *stamp = [df stringFromDate:[NSDate date]];
-    NSString *desktop = [NSSearchPathForDirectoriesInDomains(NSDesktopDirectory, NSUserDomainMask, YES) firstObject] ?: @"/tmp";
-    NSString *base = [desktop stringByAppendingPathComponent:[NSString stringWithFormat:@"opd2515-hw-report-%@", stamp]];
-    NSString *jsonPath = [base stringByAppendingString:@".json"];
-    NSString *mdPath = [base stringByAppendingString:@".md"];
-
     OPDCoreTelemetrySample *s = _latestSample;
     NSMutableArray *smmuList = [NSMutableArray array];
     for (uint32_t i = 0; i < OPD_SMMU_LED_COUNT && i < s.smmuCbFsr.count; ++i) {
@@ -505,16 +597,17 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
             pids[pname] = @(pid);
         }
     }
-
-    NSDictionary *payload = @{
+    return @{
         @"generatedAt": stamp,
         @"sanitized": @YES,
         @"kernelAvailable": @(s.kernelAvailable),
         @"uptimeMs": @(s.uptimeMs),
+        @"buildInfo": [self readSysctlString:@"kern.opd2515.build_info" maxBytes:512] ?: @"",
         @"core": @{
             @"cpuPerfMhz": @(s.cpuPerfMhz),
             @"cpuPrimeMhz": @(s.cpuPrimeMhz),
             @"tsensMaxC": @(s.tsensMaxC),
+            @"thermalPressure": @(s.thermalPressure),
             @"gpuMhz": @(s.gpuMhz),
             @"gpuBusyPct": @(s.gpuBusyPct),
             @"gpuIfpcPct": @(s.gpuIfpcPct),
@@ -528,7 +621,8 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
             @"ibatMa": @(s.ibatMa),
             @"chgLimitOn": @(s.chgLimitOn),
             @"chgLimitPct": @(s.chgLimitPct),
-            @"smmuErrCount": @(s.smmuErrCount)
+            @"smmuErrCount": @(s.smmuErrCount),
+            @"subsysFaultMask": [NSString stringWithFormat:@"0x%x", s.subsysFaultMask]
         },
         @"smmu": smmuList,
         @"subsystems": subList,
@@ -536,11 +630,19 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
         @"newIpsCount": @(_cachedNewIps),
         @"newIpsFiles": _cachedNewIpsNames ?: @[]
     };
-    NSData *jdata = [NSJSONSerialization dataWithJSONObject:payload options:NSJSONWritingPrettyPrinted error:error];
-    if (!jdata || ![jdata writeToFile:jsonPath options:NSDataWritingAtomic error:error]) return nil;
+}
 
+- (NSString *)buildSanitizedSnapshotMarkdown {
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"yyyyMMdd-HHmmss";
+    NSString *stamp = [df stringFromDate:[NSDate date]];
+    OPDCoreTelemetrySample *s = _latestSample;
     NSMutableString *md = [NSMutableString string];
     [md appendFormat:@"# OPD2515 硬件体检报告 (%@)\n\n", stamp];
+    NSString *binfo = [self readSysctlString:@"kern.opd2515.build_info" maxBytes:512];
+    if (binfo.length > 0) {
+        [md appendFormat:@"- **Build**: `%@`\n", binfo];
+    }
     [md appendFormat:@"- **Uptime**: %.1f s | **SMMU Errors**: `%u` | **New .ips**: `%ld`\n",
                      s.uptimeMs / 1000.0, s.smmuErrCount, (long)_cachedNewIps];
     [md appendFormat:@"- **CPU**: Perf `%u MHz` / Prime `%u MHz` | **TSENS Max**: `%.1f °C`\n",
@@ -556,6 +658,21 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
         NSString *cb = (e.smmuCb >= 0) ? [NSString stringWithFormat:@"CB%d (`0x%x`)", e.smmuCb, e.smmuFsr] : @"-";
         [md appendFormat:@"| `%@` | %@ | %@ | %@ | %@ |\n", e.subsysId, e.name, hn, cb, e.summary];
     }
+    return md;
+}
+
+- (nullable NSString *)exportSanitizedReportWithError:(NSError *_Nullable *_Nullable)error {
+    NSDictionary *payload = [self buildSanitizedSnapshotDictionary];
+    NSString *stamp = payload[@"generatedAt"] ?: @"now";
+    NSString *desktop = [NSSearchPathForDirectoriesInDomains(NSDesktopDirectory, NSUserDomainMask, YES) firstObject] ?: @"/tmp";
+    NSString *base = [desktop stringByAppendingPathComponent:[NSString stringWithFormat:@"opd2515-hw-report-%@", stamp]];
+    NSString *jsonPath = [base stringByAppendingString:@".json"];
+    NSString *mdPath = [base stringByAppendingString:@".md"];
+
+    NSData *jdata = [NSJSONSerialization dataWithJSONObject:payload options:NSJSONWritingPrettyPrinted error:error];
+    if (!jdata || ![jdata writeToFile:jsonPath options:NSDataWritingAtomic error:error]) return nil;
+
+    NSString *md = [self buildSanitizedSnapshotMarkdown];
     if (![md writeToFile:mdPath atomically:YES encoding:NSUTF8StringEncoding error:error]) return nil;
     return base;
 }

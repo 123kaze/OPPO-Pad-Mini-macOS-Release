@@ -1,0 +1,747 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Local-first, sanitized flight-recorder & diagnostic bundle exporter for OPDTouchControl.
+// All file I/O, compression (`ditto`), and optional `log show` run off the main thread.
+// Strictly never uploads anything; explicitly excludes /tmp/opd-rime-logs for typing privacy.
+
+import AppKit
+import CommonCrypto
+import Foundation
+
+enum OPDDiagCategory: String, CaseIterable, Identifiable {
+    case wifi = "Wi-Fi / AirDrop"
+    case bluetooth = "蓝牙"
+    case touchKbd = "触控 / 虚拟键盘 / 手写笔"
+    case display = "画面 / 掉帧 / 旋屏"
+    case audio = "音频 / 麦克风"
+    case power = "快充 / 电池 / 发热"
+    case crash = "崩溃 / 重启 / 卡死"
+    case other = "其他"
+
+    var id: String { rawValue }
+}
+
+struct OPDDiagExportResult {
+    let zipURL: URL
+    let summary: String
+    let sizeBytes: Int64
+}
+
+struct OPDDiagRecorderStatus {
+    let hasPreviousBoot: Bool
+    let autoEventCount: Int
+    let klogAvailable: Bool
+}
+
+enum OPDLogSanitizer {
+    private struct Rule {
+        let regex: NSRegularExpression
+        let template: String
+    }
+
+    private static let rules: [Rule] = {
+        let defs: [(String, String)] = [
+            // Key-value secrets / Wi-Fi identifiers / hardware serials
+            (#"(?i)\b(psk|passphrase|password|passwd|secret|token|apikey|api_key)\s*([=:])\s*(\"[^\"]*\"|'[^']*'|\S+)"#, "$1$2<REDACTED>"),
+            (#"(?i)\b(ssid|bssid)\s*([=:])\s*(\"[^\"]*\"|'[^']*'|\S+)"#, "$1$2<REDACTED>"),
+            // OPD2515 Wi-Fi driver / wifi_diag inline SSID formats
+            (#"(#\d+:[A-Z]+/\d+@\d+\([^)]*\))'[^']*'"#, "$1'<SSID>'"),
+            (#"(\bJOIN:?\s+)'[^']*'"#, "$1'<SSID>'"),
+            (#"(\bLink UP \()([^,\)]+)(,\s*\d+\s*MHz)"#, "$1<SSID>$3"),
+            (#"(?i)\b(serialno|serial-number|ro\.serialno|ro\.boot\.serialno|uniquechipid|unique-chip-id|ecid|mlbsn|mlb-serial-number)\s*([=:])\s*(\"[^\"]*\"|'[^']*'|\S+)"#, "$1$2<REDACTED>"),
+            // Emails / Apple IDs
+            (#"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#, "<EMAIL>"),
+            // Home paths (keep /Users/Shared)
+            (#"/Users/(?!Shared(?:/|$))[A-Za-z0-9._\-]+"#, "/Users/<user>"),
+            // MAC addresses
+            (#"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])"#, "<MAC>"),
+            // IPv6 link-local (preserve zone suffix if any) & global IPv6
+            (#"(?i)\bfe80:(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{0,4}(%[A-Za-z0-9._\-]+)?"#, "<LINK_LOCAL_V6$1>"),
+            (#"(?i)\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\b"#, "<IPV6>"),
+            // Private vs public IPv4 (preserve 127.0.0.1)
+            (#"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"#, "<LAN_IP>"),
+            (#"\b(?!127\.0\.0\.1\b)(?!0\.0\.0\.0\b)(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\b"#, "<IP>")
+        ]
+        return defs.compactMap { pat, tmpl in
+            guard let re = try? NSRegularExpression(pattern: pat, options: []) else { return nil }
+            return Rule(regex: re, template: tmpl)
+        }
+    }()
+
+    static func sanitize(_ input: String) -> String {
+        guard !input.isEmpty else { return input }
+        var out = input
+        for r in rules {
+            let range = NSRange(out.startIndex..<out.endIndex, in: out)
+            out = r.regex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: r.template)
+        }
+        return out
+    }
+}
+
+final class OPDLogRecorder {
+    static let shared = OPDLogRecorder()
+
+    let logsDirectoryURL: URL
+    private let autoEventsURL: URL
+    private let ioQueue = DispatchQueue(label: "org.unixnu.opd.logrecorder", qos: .utility)
+
+    private var initialized = false
+    private var lastPersistTs: TimeInterval = 0
+    private var lastKlogHead: UInt64 = 0
+    private var prevSmmuErr: UInt32 = 0
+    private var prevFaultMask: UInt32 = 0
+    private var prevNewIps: Int = 0
+    private var hasAnomalyBaseline = false
+    private var lastAutoFreezeTs: TimeInterval = 0
+    private var cachedKlogAvailable = false
+
+    private let maxTelemetryBytes: Int64 = 1_536 * 1024 // 1.5 MiB
+    private let maxKlogBytes: Int64 = 2_048 * 1024      // 2.0 MiB
+    private let maxAutoEvents = 5
+
+    private init() {
+        let base = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/OPD2515", isDirectory: true)
+        self.logsDirectoryURL = base
+        self.autoEventsURL = base.appendingPathComponent("auto-events", isDirectory: true)
+    }
+
+    private func ensureInitialized(bootEpoch: UInt64) {
+        if initialized { return }
+        initialized = true
+        let fm = FileManager.default
+        try? fm.createDirectory(at: logsDirectoryURL, withIntermediateDirectories: true,
+                                attributes: [.posixPermissions: 0o700])
+        try? fm.createDirectory(at: autoEventsURL, withIntermediateDirectories: true,
+                                attributes: [.posixPermissions: 0o700])
+
+        let markerURL = logsDirectoryURL.appendingPathComponent("boot-id.txt")
+        let prevBoot = (try? String(contentsOf: markerURL, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let curBoot = bootEpoch > 0 ? String(bootEpoch) : "unknown"
+        if !prevBoot.isEmpty && prevBoot != curBoot {
+            rotateFile(stem: "klog", ext: "log")
+            rotateFile(stem: "telemetry", ext: "jsonl")
+            archiveCompanionLogsAsPrevious()
+        }
+        if bootEpoch > 0 {
+            try? curBoot.write(to: markerURL, atomically: true, encoding: .utf8)
+        }
+    }
+
+    private func rotateFile(stem: String, ext: String) {
+        let fm = FileManager.default
+        let cur = logsDirectoryURL.appendingPathComponent("\(stem)-current.\(ext)")
+        let p1 = logsDirectoryURL.appendingPathComponent("\(stem)-prev-1.\(ext)")
+        let p2 = logsDirectoryURL.appendingPathComponent("\(stem)-prev-2.\(ext)")
+        try? fm.removeItem(at: p2)
+        if fm.fileExists(atPath: p1.path) { try? fm.moveItem(at: p1, to: p2) }
+        if fm.fileExists(atPath: cur.path) { try? fm.moveItem(at: cur, to: p1) }
+    }
+
+    private func archiveCompanionLogsAsPrevious() {
+        let cur = logsDirectoryURL.appendingPathComponent("companion-current.log")
+        let p1 = logsDirectoryURL.appendingPathComponent("companion-prev-1.log")
+        let fm = FileManager.default
+        try? fm.removeItem(at: p1)
+        if fm.fileExists(atPath: cur.path) { try? fm.moveItem(at: cur, to: p1) }
+    }
+
+    /// Lightweight telemetry snapshot struct so we never retain ObjC objects across queues.
+    struct TickSnapshot {
+        let uptimeMs: UInt64
+        let kernelAvailable: Bool
+        let cpuPerfMhz: UInt32
+        let cpuPrimeMhz: UInt32
+        let cpuUsagePct: Double
+        let tsensMaxC: Double
+        let thermalPressure: UInt8
+        let gpuMhz: UInt32
+        let gpuBusyPct: UInt8
+        let gpuIfpcPct: UInt8
+        let fps: Double
+        let frameP99Ms: Double
+        let socPct: UInt8
+        let powerMw: Int32
+        let vbatMv: Int32
+        let ibatMa: Int32
+        let smmuErrCount: UInt32
+        let subsysFaultMask: UInt32
+        let newIpsCount: Int
+    }
+
+    func recordTick(sample: OPDCoreTelemetrySample, bridge: OPDTelemetryBridge, enabled: Bool) {
+        let snap = TickSnapshot(
+            uptimeMs: sample.uptimeMs,
+            kernelAvailable: sample.kernelAvailable,
+            cpuPerfMhz: sample.cpuPerfMhz,
+            cpuPrimeMhz: sample.cpuPrimeMhz,
+            cpuUsagePct: sample.cpuTotalUsage * 100.0,
+            tsensMaxC: sample.tsensMaxC,
+            thermalPressure: sample.thermalPressure,
+            gpuMhz: sample.gpuMhz,
+            gpuBusyPct: sample.gpuBusyPct,
+            gpuIfpcPct: sample.gpuIfpcPct,
+            fps: sample.fps,
+            frameP99Ms: sample.frameP99Ms,
+            socPct: sample.socPct,
+            powerMw: sample.powerMw,
+            vbatMv: sample.vbatMv,
+            ibatMa: sample.ibatMa,
+            smmuErrCount: sample.smmuErrCount,
+            subsysFaultMask: sample.subsysFaultMask,
+            newIpsCount: sample.newIpsCount
+        )
+        ioQueue.async { [weak self] in
+            self?.processTickLocked(snap, bridge: bridge, enabled: enabled)
+        }
+    }
+
+    private func processTickLocked(_ s: TickSnapshot, bridge: OPDTelemetryBridge, enabled: Bool) {
+        guard enabled else { return }
+        let now = Date().timeIntervalSince1970
+        ensureInitialized(bootEpoch: bridge.readBootTimeEpochSec())
+
+        // Always watch for sudden anomalies (even between 10s flush intervals).
+        var anomalyReason: String? = nil
+        if hasAnomalyBaseline {
+            if s.smmuErrCount > prevSmmuErr {
+                anomalyReason = "smmu-err-\(s.smmuErrCount)"
+            } else if prevFaultMask == 0 && s.subsysFaultMask != 0 {
+                anomalyReason = String(format: "subsys-fault-0x%x", s.subsysFaultMask)
+            } else if s.newIpsCount > prevNewIps {
+                anomalyReason = "new-ips-\(s.newIpsCount)"
+            }
+        }
+        prevSmmuErr = s.smmuErrCount
+        prevFaultMask = s.subsysFaultMask
+        prevNewIps = s.newIpsCount
+        hasAnomalyBaseline = true
+
+        let shouldFlush = (now - lastPersistTs >= 10.0) || (anomalyReason != nil)
+        guard shouldFlush else { return }
+        lastPersistTs = now
+
+        // 1. Append compact telemetry JSONL line.
+        let line = String(
+            format: "{\"ts\":%.0f,\"upMs\":%llu,\"cpuP\":%u,\"cpuX\":%u,\"cpuPct\":%.1f,\"tMax\":%.1f,\"tPres\":%u,\"gpuMhz\":%u,\"gpuPct\":%u,\"ifpc\":%u,\"fps\":%.1f,\"p99\":%.2f,\"soc\":%u,\"pMw\":%d,\"vMv\":%d,\"iMa\":%d,\"smmu\":%u,\"fMask\":%u,\"ips\":%ld}\n",
+            now, s.uptimeMs, s.cpuPerfMhz, s.cpuPrimeMhz, s.cpuUsagePct,
+            s.tsensMaxC, s.thermalPressure, s.gpuMhz, s.gpuBusyPct, s.gpuIfpcPct,
+            s.fps, s.frameP99Ms, s.socPct, s.powerMw, s.vbatMv, s.ibatMa,
+            s.smmuErrCount, s.subsysFaultMask, s.newIpsCount
+        )
+        let telURL = logsDirectoryURL.appendingPathComponent("telemetry-current.jsonl")
+        appendCapped(Data(line.utf8), to: telURL, maxBytes: maxTelemetryBytes)
+
+        // 2. Incrementally drain kern.opd2515.klog when head advanced.
+        drainKlogLocked(bridge: bridge)
+
+        // 3. Auto-freeze anomaly snapshot (throttled to >= 30s).
+        if let reason = anomalyReason, now - lastAutoFreezeTs >= 30.0 {
+            lastAutoFreezeTs = now
+            freezeAnomalyEventLocked(reason: reason, snap: s, bridge: bridge)
+        }
+    }
+
+    private func drainKlogLocked(bridge: OPDTelemetryBridge) {
+        let ringSize = UInt64(bridge.readKlogRingSize())
+        let head = bridge.readKlogHead()
+        guard ringSize > 0 else {
+            cachedKlogAvailable = false
+            return
+        }
+        cachedKlogAvailable = true
+        if head <= lastKlogHead { return }
+        let klogURL = logsDirectoryURL.appendingPathComponent("klog-current.log")
+        let oldest = (head > ringSize) ? (head - ringSize) : 0
+        var ask: UInt64 = head - lastKlogHead
+        var dropped: UInt64 = 0
+        if lastKlogHead > 0 && lastKlogHead < oldest {
+            dropped = oldest - lastKlogHead
+            ask = ringSize
+        } else if lastKlogHead == 0 {
+            ask = min(head, ringSize)
+        }
+        guard ask > 0, let data = bridge.readKlogTailBytes(UInt(ask)) else { return }
+        if dropped > 0 {
+            let note = "\n[opd-recorder] --- ring wrapped: skipped \(dropped) bytes ---\n"
+            appendCapped(Data(note.utf8), to: klogURL, maxBytes: maxKlogBytes)
+        }
+        appendCapped(data, to: klogURL, maxBytes: maxKlogBytes)
+        lastKlogHead = head
+    }
+
+    private func freezeAnomalyEventLocked(reason: String, snap: TickSnapshot, bridge: OPDTelemetryBridge) {
+        let stamp = Self.timestampString()
+        let outURL = autoEventsURL.appendingPathComponent("event-\(stamp)-\(reason).txt")
+        var body = "OPD2515 Auto-Frozen Anomaly Event\n"
+        body += "Time: \(stamp)\nReason: \(reason)\n"
+        body += "UptimeMs: \(snap.uptimeMs) | SMMU: \(snap.smmuErrCount) | FaultMask: 0x\(String(snap.subsysFaultMask, radix: 16)) | NewIPS: \(snap.newIpsCount)\n"
+        body += String(format: "TempMax: %.1f C | Power: %d mW | VBAT: %d mV | SOC: %u%% | FPS: %.1f (P99 %.2f ms)\n",
+                       snap.tsensMaxC, snap.powerMw, snap.vbatMv, snap.socPct, snap.fps, snap.frameP99Ms)
+        if let wifi = bridge.readSysctlString("kern.opd2515.wifi_diag", maxBytes: 4096) {
+            body += "\n--- wifi_diag ---\n\(wifi)\n"
+        }
+        if let kdata = bridge.readKlogTailBytes(32 * 1024),
+           let kstr = String(data: kdata, encoding: .utf8) ?? String(data: kdata, encoding: .isoLatin1) {
+            body += "\n--- klog tail (32 KiB) ---\n\(kstr)\n"
+        }
+        let sanitized = OPDLogSanitizer.sanitize(body)
+        try? sanitized.write(to: outURL, atomically: true, encoding: .utf8)
+        pruneAutoEventsLocked()
+    }
+
+    private func pruneAutoEventsLocked() {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: autoEventsURL, includingPropertiesForKeys: [.contentModificationDateKey]) else {
+            return
+        }
+        let sorted = files.sorted { a, b in
+            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return da > db
+        }
+        if sorted.count > maxAutoEvents {
+            for old in sorted.dropFirst(maxAutoEvents) {
+                try? fm.removeItem(at: old)
+            }
+        }
+    }
+
+    private func appendCapped(_ data: Data, to url: URL, maxBytes: Int64) {
+        guard !data.isEmpty else { return }
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: url.path) {
+            try? data.write(to: url, options: .atomic)
+            return
+        }
+        if let attrs = try? fm.attributesOfItem(atPath: url.path),
+           let sz = attrs[.size] as? Int64, sz + Int64(data.count) > maxBytes {
+            // Keep the newest ~70% to avoid trimming on every tick.
+            let keep = Int(maxBytes * 7 / 10)
+            if let existing = try? Data(contentsOf: url) {
+                var combined = Data()
+                if existing.count + data.count > keep {
+                    let drop = (existing.count + data.count) - keep
+                    if drop < existing.count {
+                        combined.append(existing.subdata(in: drop..<existing.count))
+                    }
+                    combined.append(data)
+                } else {
+                    combined.append(existing)
+                    combined.append(data)
+                }
+                try? combined.write(to: url, options: .atomic)
+                return
+            }
+        }
+        if let fh = try? FileHandle(forWritingTo: url) {
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: data)
+            try? fh.close()
+        }
+    }
+
+    func fetchStatus(bridge: OPDTelemetryBridge, completion: @escaping (OPDDiagRecorderStatus) -> Void) {
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            self.ensureInitialized(bootEpoch: bridge.readBootTimeEpochSec())
+            let fm = FileManager.default
+            let hasPrev = fm.fileExists(atPath: self.logsDirectoryURL.appendingPathComponent("klog-prev-1.log").path)
+                || fm.fileExists(atPath: self.logsDirectoryURL.appendingPathComponent("telemetry-prev-1.jsonl").path)
+            let cnt = (try? fm.contentsOfDirectory(atPath: self.autoEventsURL.path).count) ?? 0
+            let klogOk = bridge.readKlogRingSize() > 0 || self.cachedKlogAvailable
+            let st = OPDDiagRecorderStatus(hasPreviousBoot: hasPrev, autoEventCount: cnt, klogAvailable: klogOk)
+            DispatchQueue.main.async { completion(st) }
+        }
+    }
+
+    func exportDiagnosticBundle(
+        bridge: OPDTelemetryBridge,
+        category: OPDDiagCategory,
+        note: String,
+        includePreviousBoot: Bool,
+        includeUnifiedLog: Bool,
+        completion: @escaping (Result<OPDDiagExportResult, Error>) -> Void
+    ) {
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try self.performExportLocked(
+                    bridge: bridge,
+                    category: category,
+                    note: note,
+                    includePreviousBoot: includePreviousBoot,
+                    includeUnifiedLog: includeUnifiedLog
+                )
+                DispatchQueue.main.async { completion(.success(result)) }
+            } catch {
+                DispatchQueue.main.async { completion(.failure(error)) }
+            }
+        }
+    }
+
+    private func performExportLocked(
+        bridge: OPDTelemetryBridge,
+        category: OPDDiagCategory,
+        note: String,
+        includePreviousBoot: Bool,
+        includeUnifiedLog: Bool
+    ) throws -> OPDDiagExportResult {
+        ensureInitialized(bootEpoch: bridge.readBootTimeEpochSec())
+        drainKlogLocked(bridge: bridge)
+
+        let fm = FileManager.default
+        let stamp = Self.timestampString()
+        let folderName = "opd2515-diag-\(stamp)"
+        let stageParent = fm.temporaryDirectory.appendingPathComponent("opd-diag-\(UUID().uuidString)", isDirectory: true)
+        let stage = stageParent.appendingPathComponent(folderName, isDirectory: true)
+        try fm.createDirectory(at: stage, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: stageParent) }
+
+        // 1. Hardware snapshot on main/bridge (safe sysctl reads).
+        var snapDict: [String: Any] = [:]
+        var snapMd = ""
+        var ipsPaths: [String] = []
+        DispatchQueue.main.sync {
+            snapDict = bridge.buildSanitizedSnapshotDictionary()
+            snapMd = bridge.buildSanitizedSnapshotMarkdown()
+            ipsPaths = bridge.recentIpsPaths(withLimit: 5)
+        }
+        if let jdata = try? JSONSerialization.data(withJSONObject: snapDict, options: [.prettyPrinted, .sortedKeys]),
+           let jstr = String(data: jdata, encoding: .utf8) {
+            try OPDLogSanitizer.sanitize(jstr).write(to: stage.appendingPathComponent("hardware.json"), atomically: true, encoding: .utf8)
+        }
+        try OPDLogSanitizer.sanitize(snapMd).write(to: stage.appendingPathComponent("hardware.md"), atomically: true, encoding: .utf8)
+
+        // 2. Diagnostic sysctls (non-root safe).
+        let sysctlNames = [
+            "kern.opd2515.build_info",
+            "kern.version",
+            "kern.bootargs",
+            "hw.model",
+            "kern.opd2515.wifi_diag",
+            "kern.opd2515_fastchg_log",
+            "kern.opd2515_penchg_status",
+            "kern.qbt_firmware"
+        ]
+        var sysOut = ""
+        var buildInfo = "unavailable"
+        for name in sysctlNames {
+            let val = bridge.readSysctlString(name, maxBytes: 32 * 1024) ?? "<unavailable>"
+            if name == "kern.opd2515.build_info" && val != "<unavailable>" { buildInfo = val }
+            sysOut += "=== \(name) ===\n\(val)\n\n"
+        }
+        sysOut += "=== kern.qbt_boot ===\n\(Self.readSysctlInt("kern.qbt_boot").map(String.init) ?? "<unavailable>")\n\n"
+        sysOut += "=== kern.qbt_power_on ===\n\(Self.readSysctlInt("kern.qbt_power_on").map(String.init) ?? "<unavailable>")\n\n"
+        sysOut += "=== kern.opd2515.klog_ring_size ===\n\(bridge.readKlogRingSize())\n"
+        sysOut += "=== kern.opd2515.klog_head ===\n\(bridge.readKlogHead())\n"
+        try OPDLogSanitizer.sanitize(sysOut).write(to: stage.appendingPathComponent("sysctls.txt"), atomically: true, encoding: .utf8)
+
+        // 3. External firmware inventory & SHA-256.
+        let fwDir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Firmware", isDirectory: true)
+        let fwNames = ["vpu40_1v.mbn", "sensors_registry.bin"]
+        var fwReport: [[String: Any]] = []
+        var missingFw: [String] = []
+        for fn in fwNames {
+            let p = fwDir.appendingPathComponent(fn)
+            if fm.fileExists(atPath: p.path),
+               let attrs = try? fm.attributesOfItem(atPath: p.path),
+               let sz = attrs[.size] as? Int64 {
+                let hash = Self.sha256File(p) ?? "error"
+                fwReport.append(["name": fn, "exists": true, "bytes": sz, "sha256": hash])
+            } else {
+                fwReport.append(["name": fn, "exists": false])
+                missingFw.append(fn)
+            }
+        }
+        if let fdata = try? JSONSerialization.data(withJSONObject: fwReport, options: [.prettyPrinted]) {
+            try fdata.write(to: stage.appendingPathComponent("firmware.json"))
+        }
+
+        // 4. Kernel log ring (current + optional prev-1).
+        let klogCur = logsDirectoryURL.appendingPathComponent("klog-current.log")
+        if fm.fileExists(atPath: klogCur.path) {
+            copySanitizedTail(from: klogCur, to: stage.appendingPathComponent("klog-current.log"), maxBytes: 1_024 * 1024)
+        } else if let live = bridge.readKlogTailBytes(512 * 1024),
+                  let str = String(data: live, encoding: .utf8) ?? String(data: live, encoding: .isoLatin1) {
+            try OPDLogSanitizer.sanitize(str).write(to: stage.appendingPathComponent("klog-current.log"), atomically: true, encoding: .utf8)
+        }
+        let telCur = logsDirectoryURL.appendingPathComponent("telemetry-current.jsonl")
+        if fm.fileExists(atPath: telCur.path) {
+            copySanitizedTail(from: telCur, to: stage.appendingPathComponent("telemetry-current.jsonl"), maxBytes: 1_024 * 1024)
+        }
+        if includePreviousBoot {
+            for fn in ["klog-prev-1.log", "telemetry-prev-1.jsonl"] {
+                let src = logsDirectoryURL.appendingPathComponent(fn)
+                if fm.fileExists(atPath: src.path) {
+                    copySanitizedTail(from: src, to: stage.appendingPathComponent(fn), maxBytes: 1_024 * 1024)
+                }
+            }
+        }
+
+        // 5. Companion logs tails (explicitly excluding /tmp/opd-rime-logs!).
+        let companionSources: [(String, String)] = [
+            ("/tmp/opd-touch-ui.log", "opd-touch-ui.log"),
+            ("/var/log/opd-unlockd.err", "opd-unlockd.err"),
+            ("/tmp/opd-pen-bridge.log", "opd-pen-bridge.log"),
+            ("/tmp/opd-pen-bridge-stdout.log", "opd-pen-bridge-stdout.log")
+        ]
+        var compCombined = ""
+        for (srcPath, label) in companionSources {
+            let u = URL(fileURLWithPath: srcPath)
+            if fm.fileExists(atPath: u.path) {
+                let tail = readTailString(u, maxBytes: 200 * 1024)
+                let clean = OPDLogSanitizer.sanitize(tail)
+                try? clean.write(to: stage.appendingPathComponent(label), atomically: true, encoding: .utf8)
+                compCombined += "=== \(label) ===\n\(clean.suffix(4096))\n"
+            }
+        }
+        if !compCombined.isEmpty {
+            try? compCombined.write(to: logsDirectoryURL.appendingPathComponent("companion-current.log"), atomically: true, encoding: .utf8)
+        }
+
+        // 6. Recent .ips crash summaries (header + triggered thread frames + referenced images only).
+        var ipsSummary = ""
+        var ipsHeadlines: [String] = []
+        for path in ipsPaths {
+            let (headline, block) = Self.summarizeIps(atPath: path)
+            ipsHeadlines.append(headline)
+            ipsSummary += block + "\n"
+        }
+        if ipsSummary.isEmpty { ipsSummary = "(no .ips crash reports found)\n" }
+        try OPDLogSanitizer.sanitize(ipsSummary).write(to: stage.appendingPathComponent("ips-summary.txt"), atomically: true, encoding: .utf8)
+
+        // 7. Auto-frozen anomaly events (already sanitized on write).
+        if let evs = try? fm.contentsOfDirectory(at: autoEventsURL, includingPropertiesForKeys: nil), !evs.isEmpty {
+            let evDst = stage.appendingPathComponent("auto-events", isDirectory: true)
+            try? fm.createDirectory(at: evDst, withIntermediateDirectories: true)
+            for ev in evs {
+                try? fm.copyItem(at: ev, to: evDst.appendingPathComponent(ev.lastPathComponent))
+            }
+        }
+
+        // 8. Optional macOS unified log (last 5m kernel / error+fault, bounded 4s & 256 KiB).
+        if includeUnifiedLog {
+            let ulog = Self.captureUnifiedLog(maxBytes: 256 * 1024, timeoutSec: 4.0)
+            try OPDLogSanitizer.sanitize(ulog).write(to: stage.appendingPathComponent("unified-log-5m.txt"), atomically: true, encoding: .utf8)
+        }
+
+        // 9. Auto-triage SUMMARY.md.
+        let summary = buildSummaryMarkdown(
+            stamp: stamp,
+            category: category,
+            note: note,
+            buildInfo: buildInfo,
+            snapDict: snapDict,
+            missingFw: missingFw,
+            ipsHeadlines: ipsHeadlines,
+            hasKlog: fm.fileExists(atPath: stage.appendingPathComponent("klog-current.log").path)
+        )
+        try summary.write(to: stage.appendingPathComponent("SUMMARY.md"), atomically: true, encoding: .utf8)
+
+        // 10. Compress to ~/Desktop/opd2515-diag-<stamp>.zip via ditto.
+        let desktop = fm.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true)
+        try? fm.createDirectory(at: desktop, withIntermediateDirectories: true)
+        let zipURL = desktop.appendingPathComponent("\(folderName).zip")
+        try? fm.removeItem(at: zipURL)
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        proc.arguments = ["-c", "-k", "--norsrc", "--keepParent", stage.path, zipURL.path]
+        try proc.run()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0, fm.fileExists(atPath: zipURL.path) else {
+            throw NSError(domain: "OPDLogRecorder", code: Int(proc.terminationStatus),
+                          userInfo: [NSLocalizedDescriptionKey: "ditto 打包失败 (exit \(proc.terminationStatus))"])
+        }
+        let sz = (try? fm.attributesOfItem(atPath: zipURL.path)[.size] as? Int64) ?? 0
+        return OPDDiagExportResult(zipURL: zipURL, summary: summary, sizeBytes: sz)
+    }
+
+    private func buildSummaryMarkdown(
+        stamp: String,
+        category: OPDDiagCategory,
+        note: String,
+        buildInfo: String,
+        snapDict: [String: Any],
+        missingFw: [String],
+        ipsHeadlines: [String],
+        hasKlog: Bool
+    ) -> String {
+        let core = (snapDict["core"] as? [String: Any]) ?? [:]
+        let uptimeSec = (snapDict["uptimeMs"] as? Double ?? 0) / 1000.0
+        let smmuErr = core["smmuErrCount"] as? Int ?? 0
+        let fMask = core["subsysFaultMask"] as? String ?? "0x0"
+        let tMax = core["tsensMaxC"] as? Double ?? 0
+        let tPres = core["thermalPressure"] as? Int ?? 0
+        let soc = core["socPct"] as? Int ?? 0
+        let pMw = core["powerMw"] as? Int ?? 0
+        let vMv = core["vbatMv"] as? Int ?? 0
+        let fps = core["fps"] as? Double ?? 0
+        let p99 = core["frameP99Ms"] as? Double ?? 0
+        let newIps = snapDict["newIpsCount"] as? Int ?? 0
+
+        var flags: [String] = []
+        if smmuErr > 0 {
+            var badCbs: [String] = []
+            if let smmu = snapDict["smmu"] as? [[String: Any]] {
+                for row in smmu where (row["fault"] as? Bool) == true {
+                    badCbs.append("CB\(row["cb"] ?? "?")=\(row["fsr"] ?? "?")")
+                }
+            }
+            flags.append("`SMMU_ERR=\(smmuErr)` (\(badCbs.joined(separator: ", ")))")
+        }
+        if fMask != "0x0" { flags.append("`SUBSYS_FAULT=\(fMask)`") }
+        if !missingFw.isEmpty { flags.append("缺少外置固件: `\(missingFw.joined(separator: ", "))`") }
+        if tMax >= 85.0 || tPres > 0 { flags.append(String(format: "高温/温控压力: `%.1f°C` (pressure=%d)", tMax, tPres)) }
+        if vMv > 0 && vMv < 3450 { flags.append("电池电压偏低: `\(vMv) mV`") }
+        if newIps > 0 { flags.append("本次启动新增 `.ips` 崩溃: `\(newIps)`") }
+        if !hasKlog { flags.append("未获取到内核 `klog`（请升级至支持 `kern.opd2515.klog` 的内核）") }
+
+        let cleanNote = OPDLogSanitizer.sanitize(note.trimmingCharacters(in: .whitespacesAndNewlines))
+        var md = "# OPD2515 诊断摘要 (\(stamp))\n\n"
+        md += "- **分类**: \(category.rawValue)\n"
+        if !cleanNote.isEmpty { md += "- **用户备注**: \(cleanNote)\n" }
+        md += "- **构建指纹**: `\(buildInfo)`\n"
+        md += "- **脱敏状态**: 已自动脱敏（SSID/BSSID/MAC/IP/用户名/序列号/邮箱；已排除输入法日志）\n"
+        md += String(format: "- **运行态**: uptime `%.0fs` | 电量 `%d%%` (`%d mW`, `%d mV`) | 峰值温度 `%.1f°C` | `%.1f fps` (`P99 %.2f ms`)\n",
+                     uptimeSec, soc, pMw, vMv, tMax, fps, p99)
+        md += "- **健康标记**: \(flags.isEmpty ? "无自动告警（`smmu_err=0`, `fault_mask=0x0`）" : flags.joined(separator: " · "))\n"
+        if !ipsHeadlines.isEmpty {
+            md += "\n## 最近崩溃报告 (`.ips`)\n"
+            for h in ipsHeadlines.prefix(5) { md += "- \(OPDLogSanitizer.sanitize(h))\n" }
+        }
+        return md
+    }
+
+    private func copySanitizedTail(from src: URL, to dst: URL, maxBytes: Int) {
+        let str = readTailString(src, maxBytes: maxBytes)
+        try? OPDLogSanitizer.sanitize(str).write(to: dst, atomically: true, encoding: .utf8)
+    }
+
+    private func readTailString(_ url: URL, maxBytes: Int) -> String {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return "" }
+        defer { try? fh.close() }
+        let end = (try? fh.seekToEnd()) ?? 0
+        if end == 0 { return "" }
+        let want = UInt64(maxBytes)
+        if end > want { _ = try? fh.seek(toOffset: end - want) } else { _ = try? fh.seek(toOffset: 0) }
+        let data = (try? fh.readToEnd()) ?? Data()
+        return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
+    }
+
+    private static func readSysctlInt(_ name: String) -> Int32? {
+        var v: Int32 = 0
+        var sz = MemoryLayout<Int32>.size
+        guard sysctlbyname(name, &v, &sz, nil, 0) == 0 else { return nil }
+        return v
+    }
+
+    private static func sha256File(_ url: URL) -> String? {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? fh.close() }
+        var ctx = CC_SHA256_CTX()
+        CC_SHA256_Init(&ctx)
+        while true {
+            let chunk = (try? fh.read(upToCount: 65536)) ?? Data()
+            if chunk.isEmpty { break }
+            chunk.withUnsafeBytes { ptr in
+                _ = CC_SHA256_Update(&ctx, ptr.baseAddress, CC_LONG(chunk.count))
+            }
+        }
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        CC_SHA256_Final(&digest, &ctx)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func summarizeIps(atPath path: String) -> (String, String) {
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        guard let fh = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else {
+            return (name, "=== \(name) (unreadable) ===\n")
+        }
+        defer { try? fh.close() }
+        let data = (try? fh.read(upToCount: 1_024 * 1024)) ?? Data()
+        guard let text = String(data: data, encoding: .utf8), !text.isEmpty else {
+            return (name, "=== \(name) (non-utf8) ===\n")
+        }
+        // Apple .ips v2 is 1 JSON header line + JSON payload body.
+        var lines = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+        let bodyStr = lines.count == 2 ? String(lines[1]) : text
+        guard let bdata = bodyStr.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: bdata) as? [String: Any] else {
+            return (name, "=== \(name) ===\n\(text.prefix(1024))\n")
+        }
+        let proc = obj["procName"] as? String ?? name
+        let exc = obj["exception"] as? [String: Any] ?? [:]
+        let excType = exc["type"] as? String ?? "?"
+        let excSignal = exc["signal"] as? String ?? ""
+        let headline = "`\(name)` — `\(proc)` (\(excType) \(excSignal))"
+        var out = "=== \(name) ===\nproc=\(proc) exc=\(excType) \(excSignal)\n"
+        if let term = obj["termination"] as? [String: Any], let indicator = term["indicator"] as? String {
+            out += "termination=\(indicator)\n"
+        }
+        if let threads = obj["threads"] as? [[String: Any]],
+           let trig = threads.first(where: { ($0["triggered"] as? Bool) == true }),
+           let frames = trig["frames"] as? [[String: Any]] {
+            let images = obj["usedImages"] as? [[String: Any]] ?? []
+            out += "triggered frames (top \(min(frames.count, 20))):\n"
+            for (i, f) in frames.prefix(20).enumerated() {
+                let idx = f["imageIndex"] as? Int ?? -1
+                let off = f["imageOffset"] as? UInt64 ?? 0
+                let sym = f["symbol"] as? String
+                let loc = f["symbolLocation"] as? UInt64 ?? 0
+                let imgName = (idx >= 0 && idx < images.count) ? (images[idx]["name"] as? String ?? "img\(idx)") : "img\(idx)"
+                if let sym {
+                    out += String(format: "  #%02d %@ + 0x%llx (%@ + %llu)\n", i, imgName, off, sym, loc)
+                } else {
+                    out += String(format: "  #%02d %@ + 0x%llx\n", i, imgName, off)
+                }
+            }
+        }
+        lines.removeAll()
+        return (headline, out)
+    }
+
+    private static func captureUnifiedLog(maxBytes: Int, timeoutSec: TimeInterval) -> String {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/log")
+        proc.arguments = [
+            "show", "--last", "5m", "--style", "compact", "--no-debug", "--no-info",
+            "--predicate", "eventType == logEvent AND (messageType >= 16 OR senderImagePath CONTAINS \"kernel\")"
+        ]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        var collected = Data()
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            collected = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
+            sem.signal()
+        }
+        do {
+            try proc.run()
+        } catch {
+            return "(log show failed to launch: \(error.localizedDescription))\n"
+        }
+        let deadline = Date().addingTimeInterval(timeoutSec)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if proc.isRunning {
+            proc.terminate()
+        }
+        _ = sem.wait(timeout: .now() + 0.5)
+        if collected.count > maxBytes {
+            collected = collected.subdata(in: (collected.count - maxBytes)..<collected.count)
+        }
+        let str = String(data: collected, encoding: .utf8) ?? ""
+        return str.isEmpty ? "(no recent error/fault unified log entries)\n" : str
+    }
+
+    private static func timestampString() -> String {
+        let df = DateFormatter()
+        df.dateFormat = "yyyyMMdd-HHmmss"
+        return df.string(from: Date())
+    }
+}

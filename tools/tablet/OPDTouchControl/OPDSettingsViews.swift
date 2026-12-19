@@ -355,9 +355,45 @@ struct OPDPowerSystemSettingsView: View {
 
             Section("菜单栏状态指示") {
                 Toggle("菜单栏显示精简功耗与温度", isOn: $telemetry.showMenuBarMetrics)
-                Text("默认关闭以实现 0 Hz 后台轮询；开启后按 3 秒低频采样并在息屏/锁屏时自动暂停。")
+                Text("开启后按 3 秒低频采样并在息屏/锁屏时自动暂停。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Section("诊断与黑匣子日志") {
+                Toggle("启用后台轻量黑匣子记录", isOn: $telemetry.blackBoxEnabled)
+                Text("窗口关闭时降频至 10 秒采样（息屏自动暂停，不影响待机功耗），在 ~/Library/Logs/OPD2515 环形保留最近 3 次启动的遥测与内核日志（上限约 5 MiB），并在检测到 SMMU 故障或新崩溃时自动冻存现场。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 12) {
+                    Text(telemetry.recorderStatus.klogAvailable ? "内核 klog：已就绪" : "内核 klog：当前内核未暴露")
+                        .font(.caption)
+                        .foregroundStyle(telemetry.recorderStatus.klogAvailable ? .green : .orange)
+                    Text("·")
+                        .foregroundStyle(.secondary)
+                    Text(telemetry.recorderStatus.hasPreviousBoot ? "含上次启动日志" : "无上次启动日志")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if telemetry.recorderStatus.autoEventCount > 0 {
+                        Text("·")
+                            .foregroundStyle(.secondary)
+                        Text("自动冻存 \(telemetry.recorderStatus.autoEventCount) 份")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                HStack(spacing: 10) {
+                    Button {
+                        telemetry.requestExportSheet = true
+                    } label: {
+                        Label("导出诊断日志包…", systemImage: "doc.zipper")
+                    }
+                    Button {
+                        NSWorkspace.shared.open(OPDLogRecorder.shared.logsDirectoryURL)
+                    } label: {
+                        Label("打开日志目录", systemImage: "folder")
+                    }
+                }
             }
 
             Section("触控锁屏与冷启自动登录") {
@@ -402,6 +438,7 @@ struct OPDPowerSystemSettingsView: View {
         .formStyle(.grouped)
         .onAppear {
             telemetry.refreshSwitchesFromKernel()
+            telemetry.refreshRecorderStatus()
             store.unlockStore.refresh()
         }
     }

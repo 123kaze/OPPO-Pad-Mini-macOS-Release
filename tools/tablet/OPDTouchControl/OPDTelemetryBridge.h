@@ -151,6 +151,16 @@ NS_ASSUME_NONNULL_BEGIN
 // Export sanitized desktop report (.json + .md), returns base path or nil on error.
 - (nullable NSString *)exportSanitizedReportWithError:(NSError *_Nullable *_Nullable)error;
 
+// Kernel log ring (kern.opd2515.klog*) & diagnostic sysctl helpers (non-root safe).
+- (uint64_t)readKlogHead;
+- (uint32_t)readKlogRingSize;
+- (nullable NSData *)readKlogTailBytes:(NSUInteger)maxBytes;
+- (nullable NSString *)readSysctlString:(NSString *)name maxBytes:(NSUInteger)maxBytes;
+- (NSArray<NSString *> *)recentIpsPathsWithLimit:(NSUInteger)limit;
+- (NSDictionary<NSString *, id> *)buildSanitizedSnapshotDictionary;
+- (NSString *)buildSanitizedSnapshotMarkdown;
+- (uint64_t)readBootTimeEpochSec;
+
 + (BOOL)smmuFsrIsFault:(uint32_t)fsr forCb:(int32_t)cb;
 + (BOOL)smmuFsrIsPresent:(uint32_t)fsr;
 + (NSString *)tsensSensorNameAtIndex:(NSInteger)index;

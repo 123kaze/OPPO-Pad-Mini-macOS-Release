@@ -44,6 +44,7 @@ struct OPDMainWindowView: View {
     @State private var exportAlertTitle = ""
     @State private var exportAlertMsg = ""
     @State private var showExportAlert = false
+    @State private var showDiagSheet = false
 
     var body: some View {
         NavigationSplitView {
@@ -82,18 +83,50 @@ struct OPDMainWindowView: View {
                     .pickerStyle(.segmented)
                     .frame(width: 148)
                 }
-                Button {
-                    exportReport()
+                Menu {
+                    Button {
+                        showDiagSheet = true
+                    } label: {
+                        Label("导出诊断日志包 (.zip)…", systemImage: "doc.zipper")
+                    }
+                    Button {
+                        exportReport()
+                    } label: {
+                        Label("仅导出硬件快照 (.json + .md)", systemImage: "doc.plaintext")
+                    }
+                    Divider()
+                    Button {
+                        NSWorkspace.shared.open(OPDLogRecorder.shared.logsDirectoryURL)
+                    } label: {
+                        Label("打开历史日志目录", systemImage: "folder")
+                    }
                 } label: {
-                    Label("导出报告", systemImage: "square.and.arrow.up")
+                    Label("导出日志", systemImage: "square.and.arrow.up")
+                } primaryAction: {
+                    showDiagSheet = true
                 }
-                .help("在桌面生成脱敏硬件体检报告 (.json + .md)")
+                .help("导出脱敏诊断日志包 (.zip) 或硬件快照")
             }
         }
         .alert(exportAlertTitle, isPresented: $showExportAlert) {
             Button("好", role: .cancel) {}
         } message: {
             Text(exportAlertMsg)
+        }
+        .sheet(isPresented: $showDiagSheet) {
+            OPDDiagExportSheet(telemetry: telemetry)
+        }
+        .onAppear {
+            if telemetry.requestExportSheet {
+                telemetry.requestExportSheet = false
+                showDiagSheet = true
+            }
+        }
+        .onChange(of: telemetry.requestExportSheet) { _, want in
+            if want {
+                telemetry.requestExportSheet = false
+                showDiagSheet = true
+            }
         }
     }
 
@@ -202,6 +235,145 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate {
         @ObservedObject var box: SelectionBox
         var body: some View {
             OPDMainWindowView(store: store, kbd: kbd, telemetry: telemetry, selection: $box.section)
+        }
+    }
+}
+
+@available(macOS 26.0, *)
+struct OPDDiagExportSheet: View {
+    @ObservedObject var telemetry: OPDTelemetryStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var category: OPDDiagCategory = .other
+    @State private var note: String = ""
+    @State private var includePreviousBoot: Bool = true
+    @State private var includeUnifiedLog: Bool = false
+    @State private var exporting: Bool = false
+    @State private var result: OPDDiagExportResult? = nil
+    @State private var errorMsg: String? = nil
+    @State private var copiedSummary: Bool = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("导出脱敏诊断日志包", systemImage: "doc.zipper")
+                    .font(.headline)
+                Spacer()
+                Button("关闭") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            if let res = result {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(res.zipURL.lastPathComponent)
+                            .font(.subheadline.weight(.semibold))
+                        Text("已保存至桌面 · \(ByteCountFormatter.string(fromByteCount: res.sizeBytes, countStyle: .file)) · 已自动脱敏")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                ScrollView {
+                    Text(res.summary)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                }
+                .frame(height: 190)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+
+                HStack(spacing: 10) {
+                    ShareLink(item: res.zipURL) {
+                        Label("AirDrop / 分享", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(res.summary, forType: .string)
+                        copiedSummary = true
+                    } label: {
+                        Label(copiedSummary ? "已复制摘要" : "复制摘要", systemImage: copiedSummary ? "checkmark" : "doc.on.doc")
+                    }
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([res.zipURL])
+                    } label: {
+                        Label("在访达中显示", systemImage: "folder")
+                    }
+                    Spacer()
+                }
+            } else {
+                Form {
+                    Picker("问题分类", selection: $category) {
+                        ForEach(OPDDiagCategory.allCases) { c in
+                            Text(c.rawValue).tag(c)
+                        }
+                    }
+                    TextField("可选备注（如：切横屏时卡顿约 2 秒）", text: $note)
+                    Toggle("包含上次启动日志（适合刚经历意外重启）", isOn: $includePreviousBoot)
+                        .disabled(!telemetry.recorderStatus.hasPreviousBoot)
+                    Toggle("附带系统近 5 分钟错误日志（log show）", isOn: $includeUnifiedLog)
+                }
+                .formStyle(.grouped)
+                .frame(height: 190)
+
+                Text("将自动脱敏 SSID/BSSID/MAC/IP/用户名/序列号/邮箱，并排除输入法日志（/tmp/opd-rime-logs）。所有数据仅保存在本地桌面，不会自动上传。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if let err = errorMsg {
+                    Text("导出失败：\(err)")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                HStack {
+                    Spacer()
+                    if exporting {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在打包脱敏…")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Button("开始导出 (.zip)") {
+                            runExport()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
+                    }
+                }
+            }
+        }
+        .padding(18)
+        .frame(width: 480)
+        .onAppear {
+            telemetry.refreshRecorderStatus()
+        }
+    }
+
+    private func runExport() {
+        exporting = true
+        errorMsg = nil
+        copiedSummary = false
+        OPDLogRecorder.shared.exportDiagnosticBundle(
+            bridge: telemetry.bridge,
+            category: category,
+            note: note,
+            includePreviousBoot: includePreviousBoot && telemetry.recorderStatus.hasPreviousBoot,
+            includeUnifiedLog: includeUnifiedLog
+        ) { outcome in
+            exporting = false
+            switch outcome {
+            case .success(let res):
+                result = res
+                telemetry.refreshRecorderStatus()
+            case .failure(let err):
+                errorMsg = err.localizedDescription
+            }
         }
     }
 }

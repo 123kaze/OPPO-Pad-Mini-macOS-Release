@@ -29,6 +29,8 @@ extern "C" {
 
 extern "C" {
 void     sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
+uint64_t sm8845_usbcon_klog_info(uint32_t *out_cap);
+uint32_t sm8845_usbcon_klog_copy_at(uint64_t start_off, char *dst, uint32_t len, uint64_t *out_next);
 
 uint32_t opd2515_thermal_get_tsens_flat(int16_t out[49], uint32_t maxAgeMs);
 void     opd2515_thermal_get_cpu_state(uint32_t *outPerfMhz, uint32_t *outPrimeMhz,
@@ -107,6 +109,8 @@ static Opd2515WifiStatus       gWifiStBuf = {};
 static opd_awdl_status         gAwdlStBuf = {};
 static Opd2515CoreTelemetryV1  gHealthCore = {};
 static char                    gWifiDiagBuf[1024] = {};
+static char                    gKlogChunk[OPD_KLOG_SLICE_BYTES] = {};
+static char                    gBuildInfoBuf[256] = {};
 
 static struct sysctl_oid_list  gOpd2515Children = SLIST_HEAD_INITIALIZER(gOpd2515Children);
 static struct sysctl_oid       gOidNode = {};
@@ -117,6 +121,10 @@ static struct sysctl_oid       gOidChargeLimit = {};
 static struct sysctl_oid       gOidHallEnable = {};
 static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidWifiDiag = {};
+static struct sysctl_oid       gOidKlogHead = {};
+static struct sysctl_oid       gOidKlogSize = {};
+static struct sysctl_oid       gOidKlog = {};
+static struct sysctl_oid       gOidBuildInfo = {};
 
 static uint64_t hwmonNowMs() {
     uint64_t abstime = mach_absolute_time();
@@ -600,6 +608,93 @@ static int sysctlWifiDiag(struct sysctl_oid *, void *, int, struct sysctl_req *r
     return err;
 }
 
+static int sysctlKlogHead(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    uint64_t total = sm8845_usbcon_klog_info(nullptr);
+    return SYSCTL_OUT(req, &total, sizeof(total));
+}
+
+static int sysctlKlogSize(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    uint32_t cap = 0u;
+    (void)sm8845_usbcon_klog_info(&cap);
+    int32_t val = static_cast<int32_t>(cap);
+    return SYSCTL_OUT(req, &val, sizeof(val));
+}
+
+static int sysctlKlog(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (!gHwMonLock) return ENXIO;
+    IOLockLock(gHwMonLock);
+    uint32_t cap = 0u;
+    uint64_t total = sm8845_usbcon_klog_info(&cap);
+    uint64_t avail64 = (total > static_cast<uint64_t>(cap)) ? static_cast<uint64_t>(cap) : total;
+    uint32_t avail = static_cast<uint32_t>(avail64);
+    if (req->oldptr == USER_ADDR_NULL) {
+        uint32_t rem = avail + 1u;
+        int err = 0;
+        while (rem > 0u && err == 0) {
+            uint32_t chunk = (rem > OPD_KLOG_SLICE_BYTES) ? OPD_KLOG_SLICE_BYTES : rem;
+            err = SYSCTL_OUT(req, gKlogChunk, chunk);
+            rem -= chunk;
+        }
+        IOLockUnlock(gHwMonLock);
+        return err;
+    }
+    if (req->oldlen == 0u) {
+        IOLockUnlock(gHwMonLock);
+        return ENOMEM;
+    }
+    if (req->oldlen == 1u) {
+        char nul = '\0';
+        int err = SYSCTL_OUT(req, &nul, 1u);
+        IOLockUnlock(gHwMonLock);
+        return err;
+    }
+    uint32_t maxBytes = (req->oldlen > static_cast<size_t>(cap) + 1u)
+                            ? cap
+                            : static_cast<uint32_t>(req->oldlen - 1u);
+    uint64_t start = 0ull;
+    uint32_t want = 0u;
+    opd_klog_ring_window(total, cap, maxBytes, &start, &want);
+    uint64_t cur = start;
+    uint32_t rem = want;
+    int err = 0;
+    while (rem > 0u && err == 0) {
+        uint32_t ask = (rem > OPD_KLOG_SLICE_BYTES) ? OPD_KLOG_SLICE_BYTES : rem;
+        uint64_t next = cur;
+        uint32_t got = sm8845_usbcon_klog_copy_at(cur, gKlogChunk, ask, &next);
+        if (got == 0u) break;
+        err = SYSCTL_OUT(req, gKlogChunk, got);
+        cur = next;
+        rem -= got;
+    }
+    if (err == 0) {
+        char nul = '\0';
+        err = SYSCTL_OUT(req, &nul, 1u);
+    }
+    IOLockUnlock(gHwMonLock);
+    return err;
+}
+
+#ifndef OPD2515_BUILD_RELEASE
+#define OPD2515_BUILD_RELEASE "v0.2.3"
+#endif
+#ifndef OPD2515_BUILD_SHA
+#define OPD2515_BUILD_SHA "unknown"
+#endif
+
+static int sysctlBuildInfo(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (!gHwMonLock) return ENXIO;
+    IOLockLock(gHwMonLock);
+    uint32_t cap = 0u;
+    (void)sm8845_usbcon_klog_info(&cap);
+    snprintf(gBuildInfoBuf, sizeof(gBuildInfoBuf),
+             "release=%s sha=%s built=%s_%s model=OPD2515 klog_ring=%u abi=v%u",
+             OPD2515_BUILD_RELEASE, OPD2515_BUILD_SHA, __DATE__, __TIME__,
+             cap, OPD_TELEMETRY_ABI_VERSION);
+    int err = SYSCTL_OUT(req, gBuildInfoBuf, strlen(gBuildInfoBuf) + 1u);
+    IOLockUnlock(gHwMonLock);
+    return err;
+}
+
 static void registerSysctls() {
     if (gSysctlRegistered) return;
     gSysctlRegistered = true;
@@ -635,6 +730,8 @@ static void registerSysctls() {
 
     const int kRoOpaque = static_cast<int>(CTLTYPE_STRUCT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
     const int kRoString = static_cast<int>(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    const int kRoInt    = static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    const int kRoQuad   = static_cast<int>(CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
     const int kRwInt    = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
 
     regChild(&gOidTelemetry,   "telemetry",    kRoOpaque, sysctlTelemetry,   "S,Opd2515CoreTelemetryV1",   "OPD2515 core telemetry snapshot");
@@ -644,6 +741,10 @@ static void registerSysctls() {
     regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
+    regChild(&gOidKlogHead,    "klog_head",    kRoQuad,   sysctlKlogHead,    "Q", "Monotonic sm8845_usbcon kernel log byte offset");
+    regChild(&gOidKlogSize,    "klog_size",    kRoInt,    sysctlKlogSize,    "I", "Active sm8845_usbcon kernel log ring capacity (bytes)");
+    regChild(&gOidKlog,        "klog",         kRoString, sysctlKlog,        "A", "Newest tail of sm8845_usbcon kernel log ring");
+    regChild(&gOidBuildInfo,   "build_info",   kRoString, sysctlBuildInfo,   "A", "OPD2515 release, git SHA, build timestamp, and klog ring size");
 }
 
 static void registerBuiltins() {

@@ -55,6 +55,9 @@
 - **④ 从 `v0.1.0` / `v0.2.0` / `v0.2.1` / `v0.2.2` 无损升级至 `v0.2.3`（保留 `SHNGROOT` 与全部 `306 GiB` 数据）**：
   > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/UPGRADE_GUIDE.md`，绝不要使用 `--init-data`。先校验并解压 `v0.2.3` 镜像，带我完成纯内存 RAM 试跑；若我已部署 `p17 unixnu_esp` 脱线双系统，先完整备份 `unixnu_esp` 并用 `scripts/prepare_esp_upgrade.py` 优先写入 `next` 槽位（含全部 5 个内核组件，从 `v0.2.1` 及更早版本升级时同步替换 `DarwinBoot.efi`，保持 `stable` 不动），经我明确确认后再写入与升格；最后按需更新随行套件（推荐更新 `OPDTouchControl.app` 与可选 GitHub Release 中的 `OPDInputMethod.app.tar.zst` 雾凇拼音输入法）并完成验收。
 
+- **⑤ 遇到问题？一键采集脱敏日志并自动定位原因（100% 只读）**：
+  > 请严格遵守本仓库的 `AGENTS.md`（仅执行只读操作，绝不写盘或刷写分区）。运行 `python3 scripts/collect_logs.py` 自动探测我这台 OPPO Pad Mini 当前处于 SSH / USB-C 串口 / Fastboot 还是 Android 模式并生成脱敏诊断包 `opd2515-diag-*.zip`；如果我已把平板桌面导出的诊断包路径发给你，请先阅读其中的 `SUMMARY.md`、`hardware.json`、`sysctls.txt`、`firmware.json`、`ips-summary.txt` 与 `klog-current.log` 尾部，告诉我最可能的根因和最小安全排查步骤。
+
 ---
 
 ## 核心亮点：告别蓝牙键鼠，裸机纯触控玩转满血 2K 144Hz 掌上 macOS！

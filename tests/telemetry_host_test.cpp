@@ -170,6 +170,47 @@ static void test_registry_32_slots() {
     CHECK(snap.faultMask == 0u && snap.entries[3].faultUptimeMs == 0u, "fault cleared");
 }
 
+static void test_klog_ring_helpers() {
+    uint64_t start = 999ull, dropped = 999ull;
+    uint32_t len = 999u;
+    constexpr uint32_t kCap = 512u * 1024u;
+
+    // Empty ring
+    opd_klog_ring_window(0ull, kCap, 0u, &start, &len);
+    CHECK(start == 0ull && len == 0u, "klog empty window");
+
+    // Zero cap
+    opd_klog_ring_window(100ull, 0u, 50u, &start, &len);
+    CHECK(start == 100ull && len == 0u, "klog zero cap window");
+
+    // Partial ring, full vs capped tail
+    opd_klog_ring_window(10000ull, kCap, 0u, &start, &len);
+    CHECK(start == 0ull && len == 10000u, "klog partial full");
+    opd_klog_ring_window(10000ull, kCap, 4096u, &start, &len);
+    CHECK(start == 5904ull && len == 4096u, "klog partial tail");
+
+    // Wrapped ring (including > 4 GiB monotonic total)
+    const uint64_t big = 0x100001234ull;
+    opd_klog_ring_window(big, kCap, 0u, &start, &len);
+    CHECK(start == big - kCap && len == kCap, "klog wrapped >4GiB full");
+    opd_klog_ring_window(big, kCap, 8192u, &start, &len);
+    CHECK(start == big - 8192u && len == 8192u, "klog wrapped >4GiB tail");
+
+    // Delta: no advance / regression
+    opd_klog_ring_delta(500ull, 500ull, kCap, &start, &len, &dropped);
+    CHECK(len == 0u && dropped == 0ull && start == 500ull, "klog delta equal");
+    opd_klog_ring_delta(600ull, 500ull, kCap, &start, &len, &dropped);
+    CHECK(len == 0u && dropped == 0ull && start == 500ull, "klog delta backwards");
+
+    // Delta: normal incremental without drop
+    opd_klog_ring_delta(1000ull, 3500ull, kCap, &start, &len, &dropped);
+    CHECK(start == 1000ull && len == 2500u && dropped == 0ull, "klog delta incremental");
+
+    // Delta: overflow/wrap drops oldest gap
+    opd_klog_ring_delta(1000ull, 1000ull + kCap + 12345ull, kCap, &start, &len, &dropped);
+    CHECK(dropped == 12345ull && len == kCap && start == 1000ull + 12345ull, "klog delta wrapped drop");
+}
+
 int main() {
     test_abi_layout();
     test_smmu_fsr_rules();
@@ -177,8 +218,9 @@ int main() {
     test_charge_limit_validation();
     test_psci_residency();
     test_registry_32_slots();
+    test_klog_ring_helpers();
     if (gFails == 0) {
-        std::printf("PASS: telemetry_host_test (6/6 suites)\n");
+        std::printf("PASS: telemetry_host_test (7/7 suites)\n");
         return 0;
     }
     std::fprintf(stderr, "FAIL: telemetry_host_test (%d failures)\n", gFails);

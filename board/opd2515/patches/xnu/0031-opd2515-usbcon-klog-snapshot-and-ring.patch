@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OPD2515 Bring-Up <opd2515@localhost>
+Date: Fri, 18 Dec 2026 07:40:00 -0800
+Subject: [PATCH] opd2515: enlarge usbcon ring to 512 KiB and export bounded klog slice helpers
+
+1. Increase RUN_RING_BYTES from 256 KiB to 512 KiB (virtual kmem_alloc,
+   power-of-two mask unchanged) so daily-use kernel & driver logs stay
+   available longer before wrapping.
+2. Track monotonic 64-bit byte totals (early_total / run_total) alongside the
+   existing 32-bit ring indices so userspace readers can detect new bytes and
+   dropped spans without 4 GiB wrap ambiguity.
+3. Export sm8845_usbcon_klog_info() and sm8845_usbcon_klog_copy_at() (clamped
+   to 4096 bytes per call to bound IRQ-off latency, replacing embedded NULs
+   with spaces) for Opd2515HwMon's read-only kern.opd2515.klog sysctl.
+   Never alters run_sent or interferes with live USB-C CDC-ACM streaming.
+
+diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -163,7 +163,7 @@
+ static uint64_t ecm_rx_ok, ecm_rx_drop, ecm_rx_bytes;
+ 
+ #define EARLY_RING_BYTES (64u * 1024u)
+-#define RUN_RING_BYTES   (256u * 1024u)
++#define RUN_RING_BYTES   (512u * 1024u)
+ 
+ enum { S_OFF = 0, S_UP, S_RUN, S_FAIL };
+ enum { PH_IDLE = 0, PH_SETUP, PH_DATA, PH_WAIT_STATUS, PH_STATUS };
+@@ -172,9 +172,11 @@
+ /* Static early ring captures every character from _cnputc before bsd_init runs. */
+ static char early_ring[EARLY_RING_BYTES];
+ static uint32_t early_head;
++static uint64_t early_total;
+ 
+ static char *run_ring;
+ static uint32_t run_head;       /* total bytes ever written to run_ring */
++static uint64_t run_total;      /* monotonic 64-bit stream offset for klog readers */
+ static uint32_t run_sent;       /* next byte offset to transmit over bulk IN */
+ static uint32_t ring_lock;      /* SMP/IRQ-safe atomic line write guard (bounded for panic) */
+ static uint32_t in_op;
+@@ -318,12 +320,14 @@
+ 		for (uint32_t i = 0; i < len; i++) {
+ 			r[(h + i) & (RUN_RING_BYTES - 1)] = buf[i];
+ 		}
++		run_total += (uint64_t)len;
+ 		os_atomic_store(&run_head, h + len, release);
+ 	} else {
+ 		uint32_t eh = os_atomic_load(&early_head, relaxed);
+ 		for (uint32_t i = 0; i < len; i++) {
+ 			early_ring[(eh + i) & (EARLY_RING_BYTES - 1)] = buf[i];
+ 		}
++		early_total += (uint64_t)len;
+ 		os_atomic_store(&early_head, eh + len, release);
+ 	}
+ 	ring_lock_release(istate, locked);
+@@ -391,6 +395,62 @@
+ {
+ 	uint32_t h = os_atomic_load(&run_head, acquire);
+ 	os_atomic_store(&run_sent, (h > RUN_RING_BYTES) ? (h - RUN_RING_BYTES) : 0u, release);
++}
++
++uint64_t sm8845_usbcon_klog_info(uint32_t *out_cap);
++uint64_t
++sm8845_usbcon_klog_info(uint32_t *out_cap)
++{
++	boolean_t istate;
++	bool locked = ring_lock_acquire(&istate);
++	char *r = os_atomic_load(&run_ring, acquire);
++	uint64_t total = (r != NULL) ? run_total : early_total;
++	uint32_t cap = (r != NULL) ? RUN_RING_BYTES : EARLY_RING_BYTES;
++	ring_lock_release(istate, locked);
++	if (out_cap != NULL) {
++		*out_cap = cap;
++	}
++	return total;
++}
++
++/* Copy up to 4096 bytes per call starting at monotonic offset `start_off` (bounded IRQ-off). */
++uint32_t sm8845_usbcon_klog_copy_at(uint64_t start_off, char *dst, uint32_t len, uint64_t *out_next);
++uint32_t
++sm8845_usbcon_klog_copy_at(uint64_t start_off, char *dst, uint32_t len, uint64_t *out_next)
++{
++	if (dst == NULL || len == 0u) {
++		return 0u;
++	}
++	if (len > 4096u) {
++		len = 4096u;
++	}
++	boolean_t istate;
++	bool locked = ring_lock_acquire(&istate);
++	const char *r = os_atomic_load(&run_ring, acquire);
++	const uint32_t cap = (r != NULL) ? RUN_RING_BYTES : EARLY_RING_BYTES;
++	const uint64_t total = (r != NULL) ? run_total : early_total;
++	const char *base = (r != NULL) ? r : early_ring;
++	uint32_t n = 0u;
++	uint64_t cur = start_off;
++	if (cur < total) {
++		uint64_t oldest = (total > (uint64_t)cap) ? (total - (uint64_t)cap) : 0ull;
++		if (cur < oldest) {
++			cur = oldest;
++		}
++		uint64_t avail = total - cur;
++		n = (avail < (uint64_t)len) ? (uint32_t)avail : len;
++		const uint32_t mask = cap - 1u;
++		for (uint32_t i = 0u; i < n; i++) {
++			char c = base[(uint32_t)(cur + i) & mask];
++			dst[i] = (c == '\0') ? ' ' : c;
++		}
++		cur += (uint64_t)n;
++	}
++	ring_lock_release(istate, locked);
++	if (out_next != NULL) {
++		*out_next = cur;
++	}
++	return n;
+ }
+ 
+ static void
+@@ -2081,7 +2141,7 @@
+ 		u.state = S_FAIL;
+ 		return;
+ 	}
+-	/* Copy early boot log bytes into the 256 KiB runtime ring before switching the tap. */
++	/* Copy early boot log bytes into the 512 KiB runtime ring before switching the tap. */
+ 	char *buf = (char *)r;
+ 	uint32_t eh = os_atomic_load(&early_head, acquire);
+ 	uint32_t count = (eh > EARLY_RING_BYTES) ? EARLY_RING_BYTES : eh;
+@@ -2090,6 +2150,7 @@
+ 		buf[i] = early_ring[(start + i) & (EARLY_RING_BYTES - 1)];
+ 	}
+ 	run_sent = 0;
++	run_total = (uint64_t)count;
+ 	os_atomic_store(&run_head, count, release);
+ 	os_atomic_store(&run_ring, buf, release);
+ 

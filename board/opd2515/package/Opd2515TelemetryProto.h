@@ -463,6 +463,49 @@ static inline void opd_hwmon_reg_snapshot(Opd2515HwMonRegistry *reg,
     snap->faultMask = mask;
 }
 
+// Bounded slice size used when streaming the sm8845_usbcon kernel log ring to userspace.
+#define OPD_KLOG_SLICE_BYTES 4096u
+
+// Compute the newest readable [start, start + len) monotonic byte window inside a
+// ring of capacity `cap` given total bytes written `total`. If `maxBytes > 0`,
+// clamps `len` to at most `maxBytes`.
+static inline void opd_klog_ring_window(uint64_t total, uint32_t cap,
+                                        uint32_t maxBytes,
+                                        uint64_t *outStart, uint32_t *outLen) {
+    uint64_t avail = (cap == 0u) ? 0ull
+                                 : ((total > (uint64_t)cap) ? (uint64_t)cap : total);
+    uint64_t want = (maxBytes == 0u || avail < (uint64_t)maxBytes)
+                        ? avail
+                        : (uint64_t)maxBytes;
+    if (outStart) *outStart = total - want;
+    if (outLen)   *outLen   = (uint32_t)want;
+}
+
+// Compute incremental bytes written between `lastTotal` and `curTotal` inside a
+// ring of capacity `cap`, clamping forward and reporting `outDropped` if the ring
+// wrapped past `lastTotal`.
+static inline void opd_klog_ring_delta(uint64_t lastTotal, uint64_t curTotal,
+                                       uint32_t cap,
+                                       uint64_t *outStart, uint32_t *outLen,
+                                       uint64_t *outDropped) {
+    if (cap == 0u || curTotal <= lastTotal) {
+        if (outStart)   *outStart   = curTotal;
+        if (outLen)     *outLen     = 0u;
+        if (outDropped) *outDropped = 0ull;
+        return;
+    }
+    uint64_t oldest = (curTotal > (uint64_t)cap) ? (curTotal - (uint64_t)cap) : 0ull;
+    uint64_t start = lastTotal;
+    uint64_t dropped = 0ull;
+    if (start < oldest) {
+        dropped = oldest - start;
+        start = oldest;
+    }
+    if (outStart)   *outStart   = start;
+    if (outLen)     *outLen     = (uint32_t)(curTotal - start);
+    if (outDropped) *outDropped = dropped;
+}
+
 #ifdef __cplusplus
 }
 #endif

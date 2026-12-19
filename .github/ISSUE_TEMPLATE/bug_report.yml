@@ -1,0 +1,57 @@
+name: 问题反馈 / Bug Report
+description: 提交启动、硬件驱动或触控套件异常（请附带脱敏诊断包或 SUMMARY.md）
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！为了帮你最快定位问题，请**先采集一份脱敏诊断日志**（不会自动上传，已自动移除 Wi-Fi SSID/密码、MAC、IP、用户名、序列号与输入法日志）：
+        - **已进入 macOS 桌面**：点击菜单栏 `OPDTouchControl` → 小心脏文档图标（或完整面板右上角「**导出日志**」）→ 生成桌面 `opd2515-diag-*.zip` 并点「复制摘要」。
+        - **卡在启动 / Panic / Fastboot / Android**：连接 USB-C 数据线，在电脑运行 `python3 scripts/collect_logs.py`（支持 macOS / Linux / Windows）。
+
+  - type: dropdown
+    id: stage
+    attributes:
+      label: 故障发生阶段
+      options:
+        - A. 装机 / 分区 / build_shngroot / 引导前
+        - B. 极早期黑屏 / 无 USB 串口输出
+        - C. 启动中途卡死 / 内核 Panic / 进不了桌面
+        - D. 脱线双系统日常使用中突发重启或卡死
+        - E. 已进桌面，单个功能异常（Wi-Fi/蓝牙/触控/键盘/笔/显示/快充等）
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Release 版本与机型规格
+      placeholder: "例如：v0.2.3 · OPD2515 12GB/512GB · ESP 脱线双系统（或 RAM fastboot boot）"
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 粘贴 SUMMARY.md 摘要（并将 .zip 脱敏诊断包拖入下方）
+      placeholder: "点击「复制摘要」后粘贴到这里，并可直接把 opd2515-diag-*.zip 拖进此文本框。"
+      render: markdown
+    validations:
+      required: false
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: "1. 当时在做什么？\n2. 预期行为是什么？\n3. 实际发生了什么？是否每次必现？"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已确认设备为 OPPO Pad Mini (OPD2515) 且使用的是 GBL Fastboot（product=canoe）
+        - label: 我已确认附件为自动脱敏后的诊断包（未包含个人密码或敏感隐私）

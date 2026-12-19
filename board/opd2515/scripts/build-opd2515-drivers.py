@@ -1203,6 +1203,22 @@ bt_c_src = KITS / 'Opd2515Bluetooth.c'
 battery_src = KITS / 'Opd2515Battery.cpp'
 thermal_power_src = KITS / 'Opd2515ThermalPower.cpp'
 hwmon_src = KITS / 'Opd2515HwMon.cpp'
+try:
+    _repo_dir = Path(__file__).resolve().parents[3]
+    OPD_BUILD_SHA = subprocess.check_output(
+        ['git', '-C', str(_repo_dir), 'rev-parse', '--short=8', 'HEAD'],
+        stderr=subprocess.DEVNULL, text=True, timeout=5
+    ).strip() or 'unknown'
+    try:
+        OPD_BUILD_RELEASE = subprocess.check_output(
+            ['git', '-C', str(_repo_dir), 'describe', '--tags', '--abbrev=0'],
+            stderr=subprocess.DEVNULL, text=True, timeout=5
+        ).strip() or 'v0.2.3'
+    except Exception:
+        OPD_BUILD_RELEASE = 'v0.2.3'
+except Exception:
+    OPD_BUILD_SHA = 'unknown'
+    OPD_BUILD_RELEASE = 'v0.2.3'
 vfs_fw_src = KITS / 'Opd2515VfsFw.c'
 video_probe_src = KITS / 'Opd2515VideoProbe.cpp'
 sensors_src = KITS / 'Opd2515Sensors.cpp'
@@ -1277,7 +1293,9 @@ board_tasks += [
     (compile_cpp, thermal_power_src, BOARD_OUT / 'Opd2515ThermalPower.o',
      ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, hwmon_src, BOARD_OUT / 'Opd2515HwMon.o',
-     ('-I', str(KITS), '-mgeneral-regs-only'), True),
+     ('-I', str(KITS), '-mgeneral-regs-only',
+      f'-DOPD2515_BUILD_SHA="{OPD_BUILD_SHA}"',
+      f'-DOPD2515_BUILD_RELEASE="{OPD_BUILD_RELEASE}"'), True),
     (compile_bsd_c, vfs_fw_src, BOARD_OUT / 'Opd2515VfsFw.o',
      ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, video_probe_src, BOARD_OUT / 'Opd2515VideoProbe.o', iris_cpp_incs, True),

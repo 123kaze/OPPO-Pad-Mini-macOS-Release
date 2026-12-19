@@ -63,7 +63,25 @@ enum EvCode : uint32_t {
     kEvLinkChanged     = 4,
     kEvAssocDone       = 9,
     kEvScanDone        = 10,
+    kEvScanCacheUpdated = 15, // APPLE80211_M_SCAN_CACHE_UPDATED on 26C5035r
     kEvDriverAvailable = 55,
+};
+
+// A completion alone does not say whether any BSS was refreshed. Access
+// under the Wi-Fi lock. Cached replies never begin a firmware scan.
+struct ScanCacheRefresh {
+    uint32_t id;
+    bool changed;
+
+    void begin(uint32_t scanId) { id = scanId; changed = false; }
+    void noteBss() { if (id) changed = true; }
+    void cancel() { begin(0); }
+    bool finish(uint32_t scanId, bool success) {
+        if (!id || id != scanId) return false;
+        const bool publish = success && changed;
+        cancel();
+        return publish;
+    }
 };
 
 enum AssocResultCode : int32_t {
@@ -311,6 +329,57 @@ constexpr uint32_t kScanMultChansOff         = 0x214u;
 constexpr uint32_t kScanChanEntrySz          = 12u;
 constexpr uint32_t kScanMaxChansRead         = 128u;
 constexpr uint32_t kScanMaxFreqs             = 64u;
+
+constexpr uint32_t kDefaultScanFreqCount = 38u;
+static const uint32_t kDefaultScanFreqs[kDefaultScanFreqCount] = {
+    2412u, 2417u, 2422u, 2427u, 2432u, 2437u, 2442u, 2447u, 2452u, 2457u, 2462u, 2467u, 2472u,
+    5180u, 5200u, 5220u, 5240u,
+    5260u, 5280u, 5300u, 5320u,
+    5500u, 5520u, 5540u, 5560u, 5580u, 5600u, 5620u, 5640u, 5660u, 5680u, 5700u, 5720u,
+    5745u, 5765u, 5785u, 5805u, 5825u,
+};
+
+// A single channel sweep is not evidence that the whole band was scanned.
+// Accessed under the Wi-Fi lock. Only completed wildcard sweeps can satisfy
+// later requests. Keep the existing 20-second limit and use no heap storage.
+struct ScanCoverage {
+    static_assert(kDefaultScanFreqCount <= 64u, "coverage mask size");
+    uint64_t completed[kDefaultScanFreqCount];
+    uint64_t pending;
+
+    static uint64_t bit(uint32_t mhz) {
+        for (uint32_t i = 0; i < kDefaultScanFreqCount; ++i)
+            if (kDefaultScanFreqs[i] == mhz) return 1ULL << i;
+        return 0;
+    }
+    void clear() {
+        memset(completed, 0, sizeof(completed));
+        pending = 0;
+    }
+    void begin(const uint32_t *freqs, uint32_t count, bool wildcard) {
+        pending = 0;
+        if (!wildcard || !freqs || count > kScanMaxFreqs) return;
+        for (uint32_t i = 0; i < count; ++i) pending |= bit(freqs[i]);
+    }
+    void finish(bool successful, uint64_t now) {
+        if (successful) {
+            for (uint32_t i = 0; i < kDefaultScanFreqCount; ++i)
+                if (pending & (1ULL << i)) completed[i] = now;
+        }
+        pending = 0;
+    }
+    bool covers(const uint32_t *freqs, uint32_t count, uint64_t now) const {
+        if (!count) { freqs = kDefaultScanFreqs; count = kDefaultScanFreqCount; }
+        if (!freqs || count > kScanMaxFreqs) return false;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint64_t mask = bit(freqs[i]);
+            if (!mask) return false;
+            const uint64_t seen = completed[__builtin_ctzll(mask)];
+            if (!seen || now < seen || now - seen >= 20000ULL) return false;
+        }
+        return true;
+    }
+};
 
 struct ScanMultipleParsed {
     uint32_t named;

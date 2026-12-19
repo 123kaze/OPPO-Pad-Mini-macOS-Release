@@ -24,6 +24,11 @@ int  opd2515_battery_soccp_get_ro(uint32_t prop);
 int  opd2515_battery_soccp_set(uint32_t prop, int32_t val);
 int  opd2515_battery_req_pdo_ro(void);
 int  opd2515_battery_get_soccp_last(uint32_t prop, int32_t *outVal, int32_t *outRes);
+void opd2515_battery_get_soccp_seqs(uint32_t *outGetSeq, uint32_t *outSetSeq,
+                                    int32_t *outSetRes, uint32_t *outSetLen,
+                                    uint32_t *outPdoSeq);
+void opd2515_battery_get_raw_status(int32_t *outBatStatus, int32_t *outRawUsbType,
+                                    uint32_t *outValidMask);
 int  opd2515_battery_get_pdo_cache(uint32_t outPdos[7], uint32_t *outCount,
                                    uint32_t *outVmax, uint32_t *outImax);
 void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t vbusMv, uint32_t ibusMa);

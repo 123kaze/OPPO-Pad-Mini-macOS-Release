@@ -471,10 +471,10 @@ struct DdrBcmState {
     volatile uint32_t curKbps;
     volatile uint32_t changes;
     int               state;      // -1=unvoted, 0=low(4.8G), 1=high(16.5G)
-    uint32_t          downStreak; // 20ms ticks below high threshold (100 = 2000ms hysteresis)
+    DdrAutoState      autoSt;
 };
 
-static DdrBcmState gDdr = { false, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0 };
+static DdrBcmState gDdr = { false, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, { -1, 0u, 0u } };
 
 __attribute__((noinline))
 static bool ddrEnsureProbed() {
@@ -611,13 +611,16 @@ static void govInitDomains() {
         uint32_t ceilFloor = scmiLevelAtLeastKhz(ds.levels, ds.numLevels, kThermalCeilFloorKhz);
         gGov.tcap[d].init(topS, ceilFloor);
 
-        gGov.cfg[d].headroomPct       = 145u;
-        gGov.cfg[d].uiFloorIdx        = scmiLevelAtLeastKhz(ds.levels, ds.numLevels, 1651200u);
-        gGov.cfg[d].yieldFloorIdx     = scmiLevelAtLeastKhz(ds.levels, ds.numLevels, 1267200u);
-        gGov.cfg[d].topSustainedIdx   = topS;
-        gGov.cfg[d].maxBoostIdx       = (ds.numLevels > 0u) ? (ds.numLevels - 1u) : 0u;
-        gGov.cfg[d].allowBoost        = (d == 1u); // Prime 3.53-3.80 GHz boost
-        gGov.cfg[d].boostMaxTempDeciC = 750;       // < 75.0 C
+        gGov.cfg[d].headroomPct         = 145u;
+        gGov.cfg[d].uiFloorIdx          = scmiLevelAtLeastKhz(ds.levels, ds.numLevels, 1651200u);
+        gGov.cfg[d].yieldFloorIdx       = scmiLevelAtLeastKhz(ds.levels, ds.numLevels, 1267200u);
+        gGov.cfg[d].topSustainedIdx     = topS;
+        gGov.cfg[d].maxBoostIdx         = (ds.numLevels > 0u) ? (ds.numLevels - 1u) : 0u;
+        gGov.cfg[d].allowBoost          = (d == 1u); // Prime 3.53-3.80 GHz boost
+        gGov.cfg[d].boostMaxTempDeciC   = 750;       // < 75.0 C
+        gGov.cfg[d].nonTouchSmooth      = false;     // T-4.3 hot-toggle (`freq smooth on|off`), default OFF
+        gGov.cfg[d].nonTouchHeadroomPct = 125u;
+        gGov.cfg[d].nonTouchMaxUpStep   = 2u;
 
         uint32_t curIdx = 0u;
         for (uint32_t i = 0; i < ds.numLevels; ++i) {
@@ -789,24 +792,21 @@ static void govTickOnce() {
                 }
             }
         }
-        // 3b. Stage 7B.4 DDR/LLCC bandwidth coupling (default OFF; active only when `ddr auto on`)
-        // Uses 2000 ms down-hysteresis (100 ticks) and always keeps AB=IB >= 4.8 GB/s floor so
-        // 120Hz DPU scanout + UFS DMA never starve or oscillate on 20 ms ticks.
+        // 3b. Stage 7B.4 / T-4.2 DDR/LLCC bandwidth coupling (default OFF; active when `ddr auto on`)
+        // Uses leaky-bucket hysteresis + GPU busy coupling (`ddrAutoStep`) so single-tick macOS
+        // background daemons do not pin DDR at 16.5 GB/s during lit 120Hz idle, while touch (`uiActive`)
+        // boosts immediately to 16.5 GB/s and safe floor stays >= 4.8 GB/s AB=IB (0 APFS mismatch).
         if (__atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) != 0u) {
-            const bool wantHigh = uiActive || busiest[0] >= 700u || busiest[1] >= 700u;
-            int wantState = gDdr.state;
-            if (wantHigh) {
-                gDdr.downStreak = 0u;
-                wantState = 1;
-            } else if (gDdr.state != 0) {
-                if (++gDdr.downStreak >= 100u) {
-                    wantState = 0;
-                }
-            }
-            if (wantState >= 0 && wantState != gDdr.state) {
-                const uint32_t targetKbps = (wantState == 1) ? 16500000u : 4800000u;
+            Opd2515GpuTelemetry gt = {};
+            opd2515_gpu_get_telemetry(&gt);
+            static constexpr DdrAutoConfig kDdrCfg = {};
+            const uint32_t targetKbps = ddrAutoStep(kDdrCfg, gDdr.autoSt, uiActive,
+                                                    busiest[0], busiest[1], gt.busyPct);
+            if (targetKbps != 0u) {
                 if (ddrVoteKbps(targetKbps, true, true) == 0) {
-                    gDdr.state = wantState;
+                    const int8_t ns = (targetKbps >= kDdrCfg.highKbps) ? 1 : 0;
+                    gDdr.autoSt.state = ns;
+                    gDdr.state = ns;
                 }
             }
         }
@@ -1374,14 +1374,24 @@ static void stage7Worker(void *, wait_result_t) {
         sm8845_usbcon_printf("\r\n[ddr] vote kbps=%u (AB=IB) rc=%d\r\n", a0, rc);
         break;
     }
-    case kCmdDdrAutoOn:
-        sm8845_usbcon_printf(
-            "\r\n[ddr] auto REFUSED: SM8845P MC0/SH0 kept read-only (ddr status) — low-BW vote without CN0/SN0 ICC causes APFS hash mismatch\r\n");
+    case kCmdDdrAutoOn: {
+        const uint32_t swaps = __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE);
+        if (swaps == 0u || !ddrEnsureProbed()) {
+            sm8845_usbcon_printf("\r\n[ddr] auto REFUSED (need SwapEnd>0 cur=%u and MC0/SH0 probed)\r\n", swaps);
+            dumpDdrStatus();
+            break;
+        }
+        gDdr.state = -1;
+        gDdr.autoSt = { -1, 0u, 0u };
+        __atomic_store_n(&gDdr.autoOn, 1u, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[ddr] auto ON (4.8G <-> 16.5G AB=IB, SH0>=4.512G safe floor, leaky 96ms up / 480ms down)\r\n");
         dumpDdrStatus();
         break;
+    }
     case kCmdDdrAutoOff:
         __atomic_store_n(&gDdr.autoOn, 0u, __ATOMIC_RELEASE);
         gDdr.state = -1;
+        gDdr.autoSt = { -1, 0u, 0u };
         dumpDdrStatus();
         break;
     case kCmdSysTraceStart: {
@@ -1645,6 +1655,24 @@ static int parseStage7Cmd(const char *line) {
         }
         sm8845_usbcon_printf("\r\n[freq] headroom=%u%% (105..160%%)\r\n",
                              __atomic_load_n(&gGov.cfg[0].headroomPct, __ATOMIC_ACQUIRE));
+        return 1;
+    }
+    if (strncmp(line, "freq smooth", 11) == 0 && (line[11] == '\0' || line[11] == ' ')) {
+        const char *p = line + 11;
+        while (*p == ' ') p++;
+        if (strcmp(p, "on") == 0 || strcmp(p, "1") == 0) {
+            for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
+                gGov.cfg[d].nonTouchSmooth = true;
+            }
+        } else if (strcmp(p, "off") == 0 || strcmp(p, "0") == 0) {
+            for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
+                gGov.cfg[d].nonTouchSmooth = false;
+            }
+        }
+        sm8845_usbcon_printf("\r\n[freq] smooth=%u (nt_headroom=%u%% nt_max_step=%u; touch uiActive unchanged)\r\n",
+                             gGov.cfg[0].nonTouchSmooth ? 1u : 0u,
+                             gGov.cfg[0].nonTouchHeadroomPct,
+                             gGov.cfg[0].nonTouchMaxUpStep);
         return 1;
     }
     if (strncmp(line, "bench ", 6) == 0) {

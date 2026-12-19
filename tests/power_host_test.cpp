@@ -262,6 +262,36 @@ static void testCpuGovernorAndBoost() {
     assert(cpuGovStep(lvls, 25u, cfg, st, 50u, 500, 20u, 20u, 1u, true, false) == 5u);
     st.curIdx = 0u;
     assert(cpuGovStep(lvls, 25u, cfg, st, 50u, 500, 20u, 20u, 2u, true, false) == 0u);
+
+    // 10. Phase 4 T-4.3 non-touch smooth ramp (`nonTouchSmooth=true`):
+    //     - Touch/HID (`uiActive=true`) stays 100% unchanged (immediate UI floor & 3.80 GHz boost).
+    //     - Non-touch (`uiActive=false`) suppresses 1-tick 2x jump / uiFloor / 3.80 GHz turbo,
+    //       uses 125% headroom, and caps upward climb to +2 OPP/tick while still reaching topSustained.
+    CpuGovConfig smCfg = cfg;
+    smCfg.headroomPct = 145u;
+    smCfg.nonTouchSmooth = true;
+    smCfg.nonTouchHeadroomPct = 125u;
+    smCfg.nonTouchMaxUpStep = 2u;
+    smCfg.allowBoost = true;
+
+    // Touch active: still snaps to UI floor from 384 MHz idle and still unlocks 3.80 GHz boost at 89% busy!
+    st.curIdx = 0u;
+    assert(cpuGovStep(lvls, 25u, smCfg, st, 50u, 500, 20u, 20u, 0u, true, false) == smCfg.uiFloorIdx);
+    assert(cpuGovStep(lvls, 25u, smCfg, st, 890u, 550, 20u, 20u, 0u, true, false) == 24u);
+
+    // Non-touch: single 78% tick from 384 MHz (idx 0) climbs <= +2 levels (does NOT snap to uiFloor idx 7!)
+    st.curIdx = 0u;
+    uint32_t s1 = cpuGovStep(lvls, 25u, smCfg, st, 780u, 500, 20u, 20u, 0u, false, false);
+    assert(s1 <= 2u && s1 < smCfg.uiFloorIdx);
+
+    // Non-touch: sustained 95% load smoothly climbs to topSustainedIdx (20), NEVER jumping to boost (24)
+    for (int t = 0; t < 20; ++t) {
+        uint32_t prev = st.curIdx;
+        uint32_t nxt = cpuGovStep(lvls, 25u, smCfg, st, 950u, 550, 20u, 20u, 0u, false, false);
+        assert(nxt <= prev + 2u);
+        assert(nxt <= 20u);
+    }
+    assert(st.curIdx == 20u);
 }
 
 static void testGpuDcvs() {
@@ -357,6 +387,78 @@ static void testChgSuspendGuardrails() {
     assert(rd32(8) == 0x300u && rd32(16) == 5u && rd32(20) == 0xffffffffu);
 }
 
+static void testAdrenoPhase4HfiAndAbq() {
+    // 1. HFI v5 4-word ACK vs 3-word ACK error extraction
+    assert(hfiAckErrorCode(3u, 0u, 0xdeadbeefu) == 0u);
+    assert(hfiAckErrorCode(3u, 3u, 0u) == 3u);
+    assert(hfiAckErrorCode(4u, 0xffffffffu, 0u) == 0u);  // v5 SET_VALUE ret=-1, err=0 -> OK
+    assert(hfiAckErrorCode(4u, 0u, 6u) == 6u);           // v5 err=EINVAL
+
+    // 2. T-4.1a HFI_H2F_MSG_ACD (69 dwords = 276 B) from OPD2515 17-OPP live.dts table
+    static constexpr uint32_t kAcd17[17] = {
+        0xc82f5ffdu, 0xc82f5ffdu, 0xc8295ffdu, 0xc8295ffdu, 0xc02b5ffdu,
+        0x882f5ffdu, 0x882f5ffdu, 0x882e5ffdu, 0x882d5ffdu, 0x882c5ffdu,
+        0xa82b5ffdu, 0xa82b5ffdu, 0x882b5ffdu, 0xa82a5ffdu, 0x882a5ffdu,
+        0xa8295ffdu, 0x88295ffdu,
+    };
+    uint32_t msg[kHfiMsgAcdWords];
+    for (uint32_t i = 0; i < kHfiMsgAcdWords; ++i) msg[i] = 0x55555555u;
+    const uint32_t n = buildAdrenoAcdTableMsg(msg, kAcd17, 17u);
+    assert(n == 17u);
+    assert(msg[0] == 0u);
+    assert(msg[1] == 1u);          // version = 1
+    assert(msg[2] == 0x0003fffeu); // bits 1..17 set, bit 0 clear
+    assert(msg[3] == 1u);          // stride = 1
+    assert(msg[4] == 17u);         // num_levels = 17
+    for (uint32_t i = 0; i < 17u; ++i) assert(msg[5u + i] == kAcd17[i]);
+    for (uint32_t i = 17u; i < 64u; ++i) assert(msg[5u + i] == 0u);
+
+    // 3. T-4.1c GMU Quantized AB (msm_kgsl.ko adreno_gmu_bus_ab_quantize 0x3ad4 exact vectors)
+    assert(adrenoGmuBusAbQuantize(0xffffu) == 0xffff0000u);       // NO_CHANGE
+    assert(adrenoGmuBusAbQuantize(0u) == 0x00000100u);            // explicit 0 AB (bit 8 = 1)
+    assert(adrenoGmuBusAbQuantize(1u) == 0x00010100u);            // tiny non-zero clamps up to q=1
+    assert(adrenoGmuBusAbQuantize(74687u) == 0xfffe0100u);        // >= max_ab_mbps clamps to 0xfffe
+    // OPD2515 OPP 1 (IB=2,136,718 -> ab=534 -> q=0x01d4), OPP 5 (6,074,218 -> 1518 -> q=0x0533), OPP 17 (18,671,875 -> 4667 -> q=0x0fff)
+    assert(adrenoGmuBwVoteWord(1u, 2136718u, false, true) == ((0x01d4u << 16) | 0x100u | 1u));
+    assert(adrenoGmuBwVoteWord(3u, 6074218u, false, true) == ((0x0533u << 16) | 0x100u | 3u));
+    assert(adrenoGmuBwVoteWord(7u, 18671875u, false, true) == ((0x0fffu << 16) | 0x100u | 7u));
+    // minBw=true -> bwIdx=0, q=0, AB_VALID=1; abqEnable=false -> raw bwIdx only
+    assert(adrenoGmuBwVoteWord(3u, 6074218u, true, true) == 0x00000100u);
+    assert(adrenoGmuBwVoteWord(3u, 6074218u, false, false) == 3u);
+    assert(adrenoGmuBwVoteWord(3u, 6074218u, true, false) == 0u);
+
+    // 4. T-4.2 safe lit-120Hz ddrAutoStep() leaky-bucket hysteresis
+    DdrAutoConfig dcfg{};
+    DdrAutoState dst{};
+    // First idle tick enters safe 4.8 GB/s floor immediately
+    uint32_t vote = ddrAutoStep(dcfg, dst, false, 150u, 50u, 0u);
+    assert(vote == 4800000u);
+    dst.state = 0;
+    // Brief single-tick daemon burst (3 ticks < 8) must NOT upshift to 16.5 GB/s
+    for (int i = 0; i < 3; ++i) {
+        assert(ddrAutoStep(dcfg, dst, false, 900u, 0u, 0u) == 0u);
+    }
+    // Quiet tick clears upStreak
+    assert(ddrAutoStep(dcfg, dst, false, 100u, 0u, 0u) == 0u && dst.upStreak == 0u);
+    // Touch/UI immediately boosts to 16.5 GB/s on tick 1
+    assert(ddrAutoStep(dcfg, dst, true, 50u, 0u, 0u) == 16500000u);
+    dst.state = 1;
+    // Sustained idle with periodic 1-tick background spikes still converges down to 4.8 GB/s!
+    uint32_t downVote = 0u;
+    for (int i = 0; i < 60; ++i) {
+        bool spike = (i % 15 == 7); // 1-tick daemon hiccup every ~180ms
+        uint32_t v = ddrAutoStep(dcfg, dst, false, spike ? 850u : 120u, 0u, 0u);
+        if (v != 0u) { downVote = v; dst.state = 0; break; }
+    }
+    assert(downVote == 4800000u && dst.state == 0);
+    // Sustained GPU busy >= 35% for 8 ticks upshifts to 16.5 GB/s
+    uint32_t gpuUp = 0u;
+    for (int i = 0; i < 8; ++i) {
+        gpuUp = ddrAutoStep(dcfg, dst, false, 100u, 0u, 60u);
+    }
+    assert(gpuUp == 16500000u);
+}
+
 int main() {
     testTsensV2();
     testScmiPerf();
@@ -366,6 +468,7 @@ int main() {
     testGpuDcvs();
     testDdrBcmVoting();
     testChgSuspendGuardrails();
-    std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + CPU Gov 7B.2 + GPU DCVS 7C.2 + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
+    testAdrenoPhase4HfiAndAbq();
+    std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
     return 0;
 }

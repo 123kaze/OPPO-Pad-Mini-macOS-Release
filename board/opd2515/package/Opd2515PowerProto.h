@@ -582,13 +582,16 @@ struct ThermalDomainCap {
 // 6. Stage 7B.2 CPU Dynamic Governor (20 ms tick + UI Floor + 3.80 GHz Boost)
 // ============================================================================
 struct CpuGovConfig {
-    uint32_t headroomPct;      // default 125 (%)
-    uint32_t uiFloorIdx;       // UI touch/swap floor level index
-    uint32_t yieldFloorIdx;    // max UI floor at pressure == 1 (~1996 MHz)
-    uint32_t topSustainedIdx;  // highest non-boost level index
-    uint32_t maxBoostIdx;      // highest level index (numLevels - 1)
-    bool     allowBoost;       // true for Prime (dom1) turbo up to 3.80 GHz
-    int32_t  boostMaxTempDeciC;// max die temp for Prime boost (750 = 75.0 C)
+    uint32_t headroomPct;         // default 125 (%) [active/touch 145%]
+    uint32_t uiFloorIdx;          // UI touch/swap floor level index
+    uint32_t yieldFloorIdx;       // max UI floor at pressure == 1 (~1996 MHz)
+    uint32_t topSustainedIdx;     // highest non-boost level index
+    uint32_t maxBoostIdx;         // highest level index (numLevels - 1)
+    bool     allowBoost;          // true for Prime (dom1) turbo up to 3.80 GHz
+    int32_t  boostMaxTempDeciC;   // max die temp for Prime boost (750 = 75.0 C)
+    bool     nonTouchSmooth;      // Phase 4 T-4.3: gentle non-touch ramp (default false; touch uiActive unchanged)
+    uint32_t nonTouchHeadroomPct; // non-touch headroom when nonTouchSmooth=true (default 125%)
+    uint32_t nonTouchMaxUpStep;   // max non-touch upward OPP step/tick when nonTouchSmooth=true (default 2)
 };
 
 struct CpuGovDomainState {
@@ -613,9 +616,13 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
     if (shellCapIdx < lim)    lim = shellCapIdx;
     if (shutdownLatched)      lim = 0u;
 
-    // Prime 3.53-3.80 GHz Boost: allowed when cool, uncapped, pressure==0, burst (>82% busy)
+    const bool smooth = cfg.nonTouchSmooth && !uiActive;
+
+    // Prime 3.53-3.80 GHz Boost: allowed when cool, uncapped, pressure==0, burst (>82% busy).
+    // When nonTouchSmooth is active without touch/HID, stay within sustained ceiling (3436 MHz)
+    // to prevent single-tick 3.80 GHz spikes; touch/HID (uiActive) retains full 3.80 GHz boost.
     bool inBoost = false;
-    if (cfg.allowBoost && !shutdownLatched && pressure == 0u &&
+    if (cfg.allowBoost && !smooth && !shutdownLatched && pressure == 0u &&
         lim == cfg.topSustainedIdx && cfg.maxBoostIdx > lim &&
         busyPm > 820u && domTempDeciC > kTsensInvalidDeciC && domTempDeciC < cfg.boostMaxTempDeciC) {
         lim = (cfg.maxBoostIdx <= maxIdx) ? cfg.maxBoostIdx : maxIdx;
@@ -625,10 +632,14 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
 
     const uint32_t curIdx = (st.curIdx <= maxIdx) ? st.curIdx : 0u;
     const uint64_t curKhz = levels[curIdx].khz;
-    uint64_t wantKhz = (curKhz * static_cast<uint64_t>(busyPm) * static_cast<uint64_t>(cfg.headroomPct)) / 100000ULL;
+    const uint32_t effHeadroom =
+        (smooth && cfg.nonTouchHeadroomPct >= 105u && cfg.nonTouchHeadroomPct <= 160u)
+            ? cfg.nonTouchHeadroomPct
+            : cfg.headroomPct;
+    uint64_t wantKhz = (curKhz * static_cast<uint64_t>(busyPm) * static_cast<uint64_t>(effHeadroom)) / 100000ULL;
     // Fast burst ramp: at >=75% busy (cold launch, dyld/cs-lazy, HEIC decode), jump at least 2x
-    // instead of creeping 1 OPP step per tick out of 384 MHz idle.
-    if (busyPm >= 750u && wantKhz < curKhz * 2ULL) {
+    // instead of creeping 1 OPP step per tick out of 384 MHz idle (suppressed when nonTouchSmooth).
+    if (!smooth && busyPm >= 750u && wantKhz < curKhz * 2ULL) {
         wantKhz = curKhz * 2ULL;
     }
 
@@ -642,7 +653,7 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
 
     // UI Floor Boost (touch / display swap / HID key) OR heavy burst launch floor (>=75% busy),
     // yielding under thermal pressure. Eliminates the 384 MHz -> 2.19 GHz multi-tick cold-start lag.
-    if ((uiActive || busyPm >= 750u) && cfg.uiFloorIdx > 0u && pressure < 2u && !shutdownLatched) {
+    if ((uiActive || (!smooth && busyPm >= 750u)) && cfg.uiFloorIdx > 0u && pressure < 2u && !shutdownLatched) {
         uint32_t f = (cfg.uiFloorIdx < lim) ? cfg.uiFloorIdx : lim;
         if (pressure == 1u && f > cfg.yieldFloorIdx) f = cfg.yieldFloorIdx;
         if (next < f) {
@@ -652,6 +663,11 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
     }
 
     if (next > lim) next = lim;
+
+    // Non-touch smooth upward slew cap (touch uiActive always bypasses this).
+    if (smooth && cfg.nonTouchMaxUpStep > 0u && next > curIdx + cfg.nonTouchMaxUpStep) {
+        next = curIdx + cfg.nonTouchMaxUpStep;
+    }
 
     // Slew-rate guard above 80 C: never jump more than +2 levels in a single 20 ms tick
     if (domTempDeciC > kThermalRiseGuardDeciC && next > curIdx + kThermalRiseMaxStep) {
@@ -867,6 +883,150 @@ inline void buildSoccpPropSetPkt(uint8_t out[24], uint32_t prop, int32_t val) {
         out[i * 4u + 2u] = static_cast<uint8_t>(words[i] >> 16);
         out[i * 4u + 3u] = static_cast<uint8_t>(words[i] >> 24);
     }
+}
+
+// ============================================================================
+// 10. Phase 4 Adreno 829 (gen80900) GMU HFI ACD & Quantized AB Helpers
+//     Verified instruction-for-instruction against OPD2515 msm_kgsl.ko & gen80900_gmu.bin:
+//       - HFI_FEATURE_ACD (0x0c): gen8_hfi_send_acd_feature_ctrl (0x5bfa4)
+//       - HFI v5 4-word ACK: gen8_hfi_send_generic_req_v5 (0x5b3d8)
+//       - GMU Quantized AB: adreno_gmu_bus_ab_quantize (0x3ad4), kgsl_bus_update (0x901f8)
+// ============================================================================
+constexpr uint32_t kHfiMsgIdAcd             = 7u;
+constexpr uint32_t kHfiMsgIdFeatureCtrl     = 11u;
+constexpr uint32_t kHfiMsgIdSetValue        = 13u;
+constexpr uint32_t kHfiFeatureAcd           = 0x0cu;
+constexpr uint32_t kHfiAcdSetValType        = 0x70u; // 112
+constexpr uint32_t kHfiAcdSetValSubtype     = 0x2cu; // 44
+constexpr uint32_t kHfiMsgAcdWords          = 69u;   // 5 header/meta + 64 data words = 276 B
+constexpr uint32_t kAdrenoGen8MaxDdrIbKbps  = 18671875u; // live.dts:15959 qcom,bus-table-ddr max
+constexpr uint32_t kAdrenoGen8DdrAbScale    = 4u;        // adreno_gpu_core_gen8_9_0 + 0x50
+
+// Extract HFI ACK error code: v5 4-word ACKs (FEATURE_CTRL/SET_VALUE) place err_code in m[3]
+// and ret_val in m[2]; 3-word ACKs (PERF_TABLE/BW_TABLE/ACD) place err_code in m[2].
+inline uint32_t hfiAckErrorCode(uint32_t words, uint32_t m2, uint32_t m3) {
+    return (words >= 4u) ? m3 : m2;
+}
+
+// Pack HFI_H2F_MSG_ACD (id=7, 69 dwords = 276 B) from ascending-frequency qcom,acd-level array.
+// Matches gen8_gmu_probe (0x57b48): OPP index i (0..count-1) maps to GMU perf index i+1 -> BIT(i+1).
+inline uint32_t buildAdrenoAcdTableMsg(uint32_t out[kHfiMsgAcdWords],
+                                       const uint32_t *acdLevels, uint32_t count) {
+    for (uint32_t i = 0u; i < kHfiMsgAcdWords; ++i) out[i] = 0u;
+    if (!acdLevels || count == 0u) return 0u;
+    if (count > 31u) count = 31u; // enable_by_level uses bits 1..31
+    uint32_t mask = 0u;
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (acdLevels[i] != 0u) {
+            mask |= (2u << i); // BIT(i + 1)
+            out[5u + n] = acdLevels[i];
+            n++;
+        }
+    }
+    out[1] = 1u;   // version
+    out[2] = mask; // enable_by_level (0x0003fffe for 17 OPPs)
+    out[3] = 1u;   // stride
+    out[4] = n;    // num_levels
+    return n;
+}
+
+// Exact match for msm_kgsl.ko adreno_gmu_bus_ab_quantize (0x3ad4..0x3b5c).
+// Returns bits[31:16]=quantized_ab | bit8(AB_VALID=0x100), or 0xffff0000 for NO_CHANGE.
+inline uint32_t adrenoGmuBusAbQuantize(uint32_t abMbps,
+                                       uint32_t maxDdrIbKbps = kAdrenoGen8MaxDdrIbKbps,
+                                       uint32_t abScale = kAdrenoGen8DdrAbScale) {
+    if (abMbps == 0xffffu || maxDdrIbKbps == 0u || abScale == 0u) {
+        return 0xffff0000u;
+    }
+    const uint64_t maxAbKbps = static_cast<uint64_t>(abScale) * static_cast<uint64_t>(maxDdrIbKbps);
+    const uint64_t maxAbMbps = maxAbKbps / 1000ULL;
+    uint32_t q = 0u;
+    if (abMbps >= maxAbMbps) {
+        q = 0xfffeu;
+    } else {
+        q = static_cast<uint32_t>((static_cast<uint64_t>(abMbps) * 65536000ULL) / maxAbKbps) & 0xffffu;
+    }
+    if (q == 0u && abMbps != 0u) {
+        q = 1u;
+    }
+    return (q << 16) | 0x100u;
+}
+
+// Build HFI_H2F_MSG_GX_BW_PERF_VOTE word[3].
+// When abqEnable=true: active uses stock kgsl_bus_update (0x901f8) ab_mbps = ibKbps / 4000;
+// minBw / bwIdx==0 votes explicit zero AB (0x00000100).
+inline uint32_t adrenoGmuBwVoteWord(uint32_t bwIdx, uint32_t ibKbps, bool minBw, bool abqEnable,
+                                    uint32_t maxDdrIbKbps = kAdrenoGen8MaxDdrIbKbps) {
+    const uint32_t idx = minBw ? 0u : (bwIdx & 0xffu);
+    if (!abqEnable) return idx;
+    if (idx == 0u) return 0x00000100u; // explicit q=0, AB_VALID=1
+    const uint32_t abMbps = ibKbps / 4000u;
+    return idx | adrenoGmuBusAbQuantize(abMbps, maxDdrIbKbps);
+}
+
+// ============================================================================
+// 11. Phase 4 T-4.2 Safe Lit-120Hz DDR/LLCC Auto-Scaling State Machine (12ms tick)
+//     - Touch/UI (`uiActive`) immediately boosts to 16.5 GB/s AB=IB (0ms latency).
+//     - Non-touch heavy load (`busiest >= 75%` or `gpuBusyPct >= 35%`) requires
+//       `upStreakTicks` (8 * 12ms = 96ms) consecutive ticks so single-tick macOS
+//       background daemons (`dasd`/`egressd`) do NOT pin DDR at 16.5 GB/s during idle.
+//     - Downshift uses leaky-bucket cooldown (`downStreakTicks=40` = 480ms quiet;
+//       brief <96ms non-UI spikes decay by 2 instead of resetting to 0) to guarantee
+//       convergence to the safe 4.8 GB/s AB=IB floor (`SH0 >= 4,512,000` -> 0 APFS err).
+// ============================================================================
+struct DdrAutoConfig {
+    uint16_t upBusyPermille  = 750u;
+    uint8_t  upGpuBusyPct    = 35u;
+    uint8_t  upStreakTicks   = 8u;
+    uint8_t  downStreakTicks = 40u;
+    uint32_t lowKbps         = 4800000u;
+    uint32_t highKbps        = 16500000u;
+};
+
+struct DdrAutoState {
+    int8_t   state      = -1; // -1=uninit, 0=low(4.8G), 1=high(16.5G)
+    uint16_t upStreak   = 0u;
+    uint16_t downStreak = 0u;
+};
+
+inline uint32_t ddrAutoStep(const DdrAutoConfig &cfg,
+                            DdrAutoState &st,
+                            bool uiActive,
+                            uint32_t busiestPerf,
+                            uint32_t busiestPrime,
+                            uint32_t gpuBusyPct) {
+    const bool heavy = (busiestPerf >= cfg.upBusyPermille) ||
+                       (busiestPrime >= cfg.upBusyPermille) ||
+                       (gpuBusyPct >= cfg.upGpuBusyPct);
+    int8_t want = st.state;
+    if (uiActive) {
+        st.upStreak = cfg.upStreakTicks;
+        st.downStreak = 0u;
+        want = 1;
+    } else if (heavy) {
+        if (st.upStreak < cfg.upStreakTicks) ++st.upStreak;
+        if (st.upStreak >= cfg.upStreakTicks) {
+            st.downStreak = 0u;
+            want = 1;
+        } else {
+            st.downStreak = (st.downStreak > 2u) ? static_cast<uint16_t>(st.downStreak - 2u) : 0u;
+        }
+    } else {
+        st.upStreak = 0u;
+        if (st.state < 0) {
+            want = 0;
+        } else if (st.state != 0) {
+            if (++st.downStreak >= cfg.downStreakTicks) {
+                st.downStreak = 0u;
+                want = 0;
+            }
+        }
+    }
+    if (want >= 0 && want != st.state) {
+        return (want == 1) ? cfg.highKbps : cfg.lowKbps;
+    }
+    return 0u;
 }
 
 } // namespace opd2515_power

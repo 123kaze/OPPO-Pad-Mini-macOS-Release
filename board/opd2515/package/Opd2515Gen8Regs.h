@@ -47,11 +47,14 @@ constexpr uint32_t CP_PERFCTR_CP_SEL_BASE             = 0x008d0;
 constexpr uint32_t UCHE_WRITE_THRU_BASE               = 0x00e06;
 constexpr uint32_t UCHE_TRAP_BASE                     = 0x00e08;
 constexpr uint32_t UCHE_CLIENT_PF                     = 0x00e11;
+constexpr uint32_t UCHE_GBIF_GX_CONFIG                = 0x00e12;
 constexpr uint32_t UCHE_CCHE_WRITE_THRU_BASE          = 0x00f04;
 constexpr uint32_t UCHE_CCHE_TRAP_BASE                = 0x00f06;
 constexpr uint32_t UCHE_CCHE_GC_GMEM_RANGE_MIN        = 0x00f08;
 
 constexpr uint32_t GBIF_CX_CONFIG                     = 0x03c00;
+constexpr uint32_t GBIF_SCACHE_CNTL0                  = 0x03c01;
+constexpr uint32_t GBIF_SCACHE_CNTL1                  = 0x03c02;
 constexpr uint32_t GBIF_QSB_SIDE0                     = 0x03c03;
 constexpr uint32_t GBIF_HALT                          = 0x03c45;
 constexpr uint32_t GBIF_HALT_ACK                      = 0x03c46;

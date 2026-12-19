@@ -425,10 +425,10 @@ inline uint8_t shellGearPressure(int32_t gear) {
     return 0u;                 // Nominal
 }
 
-// Generic hysteresis pressure step (0..3) for die temperature
+// Generic hysteresis pressure step (0..3) for die temperature (75/88/98 C, 5 C hyst)
 inline uint8_t diePressureStep(int32_t dieDeciC, uint8_t curLevel) {
-    static constexpr int32_t kTrip[3] = { 900, 1050, 1120 };
-    static constexpr int32_t kHyst[3] = {  50,   50,   50 };
+    static constexpr int32_t kTrip[3] = { 750, 880, 980 };
+    static constexpr int32_t kHyst[3] = {  50,  50,  50 };
     if (dieDeciC <= kTsensInvalidDeciC) return curLevel;
     uint8_t crossed = 0u;
     for (uint8_t t = 0u; t < 3u; ++t) {
@@ -763,8 +763,8 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
         want = st.idleOpp; // Drop to 195 MHz after 80 ms idle
     }
 
-    // UI Floor Boost during touch/swap (yields at pressure >= 3)
-    if (uiActive && pressure < 3u && want < st.uiFloorOpp) {
+    // UI Floor Boost during touch/fast-swap (yields at pressure >= 2)
+    if (uiActive && pressure < 2u && want < st.uiFloorOpp) {
         want = st.uiFloorOpp;
     }
 

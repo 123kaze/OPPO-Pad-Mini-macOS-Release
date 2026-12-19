@@ -124,6 +124,8 @@ bool opd2515_wifi_teardown_pending(void);
 int  opd2515_wifi_tx_eth(const uint8_t *frame, uint32_t len);
 void opd2515_wifi_run_cmd(const char *subcmd);
 void opd2515_wifi_reset_state(void);
+bool opd2515_wifi_claim_recovery(void);
+void opd2515_wifi_release_recovery(void);
 void opd2515_wifi_format_diag(char *buf, uint32_t bufCap);
 
 #ifdef __cplusplus

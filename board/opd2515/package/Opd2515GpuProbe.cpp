@@ -43,6 +43,7 @@ uint8_t opd2515_thermal_get_pressure(void);
 int32_t opd2515_thermal_get_gpu_deci(void);
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern volatile uint64_t opd2515_ui_swap_abs;
+extern volatile uint64_t opd2515_ui_fast_swap_abs;
 extern volatile uint64_t opd2515_ui_touch_abs;
 extern volatile uint64_t opd2515_ui_hid_abs;
 
@@ -1608,21 +1609,21 @@ uint32_t          gIfpcLastFence   = 0u;
 
 static bool gpuIsUiActive(uint64_t nowAbs) {
     if (opd2515_buttons_is_screen_off()) return false;
-    const uint64_t swapAbs  = __atomic_load_n(&opd2515_ui_swap_abs, __ATOMIC_ACQUIRE);
-    const uint64_t touchAbs = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
-    const uint64_t hidAbs   = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
+    const uint64_t fastSwapAbs = __atomic_load_n(&opd2515_ui_fast_swap_abs, __ATOMIC_ACQUIRE);
+    const uint64_t touchAbs    = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
+    const uint64_t hidAbs      = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
     uint64_t uiNs = 0ULL;
-    if (swapAbs != 0ULL && nowAbs > swapAbs) {
-        absolutetime_to_nanoseconds(nowAbs - swapAbs, &uiNs);
-        if (uiNs < 200ULL * NSEC_PER_MSEC) return true;
+    if (fastSwapAbs != 0ULL && nowAbs > fastSwapAbs) {
+        absolutetime_to_nanoseconds(nowAbs - fastSwapAbs, &uiNs);
+        if (uiNs < 50ULL * NSEC_PER_MSEC) return true;
     }
     if (touchAbs != 0ULL && nowAbs > touchAbs) {
         absolutetime_to_nanoseconds(nowAbs - touchAbs, &uiNs);
-        if (uiNs < 300ULL * NSEC_PER_MSEC) return true;
+        if (uiNs < 200ULL * NSEC_PER_MSEC) return true;
     }
     if (hidAbs != 0ULL && nowAbs > hidAbs) {
         absolutetime_to_nanoseconds(nowAbs - hidAbs, &uiNs);
-        if (uiNs < 300ULL * NSEC_PER_MSEC) return true;
+        if (uiNs < 200ULL * NSEC_PER_MSEC) return true;
     }
     return false;
 }
@@ -1721,25 +1722,8 @@ void gpuDcvsTick() {
 
     uint64_t nowNs = 0ULL;
     absolutetime_to_nanoseconds(nowAbs, &nowNs);
-    const uint64_t swapAbs  = __atomic_load_n(&opd2515_ui_swap_abs, __ATOMIC_ACQUIRE);
-    const uint64_t touchAbs = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
-    const uint64_t hidAbs   = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
-    uint64_t uiNs = 0ULL;
-    bool uiActive = false;
-    if (swapAbs != 0ULL && nowAbs > swapAbs) {
-        absolutetime_to_nanoseconds(nowAbs - swapAbs, &uiNs);
-        if (uiNs < 150ULL * NSEC_PER_MSEC) uiActive = true;
-    }
-    if (!uiActive && touchAbs != 0ULL && nowAbs > touchAbs) {
-        absolutetime_to_nanoseconds(nowAbs - touchAbs, &uiNs);
-        if (uiNs < 200ULL * NSEC_PER_MSEC) uiActive = true;
-    }
-    if (!uiActive && hidAbs != 0ULL && nowAbs > hidAbs) {
-        absolutetime_to_nanoseconds(nowAbs - hidAbs, &uiNs);
-        if (uiNs < 200ULL * NSEC_PER_MSEC) uiActive = true;
-    }
+    const bool uiActive = gpuIsUiActive(nowAbs);
 
-    if (opd2515_buttons_is_screen_off()) uiActive = false;
     const bool checkTherm = (++gDcvsThermCnt >= 6u);
     if (checkTherm) gDcvsThermCnt = 0u;
     const int32_t gpuDeci = checkTherm ? opd2515_thermal_get_gpu_deci() : opd2515_power::kTsensInvalidDeciC;

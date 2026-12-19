@@ -150,12 +150,17 @@ static void testThermalProtectionAndShellGears() {
     g = shellGearStep(g, 240); // cooled to 24.0 C -> gear -1
     assert(g == -1 && shellGearPressure(g) == 0u);
 
-    // 2. Die pressure hysteresis
+    // 2. Die pressure hysteresis (75/88/98 C, 5 C hyst)
     uint8_t dp = 0;
-    dp = diePressureStep(910, dp); assert(dp == 1u);
-    dp = diePressureStep(870, dp); assert(dp == 1u); // still >= 85.0 C
-    dp = diePressureStep(840, dp); assert(dp == 0u); // below 85.0 C
-    dp = diePressureStep(1130, dp); assert(dp == 3u);
+    dp = diePressureStep(740, dp); assert(dp == 0u);
+    dp = diePressureStep(760, dp); assert(dp == 1u);
+    dp = diePressureStep(710, dp); assert(dp == 1u); // still >= 70.0 C
+    dp = diePressureStep(690, dp); assert(dp == 0u); // below 70.0 C
+    dp = diePressureStep(890, dp); assert(dp == 2u);
+    dp = diePressureStep(840, dp); assert(dp == 2u); // still >= 83.0 C
+    dp = diePressureStep(820, dp); assert(dp == 1u); // below 83.0 C
+    dp = diePressureStep(990, dp); assert(dp == 3u);
+    dp = diePressureStep(940, dp); assert(dp == 3u); // still >= 93.0 C
 
     // 3. 20 ms predictive thermal ceiling + step trips
     ThermalDomainCap tc = {};
@@ -249,6 +254,14 @@ static void testCpuGovernorAndBoost() {
 
     // 8. Cool single-core launch burst (89% busy) unlocks Prime 3.80 GHz immediately
     assert(cpuGovStep(lvls, 25u, cfg, st, 890u, 550, 20u, 20u, 0u, false, false) == 24u);
+
+    // 9. UI floor yields to yieldFloorIdx at pressure=1 and exits completely at pressure=2
+    cfg.uiFloorIdx    = scmiLevelAtLeastKhz(lvls, 25u, 1651200u); // idx 7
+    cfg.yieldFloorIdx = scmiLevelAtLeastKhz(lvls, 25u, 1267200u); // idx 5
+    st.curIdx = 0u;
+    assert(cpuGovStep(lvls, 25u, cfg, st, 50u, 500, 20u, 20u, 1u, true, false) == 5u);
+    st.curIdx = 0u;
+    assert(cpuGovStep(lvls, 25u, cfg, st, 50u, 500, 20u, 20u, 2u, true, false) == 0u);
 }
 
 static void testGpuDcvs() {
@@ -265,8 +278,10 @@ static void testGpuDcvs() {
     }
     assert(gpuDcvsStep(kOppMhz, g, 0ULL, 16000000ULL, false, false, 450, false, 0u, 80ULL) == 1u);
 
-    // 2. UI touch/swap immediately restores UI floor (opp=5, 589 MHz)
-    assert(gpuDcvsStep(kOppMhz, g, 0ULL, 16000000ULL, false, true, 450, false, 0u, 96ULL) == 5u);
+    // 2. UI touch/fast-swap immediately restores UI floor (opp=5, 589 MHz) at pressure < 2,
+    //    and yields UI floor at pressure >= 2 when idle
+    assert(gpuDcvsStep(kOppMhz, g, 0ULL, 16000000ULL, false, true, 450, false, 1u, 96ULL) == 5u);
+    assert(gpuDcvsStep(kOppMhz, g, 0ULL, 16000000ULL, false, true, 450, false, 2u, 112ULL) == 1u);
 
     // 3. Heavy GPU load (90% busy) jumps straight to max 1225 MHz (opp=17)
     assert(gpuDcvsStep(kOppMhz, g, 14400000ULL, 16000000ULL, true, true, 500, false, 0u, 112ULL) == 17u);

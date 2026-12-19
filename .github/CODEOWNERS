@@ -1,0 +1,8 @@
+# Default code owner for the repository
+* @GuangYiDing
+
+# High-risk paths (CI workflows, audit gates, board/kernel drivers, scripts, patches, firmware pins)
+/.github/ @GuangYiDing
+/scripts/ @GuangYiDing
+/board/opd2515/ @GuangYiDing
+/releases/ @GuangYiDing

@@ -149,6 +149,8 @@ void postLinkDown(bool involuntary, int reason) {
     postEvent(kEvLinkChanged, &ev, sizeof(ev));
     postEvent(kEvSsidChanged, nullptr, 0u);
     postEvent(kEvBssidChanged, nullptr, 0u);
+    sm8845_usbcon_printf("[wifi-net] link DOWN posted to en0 + airportd (invol=%u reason=%d)\r\n",
+                         involuntary ? 1u : 0u, reason);
 }
 
 void postAssocResult() {
@@ -298,6 +300,7 @@ void onLinkLost(int reason) {
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
     const bool pending = __atomic_exchange_n(&gNet.joinPending, false, __ATOMIC_ACQ_REL);
+    gNet.linkSuppressed = true;
     gNet.assocResult = kAssocFailed;
     postLinkDown(true, reason);
     if (pending) postAssocResult();
@@ -433,7 +436,7 @@ void visibleStatus(Opd2515WifiStatus &st) {
     if (gNet.power && gNet.linkSuppressed && st.state < OPD_STA_AUTH && !opd2515_wifi_teardown_pending()) {
         gNet.linkSuppressed = false;
     }
-    if (!gNet.power || gNet.linkSuppressed) {
+    if (!gNet.power || gNet.linkSuppressed || opd2515_wifi_teardown_pending()) {
         st.state = OPD_STA_IDLE;
         st.ssidLen = 0u;
         memset(st.ssid, 0, sizeof(st.ssid));
@@ -1097,6 +1100,19 @@ extern "C" void opd2515_wifi_net_dump_stats(void) {
 
 extern "C" bool opd2515_wifi_net_is_attached(void) {
     return __atomic_load_n(&gNet.attached, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void opd2515_wifi_net_notify_recovered(void) {
+    if (!__atomic_load_n(&gNet.attached, __ATOMIC_ACQUIRE)) return;
+    ensureLocks();
+    IOLockLock(gNet.ioctlLock);
+    if (gNet.power) {
+        gNet.linkSuppressed = false;
+        postDriverAvailable(true);
+        postEvent(kEvPowerChanged, nullptr, 0u);
+        sm8845_usbcon_printf("[wifi-net] notified airportd of WPSS recovery (power=1)\r\n");
+    }
+    IOLockUnlock(gNet.ioctlLock);
 }
 
 extern "C" void opd2515_wifi_net_attach(void) {

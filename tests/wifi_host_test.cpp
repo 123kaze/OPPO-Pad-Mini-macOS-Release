@@ -156,6 +156,22 @@ static void testCeHtcWmiWire() {
     assert(opd2515_wmi::rdLe32(buf + 0x90u) == 200u);
     assert(opd2515_wmi::rdLe32(buf + 0xa0u) == 200u);
 
+    // 6b. Connected-state active scan (stock seq 2224) & passive ignores connected
+    n = buildWmiStartScanCmd(buf, sizeof(buf), 0xa003u, 0u, freqs, 3u, nullptr, 0u, false, true);
+    assert(n == 0xccu + 3u * 4u + 8u);
+    assert(opd2515_wmi::rdLe32(buf + 0x10u) == 1u);           // scan_priority=1
+    assert(opd2515_wmi::rdLe32(buf + 0x18u) == 40u);          // dwell_time_active=40
+    assert(opd2515_wmi::rdLe32(buf + 0x1cu) == 110u);         // dwell_time_passive=110
+    assert(opd2515_wmi::rdLe32(buf + 0x20u) == 50u);          // min_rest=50
+    assert(opd2515_wmi::rdLe32(buf + 0x24u) == 100u);         // max_rest=100
+    assert(opd2515_wmi::rdLe32(buf + 0x30u) == 25u);          // idle_time=25
+    assert(opd2515_wmi::rdLe32(buf + 0x34u) == 30000u);       // max_scan_time=30000
+    assert(opd2515_wmi::rdLe32(buf + 0x3cu) == 0x00800c2eu);  // adaptive_dwell STATIC (bit 23) | flags
+    assert(opd2515_wmi::rdLe32(buf + 0x90u) == 40u);          // dwell_time_active_2g=40
+    n = buildWmiStartScanCmd(buf, sizeof(buf), 0xa004u, 0u, freqs, 3u, nullptr, 0u, true, true);
+    assert(opd2515_wmi::rdLe32(buf + 0x10u) == 2u && opd2515_wmi::rdLe32(buf + 0x18u) == 200u);
+    assert(opd2515_wmi::rdLe32(buf + 0x3cu) == 0x00000001u);
+
     // 7. WMI_PEER_CREATE_CMDID (0x6001, 0x2c B incl. mandatory MLO TLV1)
     n = buildWmiPeerCreateCmd(buf, 0u, bssid, 0u);
     assert(n == 0x2cu);
@@ -341,6 +357,18 @@ static void testCeHtcWmiWire() {
 }
 
 static void testDpAndHttCodecs() {
+    uint32_t head = 0;
+    assert(readRingHead(8, 16, 0, 32, 8, head) && head == 8);
+    assert(readRingHead(24, 0, 24, 32, 8, head) && head == 0);
+    assert(readRingHead(8, 8, 8, 32, 8, head) && head == 8);
+    for (uint32_t bad : {0xffffffffu, 32u, 7u}) {
+        assert(!readRingHead(8, bad, 8, 32, 8, head));
+        assert(!readRingHead(16, bad, 8, 32, 8, head));
+        assert(!readRingHead(bad, 8, 8, 32, 8, head));
+        assert(!readRingHead(0, 8, bad, 32, 8, head));
+    }
+    assert(!validRingOffset(0, 32, 0));
+    assert(!validRingOffset(0, 0, 8));
     // 1. BAR window translator (hal_get_window_address_7750)
     assert(socToBar7750(0x00a38500u) == kBarReo2Sw1R0);
     assert(socToBar7750(0x00a44918u) == kBarTclData0R0);
@@ -632,6 +660,16 @@ static void testApple80211Abi() {
         uint8_t gtk[32] = {}; uint8_t klen = 0u, kidx = 0u;
         assert(extractGtkFromKeyData(kde, sizeof(kde), gtk, &klen, &kidx));
         assert(klen == 32u && kidx == 2u && gtk[0] == 0xa0u && gtk[31] == 0xbfu);
+
+        uint8_t swapped[32] = {};
+        swapTkipMicForSta(swapped, gtk);
+        for (uint32_t i = 0; i < 16u; ++i) assert(swapped[i] == static_cast<uint8_t>(0xa0u + i));
+        for (uint32_t i = 0; i < 8u; ++i) {
+            assert(swapped[16u + i] == static_cast<uint8_t>(0xb8u + i)); // Auth-RX -> STA-TX
+            assert(swapped[24u + i] == static_cast<uint8_t>(0xb0u + i)); // Auth-TX -> STA-RX
+        }
+        swapTkipMicForSta(swapped, swapped); // in-place round-trip
+        assert(memcmp(swapped, gtk, 32u) == 0);
 
         uint8_t wmiKey[160] = {};
         uint32_t wlen = buildWmiVdevInstallKeyCmd(wmiKey, sizeof(wmiKey), 0u, ap, kidx,
@@ -1162,6 +1200,45 @@ static void testWifiDiagAndVrmAgg() {
     uint32_t g3 = opd_join_gen_begin(&jt);
     assert(opd_join_gen_cancel(&jt) == true);
     assert(!opd_join_gen_complete(&jt, g3));
+
+    // 4. WMM / STA PS / STA Keepalive / DBGLOG_CFG wire builders (stock seq 971, 1429-1437, .ko)
+    {
+        using namespace opd2515_wmi;
+        uint8_t wmm[124] = {};
+        assert(buildWmiVdevSetWmmParamsCmd(wmm, 0u) == 124u);
+        assert(rdLe32(wmm + 0x00u) == 0x00c70078u && rdLe32(wmm + 0x04u) == 0u);
+        const uint32_t wantTxop[4] = { 0u, 0u, 0x5eu, 0x2fu };
+        for (uint32_t ac = 0u; ac < 4u; ++ac) {
+            const uint32_t off = 0x08u + ac * 0x1cu;
+            assert(rdLe32(wmm + off + 0x00u) == 0x00c70018u);
+            assert(rdLe32(wmm + off + 0x04u) == 3u && rdLe32(wmm + off + 0x08u) == 7u && rdLe32(wmm + off + 0x0cu) == 2u);
+            assert(rdLe32(wmm + off + 0x10u) == wantTxop[ac]);
+            assert(rdLe32(wmm + off + 0x14u) == 0u && rdLe32(wmm + off + 0x18u) == 0u);
+        }
+        assert(rdLe32(wmm + 0x78u) == 0u);
+
+        uint8_t psP[16] = {}, psM[12] = {};
+        assert(buildWmiStaPsParamCmd(psP, 0u, 3u, 0xc8u) == 16u);
+        assert(rdLe32(psP + 0u) == 0x006d000cu && rdLe32(psP + 4u) == 0u &&
+               rdLe32(psP + 8u) == 3u && rdLe32(psP + 12u) == 0xc8u);
+        assert(buildWmiStaPsModeCmd(psM, 0u, 1u) == 12u);
+        assert(rdLe32(psM + 0u) == 0x006c0008u && rdLe32(psM + 4u) == 0u && rdLe32(psM + 8u) == 1u);
+
+        uint8_t ka[40] = {};
+        assert(buildWmiStaKeepaliveCmd(ka, 0u, 1u, 30u) == 40u);
+        assert(rdLe32(ka + 0x00u) == 0x007f0010u && rdLe32(ka + 0x04u) == 0u &&
+               rdLe32(ka + 0x08u) == 1u && rdLe32(ka + 0x0cu) == 1u && rdLe32(ka + 0x10u) == 30u &&
+               rdLe32(ka + 0x14u) == 0x00800010u);
+        assert(buildWmiStaKeepaliveCmd(ka, 0u, 99u, 0u) == 40u);
+        assert(rdLe32(ka + 0x08u) == 0u && rdLe32(ka + 0x0cu) == 1u && rdLe32(ka + 0x10u) == 0u);
+
+        uint8_t dbg[0x50] = {};
+        const uint32_t bm[2] = { 0xffffffffu, 0x1fu };
+        assert(buildWmiDbglogCfgCmd(dbg, 5u, 0u, bm, 2u) == 0x50u);
+        assert(rdLe32(dbg + 0x00u) == 0x00be0008u && rdLe32(dbg + 0x04u) == 5u && rdLe32(dbg + 0x08u) == 0u);
+        assert(rdLe32(dbg + 0x0cu) == 0x00100040u && rdLe32(dbg + 0x10u) == 0xffffffffu && rdLe32(dbg + 0x14u) == 0x1fu);
+        assert(rdLe32(dbg + 0x18u) == 0u && rdLe32(dbg + 0x4cu) == 0u);
+    }
 }
 
 int main() {

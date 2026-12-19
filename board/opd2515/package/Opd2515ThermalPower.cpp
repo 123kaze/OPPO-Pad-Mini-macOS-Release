@@ -78,6 +78,7 @@ void opd2515_psci_idle_get_stats(uint64_t *wfi_cnt, uint64_t *c4_cnt, uint64_t *
                                  uint64_t *fails, uint64_t *ui_skips, int32_t *last_err, uint32_t *osi);
 
 extern volatile uint64_t opd2515_ui_swap_abs;
+extern volatile uint64_t opd2515_ui_fast_swap_abs;
 extern volatile uint64_t opd2515_ui_touch_abs;
 extern volatile uint64_t opd2515_ui_hid_abs;
 extern volatile uint32_t native_legacy_swap_accepted_count;
@@ -597,8 +598,8 @@ static void govInitDomains() {
         gGov.tcap[d].init(topS, ceilFloor);
 
         gGov.cfg[d].headroomPct       = 145u;
-        gGov.cfg[d].uiFloorIdx        = scmiLevelAtLeastKhz(ds.levels, ds.numLevels, 2188000u);
-        gGov.cfg[d].yieldFloorIdx     = ceilFloor;
+        gGov.cfg[d].uiFloorIdx        = scmiLevelAtLeastKhz(ds.levels, ds.numLevels, 1651200u);
+        gGov.cfg[d].yieldFloorIdx     = scmiLevelAtLeastKhz(ds.levels, ds.numLevels, 1267200u);
         gGov.cfg[d].topSustainedIdx   = topS;
         gGov.cfg[d].maxBoostIdx       = (ds.numLevels > 0u) ? (ds.numLevels - 1u) : 0u;
         gGov.cfg[d].allowBoost        = (d == 1u); // Prime 3.53-3.80 GHz boost
@@ -727,15 +728,16 @@ static void govTickOnce() {
 
     // 3. CPU Dynamic Governor (7B.2)
     if (__atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) != 0u) {
-        const uint64_t swapAbs  = __atomic_load_n(&opd2515_ui_swap_abs, __ATOMIC_ACQUIRE);
-        const uint64_t touchAbs = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
-        const uint64_t hidAbs   = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
-        const bool uiActive = (swapAbs  != 0ULL && absDeltaMs(nowAbs, swapAbs)  < 250ULL) ||
-                              (touchAbs != 0ULL && absDeltaMs(nowAbs, touchAbs) < 900ULL) ||
-                              (hidAbs   != 0ULL && absDeltaMs(nowAbs, hidAbs)   < 900ULL);
-        if (uiActive) {
+        const uint64_t fastSwapAbs = __atomic_load_n(&opd2515_ui_fast_swap_abs, __ATOMIC_ACQUIRE);
+        const uint64_t touchAbs    = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
+        const uint64_t hidAbs      = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
+        const bool inputActive     = (touchAbs != 0ULL && absDeltaMs(nowAbs, touchAbs) < 400ULL) ||
+                                     (hidAbs   != 0ULL && absDeltaMs(nowAbs, hidAbs)   < 400ULL);
+        const bool fastSwapActive  = (fastSwapAbs != 0ULL && absDeltaMs(nowAbs, fastSwapAbs) < 60ULL);
+        const bool uiActive        = inputActive || fastSwapActive;
+        if (inputActive || fastSwapActive) {
             uint64_t uiHold = 0ULL;
-            nanoseconds_to_absolutetime(120ULL * NSEC_PER_MSEC, &uiHold);
+            nanoseconds_to_absolutetime((inputActive ? 30ULL : 24ULL) * NSEC_PER_MSEC, &uiHold);
             opd2515_psci_idle_set_ui_until(nowAbs + uiHold);
         }
         const uint8_t p = __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);

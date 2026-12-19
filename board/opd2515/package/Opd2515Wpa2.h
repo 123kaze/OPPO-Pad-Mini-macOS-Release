@@ -1007,6 +1007,17 @@ inline bool extractGtkFromKeyData(const uint8_t *kd, size_t kdLen, uint8_t gtkOu
     return false;
 }
 
+// IEEE 802.11i GTK KDE lays out a 32-byte TKIP key as [TK 16B][Auth-TX MIC 8B][Auth-RX MIC 8B].
+// QCA WMI_VDEV_INSTALL_KEY (target_if_crypto_set_key @ 0x40638) expects [TK 16B][STA-TX MIC 8B][STA-RX MIC 8B],
+// so a STA must swap bytes [16..23] <-> [24..31]. Safe when dst == src.
+inline void swapTkipMicForSta(uint8_t dst[32], const uint8_t src[32]) {
+    if (dst != src) memcpy(dst, src, 16u);
+    uint8_t tmp[8];
+    memcpy(tmp, src + 16u, 8u);
+    memcpy(dst + 16u, src + 24u, 8u);
+    memcpy(dst + 24u, tmp, 8u);
+}
+
 // Process an incoming Ethernet frame with EtherType 0x888e (EAPOL-Key).
 // Uses caller-provided scratch buffer `scratch[512]` (keeps stack < 256 B and handles large M3 KDEs!).
 inline EapolAction wpa2ProcessEapol(Wpa2Session *s, const uint8_t *ethIn, uint32_t ethLen,

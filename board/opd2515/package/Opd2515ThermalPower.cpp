@@ -58,6 +58,8 @@ void opd2515_battery_dump_charge_limit(void);
 void opd2515_rtc_dump(void);
 int  opd2515_rtc_sync(uint64_t unixSec);
 void opd2515_spmi_dump_thermal_ntc_ro(void);
+void opd2515_spmi_dump_thermal_ntc_live(void);
+int  opd2515_spmi_adc5_read_shell_ntc(int32_t *outBoardDeciC, int32_t *outOledDeciC, uint8_t *outValidMask);
 void sm8845_ufs_dump_diag(void);
 void sm8845_ufs_run_bench(void);
 int  opd2515_battery_chg_suspend(uint32_t sec);
@@ -452,6 +454,12 @@ struct Stage7GovState {
     volatile int8_t   shellGear;
     volatile int32_t  peakDieDeciC;
     volatile int32_t  lastShellDeciC;
+    volatile uint32_t ntcShellOn;       // Wave 3B T3.1: 1 = use physical board/oled NTC for Stage 2 shell (auto fallback to bat+2C)
+    volatile uint32_t ntcRefreshReq;    // 1 = force immediate shell-temp re-evaluation on next base tick
+    volatile uint8_t  lastShellUsedNtc; // 1 = last shell temp came from physical NTC, 0 = bat+2C fallback
+    volatile uint32_t ntcConsecErrs;
+    volatile int32_t  lastBoardNtcDeciC;
+    volatile int32_t  lastOledNtcDeciC;
     volatile uint32_t lastBusyPm[kScmiMaxDomains];
     volatile uint32_t curMhz[kScmiMaxDomains];
     int32_t           lastIopmWarn;
@@ -734,7 +742,8 @@ static void notifyIopmThermal(uint8_t pressure) {
 
 __attribute__((noinline))
 static void govInitDomains() {
-    const ThermalPolicyParams &pol = thermalPolicyParams(__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE));
+    const uint8_t curProfile = __atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE);
+    const ThermalPolicyParams &pol = thermalPolicyParams(curProfile);
     for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
         const ScmiDomainState &ds = gScmi.dom[d];
         uint32_t topS = ds.topSustainedIdx;
@@ -767,9 +776,13 @@ static void govInitDomains() {
     gGov.diePressure    = 0u;
     gGov.shellPressure  = 0u;
     gGov.pressure       = 0u;
-    gGov.peakDieDeciC   = kTsensInvalidDeciC;
-    gGov.lastShellDeciC = kTsensInvalidDeciC;
-    gGov.lastIopmWarn   = -1;
+    gGov.peakDieDeciC      = kTsensInvalidDeciC;
+    gGov.lastShellDeciC    = kTsensInvalidDeciC;
+    __atomic_store_n(&gGov.lastShellUsedNtc, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGov.ntcConsecErrs, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGov.lastBoardNtcDeciC, kTsensInvalidDeciC, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGov.lastOledNtcDeciC, kTsensInvalidDeciC, __ATOMIC_RELEASE);
+    gGov.lastIopmWarn      = -1;
     gGov.ticks          = 0u;
 
     const unsigned ncpu = ml_get_cpu_count();
@@ -827,7 +840,8 @@ static void govTickOnce() {
     }
 
     const uint32_t pgen = __atomic_load_n(&gGov.profileGen, __ATOMIC_ACQUIRE);
-    const ThermalPolicyParams &pol = thermalPolicyParams(__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE));
+    const uint8_t curProfile = __atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE);
+    const ThermalPolicyParams &pol = thermalPolicyParams(curProfile);
     bool profileSwitched = false;
     if (pgen != gGov.appliedProfileGen) {
         gGov.appliedProfileGen = pgen;
@@ -852,17 +866,48 @@ static void govTickOnce() {
         if (isBase100ms || profileSwitched) {
             const uint8_t dp = diePressureStepProfile(ts.overallMaxDeciC, gGov.diePressure, pol);
             __atomic_store_n(&gGov.diePressure, dp, __ATOMIC_RELEASE);
-            // Update battery-derived 8.8" shell gear every ~5 seconds (400 x 12 ms), on first base tick, or on profile switch
-            if (profileSwitched || gGov.ticks == 8u || (gGov.ticks % 400u) == 0u) {
+            // Update 8.8" chassis shell gear every ~5 seconds (400 x 12 ms), on first base tick, or on profile switch.
+            // Wave 3B T3.1: prefers physical board/OLED NTCs via APPS-exclusive adc-sdam0 (PPID=0x090) with
+            // automatic fallback to battery + 2.0 C proxy after 3 consecutive errors or under legacy profile.
+            const bool ntcRef = (__atomic_exchange_n(&gGov.ntcRefreshReq, 0u, __ATOMIC_ACQ_REL) != 0u);
+            if (profileSwitched || ntcRef || gGov.ticks == 8u || (gGov.ticks % 400u) == 0u) {
                 Opd2515BatteryTelemetry bt = {};
                 opd2515_battery_get_telemetry(&bt);
-                if (bt.valid && bt.tempValid) {
-                    const int32_t shellDeci = (bt.batCentiC / 10) + 20; // battery + 2.0 C bias
+                const bool batOk = bt.valid && bt.tempValid;
+
+                const bool ntcOn = (__atomic_load_n(&gGov.ntcShellOn, __ATOMIC_ACQUIRE) != 0u);
+                if (ntcRef && ntcOn) {
+                    __atomic_store_n(&gGov.ntcConsecErrs, 0u, __ATOMIC_RELEASE);
+                }
+                const uint32_t consecErrs = __atomic_load_n(&gGov.ntcConsecErrs, __ATOMIC_ACQUIRE);
+                bool ntcWanted = ntcOn &&
+                                 (curProfile != kThermalProfileLegacy) &&
+                                 (consecErrs < 3u);
+                int32_t bDeci = kTsensInvalidDeciC, oDeci = kTsensInvalidDeciC;
+                uint8_t ntcMask = 0u;
+                if (ntcWanted) {
+                    (void)opd2515_spmi_adc5_read_shell_ntc(&bDeci, &oDeci, &ntcMask);
+                    if (ntcMask != 0u) {
+                        __atomic_store_n(&gGov.ntcConsecErrs, 0u, __ATOMIC_RELEASE);
+                        if (ntcMask & 1u) __atomic_store_n(&gGov.lastBoardNtcDeciC, bDeci, __ATOMIC_RELEASE);
+                        if (ntcMask & 2u) __atomic_store_n(&gGov.lastOledNtcDeciC,  oDeci, __ATOMIC_RELEASE);
+                    } else if (consecErrs < 3u) {
+                        __atomic_store_n(&gGov.ntcConsecErrs, consecErrs + 1u, __ATOMIC_RELEASE);
+                    }
+                }
+                bool usedNtc = false;
+                const int32_t shellDeci = selectChassisShellTempDeciC(
+                    ntcWanted, (ntcMask & 1u) != 0u, bDeci, (ntcMask & 2u) != 0u, oDeci,
+                    batOk, bt.batCentiC, &usedNtc);
+                if (shellDeci > kTsensInvalidDeciC) {
                     gGov.lastShellDeciC = shellDeci;
+                    __atomic_store_n(&gGov.lastShellUsedNtc, usedNtc ? 1u : 0u, __ATOMIC_RELEASE);
                     const int32_t effShellDeci = shellDeci + pol.shellOffsetDeciC;
                     const int8_t sg = static_cast<int8_t>(shellGearStep(gGov.shellGear, effShellDeci));
                     gGov.shellGear = sg;
                     __atomic_store_n(&gGov.shellPressure, shellGearPressure(sg), __ATOMIC_RELEASE);
+                }
+                if (batOk) {
                     const uint8_t batSd = gGov.shutdown.stepBattery(bt.batCentiC, true);
                     if (batSd != 0u) {
                         govHandleEmergencyShutdown(batSd, ts.overallMaxDeciC, bt.batCentiC);
@@ -1101,18 +1146,25 @@ static void dumpThermal(bool allSensors) {
 __attribute__((noinline))
 static void dumpThermalGovStatus() {
     tsensReadAll();
-    int32_t pw = 0, pf = 0, sw = 0, sf = 0;
+    int32_t pw = 0, pf = 0, sw = 0, sf = 0, bw = 0, bf = 0, ow = 0, of = 0;
     fmtDeci(gGov.peakDieDeciC, pw, pf);
     fmtDeci(gGov.lastShellDeciC, sw, sf);
+    fmtDeci(__atomic_load_n(&gGov.lastBoardNtcDeciC, __ATOMIC_ACQUIRE), bw, bf);
+    fmtDeci(__atomic_load_n(&gGov.lastOledNtcDeciC, __ATOMIC_ACQUIRE), ow, of);
     sm8845_usbcon_printf(
         "\r\n[thermal] gov=%u running=%u pressure=%u(die=%u,shell=%u) shell_gear=%d shell=%d.%dC peak_die=%d.%dC "
-        "ceil=d0:%u/%u d1:%u/%u sd_latch=%u profile=%s\r\n",
+        "ceil=d0:%u/%u d1:%u/%u sd_latch=%u profile=%s ntc=%u(src=%s,b=%d.%d,o=%d.%d,err=%u)\r\n",
         gGov.thermGovOn, gGov.running, gGov.pressure, gGov.diePressure, gGov.shellPressure,
-        static_cast<int>(gGov.shellGear), sw, sf, pw, pf,
+        static_cast<int>(gGov.shellGear), sw, sf,
+        pw, pf,
         gGov.tcap[0].pceilIdx, gGov.tcap[0].capIdx,
         gGov.tcap[1].pceilIdx, gGov.tcap[1].capIdx,
         gGov.shutdown.latchedReason,
-        thermalProfileName(__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE)));
+        thermalProfileName(__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE)),
+        __atomic_load_n(&gGov.ntcShellOn, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gGov.lastShellUsedNtc, __ATOMIC_ACQUIRE) ? "ntc" : "bat",
+        bw, bf, ow, of,
+        __atomic_load_n(&gGov.ntcConsecErrs, __ATOMIC_ACQUIRE));
 }
 
 __attribute__((noinline))
@@ -1395,6 +1447,7 @@ enum Stage7Cmd : uint32_t {
     kCmdDdrAcv         = 33,
     kCmdDdrFpVote      = 34,
     kCmdThermalNtc     = 35,
+    kCmdThermalNtcLive = 36,
 };
 
 static volatile uint32_t gPendingCmd = kCmdNone;
@@ -1431,6 +1484,7 @@ static void stage7Worker(void *, wait_result_t) {
     case kCmdThermal:        dumpThermal(false); break;
     case kCmdThermalAll:     dumpThermal(true); break;
     case kCmdThermalNtc:     opd2515_spmi_dump_thermal_ntc_ro(); break;
+    case kCmdThermalNtcLive: opd2515_spmi_dump_thermal_ntc_live(); break;
     case kCmdThermalGovOn:
         __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
         (void)ensureGovThreadStarted();
@@ -1638,6 +1692,20 @@ static int parseStage7Cmd(const char *line) {
     if (strcmp(line, "thermal") == 0)            { dispatchStage7(kCmdThermal); return 1; }
     if (strcmp(line, "thermal all") == 0)        { dispatchStage7(kCmdThermalAll); return 1; }
     if (strcmp(line, "thermal ntc") == 0)        { dispatchStage7(kCmdThermalNtc); return 1; }
+    if (strcmp(line, "thermal ntc live") == 0)   { dispatchStage7(kCmdThermalNtcLive); return 1; }
+    if (strcmp(line, "thermal ntc on") == 0) {
+        __atomic_store_n(&gGov.ntcShellOn, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGov.ntcRefreshReq, 1u, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[thermal] ntc shell source ON (auto-fallback to bat+2C on >=3 errs or legacy profile)\r\n");
+        return 1;
+    }
+    if (strcmp(line, "thermal ntc off") == 0) {
+        __atomic_store_n(&gGov.ntcShellOn, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGov.ntcRefreshReq, 1u, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[thermal] ntc shell source OFF (using bat+2C proxy)\r\n");
+        return 1;
+    }
+    if (strcmp(line, "thermal ntc status") == 0) { dispatchStage7(kCmdThermalGovStat); return 1; }
     if (strcmp(line, "thermal gov on") == 0)     { dispatchStage7(kCmdThermalGovOn); return 1; }
     if (strcmp(line, "thermal gov off") == 0)    { dispatchStage7(kCmdThermalGovOff); return 1; }
     if (strcmp(line, "thermal gov status") == 0 || strcmp(line, "thermal gov") == 0) {
@@ -2095,6 +2163,7 @@ extern "C" void opd2515_thermal_power_init(void) {
     sInit = true;
     gScmi.lock = IOLockAlloc();
     gGov.turboOn = 1u; // Ready when user hot-toggles `freq gov on` (governor itself defaults OFF at boot!)
+    gGov.ntcShellOn = 1u; // Wave 3B T3.1: prefer physical board/OLED NTCs by default (never clobbered by govInitDomains)
     gGov.shellGear = -1;
     gGov.peakDieDeciC = kTsensInvalidDeciC;
     gGov.lastShellDeciC = kTsensInvalidDeciC;

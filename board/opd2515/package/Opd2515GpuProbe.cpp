@@ -107,6 +107,11 @@ constexpr uint64_t kSmmuPhys   = 0x03da0000ULL;
 constexpr size_t   kSmmuSize   = 0x40000UL;
 constexpr uint64_t kCmdDbPhys  = 0x81c60000ULL;
 constexpr size_t   kCmdDbSize  = 0x20000UL;
+// Alor (SM8845P) LLCC v6 MMIO (verified from capture/live.dts:7207-7233 & llcc-qcom.ko)
+constexpr uint64_t kLlcc0Phys        = 0x31800000ULL;
+constexpr uint64_t kLlccBcastOrPhys  = 0x34800000ULL;
+constexpr uint64_t kLlccBcastAndPhys = 0x34c00000ULL;
+constexpr size_t   kLlccMapSize      = 0x70000UL;
 
 // GCC offsets (SM8850/SM8845 Canoe/Alor)
 constexpr uint32_t kGccGpll0Vote        = 0x52000;
@@ -217,7 +222,11 @@ constexpr uint32_t kActlrAdrenoGmu  = 0x303u;  // PREFETCH_DEEP | CPRE | CMTLB
 constexpr uint32_t kActlrAdrenoStock = 0x32bu; // capture/live.dts:872 GFX +15 deep PF (bits 3 & 5)
 constexpr unsigned kGpuProbeFlagAcd   = 0x10u; // boot-arg gpuprobe bit 4: enable HFI_FEATURE_ACD + AOP QMP
 constexpr unsigned kGpuProbeFlagActlr = 0x20u; // boot-arg gpuprobe bit 5: program CB_ACTLR = 0x32b
+constexpr unsigned kGpuProbeFlagLlcc  = 0x40u; // boot-arg gpuprobe bit 6: enable Alor GPU (SCID 9) + HTW (SCID 11) LLCC
 static volatile uint32_t gGpuActlrTarget = kActlrAdrenoGmu; // T-4.1b: 0x303 default; 0x32b when gpuprobe bit 0x20 set
+static volatile uint32_t gGpuLlccReq     = 0u;              // Wave 3B T2.2: gpuprobe bit 0x40 requested
+static volatile uint32_t gGpuLlccOn      = 0u;              // SCID 9 (4.5 MiB GPU LLCC) active + GBIF_SCACHE programmed
+static volatile uint32_t gGpuHtwLlccOn   = 0u;              // SCID 11 (256 KiB HTW LLCC) active
 constexpr uint32_t kCbTcr2          = 0x10;
 constexpr uint32_t kCbTtbr0         = 0x20;
 constexpr uint32_t kCbTtbr1         = 0x28;
@@ -271,6 +280,7 @@ constexpr unsigned kTablesMax       = 32u;
 
 // ---- Global driver state (single probe thread) ----
 vm_offset_t gGcc = 0, gGpu = 0, gSmmu = 0, gCmdDbVa = 0;
+vm_offset_t gLlcc0 = 0, gLlccOr = 0, gLlccAnd = 0;
 const volatile uint8_t *gCmdDb = nullptr;
 uint32_t gWriteCount = 0;
 bool gWlogQuiet = false;
@@ -666,6 +676,14 @@ uint64_t gDcvsLastAbs       = 0ULL;
 uint32_t gDcvsLastFence     = 0u;
 uint32_t gDcvsThermCnt      = 0u;
 uint32_t gDcvsProfileGen    = 0u;
+// Wave 3B T1.3: CX-domain GBIF/GBIF_PWR counters & decoupled BW-DCVS (E3-verified -849..-1000 mW on gpu_bw_30s)
+volatile uint32_t gGpuBwDcvsOn       = 1u;
+volatile uint32_t gGpuBwGxFloorOpp   = 10u; // 826 MHz (stock Android gpu_bw_30s freq)
+volatile uint32_t gCurGpuBwIdx       = 0u;
+volatile uint32_t gLastGpuVotedAb    = 0u;
+opd2515_power::GpuBwDcvsState gBwDcvs = {};
+uint32_t gGbifSaved[3]               = {};
+uint32_t gGbifLast[6]                = {};
 uint32_t gPerfMsg[5 + 3 * kGxMax + 2 + 2 * kCxMax];
 unsigned gPerfWords = 0;
 uint32_t gBwMsg[kBwWords];
@@ -700,14 +718,10 @@ bool buildHfiTables() {
         gGpuKbps[gNumGpu] = kAlorGpuOpps[i].kbps;
         ++gNumGpu;
     }
-    for (uint32_t floor = 1;;) {
-        uint32_t best = 0;
-        for (unsigned i = 1; i < gNumGpu; ++i) {
-            if (gGpuKbps[i] >= floor && (best == 0 || gGpuKbps[i] < best)) best = gGpuKbps[i];
-        }
-        if (best == 0 || gNumBw >= kBwMax) break;
-        gBwKbps[gNumBw++] = best;
-        floor = best + 1;
+    // Exact 11-level Alor DT qcom,bus-table-ddr (live.dts:15959, verified in msm_kgsl.ko)
+    gNumBw = 0;
+    for (unsigned i = 0; i < opd2515_power::kAlorBusTableDdrCount && gNumBw < kBwMax; ++i) {
+        gBwKbps[gNumBw++] = opd2515_power::kAlorBusTableDdr[i];
     }
 
     gGxVotes[0] = (static_cast<uint32_t>(gfx.level[0]) << 16) |
@@ -1714,19 +1728,26 @@ static bool gpuIsUiActive(uint64_t nowAbs) {
     return false;
 }
 
-__attribute__((noinline))
-bool gpuVoteOpp(uint32_t opp, bool quiet, bool minBw = false) {
-    if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) || !gHfi || opp < 1u || opp >= gNumGpu) return false;
-    if (gHfiLock) IOLockLock(gHfiLock);
+static uint32_t gpuDefaultBwIdxForOpp(uint32_t opp) {
     uint32_t bwIdx = 0u;
-    if (!minBw) {
-        for (unsigned i = 1; i < gNumBw; ++i) {
-            if (gBwKbps[i] == gGpuKbps[opp]) bwIdx = i;
+    if (opp < gNumGpu) {
+        for (unsigned i = 1u; i < gNumBw; ++i) {
+            if (gBwKbps[i] == gGpuKbps[opp]) { bwIdx = i; break; }
+            if (gBwKbps[i] > gGpuKbps[opp]) { bwIdx = i; break; }
         }
     }
+    return bwIdx;
+}
+
+__attribute__((noinline))
+bool gpuVoteOppBw(uint32_t opp, uint32_t bwIdx, uint32_t measuredAbMbps, bool quiet, bool minBw = false) {
+    if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) || !gHfi || opp < 1u || opp >= gNumGpu) return false;
+    if (gHfiLock) IOLockLock(gHfiLock);
+    const uint32_t effBwIdx = minBw ? 0u : ((bwIdx < gNumBw) ? bwIdx : (gNumBw > 0u ? gNumBw - 1u : 0u));
     const bool abq = (__atomic_load_n(&gGpuAbqOn, __ATOMIC_ACQUIRE) != 0u);
     const uint32_t maxIb = (gNumBw > 1u) ? gBwKbps[gNumBw - 1u] : opd2515_power::kAdrenoGen8MaxDdrIbKbps;
-    const uint32_t bwWord = opd2515_power::adrenoGmuBwVoteWord(bwIdx, gBwKbps[bwIdx], minBw, abq, maxIb);
+    const uint32_t bwWord = opd2515_power::adrenoGmuBwVoteWord(
+        effBwIdx, gBwKbps[effBwIdx], minBw, abq, maxIb, minBw ? 0u : measuredAbMbps);
     uint32_t vote[4] = { 0u, 1u, opp, bwWord };
     gHfiQuiet = quiet;
     const bool ok = hfiSend("GX_BW_PERF_VOTE", 30, vote, 4);
@@ -1734,11 +1755,27 @@ bool gpuVoteOpp(uint32_t opp, bool quiet, bool minBw = false) {
     if (ok) {
         __atomic_store_n(&gCurGpuOpp, opp, __ATOMIC_RELEASE);
         __atomic_store_n(&gCurGpuMhz, gGpuMhz[opp], __ATOMIC_RELEASE);
-        __atomic_store_n(&gCurGpuBwKbps, gBwKbps[bwIdx], __ATOMIC_RELEASE);
+        __atomic_store_n(&gCurGpuBwIdx, effBwIdx, __ATOMIC_RELEASE);
+        __atomic_store_n(&gCurGpuBwKbps, gBwKbps[effBwIdx], __ATOMIC_RELEASE);
+        __atomic_store_n(&gLastGpuVotedAb, minBw ? 0u : measuredAbMbps, __ATOMIC_RELEASE);
         __atomic_store_n(&gGpuMinbwActive, minBw ? 1u : 0u, __ATOMIC_RELEASE);
     }
     if (gHfiLock) IOLockUnlock(gHfiLock);
     return ok;
+}
+
+__attribute__((noinline))
+bool gpuVoteOpp(uint32_t opp, bool quiet, bool minBw = false) {
+    return gpuVoteOppBw(opp, minBw ? 0u : gpuDefaultBwIdxForOpp(opp), 0u, quiet, minBw);
+}
+
+static void gpuGbifReadCounters(uint32_t out[6]) {
+    out[0] = rdG(GBIF_PERF_CNT_L0);
+    out[1] = rdG(GBIF_PERF_CNT_L1);
+    out[2] = rdG(GBIF_PERF_CNT_L2);
+    out[3] = rdG(GBIF_PERF_CNT_L3);
+    out[4] = rdG(GBIF_PWR_CNT_L0);
+    out[5] = rdG(GBIF_PWR_CNT_L1);
 }
 
 static uint64_t gpuReadBusyTicks() {
@@ -1756,15 +1793,27 @@ void gpuDcvsEnable() {
     gDcvsSaved[0] = rdG(GPU_GMU_AO_GPU_CX_BUSY_MASK);
     gDcvsSaved[1] = rdG(GMU_CX_GMU_POWER_COUNTER_SELECT_XOCLK_0);
     gDcvsSaved[2] = rdG(GMU_CX_GMU_POWER_COUNTER_ENABLE);
+    // Wave 3B T1.3: CX-domain GBIF & GBIF_PWR bus counters (IFPC-safe, verified in msm_kgsl.ko)
+    gGbifSaved[0] = rdG(GBIF_PERF_PWR_CNT_EN);
+    gGbifSaved[1] = rdG(GBIF_PERF_CNT_SEL);
+    gGbifSaved[2] = rdG(GBIF_PWR_CNT_SEL);
     const bool prevQ = gWlogQuiet;
     gWlogQuiet = true;
     W_G(GPU_GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
     W_G(GMU_CX_GMU_POWER_COUNTER_SELECT_XOCLK_0, (gDcvsSaved[1] & ~0xffu) | 0x20u);
     W_G(GMU_CX_GMU_POWER_COUNTER_ENABLE, 1u);
+    const uint32_t gbifClr = rdG(GBIF_PERF_PWR_CNT_CLR);
+    W_G(GBIF_PERF_PWR_CNT_CLR, gbifClr | 0x0003000fu);
+    W_G(GBIF_PERF_PWR_CNT_CLR, gbifClr & ~0x0003000fu);
+    W_G(GBIF_PERF_CNT_SEL, 0x2f2e2322u); // AXI0/1 RD+WR data beats
+    W_G(GBIF_PWR_CNT_SEL, (gGbifSaved[2] & ~0x0000ffffu) | 0x00000100u); // AXI0/1 RD stall/wait
+    W_G(GBIF_PERF_PWR_CNT_EN, gGbifSaved[0] | 0x0003000fu);
     gWlogQuiet = prevQ;
     uint32_t cur = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
     if (cur < 1u || cur >= gNumGpu) cur = gFixedGpuOpp;
     gDcvs.init(cur, gNumGpu - 1u, gFixedGpuOpp);
+    gBwDcvs.init();
+    gpuGbifReadCounters(gGbifLast);
     gDcvsLastBusyTicks = gpuReadBusyTicks();
     gDcvsLastAbs       = mach_absolute_time();
     gDcvsLastFence     = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
@@ -1784,6 +1833,9 @@ void gpuDcvsDisable(const char *why) {
     if (gGpu && gmuReadable()) {
         const bool prevQ = gWlogQuiet;
         gWlogQuiet = true;
+        W_G(GBIF_PERF_PWR_CNT_EN, gGbifSaved[0]);
+        W_G(GBIF_PERF_CNT_SEL, gGbifSaved[1]);
+        W_G(GBIF_PWR_CNT_SEL, gGbifSaved[2]);
         W_G(GMU_CX_GMU_POWER_COUNTER_ENABLE, gDcvsSaved[2]);
         W_G(GMU_CX_GMU_POWER_COUNTER_SELECT_XOCLK_0, gDcvsSaved[1]);
         W_G(GPU_GMU_AO_GPU_CX_BUSY_MASK, gDcvsSaved[0]);
@@ -1827,22 +1879,69 @@ void gpuDcvsTick() {
     const int32_t gpuDeci = checkTherm ? opd2515_thermal_get_gpu_deci() : opd2515_power::kTsensInvalidDeciC;
 
     const uint32_t prevOpp = gDcvs.curOpp;
+    const uint32_t prevBwIdx = __atomic_load_n(&gCurGpuBwIdx, __ATOMIC_ACQUIRE);
+    const bool prevMinBw = (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u);
+
+    // Wave 3B T1.3: CX-domain GBIF beat/stall sampling (always collected RO; voting gated by gGpuBwDcvsOn)
+    uint32_t gbifNow[6] = {};
+    gpuGbifReadCounters(gbifNow);
+    const uint64_t ramBeats =
+        static_cast<uint64_t>(gbifNow[0] - gGbifLast[0]) +
+        static_cast<uint64_t>(gbifNow[1] - gGbifLast[1]) +
+        static_cast<uint64_t>(gbifNow[2] - gGbifLast[2]) +
+        static_cast<uint64_t>(gbifNow[3] - gGbifLast[3]);
+    const uint64_t ramWait =
+        static_cast<uint64_t>(gbifNow[4] - gGbifLast[4]) +
+        static_cast<uint64_t>(gbifNow[5] - gGbifLast[5]);
+    for (unsigned i = 0u; i < 6u; ++i) gGbifLast[i] = gbifNow[i];
+
+    const uint32_t bwMbps  = opd2515_power::adrenoGbifBwMbps(ramBeats, spanNs);
+    const uint32_t curAb   = opd2515_power::adrenoGbifCurAbMbps(ramBeats, spanNs);
+    const uint32_t waitPct = (ramBeats > 0ULL)
+        ? static_cast<uint32_t>((ramWait * 100ULL) / ramBeats)
+        : 0u;
+    const uint32_t preBusyPct = static_cast<uint32_t>(
+        ((busyNs > spanNs ? spanNs : busyNs) * 100ULL) / spanNs);
+    const bool bwDcvsOn = (__atomic_load_n(&gGpuBwDcvsOn, __ATOMIC_ACQUIRE) != 0u);
+    const uint32_t bwFloor = __atomic_load_n(&gGpuBwGxFloorOpp, __ATOMIC_ACQUIRE);
+    const uint32_t maxBwIdx = (gNumBw > 0u) ? (gNumBw - 1u) : 0u;
+
+    uint32_t bwGxCapOpp = gDcvs.maxOpp, bwIdx = gpuDefaultBwIdxForOpp(prevOpp), bwAbMbps = 0u;
+    opd2515_power::gpuBwDcvsStep(
+        gBwDcvs, gpuDefaultBwIdxForOpp(prevOpp), maxBwIdx, gDcvs.maxOpp,
+        preBusyPct, bwMbps, waitPct, curAb, uiActive, false, bwDcvsOn, bwFloor,
+        bwGxCapOpp, bwIdx, bwAbMbps);
+
     const uint32_t utilPct = uiActive ? 50u : __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE);
     const uint32_t nextOpp = opd2515_power::gpuDcvsStep(
         gGpuMhz, gDcvs, busyNs, spanNs, fenceMoved, uiActive, gpuDeci, checkTherm, press,
-        nowNs / 1000000ULL, utilPct, passiveDeci, coolDeci, capTable);
+        nowNs / 1000000ULL, utilPct, passiveDeci, coolDeci, capTable, bwGxCapOpp);
     __atomic_store_n(&gGpuBusyPct, gDcvs.lastBusyPct, __ATOMIC_RELEASE);
-    if (nextOpp != prevOpp) {
-        if (!gpuVoteOpp(nextOpp, true, false)) {
+
+    const bool wantMinBw = (nextOpp == prevOpp) &&
+        (__atomic_load_n(&gGpuMinbwWant, __ATOMIC_ACQUIRE) != 0u) &&
+        gDcvs.idleMs >= 80ULL && !fenceMoved && !uiActive;
+    const bool leaveMinBw = prevMinBw && (nextOpp != prevOpp || fenceMoved || uiActive || !wantMinBw);
+    const bool effMinBw = wantMinBw ? true : (prevMinBw && !leaveMinBw);
+
+    const uint32_t nextBaseBw = gpuDefaultBwIdxForOpp(nextOpp);
+    const bool abqOn = (__atomic_load_n(&gGpuAbqOn, __ATOMIC_ACQUIRE) != 0u);
+    uint32_t effBwIdx = bwDcvsOn ? ((bwIdx >= nextBaseBw) ? bwIdx : nextBaseBw) : nextBaseBw;
+    uint32_t effAb    = (bwDcvsOn && abqOn) ? bwAbMbps : 0u;
+    if (effMinBw) {
+        effBwIdx = 0u;
+        effAb    = 0u;
+    }
+
+    const uint32_t lastAb = __atomic_load_n(&gLastGpuVotedAb, __ATOMIC_ACQUIRE);
+    const uint32_t abDiff = (effAb >= lastAb) ? (effAb - lastAb) : (lastAb - effAb);
+    const bool bwChanged = bwDcvsOn && !effMinBw && ((effBwIdx != prevBwIdx) || (abqOn && abDiff >= 2000u));
+
+    if (nextOpp != prevOpp || (effMinBw != prevMinBw) || bwChanged) {
+        if (!gpuVoteOppBw(nextOpp, effBwIdx, effAb, true, effMinBw) && nextOpp != prevOpp) {
             __atomic_store_n(&gGpuDcvsWant, 0u, __ATOMIC_RELEASE);
             gpuDcvsDisable("HFI vote failed");
         }
-    } else if (__atomic_load_n(&gGpuMinbwWant, __ATOMIC_ACQUIRE) != 0u &&
-               gDcvs.idleMs >= 80ULL && !fenceMoved && !uiActive &&
-               __atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) == 0u) {
-        (void)gpuVoteOpp(gDcvs.curOpp, true, true);
-    } else if (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u && (fenceMoved || uiActive)) {
-        (void)gpuVoteOpp(gDcvs.curOpp, true, false);
     }
 }
 
@@ -2021,6 +2120,7 @@ bool gmuUp(uint32_t speed) {
     if (!hfiSend("GX_BW_PERF_VOTE", 30, vote, 4)) return false;
     __atomic_store_n(&gCurGpuOpp, speed, __ATOMIC_RELEASE);
     __atomic_store_n(&gCurGpuMhz, gGpuMhz[speed], __ATOMIC_RELEASE);
+    __atomic_store_n(&gCurGpuBwIdx, bwIdx, __ATOMIC_RELEASE);
     __atomic_store_n(&gCurGpuBwKbps, gBwKbps[bwIdx], __ATOMIC_RELEASE);
 
     // 9. OOB GPU SET -> power on GX and read real 3D core registers!
@@ -3015,6 +3115,124 @@ bool coreHwClockGating() {
     return ok;
 }
 
+// ============================================================================
+// Wave 3B (docs/34 T2.2) Alor LLCC v6 Helpers (EL1 32-bit MMIO, ISV=1 safe)
+// Verified byte-for-byte against OPD2515 llcc-qcom.ko & msm_kgsl.ko.
+// ============================================================================
+static inline void llccSetGlobalBit(uint32_t regOff, uint32_t scid, bool setBit) {
+    const uint32_t off = regOff + ((scid >> 5) * 4u);
+    const uint32_t mask = 1u << (scid & 31u);
+    const uint32_t cur = rd32(gLlccOr + off);
+    const uint32_t nxt = setBit ? (cur | mask) : (cur & ~mask);
+    if (nxt != cur) {
+        wr32(gLlccOr + off, nxt);
+        settle();
+    }
+}
+
+__attribute__((noinline))
+static bool llccConfigAndActivate(uint32_t scid, uint32_t maxCapKb, bool wrScidCacheable) {
+    if (!gLlcc0 || !gLlccOr || !gLlccAnd || scid >= 64u) return false;
+    const uint32_t hwInfo = rd32(gLlccOr + 0x64000u);
+    const uint32_t banks  = rd32(gLlcc0  + 0x6400cu) >> 28;
+    if ((hwInfo >> 25) < 3u || banks == 0u || banks > 8u) {
+        IOLog("OPD2515-GPU: LLCC v6 guard failed (hwInfo=0x%08x banks=%u)\n", hwInfo, banks);
+        return false;
+    }
+    const uint32_t actBase = (scid << 12);
+    const uint32_t stBefore = rd32(gLlccOr + actBase + 0x4u);
+    if ((stBefore & 3u) == 1u) {
+        return true; // already active
+    }
+
+    // 1. Per-slice TRP_ATTR1/0/2/3 config (stride 0x40)
+    const uint32_t cfgBase = 0x41000u + scid * 0x40u;
+    wr32(gLlccOr + cfgBase + 0x00u, opd2515_power::kAlorLlccAttr1Default);
+    wr32(gLlccOr + cfgBase + 0x08u, opd2515_power::kAlorLlccBonusAllWays);
+    wr32(gLlccOr + cfgBase + 0x10u, 0u);
+    wr32(gLlccOr + cfgBase + 0x14u, opd2515_power::llccV6Attr3Cap(maxCapKb, banks));
+    settle();
+
+    // 2. Single-bit RMW on global per-SCID flag registers (NEVER clobbers SCID 1 CPUSS)
+    llccSetGlobalBit(0x42000u, scid, false);           // dis_cap_alloc
+    llccSetGlobalBit(0x42008u, scid, false);           // stale_en
+    llccSetGlobalBit(0x42010u, scid, false);           // stale_cap_en
+    llccSetGlobalBit(0x42018u, scid, true);            // mru_uncap_en
+    llccSetGlobalBit(0x42020u, scid, false);           // mru_rollover
+    llccSetGlobalBit(0x42028u, scid, false);           // alloc_oneway_en
+    llccSetGlobalBit(0x42030u, scid, false);           // ovcap_en
+    llccSetGlobalBit(0x42038u, scid, false);           // ovcap_prio
+    llccSetGlobalBit(0x42040u, scid, true);            // vict_prio
+    llccSetGlobalBit(0x42080u, scid, false);           // write_scid_en
+    llccSetGlobalBit(0x42088u, scid, wrScidCacheable); // write_scid_cacheable_en
+
+    // 3. Exact llcc_update_act_ctrl activate sequence (opcode=0x2, trigger=0x1)
+    wr32(gLlccOr + actBase + 0x0u, 0x3u);
+    settle();
+    wr32(gLlccOr + actBase + 0x0u, 0x2u);
+    settle();
+
+    bool done = false;
+    for (unsigned i = 0u; i < 1000u; ++i) {
+        if ((rd32(gLlccAnd + actBase + 0x4u) & 0x10u) != 0u) { done = true; break; }
+        IODelay(1);
+    }
+    bool active = false;
+    if (done) {
+        for (unsigned i = 0u; i < 1000u; ++i) {
+            if ((rd32(gLlccOr + actBase + 0x4u) & 0x2u) == 0u) { active = true; break; }
+            IODelay(1);
+        }
+    }
+    wr32(gLlccOr + actBase + 0x8u, 0x1u); // TRP_ACT_CLEAR
+    settle();
+    IOLog("OPD2515-GPU: LLCC activate SCID=%u (%u KiB, wrC=%u) -> done=%u active=%u st=0x%x/0x%x\n",
+          scid, maxCapKb, wrScidCacheable ? 1u : 0u, done ? 1u : 0u, active ? 1u : 0u,
+          rd32(gLlccOr + actBase + 0x4u), rd32(gLlccAnd + actBase + 0x4u));
+    return done && active;
+}
+
+__attribute__((noinline))
+static void llccDeactivate(uint32_t scid) {
+    if (!gLlccOr || !gLlccAnd || scid >= 64u) return;
+    const uint32_t actBase = (scid << 12);
+    wr32(gLlccOr + actBase + 0x0u, 0x5u); // opcode=0x4 (DEACTIVATE) | trigger=0x1
+    settle();
+    wr32(gLlccOr + actBase + 0x0u, 0x4u);
+    settle();
+    for (unsigned i = 0u; i < 1000u; ++i) {
+        if ((rd32(gLlccAnd + actBase + 0x4u) & 0x10u) != 0u) break;
+        IODelay(1);
+    }
+    for (unsigned i = 0u; i < 1000u; ++i) {
+        if ((rd32(gLlccOr + actBase + 0x4u) & 0x1u) == 0u) break;
+        IODelay(1);
+    }
+    wr32(gLlccOr + actBase + 0x8u, 0x1u);
+    settle();
+}
+
+__attribute__((noinline))
+static void llccDumpScidRo(const char *label, uint32_t scid) {
+    if (!gLlccOr || !gLlccAnd || scid >= 64u) return;
+    const uint32_t actBase = (scid << 12);
+    const uint32_t cfgBase = 0x41000u + scid * 0x40u;
+    const uint32_t stOr  = rd32(gLlccOr  + actBase + 0x4u);
+    const uint32_t stAnd = rd32(gLlccAnd + actBase + 0x4u);
+    const uint32_t a1 = rd32(gLlccOr + cfgBase + 0x00u);
+    const uint32_t a0 = rd32(gLlccOr + cfgBase + 0x08u);
+    const uint32_t a2 = rd32(gLlccOr + cfgBase + 0x10u);
+    const uint32_t a3 = rd32(gLlccOr + cfgBase + 0x14u);
+    const uint32_t bit = scid & 31u;
+    const uint32_t woff = (scid >> 5) * 4u;
+    const uint32_t wrC  = (rd32(gLlccOr + 0x42088u + woff) >> bit) & 1u;
+    const uint32_t mruU = (rd32(gLlccOr + 0x42018u + woff) >> bit) & 1u;
+    const uint32_t vicP = (rd32(gLlccOr + 0x42040u + woff) >> bit) & 1u;
+    sm8845_usbcon_printf(
+        "[gpu]   %-7s SCID=%2u st=0x%x/0x%x attr=0x%08x/0x%08x/0x%x/0x%04x wrC=%u mruU=%u vicP=%u\r\n",
+        label, scid, stOr, stAnd, a1, a0, a2, a3, wrC, mruU, vicP);
+}
+
 void coreProgramRegs(bool enableProtect) {
     const bool prevQuiet = gWlogQuiet;
     gWlogQuiet = true;
@@ -3073,6 +3291,22 @@ void coreProgramRegs(bool enableProtect) {
 
     gWlogQuiet = prevQuiet;
     if (enableProtect) coreCpProtect();
+
+    // Wave 3B T2.2: Cold-init Alor GPU (SCID 9, 4.5 MiB) & HTW (SCID 11, 256 KiB) LLCC
+    // Strictly gated by boot-arg `gpuprobe` bit 0x40 (exact gen8_start order: after CP_PROTECT, before SQE).
+    if (__atomic_load_n(&gGpuLlccReq, __ATOMIC_ACQUIRE) != 0u) {
+        if (llccConfigAndActivate(opd2515_power::kAlorLlccGpuScid, opd2515_power::kAlorLlccGpuMaxCapKb, true)) {
+            const uint32_t cntl1 = opd2515_power::gen8GbifScacheCntl1(opd2515_power::kAlorLlccGpuScid);
+            const uint32_t cntl0 = opd2515_power::gen8GbifScacheCntl0(opd2515_power::kAlorLlccGpuScid);
+            W_G(GBIF_SCACHE_CNTL1, cntl1); // CNTL1 first
+            W_G(GBIF_SCACHE_CNTL0, cntl0); // CNTL0 second (sets EN bit 8)
+            __atomic_store_n(&gGpuLlccOn, 1u, __ATOMIC_RELEASE);
+            IOLog("OPD2515-GPU: Alor GPU LLCC ON (SCID=9 CNTL1=0x%08x CNTL0=0x%08x)\n", cntl1, cntl0);
+        }
+        if (llccConfigAndActivate(opd2515_power::kAlorLlccGpuHtwScid, opd2515_power::kAlorLlccHtwMaxCapKb, false)) {
+            __atomic_store_n(&gGpuHtwLlccOn, 1u, __ATOMIC_RELEASE);
+        }
+    }
 
     gWlogQuiet = true;
     aperture(kPipeBr);
@@ -3523,6 +3757,16 @@ void coreDown() {
         W_G(GBIF_HALT, 0);
         W_G(CP_SQE_CNTL, 0);
     }
+    if (__atomic_exchange_n(&gGpuLlccOn, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        if (gGpu && gmuReadable()) {
+            W_G(GBIF_SCACHE_CNTL0, 0u);
+            W_G(GBIF_SCACHE_CNTL1, 0u);
+        }
+        llccDeactivate(opd2515_power::kAlorLlccGpuScid);
+    }
+    if (__atomic_exchange_n(&gGpuHtwLlccOn, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        llccDeactivate(opd2515_power::kAlorLlccGpuHtwScid);
+    }
     gCoreSqeOn = false;
     if (gZapLoaded) {
         uint64_t answer = 0;
@@ -3738,19 +3982,24 @@ void runGpuProbe(void *arg, wait_result_t) {
     const unsigned flags    = rawLevel & ~0xfu;
     __atomic_store_n(&gGpuAcdReq, (flags & kGpuProbeFlagAcd) ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gGpuActlrTarget, (flags & kGpuProbeFlagActlr) ? kActlrAdrenoStock : kActlrAdrenoGmu, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGpuLlccReq, (flags & kGpuProbeFlagLlcc) ? 1u : 0u, __ATOMIC_RELEASE);
 
     // Give root/SystemOS/App mountroot time to settle cleanly before bringing up the GMU.
     if (mode >= 2) IOSleep(4500);
 
-    IOLog("OPD2515-GPU: === Stage 4 probe start (gpuprobe=0x%x mode=%u acd=%u actlr=0x%x) ===\n",
+    IOLog("OPD2515-GPU: === Stage 4 probe start (gpuprobe=0x%x mode=%u acd=%u actlr=0x%x llcc=%u) ===\n",
           rawLevel, mode, __atomic_load_n(&gGpuAcdReq, __ATOMIC_ACQUIRE),
-          __atomic_load_n(&gGpuActlrTarget, __ATOMIC_ACQUIRE));
+          __atomic_load_n(&gGpuActlrTarget, __ATOMIC_ACQUIRE),
+          __atomic_load_n(&gGpuLlccReq, __ATOMIC_ACQUIRE));
     gScmLock = IOLockAlloc();
     gGcc = ml_io_map_unmappable(kGccPhys, kGccSize, VM_WIMG_IO);
     gGpu = ml_io_map_unmappable(kGpuPhys, kGpuSize, VM_WIMG_IO);
     gSmmu = ml_io_map_unmappable(kSmmuPhys, kSmmuSize, VM_WIMG_IO);
     gCmdDbVa = ml_io_map_unmappable(kCmdDbPhys, kCmdDbSize, VM_WIMG_WCOMB);
     gCmdDb = reinterpret_cast<const volatile uint8_t *>(gCmdDbVa);
+    gLlcc0   = ml_io_map_unmappable(kLlcc0Phys,        kLlccMapSize, VM_WIMG_IO);
+    gLlccOr  = ml_io_map_unmappable(kLlccBcastOrPhys,  kLlccMapSize, VM_WIMG_IO);
+    gLlccAnd = ml_io_map_unmappable(kLlccBcastAndPhys, kLlccMapSize, VM_WIMG_IO);
 
     if (!gGcc || !gGpu || !gSmmu || !gCmdDbVa) {
         IOLog("OPD2515-GPU: MMIO map failed (gcc=%p gpu=%p smmu=%p cmddb=%p)\n",
@@ -3941,6 +4190,9 @@ void runGpuProbe(void *arg, wait_result_t) {
     }
 
 cleanup_maps:
+    if (gLlccAnd) { ml_io_unmap(gLlccAnd, kLlccMapSize); gLlccAnd = 0; }
+    if (gLlccOr)  { ml_io_unmap(gLlccOr,  kLlccMapSize); gLlccOr  = 0; }
+    if (gLlcc0)   { ml_io_unmap(gLlcc0,   kLlccMapSize); gLlcc0   = 0; }
     if (gCmdDbVa) { ml_io_unmap(gCmdDbVa, kCmdDbSize); gCmdDbVa = 0; gCmdDb = nullptr; }
     if (gSmmu)    { ml_io_unmap(gSmmu, kSmmuSize); gSmmu = 0; }
     if (gGpu)     { ml_io_unmap(gGpu, kGpuSize); gGpu = 0; }
@@ -4504,13 +4756,49 @@ static int opd2515GpuUsbconCmd(const char *line) {
         return 1;
     }
     if (strcmp(arg, "dcvs status") == 0 || strcmp(arg, "dcvs") == 0) {
-        sm8845_usbcon_printf("\r\n[gpu] dcvs=%u opp=%u(%uMHz) busy_pct=%u%% changes=%u idle_ms=%llu tcap=%u minbw=%u\r\n",
-                             __atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE),
-                             __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE),
-                             __atomic_load_n(&gCurGpuMhz, __ATOMIC_ACQUIRE),
-                             __atomic_load_n(&gGpuBusyPct, __ATOMIC_ACQUIRE),
-                             gDcvs.changes, (unsigned long long)gDcvs.idleMs, gDcvs.thermalCapOpp,
-                             __atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE));
+        sm8845_usbcon_printf(
+            "\r\n[gpu] dcvs=%u opp=%u(%uMHz) busy_pct=%u%% changes=%u idle_ms=%llu tcap=%u minbw=%u bwdcvs=%u(bw_idx=%u gbif=%uMB/s wait=%u%% ab=%uMB/s gxcap=%u ent=%u abt=%u)\r\n",
+            __atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gCurGpuMhz, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gGpuBusyPct, __ATOMIC_ACQUIRE),
+            gDcvs.changes, (unsigned long long)gDcvs.idleMs, gDcvs.thermalCapOpp,
+            __atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gGpuBwDcvsOn, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gCurGpuBwIdx, __ATOMIC_ACQUIRE),
+            gBwDcvs.lastBwMbps, gBwDcvs.lastWaitPct, gBwDcvs.lastAbMbps,
+            gBwDcvs.gxCapOpp, gBwDcvs.capEntries, gBwDcvs.bwGuardAborts);
+        return 1;
+    }
+    if (strncmp(arg, "bwdcvs", 6) == 0 && (arg[6] == '\0' || arg[6] == ' ')) {
+        const char *p = arg + 6;
+        while (*p == ' ') p++;
+        if (strcmp(p, "on") == 0 || strcmp(p, "1") == 0) {
+            __atomic_store_n(&gGpuBwDcvsOn, 1u, __ATOMIC_RELEASE);
+        } else if (strcmp(p, "off") == 0 || strcmp(p, "0") == 0) {
+            __atomic_store_n(&gGpuBwDcvsOn, 0u, __ATOMIC_RELEASE);
+            const uint32_t cur = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
+            const bool mbw = (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u);
+            if (cur >= 1u && cur < gNumGpu) (void)gpuVoteOpp(cur, true, mbw);
+        } else if (strncmp(p, "floor ", 6) == 0) {
+            const char *q = p + 6;
+            while (*q == ' ') q++;
+            uint32_t v = 0u;
+            while (*q >= '0' && *q <= '9') { v = v * 10u + static_cast<uint32_t>(*q - '0'); q++; }
+            if (v >= 5u && v < gNumGpu) __atomic_store_n(&gGpuBwGxFloorOpp, v, __ATOMIC_RELEASE);
+        }
+        sm8845_usbcon_printf(
+            "\r\n[gpu] bwdcvs=%u floor_opp=%u(%uMHz) cur_opp=%u(%uMHz) bw_idx=%u(%uK) gbif=%uMB/s wait=%u%% ab=%uMB/s gxcap=%u ent=%u abt=%u\r\n",
+            __atomic_load_n(&gGpuBwDcvsOn, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gGpuBwGxFloorOpp, __ATOMIC_ACQUIRE),
+            (__atomic_load_n(&gGpuBwGxFloorOpp, __ATOMIC_ACQUIRE) < gNumGpu)
+                ? gGpuMhz[__atomic_load_n(&gGpuBwGxFloorOpp, __ATOMIC_ACQUIRE)] : 0u,
+            __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gCurGpuMhz, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gCurGpuBwIdx, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gCurGpuBwKbps, __ATOMIC_ACQUIRE),
+            gBwDcvs.lastBwMbps, gBwDcvs.lastWaitPct, gBwDcvs.lastAbMbps,
+            gBwDcvs.gxCapOpp, gBwDcvs.capEntries, gBwDcvs.bwGuardAborts);
         return 1;
     }
     if (strcmp(arg, "minbw on") == 0) {
@@ -4649,7 +4937,12 @@ static int opd2515GpuUsbconCmd(const char *line) {
         return 1;
     }
     if (strncmp(arg, "llcc", 4) == 0 && (arg[4] == '\0' || arg[4] == ' ')) {
-        uint32_t sc0 = 0u, sc1 = 0u, gxCfg = 0u;
+        const char *p = arg + 4;
+        while (*p == ' ') p++;
+        if (strcmp(p, "on") == 0 || strcmp(p, "off") == 0 || strcmp(p, "1") == 0 || strcmp(p, "0") == 0) {
+            sm8845_usbcon_printf("\r\n[gpu] llcc live toggle REFUSED: stock msm_kgsl requires cold power-cycle (use gpuprobe bit 0x40)\r\n");
+        }
+        uint32_t sc0 = 0u, sc1 = 0u, gxCfg = 0u, llccVer = 0u, banks = 0u;
         const bool cxOk = (gGpu && gmuReadable());
         const bool gxOk = cxOk && ((rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u) && gCoreOob;
         if (cxOk) {
@@ -4657,8 +4950,21 @@ static int opd2515GpuUsbconCmd(const char *line) {
             sc1 = rdG(GBIF_SCACHE_CNTL1);
         }
         if (gxOk) gxCfg = rdG(UCHE_GBIF_GX_CONFIG);
-        sm8845_usbcon_printf("\r\n[gpu] llcc RO: cx=%u GBIF_SCACHE_CNTL0=0x%08x CNTL1=0x%08x gx=%u UCHE_GBIF_GX_CONFIG=0x%08x (alor SCID unverified; RO only)\r\n",
-                             cxOk ? 1u : 0u, sc0, sc1, gxOk ? 1u : 0u, gxCfg);
+        if (gLlcc0 && gLlccOr) {
+            llccVer = rd32(gLlccOr + 0x64000u);
+            banks   = rd32(gLlcc0  + 0x6400cu) >> 28;
+        }
+        sm8845_usbcon_printf(
+            "\r\n[gpu] llcc req=%u gpu=%u htw=%u ver=0x%08x banks=%u cx=%u SCACHE0=0x%08x SCACHE1=0x%08x gx=%u UCHE_GBIF=0x%08x\r\n",
+            __atomic_load_n(&gGpuLlccReq, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gGpuLlccOn, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gGpuHtwLlccOn, __ATOMIC_ACQUIRE),
+            llccVer, banks, cxOk ? 1u : 0u, sc0, sc1, gxOk ? 1u : 0u, gxCfg);
+        if (gLlccOr && gLlccAnd) {
+            llccDumpScidRo("CPUSS",  opd2515_power::kAlorLlccCpussScid);
+            llccDumpScidRo("GPU",    opd2515_power::kAlorLlccGpuScid);
+            llccDumpScidRo("GPUHTW", opd2515_power::kAlorLlccGpuHtwScid);
+        }
         return 1;
     }
     if (strcmp(arg, "agx") == 0) {
@@ -4715,7 +5021,7 @@ static int opd2515GpuUsbconCmd(const char *line) {
                              __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE));
         return 1;
     }
-    sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu agx | gpu opp <1..17> | gpu dcvs|ifpc|abq <on|off|status> | gpu acd|actlr|llcc | gpu idle_util <50..90>\r\n");
+    sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu agx | gpu opp <1..17> | gpu dcvs|bwdcvs|ifpc|abq <on|off|status> | gpu acd|actlr|llcc | gpu idle_util <50..90>\r\n");
     return 1;
 }
 

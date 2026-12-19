@@ -665,6 +665,133 @@ static void testWave3AThermalNtcRoDecoders() {
     assert(decodePmicTempAlarmStage(0xffu) == 3u);
 }
 
+static void testWave3BAdc5Gen3Ntc() {
+    // 1. Strict adc-sdam0 write offset whitelist (NEVER allows header 0x40..0x44 or TM regs)
+    assert(isAllowedAdc5Sdam0WriteOff(0x4bu));
+    assert(isAllowedAdc5Sdam0WriteOff(0x4eu));
+    for (uint8_t off = 0x4fu; off <= 0x55u; ++off) assert(isAllowedAdc5Sdam0WriteOff(off));
+    assert(isAllowedAdc5Sdam0WriteOff(0xe5u));
+    assert(!isAllowedAdc5Sdam0WriteOff(0x40u));
+    assert(!isAllowedAdc5Sdam0WriteOff(0x44u));
+    assert(!isAllowedAdc5Sdam0WriteOff(0x45u));
+    assert(!isAllowedAdc5Sdam0WriteOff(0x4cu));
+    assert(!isAllowedAdc5Sdam0WriteOff(0x56u));
+    assert(!isAllowedAdc5Sdam0WriteOff(0x5cu));
+
+    // 2. Immediate PBS config builder (RMW preserves reserved bits)
+    const uint8_t cur[7] = { 0x00u, 0x00u, 0x00u, 0xc3u, 0x78u, 0x00u, 0xf0u };
+    Adc5Gen3ImmediateCfg cfg = {};
+    buildAdc5Gen3ImmediateCfg(kAdc5ChBoardNtc, cur, cfg);
+    assert(cfg.regs[0] == 0x01u); // SID 1
+    assert(cfg.regs[1] == 0x80u); // EN_CTL=1, slot 0
+    assert(cfg.regs[2] == 0x01u); // immediate timer
+    assert(cfg.regs[3] == 0xdbu); // (0xc3 & 0xc3) | 0x18
+    assert(cfg.regs[4] == 0xf8u); // (0x78 & 0x78) | 0x80
+    assert(cfg.regs[5] == 0x48u); // board_ntc_usr
+    assert(cfg.regs[6] == 0xf2u); // (0xf0 & 0xf0) | 0x02
+
+    // 3. Exact live OPD2515 Stock Android Q10 verification vectors (thermal_and_iio_live.txt)
+    struct Vec { uint16_t raw; int32_t wantQ10; int32_t wantDeciC; };
+    static constexpr Vec kVecs[] = {
+        { 0x2000u,  25600,  250 }, // R = 100k exact -> 25.0 C
+        { 0x1c71u,  30513,  298 }, // board_ntc_usr live
+        { 0x1c02u,  31128,  304 }, // oled_ntc_usr live
+        { 0x1b70u,  31939,  312 }, // sys-therm-0 live
+        { 0x19d8u,  34257,  335 }, // sys-therm-3 live
+        { 0x1b4cu,  32143,  314 }, // wlan_ntc_usr live
+        { 0x1a09u,  33972,  332 }, // sys-therm-8 live
+        { 0x3e88u, -40960, -400 }, // unpopulated open circuit (-40.0 C)
+    };
+    for (unsigned i = 0u; i < sizeof(kVecs) / sizeof(kVecs[0]); ++i) {
+        int32_t q10 = 0, deci = 0;
+        assert(scaleVadc7ThermQ10(kVecs[i].raw, q10));
+        assert(q10 == kVecs[i].wantQ10);
+        assert(scaleVadc7ThermDeciC(kVecs[i].raw, deci));
+        assert(deci == kVecs[i].wantDeciC);
+    }
+    int32_t dummy = 0;
+    assert(!scaleVadc7ThermQ10(0x4000u, dummy));
+    assert(!scaleVadc7ThermQ10(0x8000u, dummy));
+    assert(!scaleVadc7ThermDeciC(0xffffu, dummy));
+
+    // 4. Stage 2 chassis shell selection & fallback to bat + 2.0 C
+    bool usedNtc = false;
+    assert(selectChassisShellTempDeciC(true, true, 298, true, 304, true, 2960, &usedNtc) == 304 && usedNtc);
+    assert(selectChassisShellTempDeciC(true, true, 362, true, 339, true, 3500, &usedNtc) == 362 && usedNtc);
+    // Open-circuit (-40 C) rejected -> falls back to other valid NTC or battery + 2.0 C
+    assert(selectChassisShellTempDeciC(true, true, -400, true, 304, true, 2960, &usedNtc) == 304 && usedNtc);
+    assert(selectChassisShellTempDeciC(true, true, -400, false, 0, true, 2960, &usedNtc) == 316 && !usedNtc);
+    // Disabled via runtime hot-switch -> battery + 2.0 C
+    assert(selectChassisShellTempDeciC(false, true, 362, true, 339, true, 3500, &usedNtc) == 370 && !usedNtc);
+}
+
+static void testWave3BAlorLlccEncoding() {
+    // Verified byte-for-byte against OPD2515 msm_kgsl.ko gen8_start & llcc-qcom.ko alor_data
+    assert(gen8GbifScacheCntl1(kAlorLlccGpuScid) == 0x09249249u);
+    assert(gen8GbifScacheCntl0(kAlorLlccGpuScid) == 0x02492500u);
+    assert(llccV6Attr3Cap(kAlorLlccGpuMaxCapKb, 4u) == 0x4800u);
+    assert(llccV6Attr3Cap(kAlorLlccHtwMaxCapKb, 4u) == 0x0400u);
+    assert(llccV6Attr3Cap(4608u, 0u) == 0u);
+}
+
+static void testWave3BGen8BwDcvs() {
+    // 1. Exact 11-level DT bus table + gpubw_mon cur_ab rounding (66.76 GB/s -> 63,700 MB/s -> q=0xda5c)
+    assert(kAlorBusTableDdrCount == 11u);
+    assert(kAlorBusTableDdr[6] == 10687500u && kAlorBusTableDdr[10] == 18671875u);
+    // 2086 beats/us * 32 B = 66,752 MB/s decimal; (2086 * 32 * 1e6) >> 20 = 63,659 -> rounded up to 63,700
+    const uint64_t beats16ms = 2086ULL * 16000ULL;
+    assert(adrenoGbifBwMbps(beats16ms, 16000000ULL) == 66752u);
+    assert(adrenoGbifCurAbMbps(beats16ms, 16000000ULL) == 63700u);
+    const uint32_t voteW = adrenoGmuBwVoteWord(10u, 18671875u, false, true, 18671875u, 63700u);
+    assert((voteW & 0x1ffu) == 0x10au); // bwIdx=10 + AB_VALID=1
+    assert((voteW >> 16) == 0xda56u);   // (63700 * 65536000) / (4 * 18671875) = 55894 = 0xda56
+
+    // 2. Disabled mode is strict pass-through (zero behavioral change)
+    GpuBwDcvsState st = {};
+    st.init();
+    uint32_t gxCap = 0u, bwIdx = 0u, abMbps = 0u;
+    gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 60000u, 25u, 57200u, false, false, false, 10u, gxCap, bwIdx, abMbps);
+    assert(gxCap == 17u && bwIdx == 7u && abMbps == 0u && st.lastBwMbps == 60000u);
+
+    // 3. Memory-bound gpu_bw_30s (busy=99%, bw=60 GB/s, !uiActive) -> after 6 ticks caps GX=10 (826 MHz), pins bwIdx=10!
+    for (int t = 0; t < 6; ++t) {
+        gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 60000u, 25u, 57200u, false, false, true, 10u, gxCap, bwIdx, abMbps);
+    }
+    assert(gxCap == 10u && bwIdx == 10u && abMbps == 57200u && st.capEntries == 1u);
+
+    // 4. Closed-loop BW regression guard: single-tick jitter spike does NOT ratchet/abort;
+    //    3 consecutive ticks >8% drop (60000 -> 54000) steps GX cap back UP!
+    gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 65000u, 25u, 62000u, false, false, true, 10u, gxCap, bwIdx, abMbps);
+    gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 59500u, 25u, 56700u, false, false, true, 10u, gxCap, bwIdx, abMbps);
+    assert(gxCap == 10u && st.bwGuardAborts == 0u); // no ratchet, stays locked at 826 MHz!
+    gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 54000u, 20u, 51500u, false, false, true, 10u, gxCap, bwIdx, abMbps);
+    assert(gxCap == 10u && st.bwGuardAborts == 0u); // 1/3 ticks debounced
+    gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 54000u, 20u, 51500u, false, false, true, 10u, gxCap, bwIdx, abMbps);
+    assert(gxCap == 10u && st.bwGuardAborts == 0u); // 2/3 ticks debounced
+    gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 54000u, 20u, 51500u, false, false, true, 10u, gxCap, bwIdx, abMbps);
+    assert(gxCap == 11u && st.bwGuardAborts == 1u && bwIdx == 10u); // 3/3 ticks triggers guard!
+
+    // 4b. Step-down re-probe recovery (BLOCK 5 fix): after 125 consecutive stable high-BW ticks (~2.0s)
+    //     without dipping, gxCap steps cleanly back down toward floorOpp (11 -> 10) instead of ratcheting forever.
+    for (int t = 0; t < 124; ++t) {
+        gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 60000u, 25u, 57200u, false, false, true, 10u, gxCap, bwIdx, abMbps);
+    }
+    assert(gxCap == 11u);
+    gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 60000u, 25u, 57200u, false, false, true, 10u, gxCap, bwIdx, abMbps);
+    assert(gxCap == 10u && bwIdx == 10u);
+
+    // 5. uiActive (120 Hz Metal / touch) IMMEDIATELY clears GX cap (zero UI impact)
+    gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 60000u, 25u, 57200u, true, false, true, 10u, gxCap, bwIdx, abMbps);
+    assert(gxCap == 17u);
+
+    // 6. Compute-bound gpu_alu_180s (busy=99%, bw=2 GB/s) -> NEVER enters memory-bound cap
+    st.init();
+    for (int t = 0; t < 20; ++t) {
+        gpuBwDcvsStep(st, 10u, 10u, 17u, 99u, 2000u, 1u, 1900u, false, false, true, 10u, gxCap, bwIdx, abMbps);
+    }
+    assert(gxCap == 17u && bwIdx == 10u && st.capEntries == 0u);
+}
+
 int main() {
     ScmiPerfLevel opp[4] = {};
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;
@@ -682,6 +809,9 @@ int main() {
     testWave1ThermalProfiles();
     testWave1CpuOnlyDdrAuto();
     testWave3AThermalNtcRoDecoders();
-    std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A NTC RO + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
+    testWave3BAdc5Gen3Ntc();
+    testWave3BAlorLlccEncoding();
+    testWave3BGen8BwDcvs();
+    std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
     return 0;
 }

@@ -132,6 +132,8 @@ enum : uint32_t {
     EventEos = 2, EventSourceChange = 5,
     BufFlagLast = 0x00100000, BufFlagError = 0x40,
     CidMinBuffersForCapture = 0x00980927,
+    CidBFrames = 0x009909ca, CidGopSize = 0x009909cb, CidBitrateMode = 0x009909ce, CidBitrate = 0x009909cf,
+    CidHeaderMode = 0x009909d8, CidForceKeyFrame = 0x009909e5, CidPrependSpsPps = 0x009909e8,
     CidDecDisplayDelay = 0x00990b8d, CidDecDisplayDelayEnable = 0x00990b8e,   // V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY(_ENABLE)
     DecCmdStart = 0, DecCmdStop = 1,
     MediaEvtError = 0, MediaEvtDqbuf = 1, MediaEvtEvent = 2,
@@ -477,12 +479,22 @@ struct Session {
         uint8_t pts[24], duration[24];   // CMTime, as the 'para' carried it (big endian)
         SurfaceView view;
         bool fed;
+        bool forceKeyFrame;
     } frames[64];
     unsigned frameHead = 0, frameTail = 0;
     // The stream's parameter sets (Annex B NAL units, without start codes) and whether the guest has the description made of them.
     uint8_t sps[256] = {}, pps[256] = {}, vps[256] = {};
     uint32_t spsSize = 0, ppsSize = 0, vpsSize = 0;
     bool describedToGuest = false;
+    // Encoder properties set via eset/emul (kept across startEncoder; applied at start and dynamically).
+    uint32_t encBitrate = 0;         // bits/s (AverageBitRate / ConstantBitRate; 0 = Iris default)
+    uint32_t encDataRateBps = 0;     // bits/s derived from DataRateLimits
+    uint32_t encBitrateMode = 0;     // 0 = VBR, 1 = CBR
+    uint32_t encFps = 30;            // ExpectedFrameRate
+    uint32_t encGopFrames = 0;       // MaxKeyFrameInterval (frames; 0 = unset)
+    uint32_t encGopDurationMs = 0;   // MaxKeyFrameIntervalDuration (ms; 0 = unset)
+    bool encRealTime = false;
+    bool encAllowReordering = false;
 
     // The host's own requests to the guest (Dbuf, Demt) and the guest's replies to them.
     uint64_t nextHostRequest = 100;
@@ -1936,13 +1948,16 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
             s->replied = false;
             IOLockUnlock(s->lock);
             vt_host_replies = vt_host_replies + 1;
-            s->client->send(s->client->transport, message, length);
+            const bool queued = s->client->send(s->client->transport, message, length);
+            bool replied = false;
             IOLockLock(s->lock);
-            AbsoluteTime deadline;
-            clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
-            while (!s->replied && !s->stopping)
-                if (IOLockSleepDeadline(s->lock, &s->replied, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
-            const bool replied = s->replied;
+            if (queued) {
+                AbsoluteTime deadline;
+                clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
+                while (!s->replied && !s->stopping)
+                    if (IOLockSleepDeadline(s->lock, &s->replied, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
+                replied = s->replied;
+            }
             s->awaitedRequest = 0;
             IOLockUnlock(s->lock);
             if (replied && !error) vt_host_frames_out = vt_host_frames_out + 1;
@@ -1950,10 +1965,110 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
             break;
         }
         vt_host_replies = vt_host_replies + 1;
-        s->client->send(s->client->transport, message, length);
+        if (!s->client->send(s->client->transport, message, length)) {
+            // Never stream trailing chunks after a dropped piece: abort cleanly instead of
+            // stalling 2s for a corrupted frame reply.
+            failed(83, int32_t(request));
+            break;
+        }
     }
     IOFree(sbuf, capacity);
     IOFree(message, MaxGuestMessage);
+}
+
+int setEncControl(Session *s, uint32_t cid, uint32_t value) {
+    if (!s || !s->open) return -1;
+    uint32_t control[2] = {cid, value};
+    return ioctl(s, IocSCtrl, control, sizeof control, sizeof control);
+}
+
+uint32_t effectiveEncoderBitrate(const Session *s) {
+    if (!s) return 20000000u;
+    if (s->encBitrate) return s->encBitrate;
+    if (s->encDataRateBps) return s->encDataRateBps;
+    return 20000000u;
+}
+
+void applyEncoderBitrate(Session *s) {
+    if (!s || !s->open) return;
+    const uint32_t target = s->encBitrate ? s->encBitrate : s->encDataRateBps;
+    if (target) (void)setEncControl(s, CidBitrate, target);
+}
+
+void applyEncoderGop(Session *s) {
+    if (!s || !s->open) return;
+    uint32_t interval = s->encGopFrames;
+    if (s->encGopDurationMs) {
+        const uint64_t fps = s->encFps ? s->encFps : 30u;
+        const uint64_t fromDur = (uint64_t(s->encGopDurationMs) * fps + 500ull) / 1000ull;
+        const uint32_t durFrames = fromDur ? (fromDur > 0x7fffffffu ? 0x7fffffffu : uint32_t(fromDur)) : 1u;
+        if (!interval || durFrames < interval) interval = durFrames;
+    }
+    if (interval) {
+        const uint32_t gop = interval > 1 ? interval - 1 : 0;
+        (void)setEncControl(s, CidGopSize, gop);
+    }
+}
+
+void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uint64_t valIdx) {
+    if (!s || !key) return;
+    constexpr int64_t kMinBps = 100000, kMaxBps = 160000000;
+    if (!strcmp(key, "AverageBitRate")) {
+        int64_t v = 0;
+        if (bp.readInt64(valIdx, v) && v > 0) {
+            if (v < kMinBps) v = kMinBps;
+            if (v > kMaxBps) v = kMaxBps;
+            s->encBitrate = uint32_t(v);
+            s->encBitrateMode = 0;
+            applyEncoderBitrate(s);
+        }
+    } else if (!strcmp(key, "ConstantBitRate")) {
+        int64_t v = 0;
+        if (bp.readInt64(valIdx, v) && v > 0) {
+            if (v < kMinBps) v = kMinBps;
+            if (v > kMaxBps) v = kMaxBps;
+            s->encBitrate = uint32_t(v);
+            s->encBitrateMode = 1;
+            if (s->open) (void)setEncControl(s, CidBitrateMode, 1);
+            applyEncoderBitrate(s);
+        }
+    } else if (!strcmp(key, "DataRateLimits")) {
+        int64_t bytes = 0, millis = 0;
+        if (bp.readRateLimitPair(valIdx, bytes, millis) && bytes > 0 && millis > 0) {
+            int64_t bps = int64_t(((__int128)bytes * 8000) / millis);
+            if (bps < kMinBps) bps = kMinBps;
+            if (bps > kMaxBps) bps = kMaxBps;
+            s->encDataRateBps = uint32_t(bps);
+            applyEncoderBitrate(s);
+        }
+    } else if (!strcmp(key, "ExpectedFrameRate")) {
+        int64_t v = 0;
+        if (bp.readInt64(valIdx, v) && v > 0) {
+            if (v > 240) v = 240;
+            s->encFps = uint32_t(v);
+            applyEncoderGop(s);
+        }
+    } else if (!strcmp(key, "MaxKeyFrameInterval")) {
+        int64_t v = 0;
+        if (bp.readInt64(valIdx, v) && v >= 0) {
+            if (v > 0x7fffffff) v = 0x7fffffff;
+            s->encGopFrames = uint32_t(v);
+            applyEncoderGop(s);
+        }
+    } else if (!strcmp(key, "MaxKeyFrameIntervalDuration")) {
+        int64_t ms = 0;
+        if (bp.readScaledNumber(valIdx, 1000, ms) && ms >= 0) {
+            if (ms > 3600000) ms = 3600000;
+            s->encGopDurationMs = uint32_t(ms);
+            applyEncoderGop(s);
+        }
+    } else if (!strcmp(key, "AllowFrameReordering")) {
+        bool b = false;
+        if (bp.readBool(valIdx, b)) s->encAllowReordering = b;
+    } else if (!strcmp(key, "RealTime")) {
+        bool b = false;
+        if (bp.readBool(valIdx, b)) s->encRealTime = b;
+    }
 }
 
 // The oldest frame not yet fed, into a free OUTPUT buffer as tightly packed NV12 (the lock held, released for the copy).
@@ -1966,6 +2081,8 @@ bool feedFrame(Session *s) {
         if (!s->frames[i % 64].fed) { f = &s->frames[i % 64]; break; }
     if (!f) return false;
     f->fed = true;
+    const bool forceKey = f->forceKeyFrame;
+    f->forceKeyFrame = false;
     s->output[index].queued = true;
     const SurfaceView view = f->view;
     const int64_t frame = f->frame;
@@ -1989,6 +2106,7 @@ bool feedFrame(Session *s) {
     }
     OSSafeReleaseNULL(map);
     if (memory) { memory->complete(); memory->release(); }
+    if (forceKey) (void)setEncControl(s, CidForceKeyFrame, 1);
     V4l2Buffer b = {};
     b.index = index; b.type = TypeOutputMplane;
     b.sec = frame;
@@ -2219,6 +2337,11 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
     if (r) { failed(92, r); return -12911; }
     if (f.planes[0].bytesperline >= width) s->encStride = f.planes[0].bytesperline;
+    // Apply rate control / GOP / B-frame controls configured via eset/emul before STREAMON.
+    (void)setEncControl(s, CidBFrames, 0);
+    (void)setEncControl(s, CidBitrateMode, s->encBitrateMode);
+    applyEncoderBitrate(s);
+    applyEncoderGop(s);
     uint32_t request[5] = {OutputBuffers, TypeOutputMplane, MemoryUserPtr, 0, 0};
     r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);
     if (r || request[0] < OutputBuffers) { failed(93, r ? r : int32_t(request[0])); return -12904; }
@@ -2245,7 +2368,8 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     if (kernel_thread_start(encoderWorkerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return -12904; }
     thread_deallocate(s->worker);
     encoderPixelBufferAttributes(s);
-    trace("encoder session %u %ux%u %c%c%c%c", s->v4l2, width, height, s->codec >> 24, s->codec >> 16, s->codec >> 8, s->codec);
+    trace("encoder session %u %ux%u %c%c%c%c bps=%u gop=%u", s->v4l2, width, height, s->codec >> 24, s->codec >> 16,
+          s->codec >> 8, s->codec, effectiveEncoderBitrate(s), s->encGopFrames);
     return 0;
 }
 
@@ -2253,9 +2377,21 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
 int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount) {
     if (!encoderOffered()) return -12903;
     int64_t frame = 0;
-    Param pts, duration, uuid;
+    Param pts, duration, uuid, fpr;
     if (!s->outputStreaming || !surfaceCount || !paramS64(m, n, cc(",frm"), frame) || !param(m, n, cc(",pts"), pts) || pts.size < 24 ||
         !param(m, n, cc(",uui"), uuid) || uuid.size < 16) return -12902;
+    bool forceKeyFrame = false;
+    if (param(m, n, cc(",fpr"), fpr)) {
+        BplistView bp;
+        if (bp.init(fpr.value, fpr.size)) {
+            bp.forEachDict(bp.top, [&](const char *key, uint64_t valIdx) {
+                if (!strcmp(key, "EncoderForceKeyframe") || !strcmp(key, "ForceKeyFrame")) {
+                    bool b = false;
+                    if (bp.readBool(valIdx, b) && b) forceKeyFrame = true;
+                }
+            });
+        }
+    }
     SurfaceView view;
     bool surface = false;
     IOLockLock(s->surfaceLock);
@@ -2279,6 +2415,7 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     else memset(f.duration, 0, 24);
     f.view = view;
     f.fed = false;
+    f.forceKeyFrame = forceKeyFrame;
     IOLockUnlock(s->lock);
     IOLockWakeup(s->lock, &s->events, false);
     vt_host_frames_in = vt_host_frames_in + 1;
@@ -2361,22 +2498,55 @@ void teardown(Session *s) {
 
 // dsup/esup: the properties the codec has, by name, each {PropertyType, ReadWriteStatus} (as macOS's host lists its
 // hardware codecs'). VideoToolbox answers a property missing here itself (kVTPropertyNotSupportedErr) and sends no dcop/ecop
-// or dset/eset for it: only that the codec runs on hardware, which dcop/ecop answer, is listed.
+// or dset/eset for it.
 void supportedProperties(Client *c, const Header &h) {
     Plist *p = new Plist();
-    uint8_t buffer[384];
-    if (!p) return;
-    const int typeKeys[2] = {p->string("PropertyType"), p->string("ReadWriteStatus")};
-    const int typeValues[2] = {p->string("Boolean"), p->string("ReadOnly")};
-    const int names[1] = {p->string(h.type == cc("dsup") ? "UsingHardwareAcceleratedVideoDecoder" : "UsingHardwareAcceleratedVideoEncoder")};
-    const int values[1] = {p->dict(typeKeys, typeValues, 2)};
-    const int supported = p->dict(names, values, 1);
-    Writer w(buffer, sizeof buffer);
-    w.header(h.type, FlagReply, h.uuid, h.request);
-    w.s32(cc(",err"), 0);
-    w.plist(cc(",sup"), *p, supported);
-    sendToGuest(c, w, buffer);
+    uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(2048));
+    if (p && buffer) {
+        const int kPropType = p->string("PropertyType");
+        const int kRwStatus = p->string("ReadWriteStatus");
+        const int vBool = p->string("Boolean");
+        const int vReadOnly = p->string("ReadOnly");
+        const int roKeys[2] = {kPropType, kRwStatus};
+        const int roBoolVals[2] = {vBool, vReadOnly};
+        const int roBool = p->dict(roKeys, roBoolVals, 2);
+        int supported = -1;
+        if (h.type == cc("dsup")) {
+            const int names[1] = {p->string("UsingHardwareAcceleratedVideoDecoder")};
+            const int values[1] = {roBool};
+            supported = p->dict(names, values, 1);
+        } else {
+            const int vNum = p->string("Number");
+            const int vReadWrite = p->string("ReadWrite");
+            const int rwNumVals[2] = {vNum, vReadWrite};
+            const int rwBoolVals[2] = {vBool, vReadWrite};
+            const int rwNum = p->dict(roKeys, rwNumVals, 2);
+            const int rwBool = p->dict(roKeys, rwBoolVals, 2);
+            const int rwOnlyKeys[1] = {kRwStatus};
+            const int rwOnlyVals[1] = {vReadWrite};
+            const int rwOnly = p->dict(rwOnlyKeys, rwOnlyVals, 1);
+            const int names[9] = {
+                p->string("UsingHardwareAcceleratedVideoEncoder"),
+                p->string("AverageBitRate"),
+                p->string("ConstantBitRate"),
+                p->string("DataRateLimits"),
+                p->string("ExpectedFrameRate"),
+                p->string("MaxKeyFrameInterval"),
+                p->string("MaxKeyFrameIntervalDuration"),
+                p->string("AllowFrameReordering"),
+                p->string("RealTime"),
+            };
+            const int values[9] = {roBool, rwNum, rwNum, rwOnly, rwNum, rwNum, rwNum, rwBool, rwBool};
+            supported = p->dict(names, values, 9);
+        }
+        Writer w(buffer, 2048);
+        w.header(h.type, FlagReply, h.uuid, h.request);
+        w.s32(cc(",err"), 0);
+        w.plist(cc(",sup"), *p, supported);
+        sendToGuest(c, w, buffer);
+    }
     delete p;
+    if (buffer) IOFree(buffer, 2048);
 }
 
 bool hevcOffered() {
@@ -3208,7 +3378,35 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
     case cc("dcap"): decoderCapabilities(c, h, m, n); break;
     case cc("encs"): encoderList(c, h); break;
     case cc("+enc"): createDecoder(c, h, m, n); break;
-    case cc("eset"): case cc("emul"): case cc("epfr"):
+    case cc("eset"): {
+        if (s) {
+            Param key, val;
+            char name[96] = "";
+            if (param(m, n, cc(",key"), key) && plistString(key.value, key.size, name, sizeof name) &&
+                param(m, n, cc(",val"), val)) {
+                BplistView bp;
+                if (bp.init(val.value, val.size)) applyEncoderProperty(s, name, bp, bp.top);
+            }
+        }
+        replyStatus(c, h, 0);
+        break;
+    }
+    case cc("emul"): {
+        if (s) {
+            Param pro;
+            if (param(m, n, cc(",pro"), pro)) {
+                BplistView bp;
+                if (bp.init(pro.value, pro.size)) {
+                    bp.forEachDict(bp.top, [&](const char *key, uint64_t valIdx) {
+                        applyEncoderProperty(s, key, bp, valIdx);
+                    });
+                }
+            }
+        }
+        replyStatus(c, h, 0);
+        break;
+    }
+    case cc("epfr"):
         replyStatus(c, h, 0);
         break;
     case cc("esta"): replyStatus(c, h, s ? startEncoder(s, m, n) : -12903); break;
@@ -3264,27 +3462,38 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         supportedProperties(c, h);
         break;
     case cc("dcop"): case cc("ecop"): {
-        // Properties the session asks of the codec. The one it has is that it runs on hardware; anything else (an HEVC encoder
-        // session asks MVHEVCVideoLayerIDs, the layers of a multiview stream) is kVTPropertyNotSupportedErr, as a codec without it
-        // answers.
+        // Properties the session asks of the codec. Anything unsupported (e.g. MVHEVCVideoLayerIDs)
+        // answers kVTPropertyNotSupportedErr (-12900), as a hardware codec without it answers.
         Param key;
         char name[96] = "";
         if (param(m, n, cc(",key"), key)) plistString(key.value, key.size, name, sizeof name);
-        if (!strcmp(name, h.type == cc("dcop") ? "UsingHardwareAcceleratedVideoDecoder" : "UsingHardwareAcceleratedVideoEncoder")) {
-            Plist *p = new Plist();
-            uint8_t buffer[192];
-            if (p) {
-                const int yes = p->boolean(true);
-                Writer w(buffer, sizeof buffer);
-                w.header(h.type, FlagReply, h.uuid, h.request);
-                w.s32(cc(",err"), 0);
-                w.plist(cc(",val"), *p, yes);
-                sendToGuest(c, w, buffer);
+        Plist *p = new Plist();
+        int top = -1;
+        if (p) {
+            if (h.type == cc("dcop")) {
+                if (!strcmp(name, "UsingHardwareAcceleratedVideoDecoder")) top = p->boolean(true);
+            } else {
+                if (!strcmp(name, "UsingHardwareAcceleratedVideoEncoder")) top = p->boolean(true);
+                else if (!strcmp(name, "AverageBitRate")) top = p->integer(effectiveEncoderBitrate(s));
+                else if (!strcmp(name, "ConstantBitRate") && s && s->encBitrateMode == 1) top = p->integer(effectiveEncoderBitrate(s));
+                else if (!strcmp(name, "ExpectedFrameRate")) top = p->integer(s ? s->encFps : 30u);
+                else if (!strcmp(name, "MaxKeyFrameInterval")) top = p->integer(s ? s->encGopFrames : 0u);
+                else if (!strcmp(name, "MaxKeyFrameIntervalDuration")) top = p->integer(s ? s->encGopDurationMs / 1000u : 0u);
+                else if (!strcmp(name, "AllowFrameReordering")) top = p->boolean(s ? s->encAllowReordering : false);
+                else if (!strcmp(name, "RealTime")) top = p->boolean(s ? s->encRealTime : false);
             }
-            delete p;
+        }
+        if (p && top >= 0) {
+            uint8_t buffer[192];
+            Writer w(buffer, sizeof buffer);
+            w.header(h.type, FlagReply, h.uuid, h.request);
+            w.s32(cc(",err"), 0);
+            w.plist(cc(",val"), *p, top);
+            sendToGuest(c, w, buffer);
         } else {
             replyStatus(c, h, -12900);
         }
+        delete p;
         break;
     }
     case cc("dfrm"): {

@@ -35,6 +35,8 @@ final class OPDKeySoundEngine {
     enum ClickStyle { case letter, modifier, delete, space }
     var enabled: Bool = false
     func warmUp() {}
+    func resume() {}
+    func suspend() {}
     func play(_ style: ClickStyle) {}
 }
 

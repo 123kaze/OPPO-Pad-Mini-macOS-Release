@@ -179,7 +179,11 @@ final class OPDKeySoundEngine {
         case space
     }
 
-    var enabled: Bool = true
+    var enabled: Bool = true {
+        didSet {
+            if !enabled { suspend() }
+        }
+    }
 
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
@@ -189,10 +193,28 @@ final class OPDKeySoundEngine {
     private var bufSpace: AVAudioPCMBuffer?
     private var isStarted: Bool = false
 
-    /// Pre-warm AVAudioEngine during app/panel startup so the very first keypress has 0 ms audio stall.
+    /// Pre-synthesize click PCM buffers at startup WITHOUT starting AVAudioEngine while keyboard
+    /// is hidden (avoids permanent coreaudiod Speaker PreventUserIdleSystemSleep & ADSP idle stream).
     func warmUp() {
+        ensureBuffersPrepared()
+    }
+
+    /// Start AVAudioEngine when keyboard becomes visible (overlapped with slide-up animation -> 0 ms first-key stall).
+    func resume() {
         guard enabled, !isStarted else { return }
         ensureStarted()
+    }
+
+    /// Tear down AVAudioEngine when keyboard hides or key clicks are disabled so coreaudiod
+    /// releases the Speaker AudioUnit / PreventUserIdleSystemSleep lock and route changes never wedge a stale graph.
+    func suspend() {
+        guard isStarted || engine != nil else { return }
+        player?.stop()
+        engine?.stop()
+        engine?.reset()
+        player = nil
+        engine = nil
+        isStarted = false
     }
 
     func play(_ style: ClickStyle) {
@@ -213,20 +235,25 @@ final class OPDKeySoundEngine {
         }
     }
 
+    private func ensureBuffersPrepared() {
+        guard bufLetter == nil else { return }
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1)!
+        // Crisp 7-9 ms damped resonant impulse modeled after iPadOS Tock.caf (zero asset files needed!)
+        bufLetter = synthClick(format: fmt, freqHz: 1520.0, durMs: 7.0, gain: 0.42)
+        bufMod    = synthClick(format: fmt, freqHz: 1080.0, durMs: 8.5, gain: 0.48)
+        bufDelete = synthClick(format: fmt, freqHz: 860.0,  durMs: 9.0, gain: 0.50)
+        bufSpace  = synthClick(format: fmt, freqHz: 1240.0, durMs: 8.0, gain: 0.45)
+    }
+
     private func ensureStarted() {
         guard !isStarted else { return }
+        ensureBuffersPrepared()
         let eng = AVAudioEngine()
         let node = AVAudioPlayerNode()
         eng.attach(node)
         let fmt = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1)!
         eng.connect(node, to: eng.mainMixerNode, format: fmt)
         eng.mainMixerNode.outputVolume = 0.28
-
-        // Crisp 7-9 ms damped resonant impulse modeled after iPadOS Tock.caf (zero asset files needed!)
-        bufLetter = synthClick(format: fmt, freqHz: 1520.0, durMs: 7.0, gain: 0.42)
-        bufMod    = synthClick(format: fmt, freqHz: 1080.0, durMs: 8.5, gain: 0.48)
-        bufDelete = synthClick(format: fmt, freqHz: 860.0,  durMs: 9.0, gain: 0.50)
-        bufSpace  = synthClick(format: fmt, freqHz: 1240.0, durMs: 8.0, gain: 0.45)
 
         do {
             try eng.start()
@@ -235,7 +262,11 @@ final class OPDKeySoundEngine {
             player = node
             isStarted = true
         } catch {
-            // Silently degrade if audio output is unavailable
+            // Cleanly discard failed graph so subsequent show()/play() retries against current audio route
+            node.stop()
+            eng.stop()
+            engine = nil
+            player = nil
             isStarted = false
         }
     }

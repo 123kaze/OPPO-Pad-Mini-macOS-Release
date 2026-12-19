@@ -1217,4 +1217,85 @@ inline uint32_t ddrAutoStepCpuOnly(const DdrCpuAutoConfig &cfg,
     return 0u;
 }
 
+// ============================================================================
+// 13. Wave 3A (docs/34 T3.1) Pure Read-Only SPMI v8 ADC5-Gen3 & PMIC Temp-Alarm
+//     Decoders (Iron Law #1 Read-Only First: zero bus writes).
+//     Verified against capture/live.dts:13094-15290:
+//       - vadc@9000 (qcom,spmi-adc5-gen3): PPID 0x090 (adc-sdam0), 0x091 (adc-sdam1)
+//       - PMIC temp-alarm@a00: PPID 0x10a (pm8550), 0x30a/0x50a/0x60a/0x80a (pm8550ve),
+//                              0x70a (pm7550ba)
+// ============================================================================
+constexpr uint16_t kSpmiPpidAdcSdam0       = 0x090u;
+constexpr uint16_t kSpmiPpidAdcSdam1       = 0x091u;
+constexpr uint16_t kSpmiPpidPm8550Alarm    = 0x10au;
+constexpr uint16_t kSpmiPpidPm8550veDAlarm = 0x30au;
+constexpr uint16_t kSpmiPpidPm8550veFAlarm = 0x50au;
+constexpr uint16_t kSpmiPpidPm8550veGAlarm = 0x60au;
+constexpr uint16_t kSpmiPpidPm7550baAlarm  = 0x70au;
+constexpr uint16_t kSpmiPpidPm8550veIAlarm = 0x80au;
+
+inline bool isAllowedThermalNtcPpid(uint16_t ppid) {
+    switch (ppid) {
+    case kSpmiPpidAdcSdam0:
+    case kSpmiPpidAdcSdam1:
+    case kSpmiPpidPm8550Alarm:
+    case kSpmiPpidPm8550veDAlarm:
+    case kSpmiPpidPm8550veFAlarm:
+    case kSpmiPpidPm8550veGAlarm:
+    case kSpmiPpidPm7550baAlarm:
+    case kSpmiPpidPm8550veIAlarm:
+        return true;
+    default:
+        return false;
+    }
+}
+
+struct Adc5Gen3SdamSnapshot {
+    uint8_t  perphType;
+    uint8_t  perphSubtype;
+    uint16_t sdamSizeBytes;
+    uint8_t  hs;
+    uint8_t  status1;
+    uint8_t  sid;
+    uint8_t  perphCh;
+    uint8_t  timerSel;
+    uint8_t  digParam;
+    uint8_t  fastAvg;
+    uint8_t  chSel;
+    uint8_t  delayCtl;
+    uint8_t  convReq;
+    uint16_t chData[8];
+    uint16_t nonZeroPayloadBytes;
+};
+
+inline void decodeAdc5Gen3SdamRo(const uint8_t sdam[256], Adc5Gen3SdamSnapshot &out) {
+    out.perphType     = sdam[0x04];
+    out.perphSubtype  = sdam[0x05];
+    out.sdamSizeBytes = static_cast<uint16_t>(sdam[0x44]) * 32u;
+    out.hs            = sdam[0x45];
+    out.status1       = sdam[0x46];
+    out.sid           = sdam[0x4f];
+    out.perphCh       = sdam[0x50];
+    out.timerSel      = sdam[0x51];
+    out.digParam      = sdam[0x52];
+    out.fastAvg       = sdam[0x53];
+    out.chSel         = sdam[0x54];
+    out.delayCtl      = sdam[0x55];
+    out.convReq       = sdam[0xe5];
+    for (unsigned i = 0u; i < 8u; ++i) {
+        const unsigned off = 0x5cu + i * 2u;
+        out.chData[i] = static_cast<uint16_t>(sdam[off]) |
+                        (static_cast<uint16_t>(sdam[off + 1u]) << 8);
+    }
+    uint16_t nz = 0u;
+    for (unsigned off = 0x40u; off < 0x100u; ++off) {
+        if (sdam[off] != 0u) ++nz;
+    }
+    out.nonZeroPayloadBytes = nz;
+}
+
+inline uint8_t decodePmicTempAlarmStage(uint8_t status1) {
+    return static_cast<uint8_t>(status1 & 0x03u);
+}
+
 } // namespace opd2515_power

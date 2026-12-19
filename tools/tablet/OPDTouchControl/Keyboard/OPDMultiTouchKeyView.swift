@@ -401,6 +401,9 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
 
+    func resumeAudio() { soundEngine.resume() }
+    func suspendAudio() { soundEngine.suspend() }
+
     /// Strictly serialized replacement: sends `charsToDelete` Backspaces first, waits for the
     /// final Backspace to release + 12 ms settle, THEN emits `replacement` (zero ordering race!).
     func replaceTrailingPartialWord(charsToDelete: Int, with replacement: String) {

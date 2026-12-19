@@ -624,6 +624,47 @@ static void testWave1CpuOnlyDdrAuto() {
     assert(ddrAcvDesiredMask(-1, 4u) == 0u); // released at unvoted idle
 }
 
+static void testWave3AThermalNtcRoDecoders() {
+    assert(isAllowedThermalNtcPpid(kSpmiPpidAdcSdam0));
+    assert(isAllowedThermalNtcPpid(kSpmiPpidAdcSdam1));
+    assert(isAllowedThermalNtcPpid(kSpmiPpidPm8550Alarm));
+    assert(isAllowedThermalNtcPpid(kSpmiPpidPm8550veDAlarm));
+    assert(isAllowedThermalNtcPpid(kSpmiPpidPm8550veFAlarm));
+    assert(isAllowedThermalNtcPpid(kSpmiPpidPm8550veGAlarm));
+    assert(isAllowedThermalNtcPpid(kSpmiPpidPm7550baAlarm));
+    assert(isAllowedThermalNtcPpid(kSpmiPpidPm8550veIAlarm));
+    assert(!isAllowedThermalNtcPpid(0x071u)); // RTC SDAM not in thermal NTC whitelist
+    assert(!isAllowedThermalNtcPpid(0x013u)); // PON not in thermal NTC whitelist
+    assert(!isAllowedThermalNtcPpid(0x38au)); // BT_EN not in thermal NTC whitelist
+
+    uint8_t sdam[256] = {};
+    sdam[0x04] = 0x2eu; // SDAM perph type
+    sdam[0x05] = 0x01u;
+    sdam[0x44] = 0x04u; // 4 * 32 = 128 B
+    sdam[0x45] = 0x01u; // HS ready
+    sdam[0x46] = 0x02u;
+    sdam[0x4f] = 0x01u; // SID 1 (PM8550)
+    sdam[0x50] = 0x00u;
+    sdam[0x54] = 0x48u; // board_ntc_usr (0x148)
+    sdam[0x55] = 0xc8u; // 200 us settle
+    sdam[0x5c] = 0x34u; sdam[0x5d] = 0x12u; // chData[0] = 0x1234
+    sdam[0x5e] = 0x78u; sdam[0x5f] = 0x56u; // chData[1] = 0x5678
+    sdam[0xe5] = 0x00u; // CONV_REQ idle
+    Adc5Gen3SdamSnapshot snap = {};
+    decodeAdc5Gen3SdamRo(sdam, snap);
+    assert(snap.perphType == 0x2eu && snap.perphSubtype == 0x01u);
+    assert(snap.sdamSizeBytes == 128u);
+    assert(snap.hs == 0x01u && snap.status1 == 0x02u);
+    assert(snap.sid == 0x01u && snap.chSel == 0x48u && snap.delayCtl == 0xc8u);
+    assert(snap.chData[0] == 0x1234u && snap.chData[1] == 0x5678u && snap.chData[2] == 0u);
+    assert(snap.nonZeroPayloadBytes == 10u);
+
+    assert(decodePmicTempAlarmStage(0x00u) == 0u);
+    assert(decodePmicTempAlarmStage(0x81u) == 1u);
+    assert(decodePmicTempAlarmStage(0xfau) == 2u);
+    assert(decodePmicTempAlarmStage(0xffu) == 3u);
+}
+
 int main() {
     ScmiPerfLevel opp[4] = {};
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;
@@ -640,6 +681,7 @@ int main() {
     testAdrenoPhase4HfiAndAbq();
     testWave1ThermalProfiles();
     testWave1CpuOnlyDdrAuto();
-    std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
+    testWave3AThermalNtcRoDecoders();
+    std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A NTC RO + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
     return 0;
 }

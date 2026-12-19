@@ -1567,6 +1567,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
         if !isVisible {
             isVisible = true
+            keyView.resumeAudio()
             sendIMEKeyboardState()
             updateEdgeCapsuleAppearance()
             onVisibilityChanged?(true)
@@ -1659,8 +1660,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         bridge?.clearDirectTouchRect()
         focusMonitor?.restoreDockedWindowAvoidance()
 
-        guard isVisible else { return }
+        guard isVisible else {
+            keyView.suspendAudio()
+            return
+        }
         isVisible = false
+        keyView.suspendAudio()
         sendIMEKeyboardState()
         updateEdgeCapsuleAppearance()
         onVisibilityChanged?(false)

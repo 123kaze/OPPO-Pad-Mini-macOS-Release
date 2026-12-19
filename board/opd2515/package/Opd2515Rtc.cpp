@@ -17,6 +17,7 @@
 // BEFORE IOKitInitializeTime() calls getGMTTimeOfDay(), and lazily maps SPMI MMIO on first use.
 
 #include "Opd2515AuxProto.h"
+#include "Opd2515PowerProto.h"
 
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -370,4 +371,171 @@ extern "C" int opd2515_rtc_sync(uint64_t unixSec) {
     sm8845_usbcon_printf("\r\n[rtc] sync unix=%llu -> rc=%d cell=0x%08x rb=0x%08x\r\n",
                          (unsigned long long)unixSec, rc, nw, rb);
     return rc;
+}
+
+// ============================================================================
+// Wave 3A (T3.1) Pure Read-Only SPMI v8 Board NTC & PMIC Temp-Alarm Probe
+// Strictly maps ONLY hardware-RO obsrvr@0x0c4c0000 (NEVER chnls@0x0c900000).
+// ============================================================================
+namespace {
+static uint8_t sNtcSdamBuf[256];
+}
+
+__attribute__((noinline))
+static void dumpOneAdcSdamRoLocked(volatile uint8_t *cmap, volatile uint8_t *own,
+                                   uint32_t maxApids, bool v8,
+                                   const char *label, uint16_t targetPpid) {
+    if (!opd2515_power::isAllowedThermalNtcPpid(targetPpid)) return;
+    int32_t foundApid = -1;
+    uint32_t foundOwn = 0u;
+    for (uint32_t apid = 0u; apid < maxApids; ++apid) {
+        const uint32_t m = mmioRd32(cmap, apid * 4u);
+        if (m == 0u || m == 0xffffffffu) continue;
+        const uint32_t ppid = v8 ? (m & 0xfffu) : ((m >> 8) & 0xfffu);
+        if (ppid != targetPpid) continue;
+        const uint32_t o = mmioRd32(own, apid * 4u);
+        if (foundApid < 0 || ((o & 7u) == 0u && (foundOwn & 7u) != 0u)) {
+            foundApid = static_cast<int32_t>(apid);
+            foundOwn = o;
+        }
+    }
+    if (foundApid < 0) {
+        sm8845_usbcon_printf("[ntc-ro] %s (ppid=0x%03x): NOT FOUND in chnl_map\r\n", label, targetPpid);
+        return;
+    }
+
+    const uint64_t obsPa = kSpmiObsPhys + static_cast<uint64_t>(foundApid) * kObsStrideV8;
+    volatile uint8_t *obsVa = nullptr;
+    IOMemoryMap *mObs = mapMmio(obsPa, 0x20u, &obsVa, false);
+    if (!mObs || !obsVa) {
+        OSSafeReleaseNULL(mObs);
+        sm8845_usbcon_printf("[ntc-ro] %s (ppid=0x%03x APID=%d own=0x%x ee=%u): obs map FAIL\r\n",
+                             label, targetPpid, foundApid, foundOwn, foundOwn & 7u);
+        return;
+    }
+
+    memset(sNtcSdamBuf, 0, sizeof(sNtcSdamBuf));
+    uint32_t rdErrs = 0u;
+    for (uint32_t off = 0u; off < 256u; off += 4u) {
+        uint32_t word = 0u;
+        if (obsRead(obsVa, static_cast<uint8_t>(off), 4u, &word) != 0) {
+            ++rdErrs;
+            continue;
+        }
+        sNtcSdamBuf[off + 0u] = static_cast<uint8_t>(word & 0xffu);
+        sNtcSdamBuf[off + 1u] = static_cast<uint8_t>((word >> 8) & 0xffu);
+        sNtcSdamBuf[off + 2u] = static_cast<uint8_t>((word >> 16) & 0xffu);
+        sNtcSdamBuf[off + 3u] = static_cast<uint8_t>((word >> 24) & 0xffu);
+    }
+    OSSafeReleaseNULL(mObs);
+
+    opd2515_power::Adc5Gen3SdamSnapshot snap = {};
+    opd2515_power::decodeAdc5Gen3SdamRo(sNtcSdamBuf, snap);
+    sm8845_usbcon_printf(
+        "[ntc-ro] %s ppid=0x%03x APID=%d own=0x%02x(ee=%u) rdErr=%u type=0x%02x/%02x size=%uB nz=%u\r\n"
+        "[ntc-ro]   hs=0x%02x st1=0x%02x sid=0x%02x ch=0x%02x tmr=0x%02x dig=0x%02x avg=0x%02x sel=0x%02x dly=0x%02x req=0x%02x\r\n"
+        "[ntc-ro]   chData[0..7]=0x%04x 0x%04x 0x%04x 0x%04x 0x%04x 0x%04x 0x%04x 0x%04x\r\n",
+        label, targetPpid, foundApid, foundOwn, foundOwn & 7u, rdErrs,
+        snap.perphType, snap.perphSubtype, snap.sdamSizeBytes, snap.nonZeroPayloadBytes,
+        snap.hs, snap.status1, snap.sid, snap.perphCh, snap.timerSel,
+        snap.digParam, snap.fastAvg, snap.chSel, snap.delayCtl, snap.convReq,
+        snap.chData[0], snap.chData[1], snap.chData[2], snap.chData[3],
+        snap.chData[4], snap.chData[5], snap.chData[6], snap.chData[7]);
+
+    // Dump non-zero 16-byte payload rows (0x40..0xff) for offline verification
+    for (uint32_t row = 0x40u; row < 0x100u; row += 16u) {
+        bool any = false;
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            if (sNtcSdamBuf[row + j] != 0u) { any = true; break; }
+        }
+        if (!any) continue;
+        sm8845_usbcon_printf(
+            "[ntc-ro]   @0x%02x: %02x %02x %02x %02x %02x %02x %02x %02x  %02x %02x %02x %02x %02x %02x %02x %02x\r\n",
+            row,
+            sNtcSdamBuf[row + 0],  sNtcSdamBuf[row + 1],  sNtcSdamBuf[row + 2],  sNtcSdamBuf[row + 3],
+            sNtcSdamBuf[row + 4],  sNtcSdamBuf[row + 5],  sNtcSdamBuf[row + 6],  sNtcSdamBuf[row + 7],
+            sNtcSdamBuf[row + 8],  sNtcSdamBuf[row + 9],  sNtcSdamBuf[row + 10], sNtcSdamBuf[row + 11],
+            sNtcSdamBuf[row + 12], sNtcSdamBuf[row + 13], sNtcSdamBuf[row + 14], sNtcSdamBuf[row + 15]);
+    }
+}
+
+__attribute__((noinline))
+static void dumpPmicTempAlarmRoLocked(volatile uint8_t *cmap, volatile uint8_t *own,
+                                      uint32_t maxApids, bool v8,
+                                      const char *label, uint16_t targetPpid) {
+    if (!opd2515_power::isAllowedThermalNtcPpid(targetPpid)) return;
+    int32_t foundApid = -1;
+    uint32_t foundOwn = 0u;
+    for (uint32_t apid = 0u; apid < maxApids; ++apid) {
+        const uint32_t m = mmioRd32(cmap, apid * 4u);
+        if (m == 0u || m == 0xffffffffu) continue;
+        const uint32_t ppid = v8 ? (m & 0xfffu) : ((m >> 8) & 0xfffu);
+        if (ppid == targetPpid) {
+            foundApid = static_cast<int32_t>(apid);
+            foundOwn = mmioRd32(own, apid * 4u);
+            break;
+        }
+    }
+    if (foundApid < 0) return;
+
+    const uint64_t obsPa = kSpmiObsPhys + static_cast<uint64_t>(foundApid) * kObsStrideV8;
+    volatile uint8_t *obsVa = nullptr;
+    IOMemoryMap *mObs = mapMmio(obsPa, 0x20u, &obsVa, false);
+    if (!mObs || !obsVa) {
+        OSSafeReleaseNULL(mObs);
+        return;
+    }
+    uint32_t idWord = 0u, stWord = 0u;
+    const int rc0 = obsRead(obsVa, 0x04u, 4u, &idWord); // 0x04=TYPE, 0x05=SUBTYPE, 0x06..0x07
+    const int rc1 = obsRead(obsVa, 0x08u, 4u, &stWord); // 0x08=STATUS1 (stage in bits[1:0])
+    OSSafeReleaseNULL(mObs);
+    const uint8_t st1 = static_cast<uint8_t>(stWord & 0xffu);
+    sm8845_usbcon_printf(
+        "[ntc-ro] alarm %-11s ppid=0x%03x APID=%d own=0x%02x(ee=%u) type=0x%02x/%02x st1=0x%02x(stage=%u) rc=%d/%d\r\n",
+        label, targetPpid, foundApid, foundOwn, foundOwn & 7u,
+        idWord & 0xffu, (idWord >> 8) & 0xffu, st1,
+        opd2515_power::decodePmicTempAlarmStage(st1), rc0, rc1);
+}
+
+extern "C" void opd2515_spmi_dump_thermal_ntc_ro(void) {
+    rtcLock();
+    volatile uint8_t *core = nullptr, *cmap = nullptr, *own = nullptr;
+    IOMemoryMap *mCore = mapMmio(kSpmiCorePhys,  0x1000u, &core, true);
+    IOMemoryMap *mMap  = mapMmio(kSpmiMapPhys,   0x8000u, &cmap, true);
+    IOMemoryMap *mOwn  = mapMmio(kSpmiOwnerPhys, 0x8000u, &own,  true);
+    if (!mCore || !mMap || !mOwn) {
+        OSSafeReleaseNULL(mCore); OSSafeReleaseNULL(mMap); OSSafeReleaseNULL(mOwn);
+        rtcUnlock();
+        sm8845_usbcon_printf("\r\n[ntc-ro] SPMI MMIO map failed\r\n");
+        return;
+    }
+
+    const uint32_t ver  = mmioRd32(core, 0x0000u);
+    const uint32_t feat = mmioRd32(core, 0x0004u);
+    const bool v8 = ((ver >> 28) & 0xfu) >= 8u;
+    uint32_t maxApids = v8 ? (feat & 0x1fffu) : (feat & 0x7ffu);
+    if (maxApids == 0u || maxApids > 4096u) maxApids = 2048u;
+
+    sm8845_usbcon_printf("\r\n[ntc-ro] === SPMI v%u (ver=0x%08x maxApids=%u) Pure Read-Only Thermal Probe ===\r\n",
+                         v8 ? 8u : 7u, ver, maxApids);
+
+    dumpOneAdcSdamRoLocked(cmap, own, maxApids, v8, "adc-sdam0", opd2515_power::kSpmiPpidAdcSdam0);
+    dumpOneAdcSdamRoLocked(cmap, own, maxApids, v8, "adc-sdam1", opd2515_power::kSpmiPpidAdcSdam1);
+
+    static const struct { const char *name; uint16_t ppid; } kAlarms[] = {
+        { "pm8550",    opd2515_power::kSpmiPpidPm8550Alarm    },
+        { "pm8550ve_d",opd2515_power::kSpmiPpidPm8550veDAlarm },
+        { "pm8550ve_f",opd2515_power::kSpmiPpidPm8550veFAlarm },
+        { "pm8550ve_g",opd2515_power::kSpmiPpidPm8550veGAlarm },
+        { "pm7550ba",  opd2515_power::kSpmiPpidPm7550baAlarm  },
+        { "pm8550ve_i",opd2515_power::kSpmiPpidPm8550veIAlarm },
+    };
+    for (unsigned i = 0u; i < sizeof(kAlarms) / sizeof(kAlarms[0]); ++i) {
+        dumpPmicTempAlarmRoLocked(cmap, own, maxApids, v8, kAlarms[i].name, kAlarms[i].ppid);
+    }
+
+    OSSafeReleaseNULL(mCore);
+    OSSafeReleaseNULL(mMap);
+    OSSafeReleaseNULL(mOwn);
+    rtcUnlock();
 }

@@ -57,6 +57,7 @@ void opd2515_battery_set_charge_limit(int enable, uint32_t limitPct);
 void opd2515_battery_dump_charge_limit(void);
 void opd2515_rtc_dump(void);
 int  opd2515_rtc_sync(uint64_t unixSec);
+void opd2515_spmi_dump_thermal_ntc_ro(void);
 void sm8845_ufs_dump_diag(void);
 void sm8845_ufs_run_bench(void);
 int  opd2515_battery_chg_suspend(uint32_t sec);
@@ -1393,6 +1394,7 @@ enum Stage7Cmd : uint32_t {
     kCmdSysHealth      = 32,
     kCmdDdrAcv         = 33,
     kCmdDdrFpVote      = 34,
+    kCmdThermalNtc     = 35,
 };
 
 static volatile uint32_t gPendingCmd = kCmdNone;
@@ -1428,6 +1430,7 @@ static void stage7Worker(void *, wait_result_t) {
     switch (cmd) {
     case kCmdThermal:        dumpThermal(false); break;
     case kCmdThermalAll:     dumpThermal(true); break;
+    case kCmdThermalNtc:     opd2515_spmi_dump_thermal_ntc_ro(); break;
     case kCmdThermalGovOn:
         __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
         (void)ensureGovThreadStarted();
@@ -1634,6 +1637,7 @@ static void dispatchStage7(uint32_t cmd, uint32_t a0 = 0u, uint32_t a1 = 0u) {
 static int parseStage7Cmd(const char *line) {
     if (strcmp(line, "thermal") == 0)            { dispatchStage7(kCmdThermal); return 1; }
     if (strcmp(line, "thermal all") == 0)        { dispatchStage7(kCmdThermalAll); return 1; }
+    if (strcmp(line, "thermal ntc") == 0)        { dispatchStage7(kCmdThermalNtc); return 1; }
     if (strcmp(line, "thermal gov on") == 0)     { dispatchStage7(kCmdThermalGovOn); return 1; }
     if (strcmp(line, "thermal gov off") == 0)    { dispatchStage7(kCmdThermalGovOff); return 1; }
     if (strcmp(line, "thermal gov status") == 0 || strcmp(line, "thermal gov") == 0) {

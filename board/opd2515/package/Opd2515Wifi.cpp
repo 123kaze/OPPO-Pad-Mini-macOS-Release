@@ -453,7 +453,9 @@ struct WifiCtrlState {
     volatile bool     dbglogEnabled = true;
     volatile bool     diagAutoDisable = false;
     volatile bool     pendDbglogOff = false;
-    bool              staPsEnabled = false;
+    volatile bool     staPsEnabled = false;
+    volatile bool     staPsAutoEnable = true;
+    volatile uint8_t  pendStaPsOp = 0u; // 0=none, 1=off, 2=on (serialized on wifiWorkerLoop)
     uint32_t          connScanLogCnt = 0u;
     volatile uint32_t scanDoneSeq = 0u;
     volatile uint32_t connDoneSeq = 0u;
@@ -3216,7 +3218,7 @@ bool wifiSetStaPowersave(bool enable) {
     uint8_t mbuf[12];
     uint32_t mlen = buildWmiStaPsModeCmd(mbuf, 0u, enable ? 1u : 0u);
     bool ok = wmiSendCmd(kWmiCmdStaPowersaveMode, mbuf, mlen);
-    if (ok) gWifi.staPsEnabled = enable;
+    if (ok) __atomic_store_n(&gWifi.staPsEnabled, enable, __ATOMIC_RELEASE);
     return ok;
 }
 
@@ -3234,8 +3236,13 @@ void wifiApplyPostConnectParams() {
     uint32_t wmmLen = buildWmiVdevSetWmmParamsCmd(wmmBuf, 0u);
     bool wmmOk = wmiSendCmd(kWmiCmdVdevSetWmmParams, wmmBuf, wmmLen);
     bool kaOk = wifiSetStaKeepalive(30u); // stock wifi_live_state.txt: gStaKeepAlivePeriod=30, Method=1 (NULL)
-    sm8845_usbcon_printf("[wifi] post-connect params: wmm=%u keepalive(30s)=%u\r\n",
-                         wmmOk ? 1u : 0u, kaOk ? 1u : 0u);
+    // Wave 3A T3.2 E3-verified: auto-enable WCN7750 STA Power Save (200 ms inactivity timeout)
+    // to eliminate ~124.5-151.7 mW med / ~274.9-378.1 mW mean lit-idle CAM overhead (runtime override: `s6 wifi ps off`).
+    const bool autoPs = __atomic_load_n(&gWifi.staPsAutoEnable, __ATOMIC_ACQUIRE);
+    bool psOk = autoPs ? wifiSetStaPowersave(true) : false;
+    sm8845_usbcon_printf("[wifi] post-connect params: wmm=%u keepalive(30s)=%u ps(auto=%u)=%u\r\n",
+                         wmmOk ? 1u : 0u, kaOk ? 1u : 0u,
+                         autoPs ? 1u : 0u, psOk ? 1u : 0u);
 }
 
 __attribute__((noinline))
@@ -4574,7 +4581,7 @@ void wifiDoDisconnect() {
     gWifi.connHeOps = 0u;
     gWifi.connBwMhz = 20u;
     gWifi.saeRxState = 0u;
-    gWifi.staPsEnabled = false;
+    __atomic_store_n(&gWifi.staPsEnabled, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.pendDisconnect, false, __ATOMIC_RELEASE);
 }
 
@@ -5225,6 +5232,13 @@ void wifiWorkerLoop(void *, wait_result_t) {
         if (__atomic_exchange_n(&gWifi.pendDbglogOff, false, __ATOMIC_ACQ_REL)) {
             (void)wifiSetDbglogEnable(false);
         }
+        const uint8_t psOp = __atomic_exchange_n(&gWifi.pendStaPsOp, 0u, __ATOMIC_ACQ_REL);
+        if (psOp != 0u) {
+            const bool wantOn = (psOp == 2u);
+            if (!wantOn || gWifi.staState == OPD_STA_UP) {
+                (void)wifiSetStaPowersave(wantOn);
+            }
+        }
 
         // 5. Timeouts for active scan or WPA2 handshake + AWDL S1 worker tick
         uint64_t nowMs = wifiNowMs();
@@ -5513,7 +5527,8 @@ extern "C" void opd2515_wifi_reset_state(void) {
     __atomic_store_n(&gWifi.diagAutoDisable, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.pendDbglogOff, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.dbglogEnabled, true, __ATOMIC_RELEASE);
-    gWifi.staPsEnabled = false;
+    __atomic_store_n(&gWifi.staPsEnabled, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWifi.pendStaPsOp, 0u, __ATOMIC_RELEASE);
     gWifi.htcReady = false;
     gWifi.wmiSvcReady = false;
     gWifi.wmiReady = false;
@@ -5988,14 +6003,26 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
     }
     if (strcmp(subcmd, "ps") == 0 || strncmp(subcmd, "ps ", 3) == 0) {
         if (strcmp(subcmd, "ps on") == 0) {
-            bool ok = wifiSetStaPowersave(true);
-            sm8845_usbcon_printf("[wifi] STA powersave ON -> %u\r\n", ok ? 1u : 0u);
+            __atomic_store_n(&gWifi.staPsAutoEnable, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&gWifi.pendStaPsOp, 2u, __ATOMIC_RELEASE);
+            for (uint32_t ms = 0u; ms < 120u && __atomic_load_n(&gWifi.pendStaPsOp, __ATOMIC_ACQUIRE) != 0u; ms += 4u) {
+                IOSleep(4);
+            }
+            const bool en = __atomic_load_n(&gWifi.staPsEnabled, __ATOMIC_ACQUIRE);
+            sm8845_usbcon_printf("[wifi] STA powersave ON (auto=1, active=%u)\r\n", en ? 1u : 0u);
         } else if (strcmp(subcmd, "ps off") == 0) {
-            bool ok = wifiSetStaPowersave(false);
-            sm8845_usbcon_printf("[wifi] STA powersave OFF -> %u\r\n", ok ? 1u : 0u);
+            __atomic_store_n(&gWifi.staPsAutoEnable, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&gWifi.pendStaPsOp, 1u, __ATOMIC_RELEASE);
+            for (uint32_t ms = 0u; ms < 120u && __atomic_load_n(&gWifi.pendStaPsOp, __ATOMIC_ACQUIRE) != 0u; ms += 4u) {
+                IOSleep(4);
+            }
+            const bool en = __atomic_load_n(&gWifi.staPsEnabled, __ATOMIC_ACQUIRE);
+            sm8845_usbcon_printf("[wifi] STA powersave OFF (auto=0, active=%u)\r\n", en ? 1u : 0u);
         } else {
-            sm8845_usbcon_printf("[wifi] STA powersave=%s (usage: s6 wifi ps on|off)\r\n",
-                                 gWifi.staPsEnabled ? "on" : "off");
+            const bool en = __atomic_load_n(&gWifi.staPsEnabled, __ATOMIC_ACQUIRE);
+            const bool au = __atomic_load_n(&gWifi.staPsAutoEnable, __ATOMIC_ACQUIRE);
+            sm8845_usbcon_printf("[wifi] STA powersave=%s auto=%u (usage: s6 wifi ps on|off)\r\n",
+                                 en ? "on" : "off", au ? 1u : 0u);
         }
         return true;
     }

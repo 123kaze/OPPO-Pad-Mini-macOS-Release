@@ -238,6 +238,7 @@ static volatile uint32_t gUlpsExitCnt  = 0u;
 static volatile uint32_t gSavedAutoref = 0x80000001u;
 static volatile uint32_t gSavedPhyClkLn = 0u;
 static IOLock *gDsiLock = nullptr;
+static bool gPanelAsleep = false; // guarded by gDsiLock
 static opd2515_disp::DsiCmdBatch gFpsBatch;
 
 void dumpMdssAndPipes(volatile uint8_t *mdss) {
@@ -579,6 +580,10 @@ bool runDsiFpsSwitch(uint32_t hz, bool measureIntf) {
         return false;
     }
     if (gDsiLock) IOLockLock(gDsiLock);
+    if (gPanelAsleep) {
+        if (gDsiLock) IOLockUnlock(gDsiLock);
+        return false;
+    }
     bool ok = false;
     volatile uint8_t *dsi = nullptr, *pkt = nullptr;
     IOMemoryMap *dsiMap = mapMmio(kDsi0Phys, kDsi0Size, &dsi);
@@ -673,6 +678,10 @@ void runDsiBacklight(uint32_t level, bool allowHbm = false) {
         level != __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE)) return;
     if (level > cap) level = cap;
     if (gDsiLock) IOLockLock(gDsiLock);
+    if (gPanelAsleep) {
+        if (gDsiLock) IOLockUnlock(gDsiLock);
+        return;
+    }
     volatile uint8_t *dsi = nullptr, *pkt = nullptr;
     IOMemoryMap *dsiMap = mapMmio(kDsi0Phys, kDsi0Size, &dsi);
     IOMemoryMap *pktMap = mapMmio(kDsiPktPhys, 0x1000u, &pkt);
@@ -715,6 +724,7 @@ void runDsiPanelSleep(bool sleepIn) {
         return;
     }
     if (sleepIn) {
+        gPanelAsleep = true;
         uint32_t bl0[2]  = { 0xc0390003u, 0x00000051u };
         uint32_t dOff[1] = { 0x80050028u }; // DCS Display Off (0x28)
         uint32_t sIn[1]  = { 0x80050010u }; // DCS Sleep In (0x10)
@@ -724,14 +734,17 @@ void runDsiPanelSleep(bool sleepIn) {
         IOSleep(20);
         (void)dsi0SendDma(dsi, pkt, sIn,  1u, 4u, "DCS_SLPIN(0x10)");
         IOSleep(120);
-        if (__atomic_load_n(&gUlpsEnable, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&gUlpsEnable, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE)) {
             (void)dsi0EnterUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5);
         }
         sm8845_usbcon_printf("\r\n[dpu] panel SLEEP IN done (bl=0, 0x28, 0x10, ulps=%u)\r\n",
                              __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE));
     } else {
         if (__atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE)) {
-            (void)dsi0ExitUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5);
+            if (!dsi0ExitUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5)) {
+                IOSleep(5);
+                (void)dsi0ExitUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5);
+            }
         }
         uint32_t sOut[1] = { 0x80050011u }; // DCS Sleep Out (0x11)
         uint32_t dOn[1]  = { 0x80050029u }; // DCS Display On (0x29)
@@ -744,7 +757,12 @@ void runDsiPanelSleep(bool sleepIn) {
         uint32_t lvl = static_cast<uint32_t>((pct * 0x0dbb) / 100);
         if (lvl < 1u) lvl = 1u;
         uint32_t bl[2] = { 0xc0390003u, 0x51u | (((lvl >> 8) & 0xffu) << 8) | ((lvl & 0xffu) << 16) };
-        (void)dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(restore)");
+        __atomic_store_n(&gBlTarget, lvl, __ATOMIC_RELEASE);
+        if (!dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(restore)")) {
+            IOSleep(16);
+            (void)dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(retry)");
+        }
+        gPanelAsleep = false;
         sm8845_usbcon_printf("\r\n[dpu] panel WAKE OUT done (0x11, 0x29, bl=%d%%, ulps=%u)\r\n",
                              pct, __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE));
     }
@@ -778,7 +796,9 @@ void runProbeMask(uint32_t mask) {
         sm8845_usbcon_printf("[dpu] === Survey DONE ===\r\n");
     }
     if (mask & kMaskDcsRead) {
-        runDsiDcsRead();
+        if (gDsiLock) IOLockLock(gDsiLock);
+        if (!gPanelAsleep) runDsiDcsRead();
+        if (gDsiLock) IOLockUnlock(gDsiLock);
     }
     if (mask & kMaskBlSet) {
         runDsiBacklight(__atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE), false);
@@ -1223,18 +1243,6 @@ int opd2515_dpu_get_backlight_pct(void) {
     if (pct < 5) pct = 5;
     if (pct > 100) pct = 100;
     return pct;
-}
-
-void opd2515_dpu_set_backlight_off(int off) {
-    uint32_t lvl = 0u;
-    if (!off) {
-        int32_t pct = __atomic_load_n(&gBlCurPct, __ATOMIC_RELAXED);
-        if (pct < 5) pct = 55;
-        lvl = static_cast<uint32_t>((pct * 0x0dbb) / 100);
-        if (lvl < 1u) lvl = 1u;
-    }
-    __atomic_store_n(&gBlTarget, lvl, __ATOMIC_RELEASE);
-    launchWorker(kMaskBlSet);
 }
 
 void opd2515_dpu_set_panel_sleep(int sleep) {

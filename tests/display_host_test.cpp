@@ -58,6 +58,19 @@ static void test_fps_modes_and_batches() {
     assert(!buildFpsSwitchBatch(48u, &bad));
 }
 
+static void testScreenOffPacing() {
+    assert(screenOffDelayUs(false, 100, 101) == 0);
+    assert(screenOffDelayUs(true, 0, 101) == 0);
+    assert(screenOffDelayUs(true, 101, 100) == 0);
+    assert(screenOffDelayUs(true, 100, 50100) == 450000);
+    assert(screenOffDelayUs(true, 100, 500099) == 1);
+    assert(screenOffDelayUs(true, 100, 500100) == 0);
+    assert(screenOffDelayUs(true, 100, UINT64_MAX) == 0);
+    assert(screenOffTimerUs(0) == 0);
+    assert(screenOffTimerUs(123) == 123);
+    assert(screenOffTimerUs(500000) == 100000);
+}
+
 static void test_ulps_helpers() {
     // Active-low bits [12:8] in DSI_LANE_STATUS (+0x0a8)
     assert(dsiLanesInUlps(0x00001f00u) == 0x00u); // all 5 active (none in ULPS)
@@ -125,6 +138,7 @@ int main() {
     testNativeBrightness();
     test_fps_modes_and_batches();
     test_ulps_helpers();
+    testScreenOffPacing();
     test_dci_p3_edid_chromaticity();
     printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID)\n");
     return 0;

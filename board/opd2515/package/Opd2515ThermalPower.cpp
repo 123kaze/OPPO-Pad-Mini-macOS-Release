@@ -31,6 +31,7 @@
 #include "Opd2515LpmProto.h"
 
 using namespace opd2515_power;
+extern "C" int opd2515_buttons_is_screen_off(void);
 
 typedef struct processor *processor_t;
 #define OPD_PROCESSOR_NULL ((processor_t)0)
@@ -758,10 +759,11 @@ static void govTickOnce() {
         const bool inputActive     = (touchAbs != 0ULL && absDeltaMs(nowAbs, touchAbs) < 400ULL) ||
                                      (hidAbs   != 0ULL && absDeltaMs(nowAbs, hidAbs)   < 400ULL);
         const bool fastSwapActive  = (fastSwapAbs != 0ULL && absDeltaMs(nowAbs, fastSwapAbs) < 60ULL);
+        const bool off             = opd2515_buttons_is_screen_off() != 0;
         const bool swapBoostOn     = (__atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u);
-        const bool uiActive        = inputActive || (fastSwapActive && swapBoostOn);
+        const bool uiActive        = !off && (inputActive || (fastSwapActive && swapBoostOn));
         const bool swapMaskOn      = (__atomic_load_n(&opd2515_ui_swap_mask, __ATOMIC_ACQUIRE) != 0u);
-        if (inputActive || (fastSwapActive && swapMaskOn)) {
+        if (!off && (inputActive || (fastSwapActive && swapMaskOn))) {
             uint64_t uiHold = 0ULL;
             nanoseconds_to_absolutetime((inputActive ? 30ULL : 24ULL) * NSEC_PER_MSEC, &uiHold);
             opd2515_psci_idle_set_ui_until(nowAbs + uiHold);
@@ -779,8 +781,9 @@ static void govTickOnce() {
                     if (midx < effShellCap) effShellCap = midx;
                 }
             }
-            gGov.cfg[d].allowBoost = (d == 1u) && turbo && !allCoreHot;
-            const uint32_t tceil = thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx;
+            gGov.cfg[d].allowBoost = !off && (d == 1u) && turbo && !allCoreHot;
+            const uint32_t tceil = screenOffCeiling(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
+                thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx, off);
             const uint32_t prev  = gGov.dom[d].curIdx;
             const uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                                               gGov.cfg[d], gGov.dom[d],

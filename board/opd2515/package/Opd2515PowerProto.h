@@ -594,6 +594,15 @@ struct CpuGovConfig {
     uint32_t nonTouchMaxUpStep;   // max non-touch upward OPP step/tick when nonTouchSmooth=true (default 2)
 };
 
+// A locked display must not boost for compositor swaps. Keep enough headroom
+// for audio, networking and wake, and respect lower thermal ceilings.
+inline uint32_t screenOffCeiling(const ScmiPerfLevel *levels, uint32_t count,
+                                 uint32_t ceiling, bool off) {
+    if (!off) return ceiling;
+    const uint32_t cap = scmiLevelAtMostKhz(levels, count, 1200000u);
+    return cap < ceiling ? cap : ceiling;
+}
+
 struct CpuGovDomainState {
     uint32_t curIdx;
     uint32_t lastLimIdx;

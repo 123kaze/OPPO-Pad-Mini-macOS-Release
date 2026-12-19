@@ -18,6 +18,19 @@
 
 namespace opd2515_disp {
 
+// Pace queued lock-screen frames only. Do not synthesize completions, bypass
+// GPU fences or delay the initial blank frame. Timestamps are monotonic us.
+constexpr uint32_t kScreenOffFrameGapUs = 500000;
+// Re-check wake at least every 100 ms while the queue is held. With no
+// pending surface there is no timer and no periodic wakeup.
+constexpr uint32_t screenOffTimerUs(uint32_t delayUs) {
+    return delayUs > 100000 ? 100000 : delayUs;
+}
+constexpr uint32_t screenOffDelayUs(bool off, uint64_t retiredUs, uint64_t nowUs) {
+    return !off || !retiredUs || nowUs < retiredUs || nowUs - retiredUs >= kScreenOffFrameGapUs
+        ? 0u : kScreenOffFrameGapUs - static_cast<uint32_t>(nowUs - retiredUs);
+}
+
 // ============================================================================
 // 1. Panel Geometry, Physical Size & DCI-P3 D65 Native Chromaticity
 // ============================================================================

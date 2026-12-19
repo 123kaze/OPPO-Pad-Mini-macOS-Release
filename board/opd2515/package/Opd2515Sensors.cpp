@@ -249,10 +249,15 @@ static IOLock *gSnsLock = nullptr;
 static void hallActionWorker(void *, wait_result_t) {
     for (;;) {
         int32_t req = __atomic_exchange_n(&gSns->hallPendingOff, -1, __ATOMIC_ACQ_REL);
-        if (req < 0) break;
-        opd2515_buttons_set_screen_off(req ? 1 : 0, "hall");
+        if (req >= 0) {
+            opd2515_buttons_set_screen_off(req ? 1 : 0, "hall");
+            continue;
+        }
+        // Hand off to a new worker or consume a cover-open racing our exit.
+        __atomic_store_n(&gSns->hallWorkBusy, 0u, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&gSns->hallPendingOff, __ATOMIC_ACQUIRE) < 0 ||
+            __atomic_exchange_n(&gSns->hallWorkBusy, 1u, __ATOMIC_ACQ_REL)) break;
     }
-    __atomic_store_n(&gSns->hallWorkBusy, 0u, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }
 

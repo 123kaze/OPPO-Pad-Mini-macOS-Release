@@ -16,6 +16,7 @@ timeout = 3
 default = "macos-stable"
 fallback = "macos-stable"
 max_failures = 2
+boot_guard_platform = "qcom-sm8845"
 
 [ui]
 # Portrait 1680x2520 defaults to scale=7 (~341 px/card, showing only 2 truncated entries).

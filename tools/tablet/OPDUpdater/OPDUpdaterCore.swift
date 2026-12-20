@@ -874,6 +874,7 @@ public struct OPDParsedUnixnuToml: Equatable, Sendable {
     public var defaultEntry: String = ""
     public var fallbackEntry: String = ""
     public var maxFailures: Int = 0
+    public var bootGuardPlatform: String = ""
     public var entryArgs: [String: String] = [:]
     public var entryPaths: [String: String] = [:]
 }
@@ -923,9 +924,10 @@ public enum OPDUnixnuToml {
             guard let (k, v) = splitKeyVal(s) else { continue }
             if section == "[boot]" {
                 switch k {
-                case "default":      res.defaultEntry = unquote(v)
-                case "fallback":     res.fallbackEntry = unquote(v)
-                case "max_failures": res.maxFailures = Int(v) ?? 0
+                case "default":             res.defaultEntry = unquote(v)
+                case "fallback":            res.fallbackEntry = unquote(v)
+                case "max_failures":        res.maxFailures = Int(v) ?? 0
+                case "boot_guard_platform": res.bootGuardPlatform = unquote(v)
                 default: break
                 }
             } else if section == "[[entry]]" {
@@ -950,18 +952,20 @@ public enum OPDUnixnuToml {
         targetEntryId: String? = nil,
         newArgs: String? = nil,
         fallbackEntry: String = "macos-stable",
-        maxFailures: Int = 2
+        maxFailures: Int = 2,
+        bootGuardPlatform: String = "qcom-sm8845"
     ) throws -> String {
         let eol = existing.contains("\r\n") ? "\r\n" : "\n"
         let rawLines = existing.components(separatedBy: eol)
         var out: [String] = []
-        out.reserveCapacity(rawLines.count + 4)
+        out.reserveCapacity(rawLines.count + 5)
 
         var inBoot = false
         var sawBoot = false
         var wroteDefault = false
         var wroteFallback = false
         var wroteMaxFail = false
+        var wroteBgPlatform = bootGuardPlatform.isEmpty
 
         var inEntry = false
         var matchedTarget = false
@@ -980,6 +984,10 @@ public enum OPDUnixnuToml {
             if !wroteMaxFail {
                 out.append("max_failures = \(maxFailures)")
                 wroteMaxFail = true
+            }
+            if !wroteBgPlatform {
+                out.append("boot_guard_platform = \"\(bootGuardPlatform)\"")
+                wroteBgPlatform = true
             }
         }
 
@@ -1009,6 +1017,12 @@ public enum OPDUnixnuToml {
                     out.append("max_failures = \(maxFailures)")
                     wroteMaxFail = true
                     continue
+                case "boot_guard_platform":
+                    if !bootGuardPlatform.isEmpty {
+                        out.append("boot_guard_platform = \"\(bootGuardPlatform)\"")
+                        wroteBgPlatform = true
+                        continue
+                    }
                 default:
                     break
                 }

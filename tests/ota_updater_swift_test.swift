@@ -175,6 +175,7 @@ private func testDualSlotUnixnuTomlPatcher() {
     expect(ps.defaultEntry == "macos-next", "stage-next sets default=macos-next")
     expect(ps.fallbackEntry == "macos-stable", "stage-next enforces fallback=macos-stable")
     expect(ps.maxFailures == 2, "stage-next enforces max_failures=2")
+    expect(ps.bootGuardPlatform == "qcom-sm8845", "stage-next enforces boot_guard_platform=qcom-sm8845")
     expect(ps.entryArgs["macos-stable"] == "cpus=8 stable-old=1", "stage-next MUST NOT touch macos-stable args")
     expect(ps.entryArgs["macos-next"] == "cpus=8 next-new=2", "stage-next updates macos-next args")
 
@@ -182,11 +183,13 @@ private func testDualSlotUnixnuTomlPatcher() {
     let pp = OPDUnixnuToml.parse(promoted)
     expect(pp.defaultEntry == "macos-stable", "promote sets default=macos-stable")
     expect(pp.fallbackEntry == "macos-stable" && pp.maxFailures == 2, "promote keeps Boot Guard")
+    expect(pp.bootGuardPlatform == "qcom-sm8845", "promote preserves boot_guard_platform=qcom-sm8845")
     expect(pp.entryArgs["macos-stable"] == "cpus=8 next-new=2", "promote updates macos-stable args")
 
     let rolled = try! OPDUnixnuToml.patchForRollback(staged)
     let pr = OPDUnixnuToml.parse(rolled)
     expect(pr.defaultEntry == "macos-stable", "rollback restores default=macos-stable")
+    expect(pr.bootGuardPlatform == "qcom-sm8845", "rollback preserves boot_guard_platform=qcom-sm8845")
     expect(pr.entryArgs["macos-stable"] == "cpus=8 stable-old=1", "rollback preserves stable args")
 }
 

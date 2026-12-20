@@ -234,24 +234,33 @@ def ensure_ui_scale(toml_text: str, scale: int) -> tuple[str, bool]:
     return "".join(out), "".join(out) != toml_text
 
 
-def ensure_boot_guard(toml_text: str, fallback: str = "macos-stable", max_failures: int = 2) -> tuple[str, bool]:
-    """Ensure `[boot]` contains `fallback = "<fallback>"` and `max_failures = <max_failures>`."""
+def ensure_boot_guard(
+    toml_text: str,
+    fallback: str = "macos-stable",
+    max_failures: int = 2,
+    platform: str = "qcom-sm8845",
+) -> tuple[str, bool]:
+    """Ensure `[boot]` contains `fallback`, `max_failures`, and `boot_guard_platform`."""
     lines = toml_text.splitlines(keepends=True)
     out: list[str] = []
     in_boot = False
     found_boot = False
     seen_fb = False
     seen_mf = False
+    seen_plat = False
     eol = "\r\n" if "\r\n" in toml_text else "\n"
 
     def flush_missing() -> None:
-        nonlocal seen_fb, seen_mf
+        nonlocal seen_fb, seen_mf, seen_plat
         if not seen_fb:
             out.append(f'fallback = "{fallback}"{eol}')
             seen_fb = True
         if not seen_mf:
             out.append(f"max_failures = {max_failures}{eol}")
             seen_mf = True
+        if platform and not seen_plat:
+            out.append(f'boot_guard_platform = "{platform}"{eol}')
+            seen_plat = True
 
     for line in lines:
         s = line.strip()
@@ -274,13 +283,18 @@ def ensure_boot_guard(toml_text: str, fallback: str = "macos-stable", max_failur
             out.append(f"max_failures = {max_failures}{eol}")
             seen_mf = True
             continue
+        if in_boot and platform and re.match(r'^boot_guard_platform\s*=', s):
+            out.append(f'boot_guard_platform = "{platform}"{eol}')
+            seen_plat = True
+            continue
         out.append(line)
 
     if in_boot:
         flush_missing()
 
     if not found_boot:
-        block = f'[boot]{eol}fallback = "{fallback}"{eol}max_failures = {max_failures}{eol}{eol}'
+        plat_line = f'boot_guard_platform = "{platform}"{eol}' if platform else ""
+        block = f'[boot]{eol}fallback = "{fallback}"{eol}max_failures = {max_failures}{eol}{plat_line}{eol}'
         out.insert(0, block)
 
     res = "".join(out)

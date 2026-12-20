@@ -253,10 +253,12 @@ constexpr uint32_t kPeerFlagPmf               = 0x08000000u; // 802.11w WMI_PEER
 constexpr uint32_t kPeerFlag160Mhz            = 0x40000000u; // 160 MHz (stock seq 861)
 
 constexpr uint32_t kWmiPhyMode11acVht80       = 10u; // stock trace seq 736 & 954 (MODE_11AC_VHT80)
-constexpr uint32_t kWmiPhyMode11axHe20        = 16u; // MODE_11AX_HE20 (ath12k/wmi.h)
-constexpr uint32_t kWmiPhyMode11axHe40        = 17u; // MODE_11AX_HE40
-constexpr uint32_t kWmiPhyMode11axHe80        = 18u; // MODE_11AX_HE80 (19 = HE80_80!)
+constexpr uint32_t kWmiPhyMode11axHe20        = 16u; // MODE_11AX_HE20 (5G/6G ONLY; FW 0xc075f730 bit16=1)
+constexpr uint32_t kWmiPhyMode11axHe40        = 17u; // MODE_11AX_HE40 (5G/6G)
+constexpr uint32_t kWmiPhyMode11axHe80        = 18u; // MODE_11AX_HE80 (5G/6G; 19 = HE80_80!)
 constexpr uint32_t kWmiPhyMode11axHe160       = 20u; // MODE_11AX_HE160 (stock seq 584 & 861)
+constexpr uint32_t kWmiPhyMode11axHe20_2g     = 21u; // MODE_11AX_HE20_2G (wmi_host_to_fw_phymode[22], FW bit21=0)
+constexpr uint32_t kWmiPhyMode11axHe40_2g     = 22u; // MODE_11AX_HE40_2G (wmi_host_to_fw_phymode[24], FW bit22=0)
 
 // Returns 5 GHz 160 MHz center frequency (MHz) for primary 20 MHz channel, or 0 if not in a 160 MHz block.
 inline uint32_t he160CenterFreqMhz(uint32_t primaryMhz) {
@@ -549,10 +551,17 @@ inline uint32_t buildWmiVdevStartCmd(uint8_t out[0xc0], uint32_t vdevId,
     if (heOps) wrLe32(out + 0x54u, heOps);
     wrLe32(out + 0x5cu, 4u);
     wrLe32(out + 0x70u, 0xffffffffu);
+    // WPSS FW phyrf_caldb_v3.c:6365 (0xc033d89c) asserts if a 5G/6G phymode (bit set in 0x7f1fc751)
+    // is paired with freq <= 4000 MHz; normalize 2.4 GHz modes defensively here as well as in callers.
+    if (mhz > 0u && mhz < 4000u) {
+        if (phyMode == kWmiPhyMode11axHe20) phyMode = kWmiPhyMode11axHe20_2g;
+        else if (phyMode == kWmiPhyMode11axHe40) phyMode = kWmiPhyMode11axHe40_2g;
+        else if (phyMode == 4u) phyMode = 5u;
+    }
     uint32_t chanFlags = 0u;
-    if (phyMode >= 4u) chanFlags |= (1u << 11);  // ALLOW_HT
-    if (phyMode >= 8u) chanFlags |= (1u << 12);  // ALLOW_VHT
-    if (phyMode >= 16u) chanFlags |= (1u << 17); // ALLOW_HE
+    if (phyMode >= 4u) chanFlags |= (1u << 11);                     // ALLOW_HT
+    if (phyMode >= 8u && mhz >= 4900u) chanFlags |= (1u << 12);     // ALLOW_VHT (5 GHz only)
+    if (phyMode >= 16u) chanFlags |= (1u << 17);                    // ALLOW_HE
     // TLV1 @ +0x8c: wmi_channel (28B, reg_info_2[31:16]=0 per send_vdev_start_cmd_tlv @ 0xe8fa4)
     encodeWmiChannel(out + 0x8cu, mhz, cfreq1 ? cfreq1 : mhz, phyMode, chanFlags, 20u, false, cfreq2);
     // TLV2 @ +0xa8: empty NoA array
@@ -733,7 +742,11 @@ inline uint32_t buildWmiPeerAssocCmd(uint8_t *out, uint32_t cap,
     wrLe32(out + 0x038u, useVht80 ? (useHe160 ? 0x31c001f4u : 0x31c001b0u) : 0u);
     uint32_t pmode = 0u;
     if (useHe) {
-        pmode = useHe160 ? kWmiPhyMode11axHe160 : (useVht80 ? kWmiPhyMode11axHe80 : kWmiPhyMode11axHe20);
+        if (is5Ghz) {
+            pmode = useHe160 ? kWmiPhyMode11axHe160 : (useVht80 ? kWmiPhyMode11axHe80 : kWmiPhyMode11axHe20);
+        } else {
+            pmode = kWmiPhyMode11axHe20_2g;
+        }
     } else if (useVht80) {
         pmode = kWmiPhyMode11acVht80;
     } else {

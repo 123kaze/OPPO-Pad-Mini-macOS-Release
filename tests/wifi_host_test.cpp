@@ -1204,7 +1204,8 @@ static void testWpa3SaePmfAndHe160() {
 
     // HE160 center freqs & stock seq=584 VDEV_START (5280 / cf1=5290 / cf2=5250 / mode=20)
     assert(kWmiPhyMode11axHe20 == 16u && kWmiPhyMode11axHe40 == 17u &&
-           kWmiPhyMode11axHe80 == 18u && kWmiPhyMode11axHe160 == 20u);
+           kWmiPhyMode11axHe80 == 18u && kWmiPhyMode11axHe160 == 20u &&
+           kWmiPhyMode11axHe20_2g == 21u && kWmiPhyMode11axHe40_2g == 22u);
     assert(he160CenterFreqMhz(5180u) == 5250u && he160CenterFreqMhz(5280u) == 5250u);
     assert(he160CenterFreqMhz(5500u) == 5570u && he160CenterFreqMhz(5745u) == 0u);
     uint8_t vs160[0xc0] = {};
@@ -1216,6 +1217,39 @@ static void testWpa3SaePmfAndHe160() {
     assert(opd2515_wmi::rdLe32(vs160 + 0x94u) == 5290u);
     assert(opd2515_wmi::rdLe32(vs160 + 0x98u) == 5250u);
     assert(opd2515_wmi::rdLe32(vs160 + 0x9cu) == (kWmiPhyMode11axHe160 | 0x00021800u));
+
+    // 2.4 GHz HE20 VDEV_START & PEER_ASSOC (WPSS phyrf_caldb_v3.c:6365 requires MODE_11AX_HE20_2G=21,
+    // because FW 5G/6G phymode mask 0x7f1fc751 has bit16=1 for MODE_11AX_HE20 and bit21=0 for 2G)
+    constexpr uint64_t kWpss5g6gMask = 0x000000007f1fc751ULL;
+    assert((kWpss5g6gMask & (1ULL << kWmiPhyMode11axHe20)) != 0u);
+    assert((kWpss5g6gMask & (1ULL << kWmiPhyMode11axHe20_2g)) == 0u);
+    uint8_t vs2gHe[0xc0] = {}, vs2gNorm[0xc0] = {};
+    const uint8_t ssid2g[] = "CMCC-mmhr";
+    assert(buildWmiVdevStartCmd(vs2gHe, 0u, 2462u, kWmiPhyMode11axHe20_2g, ssid2g, 9u, 100u, 0u, 0u, 0u,
+                                0x3d003ff4u, false) == 0xc0u);
+    assert(opd2515_wmi::rdLe32(vs2gHe + 0x54u) == 0x3d003ff4u);
+    assert(opd2515_wmi::rdLe32(vs2gHe + 0x90u) == 2462u);
+    assert(opd2515_wmi::rdLe32(vs2gHe + 0x94u) == 2462u);
+    assert(opd2515_wmi::rdLe32(vs2gHe + 0x98u) == 0u);
+    // 2.4G HE20: mode=21 (bit21=0 in 5G/6G mask), ALLOW_HT|ALLOW_HE (0x00020800), NO ALLOW_VHT (0x1000)
+    assert(opd2515_wmi::rdLe32(vs2gHe + 0x9cu) == (kWmiPhyMode11axHe20_2g | 0x00020800u));
+    // Defensive normalization: passing 5G MODE_11AX_HE20(16) on 2.4 GHz must auto-map to 21
+    assert(buildWmiVdevStartCmd(vs2gNorm, 0u, 2462u, kWmiPhyMode11axHe20, ssid2g, 9u, 100u, 0u, 0u, 0u,
+                                0x3d003ff4u, false) == 0xc0u);
+    assert(opd2515_wmi::rdLe32(vs2gNorm + 0x9cu) == (kWmiPhyMode11axHe20_2g | 0x00020800u));
+
+    uint8_t pa2gHe[512] = {}, pa5gHe20[512] = {};
+    PeerHeCap he2gCap = { 0x1a080001u, 0x1044u, { 0x920e2000u, 0x08af096fu, 0u } };
+    uint32_t p2gLen = buildWmiPeerAssocCmd(pa2gHe, sizeof(pa2gHe), 0u, apMac, 4u, 0x0431u,
+                                           false, true, true, false, false, true, false, 0x3d003ff4u, &he2gCap);
+    assert(p2gLen == 0x190u + 12u + 16u + 12u);
+    assert(opd2515_wmi::rdLe32(pa2gHe + 0x3cu) == kWmiPhyMode11axHe20_2g);
+    assert((opd2515_wmi::rdLe32(pa2gHe + 0x18u) & kPeerFlagHe) == kPeerFlagHe);
+    assert((opd2515_wmi::rdLe32(pa2gHe + 0x18u) & (kPeerFlagVht | kPeerFlag80MhzVht | kPeerFlag160Mhz)) == 0u);
+    assert(opd2515_wmi::rdLe32(pa2gHe + 0x104u) == 0x0cu); // cck_tx | cck_rx on 2.4 GHz
+    assert(buildWmiPeerAssocCmd(pa5gHe20, sizeof(pa5gHe20), 0u, apMac, 4u, 0x0431u,
+                                true, true, true, false, false, true, false, sec.heOps, &he2gCap) > 0u);
+    assert(opd2515_wmi::rdLe32(pa5gHe20 + 0x3cu) == kWmiPhyMode11axHe20);
 
     // WMI_PEER_ASSOC HE160 + PMF (matching stock seq=861 fixed offsets +0x7c..+0x94 & 2 x TLV 0x0285)
     uint8_t pa160[512] = {};

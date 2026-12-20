@@ -4875,12 +4875,13 @@ void wifiDoConnect(const PendingConnectReq &req) {
             }
         }
         if (!started && gWifi.connHe && !gWifi.connVht80) {
-            started = tryVdevStart(kWmiPhyMode11axHe20, 0u, 0u);
+            const uint32_t he20Mode = is5g ? kWmiPhyMode11axHe20 : kWmiPhyMode11axHe20_2g;
+            started = tryVdevStart(he20Mode, 0u, 0u);
             if (started) {
                 gWifi.connBwMhz = 20u;
             } else {
-                sm8845_usbcon_printf("[wifi] JOIN: VDEV_START HE20(%u) st=%u -> fallback HT20\r\n",
-                                     gWifi.connFreqMhz, gWifi.vdevStartStatus);
+                sm8845_usbcon_printf("[wifi] JOIN: VDEV_START HE20(%u, m=%u) st=%u -> fallback HT20\r\n",
+                                     gWifi.connFreqMhz, he20Mode, gWifi.vdevStartStatus);
                 gWifi.connHe = false;
             }
         }

@@ -52,6 +52,7 @@ static const char *const kTsensNames[49] = {
     double _prevNetTs;
     BOOL _hasPrevNet;
 
+    double _lastSampleTs;
     double _lastIpsCheckTs;
     BOOL _ipsScanInFlight;
     NSInteger _cachedNewIps;
@@ -129,8 +130,18 @@ static const char *const kTsensNames[49] = {
     if (interval < 0.25) interval = 0.25;
     _requestedInterval = interval;
     _requestedIncludeSubsys = includeSubsystems;
-    [self sampleNowIncludeSubsystems:includeSubsystems];
     [self armTimer];
+    if (!_latestSample) {
+        [self sampleNowIncludeSubsystems:includeSubsystems];
+    } else if ((CACurrentMediaTime() - _lastSampleTs) >= 0.9 || (includeSubsystems && _latestSubsystems.count == 0)) {
+        __weak __typeof__(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong __typeof__(self) s = weakSelf;
+            if (s && s->_requestedInterval > 0) {
+                [s sampleNowIncludeSubsystems:s->_requestedIncludeSubsys];
+            }
+        });
+    }
 }
 
 - (void)stopPolling {
@@ -432,6 +443,7 @@ static const char *const kTsensNames[49] = {
     }
 
     _latestSample = s;
+    _lastSampleTs = CACurrentMediaTime();
 
     OPDTelemetryHistoryPoint *pt = [[OPDTelemetryHistoryPoint alloc] init];
     pt.timestamp = [NSDate timeIntervalSinceReferenceDate];

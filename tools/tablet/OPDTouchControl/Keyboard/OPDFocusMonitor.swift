@@ -706,6 +706,53 @@ final class OPDFocusMonitor {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.035, execute: work)
     }
 
+    /// Returns the visible interactive window belonging to OPDTouchControl that contains `pt`
+    /// (AppKit screen coordinates), if any. Calling AXUIElement* against our own PID from
+    /// a background queue causes HIServices to short-circuit in-process and invoke AppKit/SwiftUI
+    /// hit-testing off the main thread (data race / SIGSEGV / _MovableLock deadlock).
+    private func ownWindowContaining(_ pt: NSPoint) -> NSWindow? {
+        for win in NSApp.windows where win.isVisible && !win.ignoresMouseEvents {
+            if win.frame.contains(pt) {
+                return win
+            }
+        }
+        return nil
+    }
+
+    private func handleLocalOwnWindowDoubleTap(at clickLoc: NSPoint, window: NSWindow, isFollowup: Bool) {
+        guard let kbd = keyboard, kbd.doubleTapToShowEnabled, !kbd.isVisible else { return }
+        guard let textView = window.firstResponder as? NSTextView else {
+            return
+        }
+        let rectInWin = textView.convert(textView.bounds, to: nil)
+        let rectOnScreen = window.convertToScreen(rectInWin)
+        guard opdPointMatchesFocusedInput(clickPoint: clickLoc, focusedFrame: rectOnScreen, tolerance: 48.0) else {
+            return
+        }
+        pendingDoubleTapUpCheck = false
+        cancelDoubleTapBurst()
+        hideWork?.cancel()
+        hideWork = nil
+        suppressedElementHash = 0
+        lastFocusedPID = ProcessInfo.processInfo.processIdentifier
+        lastFocusedFrameInScreen = rectOnScreen
+        lastInputContextKind = .normal
+        let now = CACurrentMediaTime()
+        let ctx = OPDFocusPerfContext(
+            trigger: isFollowup ? "doubleTap_local_up" : "doubleTap_local",
+            pid: ProcessInfo.processInfo.processIdentifier,
+            role: "AXTextField",
+            tTapDown: lastTapDownTime,
+            tEventStart: now,
+            tAxFetchMs: 0.0,
+            tEditableMs: 0.0,
+            focusedFrameInScreen: rectOnScreen,
+            inputContextKind: .normal
+        )
+        lastAutoShowTime = now
+        kbd.show(animated: true, perfContext: ctx)
+    }
+
     private func evaluateDoubleTapShowAsync(at clickLoc: NSPoint, allowSelfPid: Bool, isFollowup: Bool) {
         guard let kbd = keyboard, kbd.doubleTapToShowEnabled, !kbd.isVisible else {
             pendingDoubleTapUpCheck = false
@@ -733,6 +780,17 @@ final class OPDFocusMonitor {
             kbd.show(animated: true, perfContext: ctx)
             return
         }
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        if let ownWin = ownWindowContaining(clickLoc) {
+            handleLocalOwnWindowDoubleTap(at: clickLoc, window: ownWin, isFollowup: isFollowup)
+            return
+        }
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == selfPid {
+            if let keyWin = NSApp.keyWindow {
+                handleLocalOwnWindowDoubleTap(at: clickLoc, window: keyWin, isFollowup: isFollowup)
+            }
+            return
+        }
         guard AXIsProcessTrusted() else {
             pendingDoubleTapUpCheck = false
             opdKbdPerfLog("[kbd-focus] dbltap skip: not trusted")
@@ -744,7 +802,6 @@ final class OPDFocusMonitor {
         let t0 = CACurrentMediaTime()
         let sysElem = systemWideElement
         let fallbackPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? activePID
-        let selfPid = ProcessInfo.processInfo.processIdentifier
         let primaryMaxY = (NSScreen.screens.first ?? NSScreen.main)?.frame.maxY ?? 0
         let shouldTryManualAx = !isFollowup && fallbackPid != 0 && fallbackPid != selfPid && !manualAxEnabledPIDs.contains(fallbackPid)
 
@@ -936,12 +993,18 @@ final class OPDFocusMonitor {
     }
 
     private func evaluateSystemFocusedElementAsync(trigger: String, allowHide: Bool, scheduleFollowupIfMiss: Bool = false, clickLoc: NSPoint? = nil) {
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == selfPid {
+            return
+        }
+        if let pt = clickLoc, ownWindowContaining(pt) != nil {
+            return
+        }
         evalGeneration &+= 1
         let gen = evalGeneration
         let t0 = CACurrentMediaTime()
         let sysElem = systemWideElement
         let fallbackPid = activePID
-        let selfPid = ProcessInfo.processInfo.processIdentifier
         let primaryMaxY = (NSScreen.screens.first ?? NSScreen.main)?.frame.maxY ?? 0
         axQueue.async { [weak self] in
             let tAx0 = CACurrentMediaTime()

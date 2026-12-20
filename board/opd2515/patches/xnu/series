@@ -31,3 +31,4 @@
 0034-opd2515-ufs-ddr-qos-guard.patch
 0035-opd2515-builtin-boot-args.patch
 0036-opd2515-reboot-android-0x3e-and-bootguard.patch
+0037-opd2515-ufs-esp-write-window.patch

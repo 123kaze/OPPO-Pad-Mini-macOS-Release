@@ -152,6 +152,15 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "reboot android",
                 "sm8845_usbcon_psci_reset",
             ],
+            "0037-opd2515-ufs-esp-write-window.patch": [
+                "opd_ufs_is_gpt_basic_data_guid",
+                "opd_ufs_validate_fat32_bpb",
+                "opd_ufs_validate_esp_geometry",
+                "sm8845_ufs_esp_get_info",
+                "sm8845_ufs_esp_set_lease",
+                "sm8845_ufs_esp_write_blocks",
+                "OPD_UFS_ESP_MAX_LEASE_S",
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")

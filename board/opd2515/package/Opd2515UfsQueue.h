@@ -25,14 +25,21 @@ extern "C" {
 #define OPD_UFS_UCD_PRDT_OFF    1024u
 #define OPD_UFS_PRDT_MAX        128u
 #define OPD_UFS_WLUN_DEVICE     0xd0u
+#define OPD_UFS_ESP_MIN_BLOCKS  65536u                      /* 256 MiB / 4 KiB */
+#define OPD_UFS_ESP_MAX_BLOCKS  262144u                     /* 1 GiB / 4 KiB */
+#define OPD_UFS_ESP_MAX_LEASE_S 180u                        /* max RW lease duration (seconds) */
 
 typedef struct {
     bool     data_win_set;
     bool     data_win_rw;
+    bool     esp_win_set;
+    bool     esp_win_rw;
     bool     waking;
     uint32_t max_write_blocks;
     uint64_t data_win_first;
     uint64_t data_win_last;
+    uint64_t esp_win_first;
+    uint64_t esp_win_last;
 } OpdUfsPolicy;
 
 typedef struct {
@@ -72,6 +79,107 @@ static inline uint32_t opd_ufs_utrd_dw7(uint32_t prdt_entries) {
     return ((OPD_UFS_UCD_PRDT_OFF / 4u) << 16) | (prdt_entries & 0xffffu);
 }
 
+static inline uint16_t opd_ufs_le16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline uint32_t opd_ufs_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline bool opd_ufs_lba_in_window(uint64_t lba, uint32_t cnt,
+                                         uint64_t first, uint64_t last) {
+    return first < last && lba >= first && lba < last && cnt <= last - lba;
+}
+
+/* Microsoft Basic Data GUID (0700): EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 */
+static inline bool opd_ufs_is_gpt_basic_data_guid(const uint8_t guid[16]) {
+    static const uint8_t kBasicDataGuid[16] = {
+        0xa2u, 0xa0u, 0xd0u, 0xebu, 0xe5u, 0xb9u, 0x33u, 0x44u,
+        0x87u, 0xc0u, 0x68u, 0xb6u, 0xb7u, 0x26u, 0x99u, 0xc7u
+    };
+    unsigned i;
+    if (!guid) {
+        return false;
+    }
+    for (i = 0u; i < 16u; ++i) {
+        if (guid[i] != kBasicDataGuid[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Strict FAT32 BPB check for p17 unixnu_esp (supports 512 B and 4096 B logical sectors). */
+static inline bool opd_ufs_validate_fat32_bpb(const uint8_t blk0[512]) {
+    uint16_t byts_per_sec;
+    uint8_t sec_per_clus;
+    uint16_t rsvd_sec_cnt;
+    uint8_t num_fats;
+    uint16_t root_ent_cnt;
+    uint16_t tot_sec16;
+    uint16_t fat_sz16;
+    uint32_t tot_sec32;
+    uint32_t fat_sz32;
+
+    if (!blk0) {
+        return false;
+    }
+    if (blk0[510] != 0x55u || blk0[511] != 0xaau) {
+        return false;
+    }
+    if (!((blk0[0] == 0xebu && blk0[2] == 0x90u) || blk0[0] == 0xe9u)) {
+        return false;
+    }
+    byts_per_sec = opd_ufs_le16(blk0 + 11);
+    if (byts_per_sec != 512u && byts_per_sec != 4096u) {
+        return false;
+    }
+    sec_per_clus = blk0[13];
+    if (sec_per_clus == 0u || (sec_per_clus & (sec_per_clus - 1u)) != 0u) {
+        return false;
+    }
+    rsvd_sec_cnt = opd_ufs_le16(blk0 + 14);
+    num_fats = blk0[16];
+    root_ent_cnt = opd_ufs_le16(blk0 + 17);
+    tot_sec16 = opd_ufs_le16(blk0 + 19);
+    fat_sz16 = opd_ufs_le16(blk0 + 22);
+    tot_sec32 = opd_ufs_le32(blk0 + 32);
+    fat_sz32 = opd_ufs_le32(blk0 + 36);
+    if (rsvd_sec_cnt == 0u || num_fats == 0u || num_fats > 2u ||
+        root_ent_cnt != 0u || tot_sec16 != 0u || fat_sz16 != 0u ||
+        tot_sec32 == 0u || fat_sz32 == 0u) {
+        return false;
+    }
+    /* FAT32 filesystem type label at offset 82 ("FAT32   ") */
+    return blk0[82] == 'F' && blk0[83] == 'A' && blk0[84] == 'T' &&
+           blk0[85] == '3' && blk0[86] == '2';
+}
+
+/* Validate LUN0 p17 unixnu_esp LBA bounds: 256MiB..1GiB, away from primary/backup GPT and unixnu. */
+static inline bool opd_ufs_validate_esp_geometry(uint64_t first, uint64_t last,
+                                                 uint64_t lun0_blocks,
+                                                 bool has_unixnu,
+                                                 uint64_t unixnu_first,
+                                                 uint64_t unixnu_last) {
+    uint64_t blocks;
+    if (lun0_blocks <= 68u || first < 34u || first > last || last >= lun0_blocks) {
+        return false;
+    }
+    if (last > lun0_blocks - 35u) {
+        return false;
+    }
+    blocks = last - first + 1u;
+    if (blocks < OPD_UFS_ESP_MIN_BLOCKS || blocks > OPD_UFS_ESP_MAX_BLOCKS) {
+        return false;
+    }
+    if (has_unixnu && !(last < unixnu_first || first > unixnu_last)) {
+        return false;
+    }
+    return true;
+}
+
 // Non-bypassable per-slot UPIU + UTRD DW0 safety whitelist.
 // Must be verified AFTER writing the slot UCD/UTRD and BEFORE ringing UTRLDBR.
 static inline bool opd_ufs_permitted(const uint8_t u[32], uint32_t dw0,
@@ -91,9 +199,10 @@ static inline bool opd_ufs_permitted(const uint8_t u[32], uint32_t dw0,
     if (dir == 1u) {
         uint64_t lba;
         uint32_t cnt;
-        /* Hard LBA-whitelisted WRITE(16) inside unixnu persistent Data window only. */
-        if (!pol->data_win_set || !pol->data_win_rw || u[0] != 0x01u ||
-            u[1] != 0x20u || u[2] != 0u || u[3] != (uint8_t)slot ||
+        bool in_data;
+        bool in_esp;
+        /* Hard LBA-whitelisted WRITE(16) strictly inside verified Data OR leased ESP window only. */
+        if (u[0] != 0x01u || u[1] != 0x20u || u[2] != 0u || u[3] != (uint8_t)slot ||
             op != 0x8au || (u[17] & ~0x08u) != 0u) {
             return false;
         }
@@ -103,8 +212,11 @@ static inline bool opd_ufs_permitted(const uint8_t u[32], uint32_t dw0,
             opd_ufs_be32(u + 12) != cnt * OPD_UFS_BLOCK_SIZE) {
             return false;
         }
-        return lba >= pol->data_win_first && lba < pol->data_win_last &&
-               cnt <= pol->data_win_last - lba;
+        in_data = pol->data_win_set && pol->data_win_rw &&
+                  opd_ufs_lba_in_window(lba, cnt, pol->data_win_first, pol->data_win_last);
+        in_esp = pol->esp_win_set && pol->esp_win_rw &&
+                 opd_ufs_lba_in_window(lba, cnt, pol->esp_win_first, pol->esp_win_last);
+        return in_data || in_esp;
     }
 
     if ((u[1] & 0x20u) != 0u) {
@@ -150,9 +262,10 @@ static inline bool opd_ufs_permitted(const uint8_t u[32], uint32_t dw0,
     case 0x28u: /* READ(10) */
     case 0x88u: /* READ(16) */
         return true;
-    case 0x35u: /* SYNCHRONIZE CACHE(10): LUN 0 only when RW Data window is open */
-        return pol->data_win_set && pol->data_win_rw && dir == 0u &&
-               u[1] == 0u && u[2] == 0u && opd_ufs_be32(u + 12) == 0u;
+    case 0x35u: /* SYNCHRONIZE CACHE(10): LUN 0 only when RW Data or leased ESP window is open */
+        return ((pol->data_win_set && pol->data_win_rw) ||
+                (pol->esp_win_set && pol->esp_win_rw)) &&
+               dir == 0u && u[1] == 0u && u[2] == 0u && opd_ufs_be32(u + 12) == 0u;
     case 0x9eu: /* SERVICE ACTION IN(16): READ CAPACITY(16) only */
         return (u[17] & 0x1fu) == 0x10u;
     default:

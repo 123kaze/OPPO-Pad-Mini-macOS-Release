@@ -1,0 +1,500 @@
+# SM8845P / OPD2515 OTA Milestone 1: Lease-gated second UFS write window for LUN0 p17 unixnu_esp.
+#
+# Safety invariants:
+# - Boot-time LUN0 GPT scan validates name=='unixnu_esp', GPT type GUID 0700 (Microsoft Basic Data),
+#   size 256MiB..1GiB, FAT32 BPB magic, and strict non-overlap with primary/backup GPT & unixnu.
+# - Default esp_win_rw=0 (fail-closed RO). Root-only kern.opd2515.esp_rw_lease (1..180s) opens RW
+#   and auto-locks back to RO on expiry (checked per-command in current_policy() before opd_ufs_permitted()).
+# - Whole-disk UFS, boot_a/abl/xbl/efisp/persist/userdata, and p16 first 20 GiB remain strictly unwriteable.
+diff --git a/bsd/dev/opd2515_ufs_queue.h b/bsd/dev/opd2515_ufs_queue.h
+--- a/bsd/dev/opd2515_ufs_queue.h
++++ b/bsd/dev/opd2515_ufs_queue.h
+@@ -25,14 +25,21 @@
+ #define OPD_UFS_UCD_PRDT_OFF    1024u
+ #define OPD_UFS_PRDT_MAX        128u
+ #define OPD_UFS_WLUN_DEVICE     0xd0u
++#define OPD_UFS_ESP_MIN_BLOCKS  65536u                      /* 256 MiB / 4 KiB */
++#define OPD_UFS_ESP_MAX_BLOCKS  262144u                     /* 1 GiB / 4 KiB */
++#define OPD_UFS_ESP_MAX_LEASE_S 180u                        /* max RW lease duration (seconds) */
+ 
+ typedef struct {
+     bool     data_win_set;
+     bool     data_win_rw;
++    bool     esp_win_set;
++    bool     esp_win_rw;
+     bool     waking;
+     uint32_t max_write_blocks;
+     uint64_t data_win_first;
+     uint64_t data_win_last;
++    uint64_t esp_win_first;
++    uint64_t esp_win_last;
+ } OpdUfsPolicy;
+ 
+ typedef struct {
+@@ -72,6 +79,107 @@
+     return ((OPD_UFS_UCD_PRDT_OFF / 4u) << 16) | (prdt_entries & 0xffffu);
+ }
+ 
++static inline uint16_t opd_ufs_le16(const uint8_t *p) {
++    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
++}
++
++static inline uint32_t opd_ufs_le32(const uint8_t *p) {
++    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static inline bool opd_ufs_lba_in_window(uint64_t lba, uint32_t cnt,
++                                         uint64_t first, uint64_t last) {
++    return first < last && lba >= first && lba < last && cnt <= last - lba;
++}
++
++/* Microsoft Basic Data GUID (0700): EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 */
++static inline bool opd_ufs_is_gpt_basic_data_guid(const uint8_t guid[16]) {
++    static const uint8_t kBasicDataGuid[16] = {
++        0xa2u, 0xa0u, 0xd0u, 0xebu, 0xe5u, 0xb9u, 0x33u, 0x44u,
++        0x87u, 0xc0u, 0x68u, 0xb6u, 0xb7u, 0x26u, 0x99u, 0xc7u
++    };
++    unsigned i;
++    if (!guid) {
++        return false;
++    }
++    for (i = 0u; i < 16u; ++i) {
++        if (guid[i] != kBasicDataGuid[i]) {
++            return false;
++        }
++    }
++    return true;
++}
++
++/* Strict FAT32 BPB check for p17 unixnu_esp (supports 512 B and 4096 B logical sectors). */
++static inline bool opd_ufs_validate_fat32_bpb(const uint8_t blk0[512]) {
++    uint16_t byts_per_sec;
++    uint8_t sec_per_clus;
++    uint16_t rsvd_sec_cnt;
++    uint8_t num_fats;
++    uint16_t root_ent_cnt;
++    uint16_t tot_sec16;
++    uint16_t fat_sz16;
++    uint32_t tot_sec32;
++    uint32_t fat_sz32;
++
++    if (!blk0) {
++        return false;
++    }
++    if (blk0[510] != 0x55u || blk0[511] != 0xaau) {
++        return false;
++    }
++    if (!((blk0[0] == 0xebu && blk0[2] == 0x90u) || blk0[0] == 0xe9u)) {
++        return false;
++    }
++    byts_per_sec = opd_ufs_le16(blk0 + 11);
++    if (byts_per_sec != 512u && byts_per_sec != 4096u) {
++        return false;
++    }
++    sec_per_clus = blk0[13];
++    if (sec_per_clus == 0u || (sec_per_clus & (sec_per_clus - 1u)) != 0u) {
++        return false;
++    }
++    rsvd_sec_cnt = opd_ufs_le16(blk0 + 14);
++    num_fats = blk0[16];
++    root_ent_cnt = opd_ufs_le16(blk0 + 17);
++    tot_sec16 = opd_ufs_le16(blk0 + 19);
++    fat_sz16 = opd_ufs_le16(blk0 + 22);
++    tot_sec32 = opd_ufs_le32(blk0 + 32);
++    fat_sz32 = opd_ufs_le32(blk0 + 36);
++    if (rsvd_sec_cnt == 0u || num_fats == 0u || num_fats > 2u ||
++        root_ent_cnt != 0u || tot_sec16 != 0u || fat_sz16 != 0u ||
++        tot_sec32 == 0u || fat_sz32 == 0u) {
++        return false;
++    }
++    /* FAT32 filesystem type label at offset 82 ("FAT32   ") */
++    return blk0[82] == 'F' && blk0[83] == 'A' && blk0[84] == 'T' &&
++           blk0[85] == '3' && blk0[86] == '2';
++}
++
++/* Validate LUN0 p17 unixnu_esp LBA bounds: 256MiB..1GiB, away from primary/backup GPT and unixnu. */
++static inline bool opd_ufs_validate_esp_geometry(uint64_t first, uint64_t last,
++                                                 uint64_t lun0_blocks,
++                                                 bool has_unixnu,
++                                                 uint64_t unixnu_first,
++                                                 uint64_t unixnu_last) {
++    uint64_t blocks;
++    if (lun0_blocks <= 68u || first < 34u || first > last || last >= lun0_blocks) {
++        return false;
++    }
++    if (last > lun0_blocks - 35u) {
++        return false;
++    }
++    blocks = last - first + 1u;
++    if (blocks < OPD_UFS_ESP_MIN_BLOCKS || blocks > OPD_UFS_ESP_MAX_BLOCKS) {
++        return false;
++    }
++    if (has_unixnu && !(last < unixnu_first || first > unixnu_last)) {
++        return false;
++    }
++    return true;
++}
++
+ // Non-bypassable per-slot UPIU + UTRD DW0 safety whitelist.
+ // Must be verified AFTER writing the slot UCD/UTRD and BEFORE ringing UTRLDBR.
+ static inline bool opd_ufs_permitted(const uint8_t u[32], uint32_t dw0,
+@@ -91,9 +199,10 @@
+     if (dir == 1u) {
+         uint64_t lba;
+         uint32_t cnt;
+-        /* Hard LBA-whitelisted WRITE(16) inside unixnu persistent Data window only. */
+-        if (!pol->data_win_set || !pol->data_win_rw || u[0] != 0x01u ||
+-            u[1] != 0x20u || u[2] != 0u || u[3] != (uint8_t)slot ||
++        bool in_data;
++        bool in_esp;
++        /* Hard LBA-whitelisted WRITE(16) strictly inside verified Data OR leased ESP window only. */
++        if (u[0] != 0x01u || u[1] != 0x20u || u[2] != 0u || u[3] != (uint8_t)slot ||
+             op != 0x8au || (u[17] & ~0x08u) != 0u) {
+             return false;
+         }
+@@ -103,8 +212,11 @@
+             opd_ufs_be32(u + 12) != cnt * OPD_UFS_BLOCK_SIZE) {
+             return false;
+         }
+-        return lba >= pol->data_win_first && lba < pol->data_win_last &&
+-               cnt <= pol->data_win_last - lba;
++        in_data = pol->data_win_set && pol->data_win_rw &&
++                  opd_ufs_lba_in_window(lba, cnt, pol->data_win_first, pol->data_win_last);
++        in_esp = pol->esp_win_set && pol->esp_win_rw &&
++                 opd_ufs_lba_in_window(lba, cnt, pol->esp_win_first, pol->esp_win_last);
++        return in_data || in_esp;
+     }
+ 
+     if ((u[1] & 0x20u) != 0u) {
+@@ -150,9 +262,10 @@
+     case 0x28u: /* READ(10) */
+     case 0x88u: /* READ(16) */
+         return true;
+-    case 0x35u: /* SYNCHRONIZE CACHE(10): LUN 0 only when RW Data window is open */
+-        return pol->data_win_set && pol->data_win_rw && dir == 0u &&
+-               u[1] == 0u && u[2] == 0u && opd_ufs_be32(u + 12) == 0u;
++    case 0x35u: /* SYNCHRONIZE CACHE(10): LUN 0 only when RW Data or leased ESP window is open */
++        return ((pol->data_win_set && pol->data_win_rw) ||
++                (pol->esp_win_set && pol->esp_win_rw)) &&
++               dir == 0u && u[1] == 0u && u[2] == 0u && opd_ufs_be32(u + 12) == 0u;
+     case 0x9eu: /* SERVICE ACTION IN(16): READ CAPACITY(16) only */
+         return (u[17] & 0x1fu) == 0x10u;
+     default:
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -44,6 +44,11 @@
+ uint64_t sm8845_ufs_get_io_ops(void);
+ uint32_t sm8845_ufs_get_inflight(void);
+ void sm8845_ufs_set_io_boost_hook(void (*fn)(void));
++int sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_active, uint32_t *lease_rem_sec);
++int sm8845_ufs_esp_set_lease(uint32_t seconds);
++int sm8845_ufs_esp_rw_active(void);
++int sm8845_ufs_esp_write_blocks(uint64_t rel_lba, uint32_t count, const void *src, int fua);
++int sm8845_ufs_esp_sync(void);
+ 
+ #define UFSHC_PHYS          0x01d84000UL
+ #define UFSHC_SIZE          0x3000UL
+@@ -114,6 +119,7 @@
+ static LCK_GRP_DECLARE(ufs_grp, "sm8845_ufs");
+ static LCK_MTX_DECLARE(ufs_mtx, &ufs_grp);      /* protects admin/window/probe only */
+ static LCK_SPIN_DECLARE(g_q_lock, &ufs_grp);    /* IRQ-safe spinlock for slot queue + DBR */
++static LCK_SPIN_DECLARE(g_esp_lock, &ufs_grp);  /* protects ESP RW lease state */
+ 
+ static vm_offset_t g_hc;
+ static vm_offset_t g_own_va;        /* 4 KiB UTRD backing page (cleaned once, never touched after!) */
+@@ -144,6 +150,14 @@
+ static bool g_data_win_rw;
+ static uint64_t g_data_win_first;
+ static uint64_t g_data_win_last;
++static bool g_esp_win_set;
++static bool g_esp_win_rw;
++static uint64_t g_esp_win_first;
++static uint64_t g_esp_win_last;
++static uint64_t g_esp_lease_deadline_us;
++static uint64_t g_esp_write_ops;
++static uint64_t g_esp_write_blocks;
++static uint64_t g_esp_sync_ops;
+ static uint64_t g_write_ops;
+ static uint64_t g_write_blocks;
+ static uint64_t g_sync_ops;
+@@ -293,16 +307,55 @@
+ 	c->write = true;
+ }
+ 
++static bool
++esp_rw_check_active(uint32_t *rem_sec_out)
++{
++	bool active = false;
++	bool expired = false;
++	uint32_t rem = 0u;
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++	lck_spin_lock(&g_esp_lock);
++	if (g_esp_win_set && g_esp_win_rw) {
++		uint64_t now = now_us();
++		if (now < g_esp_lease_deadline_us) {
++			uint64_t left = g_esp_lease_deadline_us - now;
++			rem = (uint32_t)((left + 999999ULL) / 1000000ULL);
++			if (rem > OPD_UFS_ESP_MAX_LEASE_S) {
++				rem = OPD_UFS_ESP_MAX_LEASE_S;
++			}
++			active = true;
++		} else {
++			g_esp_win_rw = false;
++			g_esp_lease_deadline_us = 0ULL;
++			expired = true;
++		}
++	}
++	lck_spin_unlock(&g_esp_lock);
++	(void)ml_set_interrupts_enabled(intr);
++	if (expired) {
++		ufs_log("ESP RW lease expired -> auto-locked RO\n");
++		sm8845_usbcon_printf("[ufs-esp] RW lease expired -> auto-locked RO\r\n");
++	}
++	if (rem_sec_out) {
++		*rem_sec_out = rem;
++	}
++	return active;
++}
++
+ static OpdUfsPolicy
+ current_policy(void)
+ {
+ 	OpdUfsPolicy pol;
+ 	pol.data_win_set = g_data_win_set;
+ 	pol.data_win_rw = g_data_win_rw;
++	pol.esp_win_set = g_esp_win_set;
++	pol.esp_win_rw = esp_rw_check_active(NULL);
+ 	pol.waking = g_waking;
+ 	pol.max_write_blocks = BUF_BLOCKS;
+ 	pol.data_win_first = g_data_win_first;
+ 	pol.data_win_last = g_data_win_last;
++	pol.esp_win_first = g_esp_win_first;
++	pol.esp_win_last = g_esp_win_last;
+ 	return pol;
+ }
+ 
+@@ -832,6 +885,10 @@
+ 	g_gpt_num_entries = num_entries;
+ 	g_gpt_entry_blocks = entry_blocks;
+ 	ufs_log("LUN0 GPT OK (hdr CRC %#x, entries CRC %#x, slots=%u):\n", hdr_crc, ent_crc, num_entries);
++	bool esp_cand_found = false;
++	bool esp_cand_dup = false;
++	uint64_t esp_cand_first = 0;
++	uint64_t esp_cand_last = 0;
+ 	for (uint32_t i = 0; i < num_entries; i++) {
+ 		const uint8_t *e = ent + (size_t)i * 128u;
+ 		uint64_t first = le64(e + 32);
+@@ -849,8 +906,44 @@
+ 			g_unixnu_found = true;
+ 			g_unixnu_first = first;
+ 			g_unixnu_last = last;
++		} else if (strcmp(name, "unixnu_esp") == 0) {
++			if (esp_cand_found) {
++				esp_cand_dup = true;
++			} else if (opd_ufs_is_gpt_basic_data_guid(e) && first <= last && last < lun0_blocks) {
++				esp_cand_found = true;
++				esp_cand_first = first;
++				esp_cand_last = last;
++			} else {
++				ufs_log("unixnu_esp rejected: invalid GPT type GUID (require 0700 Basic Data) or bounds\n");
++			}
+ 		}
+ 	}
++	if (esp_cand_found && !esp_cand_dup) {
++		if (!opd_ufs_validate_esp_geometry(esp_cand_first, esp_cand_last, lun0_blocks,
++		    g_unixnu_found, g_unixnu_first, g_unixnu_last)) {
++			ufs_log("unixnu_esp rejected: geometry %llu..%llu out of 256MiB..1GiB or overlaps GPT/unixnu\n",
++			    esp_cand_first, esp_cand_last);
++		} else if (read_blocks_lun_into(0, esp_cand_first, 1, (void *)tmp) != NULL) {
++			ufs_log("unixnu_esp rejected: failed to read VBR block 0\n");
++		} else if (!opd_ufs_validate_fat32_bpb((const uint8_t *)tmp)) {
++			ufs_log("unixnu_esp rejected: FAT32 BPB check failed\n");
++		} else {
++			boolean_t intr = ml_set_interrupts_enabled(FALSE);
++			lck_spin_lock(&g_esp_lock);
++			g_esp_win_first = esp_cand_first;
++			g_esp_win_last = esp_cand_last + 1ULL;
++			g_esp_win_rw = false;
++			g_esp_lease_deadline_us = 0ULL;
++			g_esp_win_set = true;
++			lck_spin_unlock(&g_esp_lock);
++			(void)ml_set_interrupts_enabled(intr);
++			uint64_t esp_blks = esp_cand_last - esp_cand_first + 1ULL;
++			ufs_log("ESP window VERIFIED (default RO): LBA %llu..%llu (%llu blocks / %llu MiB, GUID=0700, FAT32 OK)\n",
++			    esp_cand_first, esp_cand_last, esp_blks, (esp_blks * BLOCK_SIZE) >> 20);
++		}
++	} else if (esp_cand_dup) {
++		ufs_log("unixnu_esp rejected: duplicate GPT entries\n");
++	}
+ 	kmem_free(kernel_map, tmp, 8 * BLOCK_SIZE);
+ }
+ 
+@@ -1106,7 +1199,8 @@
+ 	if (g_data_win_set || blocks == 0 || first_lba + blocks <= first_lba ||
+ 	    first_lba < g_unixnu_first + kRootGuard ||
+ 	    g_unixnu_last + 1ULL < kTailGuard ||
+-	    first_lba + blocks > g_unixnu_last + 1ULL - kTailGuard) {
++	    first_lba + blocks > g_unixnu_last + 1ULL - kTailGuard ||
++	    (g_esp_win_set && !(first_lba + blocks <= g_esp_win_first || first_lba >= g_esp_win_last))) {
+ 		lck_mtx_unlock(&ufs_mtx);
+ 		ufs_log("data window REFUSED: req=%llu..%llu unixnu=%llu..%llu set=%d\n",
+ 		    first_lba, first_lba + blocks, g_unixnu_first, g_unixnu_last, g_data_win_set ? 1 : 0);
+@@ -1181,6 +1275,132 @@
+ }
+ 
+ int
++sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_active, uint32_t *lease_rem_sec)
++{
++	uint32_t rem = 0u;
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead || !g_esp_win_set) {
++		if (first_lba) *first_lba = 0ULL;
++		if (blocks) *blocks = 0ULL;
++		if (rw_active) *rw_active = 0;
++		if (lease_rem_sec) *lease_rem_sec = 0u;
++		return 0;
++	}
++	bool active = esp_rw_check_active(&rem);
++	if (first_lba) *first_lba = g_esp_win_first;
++	if (blocks) *blocks = g_esp_win_last - g_esp_win_first;
++	if (rw_active) *rw_active = active ? 1 : 0;
++	if (lease_rem_sec) *lease_rem_sec = rem;
++	return 1;
++}
++
++int
++sm8845_ufs_esp_rw_active(void)
++{
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead || !g_esp_win_set) {
++		return 0;
++	}
++	return esp_rw_check_active(NULL) ? 1 : 0;
++}
++
++int
++sm8845_ufs_esp_set_lease(uint32_t seconds)
++{
++	if (seconds > OPD_UFS_ESP_MAX_LEASE_S) {
++		return -2;
++	}
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead || !g_esp_win_set) {
++		return -1;
++	}
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++	lck_spin_lock(&g_esp_lock);
++	if (seconds == 0u) {
++		g_esp_win_rw = false;
++		g_esp_lease_deadline_us = 0ULL;
++	} else {
++		g_esp_lease_deadline_us = now_us() + (uint64_t)seconds * 1000000ULL;
++		g_esp_win_rw = true;
++	}
++	lck_spin_unlock(&g_esp_lock);
++	(void)ml_set_interrupts_enabled(intr);
++	if (seconds == 0u) {
++		ufs_log("ESP RW lease CLOSED -> locked RO\n");
++		sm8845_usbcon_printf("[ufs-esp] RW lease CLOSED -> locked RO\r\n");
++	} else {
++		ufs_log("ESP RW lease OPENED for %us (LBA %llu..%llu)\n",
++		    seconds, g_esp_win_first, g_esp_win_last - 1ULL);
++		sm8845_usbcon_printf("[ufs-esp] RW lease OPENED for %us (LBA %llu..%llu)\r\n",
++		    seconds, g_esp_win_first, g_esp_win_last - 1ULL);
++	}
++	return 0;
++}
++
++int
++sm8845_ufs_esp_write_blocks(uint64_t rel_lba, uint32_t count, const void *src, int fua)
++{
++	const uint8_t *in = (const uint8_t *)src;
++	uint32_t done = 0u;
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead || !g_esp_win_set ||
++	    !src || count == 0u || !esp_rw_check_active(NULL)) {
++		return -1;
++	}
++	uint64_t esp_blocks = g_esp_win_last - g_esp_win_first;
++	if (rel_lba >= esp_blocks || count > esp_blocks - rel_lba) {
++		return -1;
++	}
++	uint64_t abs_lba = g_esp_win_first + rel_lba;
++	while (done < count) {
++		if (!esp_rw_check_active(NULL)) {
++			return -1;
++		}
++		uint32_t chunk = (count - done > BUF_BLOCKS) ? BUF_BLOCKS : (count - done);
++		uint8_t cdb[16];
++		uint8_t resp[64];
++		struct ufs_cmd c;
++		bzero(cdb, sizeof(cdb));
++		cdb[0] = 0x8a; /* WRITE(16) */
++		cdb[1] = fua ? 0x08u : 0x00u;
++		put_be32(cdb + 2, (uint32_t)((abs_lba + done) >> 32));
++		put_be32(cdb + 6, (uint32_t)(abs_lba + done));
++		put_be32(cdb + 10, chunk);
++		make_write_cmd(&c, cdb, chunk * BLOCK_SIZE);
++		const char *err = run_cmd_slot(&c, NULL, in + (size_t)done * BLOCK_SIZE, resp, 5000000ULL);
++		if (err != NULL) {
++			ufs_log("ESP WRITE(16) failed lba=%llu cnt=%u fua=%d: %s\n", abs_lba + done, chunk, fua, err);
++			return -1;
++		}
++		__atomic_fetch_add(&g_esp_write_ops, 1u, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&g_esp_write_blocks, chunk, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&g_write_ops, 1u, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&g_write_blocks, chunk, __ATOMIC_RELAXED);
++		done += chunk;
++	}
++	return 0;
++}
++
++int
++sm8845_ufs_esp_sync(void)
++{
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead || !g_esp_win_set ||
++	    !esp_rw_check_active(NULL)) {
++		return -1;
++	}
++	uint8_t cdb[10];
++	uint8_t resp[64];
++	struct ufs_cmd c;
++	bzero(cdb, sizeof(cdb));
++	cdb[0] = 0x35; /* SYNCHRONIZE CACHE(10) */
++	make_cmd(&c, 0, cdb, 10, 0);
++	const char *err = run_cmd_slot(&c, NULL, NULL, resp, 5000000ULL);
++	if (err == NULL) {
++		__atomic_fetch_add(&g_esp_sync_ops, 1u, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&g_sync_ops, 1u, __ATOMIC_RELAXED);
++	} else {
++		ufs_log("ESP SYNC(10) failed: %s\n", err);
++	}
++	return err == NULL ? 0 : -1;
++}
++
++int
+ sm8845_ufs_read_blocks_lun(uint32_t lun, uint64_t lba, uint32_t count, void *dst)
+ {
+ 	uint8_t *out = (uint8_t *)dst;
+@@ -1312,15 +1532,21 @@
+ 	uint32_t dbr  = rd32(g_hc + REG_UTRLDBR);
+ 	uint32_t rsr  = rd32(g_hc + REG_UTRLRSR);
+ 	uint32_t iacr = rd32(g_hc + REG_UTRIACR);
++	uint32_t esp_rem = 0u;
++	bool esp_rw = g_esp_win_set && esp_rw_check_active(&esp_rem);
+ 	sm8845_usbcon_printf(
+ 	    "\r\n[ufs] diag: CAP=%#x(nutrs=%u) VER=%#x HCS=%#x IE=%#x IS=%#x DBR=%#x RSR=%#x UTRIACR=%#x "
+-	    "qd=%u irq=%u(cnt=%llu) peak=%u reaps(irq=%llu poll=%llu) to=%llu rd=%llu(%llu blks) wr=%llu(%llu blks) sync=%llu\r\n",
++	    "qd=%u irq=%u(cnt=%llu) peak=%u reaps(irq=%llu poll=%llu) to=%llu rd=%llu(%llu blks) wr=%llu(%llu blks) sync=%llu "
++	    "esp=%d(rw=%d rem=%us wr=%llu/%llu sync=%llu)\r\n",
+ 	    cap, (cap & 0x1fu) + 1u, ver, hcs, ie, is, dbr, rsr, iacr,
+ 	    g_qd, __atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE), g_irq_count,
+ 	    g_q.peak_inflight, g_q.total_irq_reaps, g_q.total_poll_reaps, g_q.total_timeouts,
+ 	    __atomic_load_n(&g_read_ops, __ATOMIC_RELAXED), __atomic_load_n(&g_read_blocks, __ATOMIC_RELAXED),
+ 	    __atomic_load_n(&g_write_ops, __ATOMIC_RELAXED), __atomic_load_n(&g_write_blocks, __ATOMIC_RELAXED),
+-	    __atomic_load_n(&g_sync_ops, __ATOMIC_RELAXED));
++	    __atomic_load_n(&g_sync_ops, __ATOMIC_RELAXED),
++	    g_esp_win_set ? 1 : 0, esp_rw ? 1 : 0, esp_rem,
++	    __atomic_load_n(&g_esp_write_ops, __ATOMIC_RELAXED), __atomic_load_n(&g_esp_write_blocks, __ATOMIC_RELAXED),
++	    __atomic_load_n(&g_esp_sync_ops, __ATOMIC_RELAXED));
+ }
+ 
+ /* Read-only 8-thread concurrent 4K random IOPS + 32 MiB sequential read benchmark */

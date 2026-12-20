@@ -30,6 +30,10 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" {
 int sm8845_ufs_wait_ready(uint32_t timeout_ms, uint64_t *out_blocks, uint32_t *out_block_size);
 int sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst);
+int sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_active, uint32_t *lease_rem_sec);
+int sm8845_ufs_esp_rw_active(void);
+int sm8845_ufs_esp_write_blocks(uint64_t rel_lba, uint32_t count, const void *src, int fua);
+int sm8845_ufs_esp_sync(void);
 void sm8845_ufs_irq_handler(void *ctx);
 void sm8845_ufs_enable_irq(int on);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
@@ -55,6 +59,10 @@ volatile uint64_t opd2515_ufs_iokit_reads = 0;
 volatile uint64_t opd2515_ufs_iokit_bytes = 0;
 volatile uint32_t opd2515_ufs_iokit_write_refusals = 0;
 volatile uint32_t opd2515_ufs_iokit_read_errors = 0;
+volatile uint64_t opd2515_ufs_esp_reads = 0;
+volatile uint64_t opd2515_ufs_esp_writes = 0;
+volatile uint32_t opd2515_ufs_esp_write_refusals = 0;
+volatile uint32_t opd2515_ufs_esp_errors = 0;
 }
 
 namespace {
@@ -207,6 +215,200 @@ IOReturn Opd2515UfsBlockDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UIn
     return kIOReturnSuccess;
 }
 
+// Lease-gated block device mapping ONLY LUN0 p17 `unixnu_esp` (validated 0700 FAT32).
+// Safety invariants:
+//   - Never exposes any block outside [espFirstLba .. espFirstLba + totalBlocks).
+//   - Content Hint = "EFI" keeps DiskArbitration from auto-mounting onto Desktop/Finder.
+//   - Every write direction request is fail-closed unless root `kern.opd2515.esp_rw_lease`
+//     is actively leased (enforced here AND again in sm8845_ufs_esp_write_blocks + opd_ufs_permitted).
+class Opd2515EspBlockDevice : public IOBlockStorageDevice {
+    OSDeclareDefaultStructors(Opd2515EspBlockDevice)
+    uint64_t espFirstLba = 0;
+    uint64_t totalBlocks = 0;
+    uint32_t blockBytes = kDefaultBlockBytes;
+    uint8_t *bounce = nullptr;
+    IOLock *ioLock = nullptr;
+    bool online = false;
+
+public:
+    bool configure(uint64_t firstLba, uint64_t blocks, uint32_t blkSize);
+    bool start(IOService *provider) override;
+    void free() override;
+
+    IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
+    IOReturn doFormatMedia(UInt64) override { return kIOReturnNotWritable; }
+    UInt32 doGetFormatCapacities(UInt64 *, UInt32) const override { return 0; }
+    char *getVendorString() override { return const_cast<char *>("OPD2515"); }
+    char *getProductString() override { return const_cast<char *>("OPD2515 unixnu_esp (p17)"); }
+    char *getRevisionString() override { return const_cast<char *>("1.0"); }
+    char *getAdditionalDeviceInfoString() override { return const_cast<char *>("SM8845P lease-gated FAT32 ESP"); }
+    IOReturn reportBlockSize(UInt64 *value) override { *value = blockBytes; return kIOReturnSuccess; }
+    IOReturn reportEjectability(bool *value) override { *value = false; return kIOReturnSuccess; }
+    IOReturn reportMaxValidBlock(UInt64 *value) override { *value = totalBlocks ? totalBlocks - 1 : 0; return kIOReturnSuccess; }
+    IOReturn reportMediaState(bool *present, bool *changed) override {
+        if (present) *present = online;
+        if (changed) *changed = false;
+        return kIOReturnSuccess;
+    }
+    IOReturn reportRemovability(bool *value) override { *value = false; return kIOReturnSuccess; }
+    IOReturn reportWriteProtection(bool *value) override {
+        // IOMedia caches Writable at probe time; keep it open so mount_msdos -o nobrowse
+        // succeeds after acquiring esp_rw_lease without a DiskArbitration re-probe race.
+        // Actual writes are strictly fail-closed in doAsyncReadWrite + opd_ufs_permitted.
+        *value = false;
+        return kIOReturnSuccess;
+    }
+    IOReturn doSynchronizeCache() override {
+        if (!online) return kIOReturnNotReady;
+        if (!sm8845_ufs_esp_rw_active()) return kIOReturnSuccess;
+        return (sm8845_ufs_esp_sync() == 0) ? kIOReturnSuccess : kIOReturnIOError;
+    }
+    IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache(); }
+    IOReturn getWriteCacheState(bool *value) override { *value = false; return kIOReturnSuccess; }
+    IOReturn setWriteCacheState(bool) override { return kIOReturnUnsupported; }
+    IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
+                              IOStorageAttributes *attributes, IOStorageCompletion *completion) override;
+};
+
+OSDefineMetaClassAndStructors(Opd2515EspBlockDevice, IOBlockStorageDevice)
+
+bool Opd2515EspBlockDevice::configure(uint64_t firstLba, uint64_t blocks, uint32_t blkSize)
+{
+    if (!firstLba || !blocks || blkSize != kDefaultBlockBytes) return false;
+    ioLock = IOLockAlloc();
+    bounce = static_cast<uint8_t *>(IOMallocZero(static_cast<size_t>(kChunkBlocks) * blkSize));
+    if (!ioLock || !bounce) return false;
+    espFirstLba = firstLba;
+    totalBlocks = blocks;
+    blockBytes = blkSize;
+    online = true;
+    return true;
+}
+
+bool Opd2515EspBlockDevice::start(IOService *provider)
+{
+    if (!IOBlockStorageDevice::start(provider)) return false;
+
+    setProperty("OPD2515EspDevice", kOSBooleanTrue);
+    setProperty("Content Hint", "EFI");
+    setProperty("OPD2515EspFirstLba", espFirstLba, 64);
+    setProperty("OPD2515EspBlocks", totalBlocks, 64);
+    setProperty(kIOMaximumBlockCountReadKey, static_cast<uint64_t>(kChunkBlocks), 64);
+    setProperty(kIOMaximumByteCountReadKey, static_cast<uint64_t>(kChunkBlocks) * blockBytes, 64);
+    setProperty(kIOMaximumBlockCountWriteKey, static_cast<uint64_t>(kChunkBlocks), 64);
+    setProperty(kIOMaximumByteCountWriteKey, static_cast<uint64_t>(kChunkBlocks) * blockBytes, 64);
+
+    if (OSDictionary *proto = OSDictionary::withCapacity(2)) {
+        if (OSString *s = OSString::withCString(kIOPropertyInternalKey)) {
+            proto->setObject(kIOPropertyPhysicalInterconnectLocationKey, s);
+            s->release();
+        }
+        if (OSString *s = OSString::withCString("UFS")) {
+            proto->setObject(kIOPropertyPhysicalInterconnectTypeKey, s);
+            s->release();
+        }
+        setProperty(kIOPropertyProtocolCharacteristicsKey, proto);
+        proto->release();
+    }
+    if (OSDictionary *dev = OSDictionary::withCapacity(2)) {
+        if (OSString *s = OSString::withCString(kIOPropertyMediumTypeSolidStateKey)) {
+            dev->setObject(kIOPropertyMediumTypeKey, s);
+            s->release();
+        }
+        setProperty(kIOPropertyDeviceCharacteristicsKey, dev);
+        dev->release();
+    }
+
+    registerService();
+    return true;
+}
+
+void Opd2515EspBlockDevice::free()
+{
+    online = false;
+    if (bounce) {
+        IOFree(bounce, static_cast<size_t>(kChunkBlocks) * blockBytes);
+        bounce = nullptr;
+    }
+    if (ioLock) {
+        IOLockFree(ioLock);
+        ioLock = nullptr;
+    }
+    IOBlockStorageDevice::free();
+}
+
+IOReturn Opd2515EspBlockDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
+                                                 IOStorageAttributes *, IOStorageCompletion *completion)
+{
+    if (!buffer || !completion || !completion->action || !count || block >= totalBlocks ||
+        count > totalBlocks - block || buffer->getLength() < count * blockBytes) {
+        return kIOReturnBadArgument;
+    }
+    const IODirection dir = buffer->getDirection();
+    if (dir != kIODirectionIn && dir != kIODirectionOut) {
+        return kIOReturnBadArgument;
+    }
+    const bool isWrite = (dir == kIODirectionOut);
+    if (isWrite && !sm8845_ufs_esp_rw_active()) {
+        __atomic_fetch_add(&opd2515_ufs_esp_write_refusals, 1, __ATOMIC_RELAXED);
+        completion->action(completion->target, completion->parameter, kIOReturnNotWritable, 0);
+        return kIOReturnSuccess;
+    }
+    if (!online || !ioLock || !bounce) {
+        completion->action(completion->target, completion->parameter, kIOReturnNotReady, 0);
+        return kIOReturnSuccess;
+    }
+
+    uint64_t doneBlocks = 0;
+    IOReturn result = kIOReturnSuccess;
+
+    IOLockLock(ioLock);
+    while (doneBlocks < count) {
+        const uint32_t take = (count - doneBlocks > kChunkBlocks)
+            ? kChunkBlocks
+            : static_cast<uint32_t>(count - doneBlocks);
+        const uint32_t bytes = take * blockBytes;
+        if (isWrite) {
+            if (!sm8845_ufs_esp_rw_active()) {
+                __atomic_fetch_add(&opd2515_ufs_esp_write_refusals, 1, __ATOMIC_RELAXED);
+                result = kIOReturnNotWritable;
+                break;
+            }
+            if (buffer->readBytes(doneBlocks * blockBytes, bounce, bytes) != bytes) {
+                __atomic_fetch_add(&opd2515_ufs_esp_errors, 1, __ATOMIC_RELAXED);
+                result = kIOReturnIOError;
+                break;
+            }
+            if (sm8845_ufs_esp_write_blocks(block + doneBlocks, take, bounce, 0) != 0) {
+                __atomic_fetch_add(&opd2515_ufs_esp_errors, 1, __ATOMIC_RELAXED);
+                result = sm8845_ufs_esp_rw_active() ? kIOReturnIOError : kIOReturnNotWritable;
+                break;
+            }
+        } else {
+            if (sm8845_ufs_read_blocks(espFirstLba + block + doneBlocks, take, bounce) != 0) {
+                __atomic_fetch_add(&opd2515_ufs_esp_errors, 1, __ATOMIC_RELAXED);
+                result = kIOReturnIOError;
+                break;
+            }
+            if (buffer->writeBytes(doneBlocks * blockBytes, bounce, bytes) != bytes) {
+                __atomic_fetch_add(&opd2515_ufs_esp_errors, 1, __ATOMIC_RELAXED);
+                result = kIOReturnIOError;
+                break;
+            }
+        }
+        doneBlocks += take;
+    }
+    IOLockUnlock(ioLock);
+
+    if (isWrite) {
+        __atomic_fetch_add(&opd2515_ufs_esp_writes, 1, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&opd2515_ufs_esp_reads, 1, __ATOMIC_RELAXED);
+    }
+    completion->action(completion->target, completion->parameter, result, doneBlocks * blockBytes);
+    return kIOReturnSuccess;
+}
+
 namespace {
 
 void logMediaTree(IORegistryEntry *entry, unsigned depth)
@@ -353,6 +555,28 @@ void storageBringupWorker(void *, wait_result_t)
     unsigned publishedWindows = 0;
     if (sourceStorage == 1 && policiesReady) {
         publishedWindows = opd2515_root_windows_start(provider, blocks, blkSize);
+    }
+
+    // Always publish lease-gated Opd2515EspBlockDevice when LUN0 p17 `unixnu_esp`
+    // passed GPT GUID 0700 + size + FAT32 BPB verification (default RO, hidden from Finder).
+    uint64_t espFirst = 0, espBlocks = 0;
+    if (sm8845_ufs_esp_get_info(&espFirst, &espBlocks, nullptr, nullptr) != 0) {
+        OSObject *espObj = OSMetaClass::allocClassWithName("Opd2515EspBlockDevice");
+        Opd2515EspBlockDevice *espDev = OSDynamicCast(Opd2515EspBlockDevice, espObj);
+        if (espDev && espDev->init(nullptr) && espDev->configure(espFirst, espBlocks, blkSize) &&
+            espDev->attach(provider) && espDev->start(provider)) {
+            IOLog("OPD2515-Storage: Opd2515EspBlockDevice published (p17 unixnu_esp, LBA %llu..%llu, %llu MiB, default RO)\n",
+                  (unsigned long long)espFirst, (unsigned long long)(espFirst + espBlocks - 1ULL),
+                  (unsigned long long)((espBlocks * blkSize) >> 20));
+            sm8845_usbcon_printf("[ufs-esp] Opd2515EspBlockDevice published (LBA %llu..%llu, %llu MiB, default RO)\r\n",
+                                 (unsigned long long)espFirst, (unsigned long long)(espFirst + espBlocks - 1ULL),
+                                 (unsigned long long)((espBlocks * blkSize) >> 20));
+            espDev->release();
+        } else {
+            IOLog("OPD2515-Storage: Opd2515EspBlockDevice start failed\n");
+            if (espDev) { espDev->detach(provider); espDev->release(); }
+            else { OSSafeReleaseNULL(espObj); }
+        }
     }
 
     if (ufsMedia == 1) {

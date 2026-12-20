@@ -18,6 +18,12 @@ extern const uint8_t verified_root_key[];
 extern const struct vr_crypto vr_xnu_crypto;
 NativeVerifiedBlockPolicy verified_root_policies[16];
 uint64_t verified_root_policy_count;
+static char gRootPoliciesSha256Hex[65] = "none";
+
+const char *opd2515_root_policies_get_sha256(void)
+{
+    return gRootPoliciesSha256Hex;
+}
 }
 
 namespace {
@@ -113,8 +119,17 @@ extern "C" bool opd2515_root_policies_load(void)
         cursor += size;
     }
     if (cursor != length) return false;
+    uint8_t bundleDigest[32] = {};
+    if (vr_xnu_crypto.sha256(bytes, static_cast<size_t>(length), bundleDigest) != 0) {
+        static const char kHex[] = "0123456789abcdef";
+        for (unsigned i = 0; i < 32u; ++i) {
+            gRootPoliciesSha256Hex[i * 2u] = kHex[bundleDigest[i] >> 4];
+            gRootPoliciesSha256Hex[i * 2u + 1u] = kHex[bundleDigest[i] & 0x0fu];
+        }
+        gRootPoliciesSha256Hex[64] = '\0';
+    }
     verified_root_policy_count = count;
-    IOLog("OPD2515-VROOT: authenticated %llu owner root policies (%llu B, RO wired)\n",
-          (unsigned long long)count, (unsigned long long)length);
+    IOLog("OPD2515-VROOT: authenticated %llu owner root policies (%llu B, RO wired, sha256=%.16s)\n",
+          (unsigned long long)count, (unsigned long long)length, gRootPoliciesSha256Hex);
     return true;
 }

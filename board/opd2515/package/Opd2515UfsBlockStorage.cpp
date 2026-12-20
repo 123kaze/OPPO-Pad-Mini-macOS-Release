@@ -10,6 +10,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOService.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
@@ -221,6 +222,9 @@ IOReturn Opd2515UfsBlockDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UIn
 //   - Content Hint = "EFI" keeps DiskArbitration from auto-mounting onto Desktop/Finder.
 //   - Every write direction request is fail-closed unless root `kern.opd2515.esp_rw_lease`
 //     is actively leased (enforced here AND again in sm8845_ufs_esp_write_blocks + opd_ufs_permitted).
+class Opd2515EspBlockDevice;
+static Opd2515EspBlockDevice *gOpd2515EspDev = nullptr;
+
 class Opd2515EspBlockDevice : public IOBlockStorageDevice {
     OSDeclareDefaultStructors(Opd2515EspBlockDevice)
     uint64_t espFirstLba = 0;
@@ -252,10 +256,11 @@ public:
     }
     IOReturn reportRemovability(bool *value) override { *value = false; return kIOReturnSuccess; }
     IOReturn reportWriteProtection(bool *value) override {
-        // IOMedia caches Writable at probe time; keep it open so mount_msdos -o nobrowse
-        // succeeds after acquiring esp_rw_lease without a DiskArbitration re-probe race.
-        // Actual writes are strictly fail-closed in doAsyncReadWrite + opd_ufs_permitted.
-        *value = false;
+        // Reflect live lease state so IOMedia is strictly Read-Only at boot (blocking
+        // macOS fskit RW auto-mount & cached dirty dentries). When root toggles
+        // kern.opd2515.esp_rw_lease, opd2515_esp_notify_rw_changed() fires
+        // kIOMessageMediaParametersHaveChanged to refresh IOMedia::isWritable().
+        *value = (sm8845_ufs_esp_rw_active() == 0);
         return kIOReturnSuccess;
     }
     IOReturn doSynchronizeCache() override {
@@ -319,12 +324,14 @@ bool Opd2515EspBlockDevice::start(IOService *provider)
         dev->release();
     }
 
+    gOpd2515EspDev = this;
     registerService();
     return true;
 }
 
 void Opd2515EspBlockDevice::free()
 {
+    if (gOpd2515EspDev == this) gOpd2515EspDev = nullptr;
     online = false;
     if (bounce) {
         IOFree(bounce, static_cast<size_t>(kChunkBlocks) * blockBytes);
@@ -602,6 +609,14 @@ void storageBringupWorker(void *, wait_result_t)
 }
 
 }  // namespace
+
+extern "C" void opd2515_esp_notify_rw_changed(void)
+{
+    Opd2515EspBlockDevice *dev = gOpd2515EspDev;
+    if (dev) {
+        dev->messageClients(kIOMessageMediaParametersHaveChanged);
+    }
+}
 
 extern "C" void opd2515_ufs_storage_probe(void)
 {

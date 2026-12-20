@@ -282,6 +282,28 @@ public final class OPDEspMountSession {
             throw OPDUpdaterSysError.rootRequired("Writing p17 unixnu_esp requires root esp_rw_lease")
         }
 
+        // Check if macOS fskit / DiskArbitration already mounted `dev` (e.g. /Volumes/UNIXNU_ESP).
+        let existingMount: String? = {
+            guard let mOut = try? OPDProcessRunner.check("/sbin/mount", []) else { return nil }
+            for line in mOut.split(whereSeparator: \.isNewline) {
+                let s = String(line)
+                if s.hasPrefix(dev + " on "), let paren = s.range(of: " (") {
+                    let start = s.index(s.startIndex, offsetBy: (dev + " on ").count)
+                    if start < paren.lowerBound {
+                        return String(s[start..<paren.lowerBound])
+                    }
+                }
+            }
+            return nil
+        }()
+
+        if !writable, let mntPath = existingMount {
+            return try body(URL(fileURLWithPath: mntPath))
+        }
+        if writable && existingMount != nil {
+            _ = try? OPDProcessRunner.run("/usr/sbin/diskutil", ["unmount", "force", dev])
+        }
+
         let tmpMnt = URL(fileURLWithPath: "/private/tmp/opd-esp-\(getpid())-\(UUID().uuidString.prefix(8))")
         try FileManager.default.createDirectory(at: tmpMnt, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpMnt) }
@@ -294,6 +316,7 @@ public final class OPDEspMountSession {
                 throw OPDUpdaterSysError.leaseFailed("sysctl kern.opd2515.esp_rw_lease=\(sec) errno=\(rc)")
             }
             leaseArmed = true
+            usleep(150_000) // Allow kIOMessageMediaParametersHaveChanged to propagate Writable=true to IOMedia
         }
 
         defer {

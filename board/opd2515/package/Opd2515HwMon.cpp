@@ -99,6 +99,7 @@ extern volatile uint32_t opd2515_ufs_iokit_read_errors;
 void     sm8845_ufs_store_stats(uint64_t *writes, uint64_t *blocks, uint64_t *syncs);
 int      sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_active, uint32_t *lease_rem_sec);
 int      sm8845_ufs_esp_set_lease(uint32_t seconds);
+void     opd2515_esp_notify_rw_changed(void);
 const char *opd2515_root_policies_get_sha256(void);
 
 void     opd2515_rtc_get_hwmon(uint8_t *outValid, uint64_t *outWallSec,
@@ -850,6 +851,7 @@ static int sysctlEspRwLease(struct sysctl_oid *, void *, int, struct sysctl_req 
         int rc = sm8845_ufs_esp_set_lease(static_cast<uint32_t>(val));
         if (rc == -2) return EINVAL;
         if (rc != 0) return ENXIO;
+        opd2515_esp_notify_rw_changed();
     }
     return err;
 }

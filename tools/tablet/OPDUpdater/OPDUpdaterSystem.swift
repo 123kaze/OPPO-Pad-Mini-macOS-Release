@@ -775,7 +775,7 @@ public final class OPDUpdaterEngine {
             currentSlot = "unknown"
         }
 
-        let canPromote = (buildInfo.boot == "esp" && currentSlot == "next" && bootGuard.confirmed && !bootGuard.tripped)
+        let canPromote = (buildInfo.boot == "esp" && currentSlot == "next" && bootGuard.confirmed && !bootGuard.tripped && state.pendingCommit == nil)
 
         return OPDUpdaterStatus(
             updaterVersion: OPDUpdaterConstants.updaterVersion,
@@ -1121,6 +1121,21 @@ public final class OPDUpdaterEngine {
                 throw error
             }
             installedHashes[app.id] = sha
+
+            // Keep root LaunchDaemon / CLI binary synced with newly committed OPDTouchControl.app
+            if app.bundleId == OPDUpdaterConstants.trustedClientBundleID && geteuid() == 0 {
+                let bundledHelper = targetURL.appendingPathComponent("Contents/Helpers/opd-updater")
+                let installedBin = URL(fileURLWithPath: "/Library/Application Support/org.unixnu.OPDUpdater/opd-updater")
+                if FileManager.default.isExecutableFile(atPath: bundledHelper.path),
+                   FileManager.default.fileExists(atPath: installedBin.deletingLastPathComponent().path) {
+                    let tmpBin = installedBin.deletingLastPathComponent().appendingPathComponent(".opd-updater.ota-tmp")
+                    try? FileManager.default.removeItem(at: tmpBin)
+                    if (try? FileManager.default.copyItem(at: bundledHelper, to: tmpBin)) != nil {
+                        _ = chmod(tmpBin.path, 0o755)
+                        _ = try? FileManager.default.replaceItemAt(installedBin, withItemAt: tmpBin)
+                    }
+                }
+            }
         }
         return installedHashes
     }
@@ -1341,18 +1356,22 @@ public final class OPDUpdaterDaemon {
                 let ch = OPDOtaChannel(rawValue: (obj["channel"] as? String) ?? "stable") ?? .stable
                 let rel = obj["release"] as? String
                 let localPath = obj["localPath"] as? String
-                let st = try OPDUpdaterEngine.stageNext(channel: ch, releaseTag: rel, localPath: localPath) { ev in
+                _ = try OPDUpdaterEngine.stageNext(channel: ch, releaseTag: rel, localPath: localPath) { ev in
                     if let d = try? enc.encode(ev) { writeLine(fd, d) }
                 }
+                let st = OPDUpdaterEngine.status(daemonReachable: true)
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: st)))
             case "promote-stable":
-                let st = try OPDUpdaterEngine.promoteStable()
+                _ = try OPDUpdaterEngine.promoteStable()
+                let st = OPDUpdaterEngine.status(daemonReachable: true)
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: st)))
             case "rollback":
-                let st = try OPDUpdaterEngine.rollback()
+                _ = try OPDUpdaterEngine.rollback()
+                let st = OPDUpdaterEngine.status(daemonReachable: true)
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: st)))
             case "commit-pending":
-                let (_, st) = try OPDUpdaterEngine.commitPending()
+                _ = try OPDUpdaterEngine.commitPending()
+                let st = OPDUpdaterEngine.status(daemonReachable: true)
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: st)))
             case "reboot":
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: "rebooting")))

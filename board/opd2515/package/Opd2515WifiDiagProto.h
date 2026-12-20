@@ -14,7 +14,7 @@ extern "C" {
 
 // ---- 1. Multi-client RPMh VRM max-aggregator (prevents BT/Wi-Fi shared rail downgrade) ----
 #define OPD_VRM_AGG_MAX_RAILS   16u
-#define OPD_VRM_AGG_MAX_CLIENTS 4u
+#define OPD_VRM_AGG_MAX_CLIENTS 6u
 
 typedef struct {
     uint32_t mv;

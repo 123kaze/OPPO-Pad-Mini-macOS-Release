@@ -21,6 +21,7 @@ extern "C" {
 }
 
 #include "Opd2515HwMon.h"
+#include "Opd2515Flash.h"
 #include "Opd2515PowerProto.h"
 #include "Opd2515Rproc.h"
 #include "Opd2515Sensors.h"
@@ -122,6 +123,7 @@ static char                    gUsbStatusBuf[512] = {};
 static char                    gKlogChunk[OPD_KLOG_SLICE_BYTES] = {};
 static char                    gBuildInfoBuf[256] = {};
 static char                    gBootGuardBuf[256] = {};
+static char                    gFlashStatusBuf[256] = {};
 
 static struct sysctl_oid_list  gOpd2515Children = SLIST_HEAD_INITIALIZER(gOpd2515Children);
 static struct sysctl_oid       gOidNode = {};
@@ -144,6 +146,9 @@ static struct sysctl_oid       gOidKlog = {};
 static struct sysctl_oid       gOidBuildInfo = {};
 static struct sysctl_oid       gOidBootGuard = {};
 static struct sysctl_oid       gOidBootGuardConfirm = {};
+static struct sysctl_oid       gOidTorchLevel = {};
+static struct sysctl_oid       gOidTorchMa = {};
+static struct sysctl_oid       gOidTorchStatus = {};
 
 static uint64_t hwmonNowMs() {
     uint64_t abstime = mach_absolute_time();
@@ -802,6 +807,36 @@ static int sysctlBootGuardConfirm(struct sysctl_oid *, void *, int, struct sysct
     return (opd2515_boot_guard_ctl(val) == 0) ? 0 : EIO;
 }
 
+static int sysctlTorchLevel(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_flash_get_torch_level());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 4) return EINVAL;
+        if (opd2515_flash_set_torch_level(static_cast<uint32_t>(val)) != 0) return EIO;
+    }
+    return err;
+}
+
+static int sysctlTorchMa(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_flash_get_torch_ma());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 250) return EINVAL;
+        if (opd2515_flash_set_torch_ma(static_cast<uint32_t>(val), 0u) != 0) return EIO;
+    }
+    return err;
+}
+
+static int sysctlTorchStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (!gHwMonLock) return ENXIO;
+    IOLockLock(gHwMonLock);
+    memset(gFlashStatusBuf, 0, sizeof(gFlashStatusBuf));
+    opd2515_flash_format_status(gFlashStatusBuf, static_cast<uint32_t>(sizeof(gFlashStatusBuf)));
+    int err = SYSCTL_OUT(req, gFlashStatusBuf, strlen(gFlashStatusBuf) + 1u);
+    IOLockUnlock(gHwMonLock);
+    return err;
+}
+
 static void registerSysctls() {
     if (gSysctlRegistered) return;
     gSysctlRegistered = true;
@@ -860,6 +895,9 @@ static void registerSysctls() {
     regChild(&gOidBuildInfo,   "build_info",   kRoString, sysctlBuildInfo,   "A", "OPD2515 release, git SHA, build timestamp, and klog ring size");
     regChild(&gOidBootGuard,   "boot_guard",   kRoString, sysctlBootGuard,   "A", "OPD2515 Dual-Slot Boot Guard status (PMK8550 sdam@7100@0xb8)");
     regChild(&gOidBootGuardConfirm, "boot_guard_confirm", kRwInt, sysctlBootGuardConfirm, "I", "OPD2515 Dual-Slot Boot Guard control (1=confirm healthy, 2=reset cell)");
+    regChild(&gOidTorchLevel,  "torch_level",  kRwInt,    sysctlTorchLevel,  "I", "PM8550 rear torch brightness level (0=off, 1..4 = 50..250mA)");
+    regChild(&gOidTorchMa,     "torch_ma",     kRwInt,    sysctlTorchMa,     "I", "PM8550 rear torch current in mA (0=off, 10..250mA)");
+    regChild(&gOidTorchStatus, "torch_status", kRoString, sysctlTorchStatus, "A", "PM8550 rear flash/torch live status and safety counters");
 }
 
 static void registerBuiltins() {

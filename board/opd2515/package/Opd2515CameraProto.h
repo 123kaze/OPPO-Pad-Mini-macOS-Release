@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// OPPO Pad Mini (OPD2515 / SM8845P): Zero-kernel-dependency Camera Protocol, Hardware Tables & Invariants.
+//
+// Strictly verified (E3) from OPD2515_16.0.8.310(CN01) capture/camera-groundtruth/ & capture/live.dts:
+//   - Front 8MP  (cam-sensor1 / ivyfront): SmartSens SC820CS (0x3107=0xd154), 7-bit I2C 0x10 (8-bit 0x20),
+//       TLMM GPIO0(SDA)/GPIO1(SCL)/GPIO3(RST) [all eGPIO!], MCLK4=GPIO93 (cambistmclkcc 0x4070/4074/4088),
+//       CSIPHY2 @ 0x09527000 (qcom,csiphy-ivyfront: +0x14=0x20, +0x04=0x2e), orientation=270 deg, BGGR10.
+//   - Rear 13MP  (cam-sensor0 / ivymain):  SmartSens SC1320CS (0x3107=0xc658), 7-bit I2C 0x36 (8-bit 0x6c),
+//       TLMM GPIO113(SDA)/GPIO114(SCL)/GPIO90(RST), MCLK2=GPIO91 (cambistmclkcc 0x4038/403c/4050),
+//       CSIPHY0 @ 0x09523000 (qcom,csiphy-v2.4.1: +0x14=0x60, +0x04=0x0c), orientation=90 deg, BGGR10.
+//   - Shared rails: L8B_E0 (1.8V vio), L11B_E0 (1.2V vdig), L14B_E0 (2.8V vaf rear),
+//       PM8550VE@6 GPIO5 (PPID 0x68c, cam_vana), L2F_E0 (1.2V csi), L2I_E0 (0.88V csi).
+//   - Stream pipeline: CSIPHY -> CSID0 (0x09253000) -> TFE0 (0x09151000, WM[23]=0x2c00)
+//       (or CSID-Lite0 0x092d3000 -> IFE-Lite0 0x092dc000, WM[0]=0x9d00),
+//       apps-smmu@0x15000000 SID 0x1c00 (mask 0x0, ACTLR=0x01), dynamic free CB [10..77] & SMR [16..127].
+#ifndef OPD2515_CAMERA_PROTO_H
+#define OPD2515_CAMERA_PROTO_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+namespace opd2515_cam {
+
+enum CamId : uint32_t {
+    kCamFront = 0u, // SC820CS 8MP (priority: video conferencing)
+    kCamRear  = 1u, // SC1320CS 13MP
+    kCamCount = 2u,
+};
+
+// Verified physical addresses (capture/live.dts & gcc-alor.ko & regmap_cambistmclkcc.txt).
+constexpr uint64_t kTlmmActivePa        = 0x0f100000ULL;
+constexpr uint32_t kTlmmStride          = 0x1000u;
+constexpr uint32_t kTlmmEgpioPresentBit = 1u << 11;
+constexpr uint32_t kTlmmEgpioEnableBit  = 1u << 12;
+
+constexpr uint64_t kGccPa               = 0x00100000ULL;
+constexpr uint64_t kGccMapSize          = 0xc0000ULL;
+constexpr uint32_t kGccCamAhbCbcr       = 0x26004u; // gcc_camera_ahb_clk (gcc_alor_probe)
+constexpr uint32_t kGccCamHfAxiCbcr     = 0x26014u; // verified from gcc-alor.ko!
+constexpr uint32_t kGccCamSfAxiCbcr     = 0x26028u;
+constexpr uint32_t kGccCamXoCbcr        = 0x2603cu; // gcc_camera_xo_clk (gcc_alor_probe)
+constexpr uint32_t kGccCamHfAxiCloneCbcr= 0x26040u;
+constexpr uint32_t kGccCamBistMclkAhb   = 0xa0004u; // gcc_cam_bist_mclk_ahb_clk (gcc_alor_probe & kaanapali!)
+
+constexpr uint64_t kCamBistMclkCcPa     = 0x01760000ULL;
+constexpr uint32_t kMclk2CmdOff         = 0x4038u; // Rear SC1320CS
+constexpr uint32_t kMclk2CfgOff         = 0x403cu; // 0x00100001 (XO 19.2 MHz)
+constexpr uint32_t kMclk2CbcrOff        = 0x4050u;
+constexpr uint32_t kMclk4CmdOff         = 0x4070u; // Front SC820CS
+constexpr uint32_t kMclk4CfgOff         = 0x4074u; // 0x00100001 (XO 19.2 MHz)
+constexpr uint32_t kMclk4CbcrOff        = 0x4088u;
+
+constexpr uint64_t kCamCcPa             = 0x0956d000ULL;
+constexpr uint64_t kCsiphy0Pa           = 0x09523000ULL; // Rear v2.4.1
+constexpr uint64_t kCsiphy2Pa           = 0x09527000ULL; // Front ivyfront
+constexpr uint64_t kCsid0Pa             = 0x09253000ULL; // csid1080
+constexpr uint64_t kTfe0Pa              = 0x09151000ULL; // mc_tfe1080 (WM[23]=0x2c00)
+constexpr uint64_t kCsidLite0Pa         = 0x092d3000ULL; // csid-lite1080 (RDI0=0x3080)
+constexpr uint64_t kIfeLite0Pa          = 0x092dc000ULL; // vfe-lite1080 (WM[0]=0x9d00)
+constexpr uint64_t kAppsSmmuPa          = 0x15000000ULL;
+
+constexpr uint32_t kVanaGpioPpid        = 0x68cu; // PM8550VE@6 GPIO5 (camera_main_front_avdd_ldo)
+constexpr uint32_t kCamSmmuIfeSid       = 0x1c00u;
+constexpr uint32_t kCamSmmuIfeMask      = 0x0u;
+constexpr uint32_t kCamSmmuIfeActlr     = 0x01u;
+constexpr uint32_t kCamIovaBase         = 0x10000000u;
+
+// Sensor identities & 7-bit I2C addresses (verified from sensormodule.*.bin + live dmesg).
+constexpr uint16_t kScRegChipId         = 0x3107u;
+constexpr uint16_t kSc820csChipId       = 0xd154u; // Front 8MP
+constexpr uint16_t kSc1320csChipId      = 0xc658u; // Rear 13MP
+constexpr uint8_t  kFrontI2cAddr7       = 0x10u;   // 8-bit 0x20
+constexpr uint8_t  kRearI2cAddr7        = 0x36u;   // 8-bit 0x6c
+constexpr uint8_t  kFrontEepromAddr7    = 0x50u;
+
+// TLMM pins (verified from live.dts + gpio_pinctrl diff).
+constexpr uint32_t kFrontSdaGpio        = 0u;   // eGPIO
+constexpr uint32_t kFrontSclGpio        = 1u;   // eGPIO
+constexpr uint32_t kFrontResetGpio      = 3u;   // eGPIO, active-LOW
+constexpr uint32_t kFrontMclkGpio       = 93u;  // func1 cam_asc_mclk4
+constexpr uint32_t kRearResetGpio       = 90u;  // active-LOW
+constexpr uint32_t kRearMclkGpio        = 91u;  // func1 cam_mclk
+constexpr uint32_t kRearSdaGpio         = 113u; // cci0_sda0
+constexpr uint32_t kRearSclGpio         = 114u; // cci0_scl0
+
+// Primary streaming resolutions (from com.qti.sensormodule.{ivyfront,ivymain}.bin).
+constexpr uint32_t kFrontBinW           = 1632u;
+constexpr uint32_t kFrontBinH           = 1224u;
+constexpr uint32_t kFrontFullW          = 3264u;
+constexpr uint32_t kFrontFullH          = 2448u;
+constexpr uint32_t kFrontDefaultVts     = 2500u;
+constexpr uint32_t kRearBinW            = 2104u;
+constexpr uint32_t kRearBinH            = 1560u;
+constexpr uint32_t kRearFullW           = 4160u;
+constexpr uint32_t kRearFullH           = 3120u;
+constexpr uint32_t kRearDefaultVts      = 3200u;
+
+// Ring buffer geometry
+constexpr uint32_t kCamRingSlots        = 4u;
+constexpr uint32_t kCamMinSmmuCb        = 10u;
+constexpr uint32_t kCamMaxSmmuCb        = 77u;
+constexpr uint32_t kCamMinSmmuSmr       = 16u;
+constexpr uint32_t kCamMaxSmmuSmr       = 127u;
+
+// Strict SMMU forbidden Context Bank guard (AGENTS.md & docs/11).
+// Forbidden: CB0(UFS), CB1(rsv), CB2(USB), CB3(DPU13), CB4..6(UEFI rsv),
+//            CB7(Audio), CB8(Iris4), CB9(Sensors), CB78(Wi-Fi), CB79(Touch).
+static inline bool isSmmuCbAllowedForCamera(uint32_t cb) {
+    return cb >= kCamMinSmmuCb && cb <= kCamMaxSmmuCb;
+}
+
+static inline bool isSmmuSmrAllowedForCamera(uint32_t smr) {
+    return smr >= kCamMinSmmuSmr && smr <= kCamMaxSmmuSmr;
+}
+
+// Never allow S2CR BYPASS (0x10000) on apps-smmu@15000000.
+static inline bool isS2crSafe(uint32_t s2cr) {
+    const uint32_t type = (s2cr >> 16) & 0x3u;
+    return type == 0u; // TYPE=0 (TRANSLATION) only!
+}
+
+// MIPI RAW10 packed bytes per line (16-byte aligned for TFE/IFE-Lite FRAME_INCR).
+static inline uint32_t raw10BytesPerLine(uint32_t width) {
+    return (width * 10u + 7u) / 8u;
+}
+
+static inline uint32_t raw10Stride16(uint32_t width) {
+    const uint32_t bpl = raw10BytesPerLine(width);
+    return (bpl + 15u) & ~15u;
+}
+
+static inline uint32_t raw10SlotBytesPageAligned(uint32_t width, uint32_t height) {
+    const uint32_t raw = raw10Stride16(width) * height;
+    return (raw + 0xfffu) & ~0xfffu;
+}
+
+// Unpack one 10-bit pixel from a MIPI RAW10 line (4 pixels = 5 bytes).
+static inline uint16_t raw10UnpackPixel(const uint8_t *row, uint32_t x) {
+    const uint8_t *g = row + (x >> 2) * 5u;
+    const uint32_t lane = x & 3u;
+    return static_cast<uint16_t>((static_cast<uint32_t>(g[lane]) << 2) | ((g[4] >> (lane * 2u)) & 3u));
+}
+
+// CSIPHY D-PHY settle count formula (verified in phy-qcom-mipi-csi2-3ph-dphy.c & live dmesg):
+//   ui_ps     = (1e12 / link_hz) / 2   (where link_hz = datarate_bps / 2, or bit_rate = 2 * link_hz)
+//   Wait: in dmesg Datarate = 736 Mbps/lane -> UI = 1e12 / 736e6 = 1358 ps;
+//   settle_ps = 85000 + 6 * ui_ps; settle_cnt = settle_ps / timer_ps - 6 (timer=400MHz -> 2500 ps).
+//   Check Front 736 Mbps @ 400 MHz: (85000 + 6*1358) / 2500 - 6 = 93148 / 2500 - 6 = 37 - 6 = 31 (stock uses 40 w/ margin).
+//   Check Rear 1324.8 Mbps @ 400 MHz: (85000 + 6*755) / 2500 - 6 = 89530 / 2500 - 6 = 35 - 6 = 29 (stock uses 30!).
+static inline uint32_t computeCsiphySettleCnt(uint64_t datarateBpsPerLane, uint32_t timerHz) {
+    if (datarateBpsPerLane == 0ULL || timerHz == 0u) return 30u;
+    const uint64_t uiPs = 1000000000000ULL / datarateBpsPerLane;
+    const uint64_t settlePs = 85000ULL + 6ULL * uiPs;
+    const uint64_t timerPs = 1000000000000ULL / static_cast<uint64_t>(timerHz);
+    if (timerPs == 0ULL) return 30u;
+    const uint64_t cnt = settlePs / timerPs;
+    return (cnt > 6ULL) ? static_cast<uint32_t>(cnt - 6ULL) : 0u;
+}
+
+// CSIPHY v2.4.1 vs ivyfront per-lane differentiator (verified from camera.ko).
+struct CsiphyVariantParams {
+    uint8_t reg00Val; // 0x8c on SM8845P alor (vs 0x8e on iceland)
+    uint8_t reg04Val; // 0x0c on v2.4.1 (Rear), 0x2e on ivyfront (Front)
+    uint8_t reg14Val; // 0x60 on v2.4.1 (Rear), 0x20 on ivyfront (Front)
+    uint8_t reg28Data;// 0x0a on data lanes
+    uint8_t reg28Clk; // 0x00 on clock lane
+    uint8_t ctrl7Val; // 0x7a on SM8845P alor
+    uint8_t laneEnable; // 0xd5 = clk bit7 | data bits 0,2,4,6
+    uint16_t reg94DelayUs; // 209 us on SM8845P alor
+};
+
+static inline CsiphyVariantParams getCsiphyParams(CamId cam) {
+    CsiphyVariantParams p = {};
+    p.reg00Val     = 0x8cu;
+    p.reg28Data    = 0x0au;
+    p.reg28Clk     = 0x00u;
+    p.ctrl7Val     = 0x7au;
+    p.laneEnable   = 0xd5u;
+    p.reg94DelayUs = 209u;
+    if (cam == kCamFront) {
+        p.reg04Val = 0x2eu; // csiphy_2ph_v2_4_1_reg_ivy_front[14]
+        p.reg14Val = 0x20u; // csiphy_2ph_v2_4_1_reg_ivy_front[12]
+    } else {
+        p.reg04Val = 0x0cu; // csiphy_2ph_v2_4_1_reg[14]
+        p.reg14Val = 0x60u; // csiphy_2ph_v2_4_1_reg[12]
+    }
+    return p;
+}
+
+// Exact SmartSens SC820CS & SC1320CS exposure & gain register encoding
+// (verified verbatim from com.qti.sensor.ivyfront.so disassembly + live logcat).
+struct SmartSensExpRegs {
+    uint16_t coarseGainAddr; // 0x3e08 (SC820CS Front) or 0x3e09 (SC1320CS Rear)
+    uint16_t fineGainAddr;   // coarseGainAddr - 1 (0x3e07 or 0x3e08)
+    uint8_t  vtsHi2;         // 0x326d = (fline >> 16) & 0x7f
+    uint8_t  vtsHi;          // 0x320e = (fline >> 8) & 0xff
+    uint8_t  vtsLo;          // 0x320f = fline & 0xff
+    uint8_t  exp20;          // 0x3e20 = (reg_line >> 20) & 0xf
+    uint8_t  expHi;          // 0x3e00 = (reg_line >> 12) & 0xff
+    uint8_t  expMid;         // 0x3e01 = (reg_line >> 4) & 0xff
+    uint8_t  expLo;          // 0x3e02 = (reg_line & 0xf) << 4
+    uint8_t  coarseGain;     // gain_A in {0x00, 0x08, 0x09, 0x0b, 0x0f, 0x1f}
+    uint8_t  fineGain;       // [0x80..0xff]
+};
+
+static inline SmartSensExpRegs encodeSmartSensExposure(CamId cam,
+                                                       uint32_t lineCount,
+                                                       uint32_t frameLengthLines,
+                                                       uint32_t gainQ10) {
+    static constexpr uint32_t kThresh[6] = { 0x0400u, 0x0800u, 0x1000u, 0x2000u, 0x4000u, 0x8000u };
+    static constexpr uint8_t  kCoarse[6] = { 0x00u,   0x08u,   0x09u,   0x0bu,   0x0fu,   0x1fu   };
+
+    if (frameLengthLines < 64u) frameLengthLines = 64u;
+    if (lineCount < 2u) lineCount = 2u;
+    if (lineCount > frameLengthLines - 4u) lineCount = frameLengthLines - 4u;
+    if (gainQ10 < 0x0400u) gainQ10 = 0x0400u;
+    if (gainQ10 > 0x4000u) gainQ10 = 0x4000u; // max 16x analog per CalculateExposure
+
+    const uint32_t regLine = lineCount << 1; // half-line units (verified in logcat)
+    int band = 0;
+    for (int i = 5; i >= 0; --i) {
+        if (gainQ10 >= kThresh[i]) {
+            band = i;
+            break;
+        }
+    }
+    // Rounded fine gain: ((gainQ10 << 7) + thresh/2) / thresh, clamped [0x80..0xff]
+    uint32_t fine = ((gainQ10 << 7) + (kThresh[band] >> 1)) / kThresh[band];
+    if (fine < 0x80u) fine = 0x80u;
+    if (fine > 0xffu) fine = 0xffu;
+
+    SmartSensExpRegs r = {};
+    r.coarseGainAddr = (cam == kCamFront) ? 0x3e08u : 0x3e09u;
+    r.fineGainAddr   = static_cast<uint16_t>(r.coarseGainAddr - 1u);
+    r.vtsHi2         = static_cast<uint8_t>((frameLengthLines >> 16) & 0x7fu);
+    r.vtsHi          = static_cast<uint8_t>((frameLengthLines >> 8) & 0xffu);
+    r.vtsLo          = static_cast<uint8_t>(frameLengthLines & 0xffu);
+    r.exp20          = static_cast<uint8_t>((regLine >> 20) & 0x0fu);
+    r.expHi          = static_cast<uint8_t>((regLine >> 12) & 0xffu);
+    r.expMid         = static_cast<uint8_t>((regLine >> 4) & 0xffu);
+    r.expLo          = static_cast<uint8_t>((regLine & 0x0fu) << 4);
+    r.coarseGain     = kCoarse[band];
+    r.fineGain       = static_cast<uint8_t>(fine);
+    return r;
+}
+
+// Simple AE step (target green mean 56/255, deadband [42..70], exposure-first then analog gain Q10).
+static inline bool stepAutoExposure(uint32_t *ioLineCount,
+                                    uint32_t *ioGainQ10,
+                                    uint32_t vts,
+                                    uint32_t greenMean8) {
+    if (!ioLineCount || !ioGainQ10 || vts <= 8u) return false;
+    if (greenMean8 >= 42u && greenMean8 <= 70u) return false;
+    const uint32_t maxLines = vts - 5u;
+    const uint64_t cur = static_cast<uint64_t>(*ioLineCount) * static_cast<uint64_t>(*ioGainQ10);
+    uint64_t want = (greenMean8 == 0u) ? (cur * 4ULL) : (cur * 56ULL / greenMean8);
+    if (want > cur * 4ULL) want = cur * 4ULL;
+    if (want < cur / 4ULL) want = cur / 4ULL;
+
+    uint32_t newLines = 0u, newGain = 0x0400u;
+    if (want / 0x0400ULL >= maxLines) {
+        newLines = maxLines;
+        uint64_t g = want / maxLines;
+        if (g < 0x0400ULL) g = 0x0400ULL;
+        if (g > 0x4000ULL) g = 0x4000ULL;
+        newGain = static_cast<uint32_t>(g);
+    } else {
+        uint64_t l = want / 0x0400ULL;
+        if (l < 4ULL) l = 4ULL;
+        newLines = static_cast<uint32_t>(l);
+        newGain = 0x0400u;
+    }
+    if (newLines == *ioLineCount && newGain == *ioGainQ10) return false;
+    *ioLineCount = newLines;
+    *ioGainQ10 = newGain;
+    return true;
+}
+
+// Compute effective CW rotation (0/90/180/270) to make sensor image upright for current tablet display rotation.
+// Verified sensor mount angles (dumpsys): Front = 270 deg, Rear = 90 deg.
+static inline uint32_t computeUprightRotationCw(CamId cam, uint32_t displayRotCwDeg) {
+    const uint32_t disp = (displayRotCwDeg / 90u) * 90u % 360u;
+    if (cam == kCamFront) {
+        // Front faces user: as tablet rotates CW, sensor image needs opposite compensation.
+        return (270u + disp) % 360u;
+    }
+    return (90u + 360u - disp) % 360u;
+}
+
+// Ring buffer slot picker: choose next slot that is neither currently armed nor currently held by reader.
+static inline uint32_t pickNextRingSlot(uint32_t curArmed, uint32_t curPublished, uint32_t numSlots) {
+    if (numSlots == 0u) return 0u;
+    for (uint32_t k = 1u; k <= numSlots; ++k) {
+        const uint32_t cand = (curArmed + k) % numSlots;
+        if (cand != curArmed && cand != curPublished) return cand;
+    }
+    return (curArmed + 1u) % numSlots;
+}
+
+} // namespace opd2515_cam
+
+#endif // OPD2515_CAMERA_PROTO_H

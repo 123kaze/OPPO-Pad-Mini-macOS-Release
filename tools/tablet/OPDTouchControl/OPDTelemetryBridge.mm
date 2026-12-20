@@ -508,6 +508,12 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
 - (nullable NSString *)readUsbStatusString {
     return [self readSysctlString:@"kern.opd2515.usb_status" maxBytes:1024];
 }
+- (int32_t)readTorchLevel { return readSysctlInt("kern.opd2515.torch_level", -1); }
+- (BOOL)setTorchLevel:(int32_t)level { return writeSysctlInt("kern.opd2515.torch_level", level); }
+- (int32_t)readTorchMa { return readSysctlInt("kern.opd2515.torch_ma", 0); }
+- (nullable NSString *)readTorchStatusString {
+    return [self readSysctlString:@"kern.opd2515.torch_status" maxBytes:512];
+}
 
 - (uint64_t)readKlogHead {
     uint64_t v = 0;

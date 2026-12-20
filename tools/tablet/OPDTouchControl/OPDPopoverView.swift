@@ -150,6 +150,10 @@ final class OPDTelemetryStore: ObservableObject {
     @Published var hallEnable: Bool = false
     // USB-C OTG / Host status & user preferences (kernel cold-boot default OFF; login auto-restore opt-in)
     @Published var usbStatus = OPDUsbOtgStatus()
+    @Published var torchAvailable: Bool = false
+    @Published var torchLevel: Int = 0
+    @Published var torchMa: Int = 0
+    @Published var torchPreferredLevel: Int = 2
     @Published var usbAutoEnableOnLogin: Bool {
         didSet { UserDefaults.standard.set(usbAutoEnableOnLogin, forKey: "OPDUsbAutoEnableOnLogin") }
     }
@@ -237,6 +241,7 @@ final class OPDTelemetryStore: ObservableObject {
                     }
                     if self.popoverVisible || self.mainWindowVisible {
                         self.refreshUsbStatusFromKernel()
+                        self.refreshTorchStatusFromKernel()
                     }
                     if changed {
                         self.onControlSwitchesChanged?()
@@ -272,6 +277,36 @@ final class OPDTelemetryStore: ObservableObject {
         }
         hallEnable = bridge.readHallEnable()
         refreshUsbStatusFromKernel()
+        refreshTorchStatusFromKernel()
+    }
+
+    func refreshTorchStatusFromKernel() {
+        let lvl = Int(bridge.readTorchLevel())
+        if lvl < 0 {
+            torchAvailable = false
+            torchLevel = 0
+            torchMa = 0
+            return
+        }
+        torchAvailable = true
+        torchLevel = min(max(lvl, 0), 4)
+        torchMa = Int(bridge.readTorchMa())
+        if torchLevel > 0 {
+            torchPreferredLevel = torchLevel
+        }
+    }
+
+    func setTorchLevel(_ level: Int) {
+        let clamped = min(max(level, 0), 4)
+        if bridge.setTorchLevel(Int32(clamped)) {
+            if clamped > 0 { torchPreferredLevel = clamped }
+            refreshTorchStatusFromKernel()
+            onControlSwitchesChanged?()
+        }
+    }
+
+    func toggleTorch() {
+        setTorchLevel(torchLevel > 0 ? 0 : max(torchPreferredLevel, 1))
     }
 
     func refreshUsbStatusFromKernel() {
@@ -571,6 +606,10 @@ struct OPDPopoverView: View {
                 if telemetry.usbStatus.available {
                     usbOtgStrip
                 }
+                // 3.6. Rear Torch Quick Toggle (PM8550 MVFlash 4-level safe torch)
+                if telemetry.torchAvailable {
+                    torchStrip
+                }
                 // 4. SMMU 7-LED Strip + Entry Capsules
                 healthAndEntryRow
                 // 5. Dual-OS Reboot Row (Confirmation-guarded)
@@ -768,6 +807,63 @@ struct OPDPopoverView: View {
                     .frame(height: 22)
                     .background(
                         (st.isEnabled ? Color.accentColor.opacity(0.85) : Color.white.opacity(0.16)),
+                        in: Capsule()
+                    )
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .glassEffect(.clear.tint(kCCGlassTint), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private var torchStrip: some View {
+        let on = telemetry.torchLevel > 0
+        let accent: Color = on ? .yellow : .white.opacity(0.75)
+        return HStack(spacing: 6) {
+            Image(systemName: on ? "flashlight.on.fill" : "flashlight.off.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(accent)
+            Text("手电筒")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.92))
+            if on {
+                Text("\(telemetry.torchMa)mA")
+                    .font(.system(size: 9.5, weight: .medium, design: .rounded).monospacedDigit())
+                    .foregroundStyle(.yellow.opacity(0.95))
+            }
+            Spacer(minLength: 4)
+            HStack(spacing: 3) {
+                ForEach(1...4, id: \.self) { lvl in
+                    let sel = telemetry.torchLevel == lvl
+                    Button {
+                        telemetry.setTorchLevel(sel ? 0 : lvl)
+                    } label: {
+                        Text("\(lvl)")
+                            .font(.system(size: 9.5, weight: .semibold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(sel ? .black : .white.opacity(0.85))
+                            .frame(width: 20, height: 20)
+                            .background(
+                                (sel ? Color.yellow : Color.white.opacity(0.14)),
+                                in: Circle()
+                            )
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("手电筒档位 \(lvl) (\(lvl * 50) mA)")
+                }
+            }
+            Button {
+                telemetry.toggleTorch()
+            } label: {
+                Text(on ? "关闭" : "开启")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(on ? .black : .white)
+                    .padding(.horizontal, 9)
+                    .frame(height: 22)
+                    .background(
+                        (on ? Color.yellow : Color.white.opacity(0.16)),
                         in: Capsule()
                     )
                     .contentShape(Capsule())

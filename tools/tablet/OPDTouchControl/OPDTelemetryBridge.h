@@ -154,6 +154,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (int32_t)readUsbVbusMa;             // -1 unavailable, 100..1500
 - (BOOL)setUsbVbusMa:(int32_t)ma;
 - (nullable NSString *)readUsbStatusString;
+- (int32_t)readTorchLevel;            // -1 unavailable, 0=off, 1..4=50/100/150/200 mA
+- (BOOL)setTorchLevel:(int32_t)level;
+- (int32_t)readTorchMa;
+- (nullable NSString *)readTorchStatusString;
 
 // Export sanitized desktop report (.json + .md), returns base path or nil on error.
 - (nullable NSString *)exportSanitizedReportWithError:(NSError *_Nullable *_Nullable)error;

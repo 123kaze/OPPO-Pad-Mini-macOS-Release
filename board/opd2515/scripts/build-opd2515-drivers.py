@@ -1269,6 +1269,8 @@ penchg_src = KITS / 'Opd2515PenChg.cpp'
 usb_src = KITS / 'Opd2515Usb.cpp'
 lpm_src = KITS / 'Opd2515Lpm.cpp'
 bootguard_src = KITS / 'Opd2515BootGuard.cpp'
+flash_src = KITS / 'Opd2515Flash.cpp'
+camera_src = KITS / 'Opd2515Camera.cpp'
 
 # 4c2. Stage 5C Wave P4: Remoteproc (SOCCP / ADSP / WPSS) + GLINK + PMIC-GLINK Battery + LUN4 RO Firmware
 QCOM_DIR = KITS / 'qcom'
@@ -1293,6 +1295,8 @@ board_tasks = [
     (compile_cpp, usb_src, BOARD_OUT / 'Opd2515Usb.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, lpm_src, BOARD_OUT / 'Opd2515Lpm.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, bootguard_src, BOARD_OUT / 'Opd2515BootGuard.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, flash_src, BOARD_OUT / 'Opd2515Flash.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, camera_src, BOARD_OUT / 'Opd2515Camera.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
 ]
 for qname in qcom_c_names:
     qsrc = QCOM_DIR / qname
@@ -1886,6 +1890,8 @@ objects = [
     BOARD_OUT / 'Opd2515Usb.o',
     BOARD_OUT / 'Opd2515Lpm.o',
     BOARD_OUT / 'Opd2515BootGuard.o',
+    BOARD_OUT / 'Opd2515Flash.o',
+    BOARD_OUT / 'Opd2515Camera.o',
     *qcom_objs,
     BOARD_OUT / 'Opd2515Firmware.o',
     BOARD_OUT / 'Opd2515Rproc.o',
@@ -2012,6 +2018,12 @@ sources = [
     thermal_power_src,
     hwmon_src,
     KITS / 'Opd2515HwMon.h',
+    KITS / 'Opd2515Flash.h',
+    KITS / 'Opd2515FlashProto.h',
+    KITS / 'Opd2515Camera.h',
+    KITS / 'Opd2515CameraProto.h',
+    flash_src,
+    camera_src,
     KITS / 'Opd2515TelemetryProto.h',
     KITS / 'Opd2515Backlight.cpp', KITS / 'Opd2515Backlight.h',
     KITS / 'Opd2515PowerProto.h',

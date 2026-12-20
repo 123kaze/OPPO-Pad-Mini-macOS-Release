@@ -23,6 +23,8 @@ extern "C" {
 #include "Opd2515Sensors.h"
 #include "Opd2515FastChg.h"
 #include "Opd2515PenChg.h"
+#include "Opd2515Flash.h"
+#include "Opd2515Camera.h"
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiDiagProto.h"
 #include "qcom/ShengGpr.h"
@@ -3311,4 +3313,6 @@ extern "C" void opd2515_stage6_init(void) {
     sm8845_usbcon_register_cmd(cmdHotDbg);
     opd2515_fastchg_init();
     opd2515_penchg_init();
+    opd2515_flash_init();
+    opd2515_camera_init();
 }

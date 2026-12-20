@@ -50,10 +50,11 @@ void opd2515_video_init(void);
 #define OPD_CLK_CLIENT_BT   (1u << 1)
 #define OPD_CLK_CLIENT_MISC (1u << 2)
 
-#define OPD_VRM_CLIENT_WIFI  0u
-#define OPD_VRM_CLIENT_BT    1u
-#define OPD_VRM_CLIENT_AUDIO 2u
-#define OPD_VRM_CLIENT_MISC  3u
+#define OPD_VRM_CLIENT_WIFI   0u
+#define OPD_VRM_CLIENT_BT     1u
+#define OPD_VRM_CLIENT_AUDIO  2u
+#define OPD_VRM_CLIENT_MISC   3u
+#define OPD_VRM_CLIENT_CAMERA 4u
 
 // Shared Stage-6 helpers (thread-safe, backed by Opd2515Rproc)
 int  opd2515_cmddb_lookup(const char *name, uint32_t *out_addr);

@@ -41,6 +41,8 @@ int  opd2515_touch_ctrl_active(void);
 
 extern "C" void opd2515_sensors_set_sleep(int sleeping);
 extern "C" void opd2515_penchg_set_screen_on(int on);
+extern "C" void opd2515_flash_set_screen_off(int off);
+extern "C" void opd2515_camera_set_screen_off(int off);
 extern "C" int  opd2515_lpm_is_sleeping(void);
 
 namespace {
@@ -279,6 +281,8 @@ void applyScreenOffState(bool wantOff, const char *reason) {
         opd2515_dpu_set_panel_sleep(1);
         opd2515_sensors_set_sleep(1);      // Pause continuous IMU/ALS streams while screen is off (Hall stays active)
         opd2515_penchg_set_screen_on(0);   // Switch MT5806 to slow scan while screen is off
+        opd2515_flash_set_screen_off(1);   // Force rear torch OFF on display sleep
+        opd2515_camera_set_screen_off(1);  // Power down camera rails on display sleep
         if (gBtn.logEdges) {
             sm8845_usbcon_printf("\r\n[%s] SCREEN OFF (%s + panel sleep requested + touch/IMU paused)\r\n",
                                  src, usedUnlockAction ? "OPDUnlock Path2B" : "Ctrl+Cmd+Q");
@@ -291,6 +295,7 @@ void applyScreenOffState(bool wantOff, const char *reason) {
         opd2515_touch_set_sleep(0);
         opd2515_sensors_set_sleep(0);      // Resume IMU/ALS streams on screen wake
         opd2515_penchg_set_screen_on(1);   // Switch MT5806 back to fast scan while screen is on
+        opd2515_flash_set_screen_off(0);   // Re-allow rear torch when screen is on
         opd2515_kbd_send_wake();           // Full macOS display wake
         if (gBtn.logEdges) {
             sm8845_usbcon_printf("\r\n[%s] SCREEN ON (OLED restored + IMU resumed + full wake)\r\n", src);

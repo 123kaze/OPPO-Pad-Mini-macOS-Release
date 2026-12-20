@@ -204,6 +204,9 @@ struct HbpEngineState {
     int64_t        accW[kHbpMaxPeaks];
     int64_t        accR[kHbpMaxPeaks];
     int64_t        accC[kHbpMaxPeaks];
+    int64_t        accPosW[kHbpMaxPeaks];
+    int64_t        accPosR[kHbpMaxPeaks];
+    int64_t        accPosC[kHbpMaxPeaks];
     int64_t        accRR[kHbpMaxPeaks];
     int64_t        accCC[kHbpMaxPeaks];
     int64_t        accRC[kHbpMaxPeaks];
@@ -578,6 +581,7 @@ inline void hbpSegmentBlobs(HbpEngineState &st, const int32_t *posDelta, uint32_
     const int32_t areaCut = (thresh * 2) / 3; // area measured at ~0.67 * thresh
     for (uint32_t p = 0; p < kept; ++p) {
         st.accW[p] = st.accR[p] = st.accC[p] = 0;
+        st.accPosW[p] = st.accPosR[p] = st.accPosC[p] = 0;
         st.accRR[p] = st.accCC[p] = st.accRC[p] = 0;
         st.minR[p] = st.peakR[p];
         st.maxR[p] = st.peakR[p];
@@ -601,6 +605,19 @@ inline void hbpSegmentBlobs(HbpEngineState &st, const int32_t *posDelta, uint32_
             st.accRR[p] += w * rr * rr;
             st.accCC[p] += w * cc * cc;
             st.accRC[p] += w * rr * cc;
+            // Continuous soft-floor (v - subThresh) within 5x5 peak neighborhood for 1st-moment
+            // centroid eliminates +-subThresh fringe step discontinuities while preserving exact
+            // 2nd-moment ellipse & palm accumulators above.
+            if (v > subThresh) {
+                const int32_t dr = static_cast<int32_t>(r) - static_cast<int32_t>(st.peakR[p]);
+                const int32_t dc = static_cast<int32_t>(c) - static_cast<int32_t>(st.peakC[p]);
+                if (dr >= -2 && dr <= 2 && dc >= -2 && dc <= 2) {
+                    const int64_t wp = static_cast<int64_t>(v - subThresh);
+                    st.accPosW[p] += wp;
+                    st.accPosR[p] += wp * rr;
+                    st.accPosC[p] += wp * cc;
+                }
+            }
             if (v >= areaCut) {
                 st.area[p]++;
                 if (static_cast<int16_t>(r) < st.minR[p]) st.minR[p] = static_cast<int16_t>(r);
@@ -627,8 +644,10 @@ inline void hbpSegmentBlobs(HbpEngineState &st, const int32_t *posDelta, uint32_
         const int64_t sw = st.accW[p];
         const int64_t mrQ8 = (st.accR[p] * 256LL) / sw;
         const int64_t mcQ8 = (st.accC[p] * 256LL) / sw;
-        b.rQ8 = static_cast<int32_t>(mrQ8);
-        b.cQ8 = static_cast<int32_t>(mcQ8);
+        const int64_t posRQ8 = (st.accPosW[p] > 0) ? ((st.accPosR[p] * 256LL) / st.accPosW[p]) : mrQ8;
+        const int64_t posCQ8 = (st.accPosW[p] > 0) ? ((st.accPosC[p] * 256LL) / st.accPosW[p]) : mcQ8;
+        b.rQ8 = static_cast<int32_t>(posRQ8);
+        b.cQ8 = static_cast<int32_t>(posCQ8);
 
         // 2nd central moments in Q16 taxel^2 + uniform pixel quantization floor (1/12)
         constexpr int64_t kQuantQ16 = 5461LL;
@@ -661,14 +680,14 @@ inline void hbpSegmentBlobs(HbpEngineState &st, const int32_t *posDelta, uint32_
         b.elongatedAlongBorder = (nearRBorder && mcc > (mrr * 7) / 4) ||
                                  (nearCBorder && mrr > (mcc * 7) / 4);
 
-        // Map Q8 matrix coordinates to physical screen coordinates (0..1679, 0..2519)
+        // Map Q8 soft-floor centroid coordinates to physical screen coordinates (0..1679, 0..2519)
         int32_t px = 0, py = 0;
         if (st.cfg.layout == 0u) {
-            px = static_cast<int32_t>((mrQ8 * 1679LL) / (static_cast<int64_t>(rows - 1u) * 256LL));
-            py = static_cast<int32_t>((mcQ8 * 2519LL) / (static_cast<int64_t>(cols - 1u) * 256LL));
+            px = static_cast<int32_t>((posRQ8 * 1679LL) / (static_cast<int64_t>(rows - 1u) * 256LL));
+            py = static_cast<int32_t>((posCQ8 * 2519LL) / (static_cast<int64_t>(cols - 1u) * 256LL));
         } else {
-            px = static_cast<int32_t>((mcQ8 * 1679LL) / (static_cast<int64_t>(cols - 1u) * 256LL));
-            py = static_cast<int32_t>((mrQ8 * 2519LL) / (static_cast<int64_t>(rows - 1u) * 256LL));
+            px = static_cast<int32_t>((posCQ8 * 1679LL) / (static_cast<int64_t>(cols - 1u) * 256LL));
+            py = static_cast<int32_t>((posRQ8 * 2519LL) / (static_cast<int64_t>(rows - 1u) * 256LL));
         }
         if (st.cfg.swapXY) {
             int32_t nx = (py * 1679) / 2519;

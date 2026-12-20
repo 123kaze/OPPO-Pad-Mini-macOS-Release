@@ -916,6 +916,85 @@ static void testDirectTouchIPadOSSystemAndEditGesturesFourWay() {
     }
 }
 
+static void testTrackpadPostUnlockHoverStabilizerAndThreeFingerDragJitter() {
+    // 1. 1-finger move -> pause & hover with +-3 px centroid tremor -> MUST emit 0 relX/relY after rest re-lock
+    TouchGestureEngine g;
+    initGestureEngine(g);
+    g.cfg.displayRotation = 3u; // 270 deg landscape (matches live tablet)
+    g.cfg.gainNum = 12;
+    g.cfg.gainDen = 16;
+    int32_t id1[1] = { 0 };
+    uint32_t t = 1000u;
+
+    // Move +60 logical px along +X (at rot=270: lx = py, ly = 1679 - px)
+    int32_t px = 0, py = 0;
+    for (int i = 0; i <= 6; ++i) {
+        logicalToPhysPx(1000 + i * 10, 800, 3u, px, py);
+        processGestureFrame(g, kModeTrackpad, 1, &px, &py, id1, t);
+        t += 8u;
+    }
+    assert(g.motionUnlocked);
+    // Allow 10 stationary frames (~80 ms) for rest hysteresis to re-engage
+    logicalToPhysPx(1060, 800, 3u, px, py);
+    for (int i = 0; i < 10; ++i) {
+        processGestureFrame(g, kModeTrackpad, 1, &px, &py, id1, t);
+        t += 8u;
+    }
+    // Inject 40 frames of asymmetric +-3 px centroid tremor while hovering: MUST produce 0 jitter & 0 drift!
+    const int32_t tremorX[4] = { 3, -1, -1, -1 };
+    const int32_t tremorY[4] = { -2, 2, 1, -1 };
+    int32_t hoverPath = 0, hoverNetX = 0, hoverNetY = 0;
+    for (int i = 0; i < 40; ++i) {
+        logicalToPhysPx(1060 + tremorX[i & 3], 800 + tremorY[i & 3], 3u, px, py);
+        GestureOutput o = processGestureFrame(g, kModeTrackpad, 1, &px, &py, id1, t);
+        t += 8u;
+        hoverPath += iabs32(o.relX) + iabs32(o.relY);
+        hoverNetX += o.relX;
+        hoverNetY += o.relY;
+    }
+    assert(hoverPath == 0 && hoverNetX == 0 && hoverNetY == 0);
+
+    // Deliberate smooth move after hover MUST resume cleanly without reversal or lag
+    int32_t resumeX = 0, revX = 0;
+    for (int i = 1; i <= 15; ++i) {
+        logicalToPhysPx(1060 + i * 12, 800, 3u, px, py);
+        GestureOutput o = processGestureFrame(g, kModeTrackpad, 1, &px, &py, id1, t);
+        t += 8u;
+        resumeX += o.relX;
+        if (o.relX < 0) revX++;
+    }
+    assert(resumeX > 120 && revX == 0);
+    processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, t);
+    t += 40u;
+
+    // 2. 3-finger drag hover with +-3 px centroid tremor -> MUST hold button 1 with 0 pointer jitter!
+    g.cfg.enableThreeFingerDrag = true;
+    int32_t ids3[3] = { 0, 1, 2 }, xs3[3] = {}, ys3[3] = {};
+    for (int i = 0; i <= 5; ++i) {
+        for (int k = 0; k < 3; ++k) logicalToPhysPx(900 + k * 140 + i * 8, 800, 3u, xs3[k], ys3[k]);
+        processGestureFrame(g, kModeTrackpad, 3, xs3, ys3, ids3, t);
+        t += 8u;
+    }
+    assert(g.threeDragging && (g.heldButtons & 0x01u) != 0u);
+    for (int i = 0; i < 10; ++i) {
+        for (int k = 0; k < 3; ++k) logicalToPhysPx(940 + k * 140, 800, 3u, xs3[k], ys3[k]);
+        processGestureFrame(g, kModeTrackpad, 3, xs3, ys3, ids3, t);
+        t += 8u;
+    }
+    int32_t dragHoverPath = 0;
+    for (int i = 0; i < 30; ++i) {
+        for (int k = 0; k < 3; ++k) {
+            logicalToPhysPx(940 + k * 140 + tremorX[i & 3], 800 + tremorY[i & 3], 3u, xs3[k], ys3[k]);
+        }
+        GestureOutput o = processGestureFrame(g, kModeTrackpad, 3, xs3, ys3, ids3, t);
+        t += 8u;
+        dragHoverPath += iabs32(o.relX) + iabs32(o.relY);
+    }
+    assert(dragHoverPath == 0);
+    GestureOutput lift = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, t);
+    assert(lift.emitTrackpad && lift.buttons == 0u);
+}
+
 int main() {
     testSingleTapPreservesLiftCoordinatesAndConfidence();
     testMultiTouchSlotPinningNoSwapOrStuckFinger();
@@ -933,6 +1012,7 @@ int main() {
     testOneEuroFilterPalmClassifierCancelAndPerfRing();
     testIPadOSDeceleration0998AndVelocityWindow();
     testDirectTouchIPadOSSystemAndEditGesturesFourWay();
-    printf("PASS: touch_host_test (16/16 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS direct-touch gestures 100%% GREEN)\n");
+    testTrackpadPostUnlockHoverStabilizerAndThreeFingerDragJitter();
+    printf("PASS: touch_host_test (17/17 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer 100%% GREEN)\n");
     return 0;
 }

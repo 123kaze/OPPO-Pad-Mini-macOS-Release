@@ -264,21 +264,21 @@ inline void filterOneEuroStep(
     const int32_t dxQ8 = rxQ8 - slot.xQ8;
     const int32_t dyQ8 = ryQ8 - slot.yQ8;
 
-    // Low-pass derivative estimate (alpha_d = 0.50)
-    slot.vxQ8 = (slot.vxQ8 + dxQ8) / 2;
-    slot.vyQ8 = (slot.vyQ8 + dyQ8) / 2;
+    // Low-pass derivative estimate (alpha_d = 0.25: prevents single-frame noise spikes from boosting alpha)
+    slot.vxQ8 = (slot.vxQ8 * 3 + dxQ8) / 4;
+    slot.vyQ8 = (slot.vyQ8 * 3 + dyQ8) / 4;
 
     const int32_t avx = slot.vxQ8 < 0 ? -slot.vxQ8 : slot.vxQ8;
     const int32_t avy = slot.vyQ8 < 0 ? -slot.vyQ8 : slot.vyQ8;
     const int32_t speedPx = (avx + avy) / 256; // Manhattan px/frame (~8.33 ms)
 
-    // Base alpha at rest (out of 256): strength=2 -> 104 (~0.41), strength=1 -> 148 (~0.58)
-    int32_t minAlpha = 160 - static_cast<int32_t>(strengthLevel) * 26;
-    if (minAlpha < 48) minAlpha = 48;
+    // Base alpha at rest (out of 256): strength=2 -> 72 (~0.28), strength=1 -> 104 (~0.41)
+    int32_t minAlpha = 136 - static_cast<int32_t>(strengthLevel) * 32;
+    if (minAlpha < 36) minAlpha = 36;
     if (minAlpha > 224) minAlpha = 224;
 
-    // Speed ramp: by speed >= 14 px/frame (~1680 px/s), alpha reaches 252/256 (~0.984 -> zero drag lag)
-    int32_t alpha = minAlpha + speedPx * 11;
+    // Speed ramp: by speed >= 13 px/frame (~1560 px/s), alpha reaches 252/256 (~0.984 -> zero drag lag)
+    int32_t alpha = minAlpha + speedPx * 14;
     if (alpha > 252) alpha = 252;
 
     slot.xQ8 += (dxQ8 * alpha) / 256;

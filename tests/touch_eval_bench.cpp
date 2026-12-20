@@ -401,6 +401,8 @@ struct BenchMetrics {
     int    corner4TapClicks;       // S15a: 4 corners (Apple logo, kbd dismiss, etc.) quick taps (want 4)
     int    midEdgeQuickTapClicks;  // S15b: mid-edge deferred quick tap <= 220 ms (want 1)
     int    midEdgeLongGripClicks;  // S16: mid-edge sustained grip 320 ms spurious clicks (want 0)
+    int    trackpadHoverJitterPx;  // S17a: noisy Virtual Trackpad post-unlock hover L1 jitter (want <= 2 px)
+    int    centroidMax1pxStepPx;   // S17b: zero-noise 1px/frame glide max staircase jump (want <= 2 px)
 };
 
 template <typename Pipe>
@@ -836,6 +838,57 @@ static BenchMetrics runFullSuite(bool isNewEngine) {
         m.midEdgeLongGripClicks = static_cast<int>(p->obs.completedClicks);
     }
 
+    // --- S17: Virtual Trackpad noisy hover stability & zero-noise soft-floor centroid linearity ---
+    {
+        // S17a: Full HBP + GestureEngine post-unlock stationary hover under realistic GT9966 noise
+        p->init(3u); // 270 deg landscape
+        TouchGestureEngine g;
+        initGestureEngine(g);
+        g.cfg.displayRotation = 3u;
+        g.cfg.gainNum = 12;
+        g.cfg.gainDen = 16;
+        Rng rng;
+        uint32_t t = 15000u;
+        // Move +42 px then settle 8 frames under real-level noise (rowCm=18, colCm=18, white=10)
+        for (int f = 0; f < 16; ++f) {
+            SimMatrix sm; sm.clear();
+            double py = (f < 8) ? (1200.0 + f * 6.0) : 1242.0;
+            sm.addBlobPx(825.0, py, 175.0, 9.2, 9.2);
+            sm.addNoise(rng, 18, 18, 10);
+            uint32_t n = p->step(sm, t, ox, oy, oid);
+            processGestureFrame(g, kModeTrackpad, n, ox, oy, oid, t);
+            t += 8u;
+        }
+        int hoverJitter = 0;
+        for (int f = 0; f < 40; ++f) {
+            SimMatrix sm; sm.clear();
+            sm.addBlobPx(825.0, 1242.0, 175.0, 9.2, 9.2);
+            sm.addNoise(rng, 18, 18, 10);
+            uint32_t n = p->step(sm, t, ox, oy, oid);
+            GestureOutput go = processGestureFrame(g, kModeTrackpad, n, ox, oy, oid, t);
+            t += 8u;
+            hoverJitter += iabs32(go.relX) + iabs32(go.relY);
+        }
+        m.trackpadHoverJitterPx = hoverJitter;
+
+        // S17b: Zero-noise 1 px/step glide across 2 full taxels (108 px) -> no hard-threshold staircase jump!
+        p->init(0u);
+        int maxStep = 0, prevX = -1;
+        for (int s = 0; s <= 108; ++s) {
+            SimMatrix sm; sm.clear();
+            sm.addBlobPx(800.0 + s, 1200.0, 210.0, 9.2, 9.2);
+            uint32_t n = p->step(sm, static_cast<uint32_t>(16000 + s * 8), ox, oy, oid);
+            if (n == 1u) {
+                if (prevX >= 0) {
+                    int st = iabs32(ox[0] - prevX);
+                    if (st > maxStep) maxStep = st;
+                }
+                prevX = ox[0];
+            }
+        }
+        m.centroidMax1pxStepPx = maxStep;
+    }
+
     delete p;
     return m;
 }
@@ -886,6 +939,8 @@ static void printCompareTable(const BenchMetrics &oldM, const BenchMetrics &newM
     printf("%-42s | %10d/4 | %10d/4 | == 4/4\n", "S15a 4 UI corners quick tap (logo/kbd)", oldM.corner4TapClicks, newM.corner4TapClicks);
     printf("%-42s | %12d | %12d | == 1\n", "S15b Mid-edge quick tap replay (<=220ms)", oldM.midEdgeQuickTapClicks, newM.midEdgeQuickTapClicks);
     printf("%-42s | %12d | %12d | == 0\n", "S16 Mid-edge sustained grip (336ms)", oldM.midEdgeLongGripClicks, newM.midEdgeLongGripClicks);
+    printf("%-42s | %9d px | %9d px | <= 2 px\n", "S17a Trackpad noisy hover L1 jitter (40fr)", oldM.trackpadHoverJitterPx, newM.trackpadHoverJitterPx);
+    printf("%-42s | %9d px | %9d px | <= 2 px\n", "S17b Zero-noise 1px glide max step", oldM.centroidMax1pxStepPx, newM.centroidMax1pxStepPx);
     printf("-------------------------------------------+--------------+--------------+-----------\n");
     printf("%-42s | %9d/100 | %9d/100 | 100/100\n\n", "TOTAL COMPOSITE SCORE", computeScore(oldM), computeScore(newM));
 }
@@ -1013,6 +1068,8 @@ static void assertStrictProductionGates(const BenchMetrics &m) {
     assert(m.corner4TapClicks == 4);
     assert(m.midEdgeQuickTapClicks == 1);
     assert(m.midEdgeLongGripClicks == 0);
+    assert(m.trackpadHoverJitterPx <= 2);
+    assert(m.centroidMax1pxStepPx <= 2);
     assert(computeScore(m) == 100);
 }
 

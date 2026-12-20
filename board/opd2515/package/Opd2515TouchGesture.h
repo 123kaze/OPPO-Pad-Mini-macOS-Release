@@ -613,6 +613,13 @@ struct TouchGestureEngine {
     int32_t  accScrollX;
     int32_t  accScrollY;
 
+    // 2D speed-adaptive sliding-anchor pointer stabilizer (Q8 logical px)
+    bool     tpAnchorValid;
+    int32_t  tpAnchorXQ8;
+    int32_t  tpAnchorYQ8;
+    int32_t  tpSpeedQ8;
+    uint8_t  tpStillFrames;
+
     // Inertia scroll velocity (Q8 px per 8.33 ms frame) + 4-frame weighted history
     int32_t  velScrollX;
     int32_t  velScrollY;
@@ -699,6 +706,10 @@ inline void resetGestureSession(TouchGestureEngine &g) {
     memset(g.prevSlotLy, 0, sizeof(g.prevSlotLy));
     g.accMoveX = g.accMoveY = 0;
     g.accScrollX = g.accScrollY = 0;
+    g.tpAnchorValid = false;
+    g.tpAnchorXQ8 = g.tpAnchorYQ8 = 0;
+    g.tpSpeedQ8 = 0;
+    g.tpStillFrames = 0u;
     g.velScrollX = g.velScrollY = 0;
     g.velHistCount = 0;
     memset(g.velHistX, 0, sizeof(g.velHistX));
@@ -798,6 +809,72 @@ inline int32_t applyPointerGainQ8(int32_t deltaPx, int32_t speedPx, int32_t gain
         multQ8 += boost;
     }
     return deltaPx * multQ8;
+}
+
+inline void resetTrackpadAnchor(TouchGestureEngine &g) {
+    g.tpAnchorValid = false;
+    g.tpAnchorXQ8 = 0;
+    g.tpAnchorYQ8 = 0;
+    g.tpSpeedQ8 = 0;
+    g.tpStillFrames = 0u;
+}
+
+// Pure-integer Q8 2D speed-adaptive sliding-anchor pointer stabilizer for Virtual Trackpad
+// (both 1-finger pointing and 3-finger drag):
+// - At rest, expands radial hysteresis up to 5.0 px (1280 Q8) to absorb residual sensor noise.
+// - During smooth motion, shrinks radius linearly with velocity to 0 px for zero-lag tracking.
+// - Deliberate single-frame moves >= 10 px bypass hysteresis immediately for crisp starts.
+inline void stepTrackpadPointerMove(
+    TouchGestureEngine &g,
+    int32_t cx,
+    int32_t cy,
+    int32_t &outRelX,
+    int32_t &outRelY
+) {
+    if (!g.tpAnchorValid) {
+        g.tpAnchorValid = true;
+        g.tpAnchorXQ8 = g.prevCx * 256;
+        g.tpAnchorYQ8 = g.prevCy * 256;
+        g.tpSpeedQ8 = 0;
+        g.tpStillFrames = 0u;
+    }
+    const int32_t ex = cx * 256 - g.tpAnchorXQ8;
+    const int32_t ey = cy * 256 - g.tpAnchorYQ8;
+    const int32_t ax = iabs32(ex);
+    const int32_t ay = iabs32(ey);
+    const int32_t dist = (ax > ay) ? (ax + ay / 2) : (ay + ax / 2);
+
+    // 2.5 px on stop -> 5.0 px after 10 still frames (~80 ms); shrinks to 0 px with velocity
+    int32_t rad = 640 + static_cast<int32_t>(g.tpStillFrames) * 64;
+    if (rad > 1280) rad = 1280;
+    rad -= (g.tpSpeedQ8 * 3) / 4;
+    if (dist >= 10 * 256) rad = 0;
+    if (rad < 0) rad = 0;
+
+    int32_t stepXQ8 = 0, stepYQ8 = 0;
+    if (dist > rad) {
+        const int32_t moveDist = dist - rad;
+        stepXQ8 = static_cast<int32_t>((static_cast<int64_t>(ex) * moveDist) / dist);
+        stepYQ8 = static_cast<int32_t>((static_cast<int64_t>(ey) * moveDist) / dist);
+        g.tpAnchorXQ8 += stepXQ8;
+        g.tpAnchorYQ8 += stepYQ8;
+        g.tpSpeedQ8 = (g.tpSpeedQ8 * 3 + moveDist) / 4;
+        g.tpStillFrames = 0u;
+    } else {
+        g.tpSpeedQ8 = (g.tpSpeedQ8 * 3) / 4;
+        if (g.tpStillFrames < 16u) g.tpStillFrames++;
+    }
+
+    if (stepXQ8 != 0 || stepYQ8 != 0) {
+        const int32_t spdPx = (iabs32(stepXQ8) + iabs32(stepYQ8)) / 256;
+        const int32_t multQ8 = applyPointerGainQ8(1, spdPx, g.cfg.gainNum, g.cfg.gainDen);
+        g.accMoveX += static_cast<int32_t>((static_cast<int64_t>(stepXQ8) * multQ8) / 256);
+        g.accMoveY += static_cast<int32_t>((static_cast<int64_t>(stepYQ8) * multQ8) / 256);
+        outRelX = g.accMoveX / 256;
+        outRelY = g.accMoveY / 256;
+        g.accMoveX -= outRelX * 256;
+        g.accMoveY -= outRelY * 256;
+    }
 }
 
 // Stage 1 (P0): Exact integer exponential decay matching iPadOS 27.0 UIScrollViewDecelerationRateNormal (0.998/ms).
@@ -1131,6 +1208,7 @@ inline void processThreeFinger(TouchGestureEngine &g, uint32_t count, int32_t cx
             g.threeStartCy = cy;
             g.threeMaxTravel = 0;
             g.threeFired = false;
+            resetTrackpadAnchor(g);
         } else {
             const int32_t dx = cx - g.threeStartCx;
             const int32_t dy = cy - g.threeStartCy;
@@ -1148,15 +1226,9 @@ inline void processThreeFinger(TouchGestureEngine &g, uint32_t count, int32_t cx
                     buttonChanged = true;
                 }
                 if (g.threeDragging && sameSet && !paused) {
-                    const int32_t fdx = cx - g.prevCx;
-                    const int32_t fdy = cy - g.prevCy;
-                    const int32_t spd = iabs32(fdx) + iabs32(fdy);
-                    g.accMoveX += applyPointerGainQ8(fdx, spd, g.cfg.gainNum, g.cfg.gainDen);
-                    g.accMoveY += applyPointerGainQ8(fdy, spd, g.cfg.gainNum, g.cfg.gainDen);
-                    outRelX = g.accMoveX / 256;
-                    outRelY = g.accMoveY / 256;
-                    g.accMoveX -= outRelX * 256;
-                    g.accMoveY -= outRelY * 256;
+                    stepTrackpadPointerMove(g, cx, cy, outRelX, outRelY);
+                } else if (g.threeDragging && (!sameSet || paused)) {
+                    resetTrackpadAnchor(g);
                 }
             } else if (g.cfg.enableThreeFinger && !g.threeFired && tr >= g.cfg.threeSwipeThreshPx) {
                 if (ady >= adx && g.cfg.enableThreeFingerVert) {
@@ -1175,6 +1247,7 @@ inline void processThreeFinger(TouchGestureEngine &g, uint32_t count, int32_t cx
             g.threeDragging = false;
             g.heldButtons &= static_cast<uint8_t>(~0x01u);
             buttonChanged = true;
+            resetTrackpadAnchor(g);
         }
         if (count == 0u) {
             const uint32_t dur = nowMs - g.threeStartMs;
@@ -1388,6 +1461,7 @@ inline GestureOutput processGestureFrame(
     }
 
     if (g.edgeRejected) {
+        resetTrackpadAnchor(g);
         g.prevFingers = static_cast<uint8_t>(count);
         g.prevCx = cx;
         g.prevCy = cy;
@@ -1489,22 +1563,18 @@ inline GestureOutput processGestureFrame(
         if (count == 1u) {
             if (g.liftLocked) {
                 // Suppress residual 1-finger cursor drift during staggered multi-finger liftoff
+                resetTrackpadAnchor(g);
             } else if (g.startedAtBottom && !g.gestureFired && totalDy <= -140 && iabs32(totalDx) < 120) {
                 g.gestureFired = true;
                 g.stats.dockSwipes++;
                 out.keyAction = kGestKeyDockToggle;
+                resetTrackpadAnchor(g);
             } else if (!g.gestureFired) {
                 if (!g.motionUnlocked && g.maxTravel >= g.cfg.jitterDeadbandPx) {
                     g.motionUnlocked = true;
                 }
                 if (g.motionUnlocked) {
-                    const int32_t spd = iabs32(dx) + iabs32(dy);
-                    g.accMoveX += applyPointerGainQ8(dx, spd, g.cfg.gainNum, g.cfg.gainDen);
-                    g.accMoveY += applyPointerGainQ8(dy, spd, g.cfg.gainNum, g.cfg.gainDen);
-                    outRelX = g.accMoveX / 256;
-                    outRelY = g.accMoveY / 256;
-                    g.accMoveX -= outRelX * 256;
-                    g.accMoveY -= outRelY * 256;
+                    stepTrackpadPointerMove(g, cx, cy, outRelX, outRelY);
                 }
             }
         } else if (count == 2u) {
@@ -1626,8 +1696,9 @@ inline GestureOutput processGestureFrame(
                 }
             }
         }
-    } else if (count != g.prevFingers || paused) {
+    } else if (count != g.prevFingers || paused || !sameSet) {
         g.accMoveX = g.accMoveY = 0;
+        resetTrackpadAnchor(g);
         if (count != 2u) {
             g.accScrollX = g.accScrollY = 0;
             g.velHistCount = 0;

@@ -24,7 +24,7 @@ ARCH="arm64"
 TARGET="arm64-apple-macos26.0"
 
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APPEX/Contents/MacOS" "$APPEX/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Helpers" "$APP/Contents/Library/LaunchDaemons" "$APPEX/Contents/MacOS" "$APPEX/Contents/Resources"
 
 echo "==> [1/5] Compiling ObjC++ bridges (OPDHidBridge + OPDTelemetryBridge)..."
 clang++ -arch "$ARCH" -mmacosx-version-min=26.0 -isysroot "$SDK" \
@@ -51,6 +51,10 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/OPDSettingsViews.swift" \
   "$SCRIPT_DIR/OPDLogRecorder.swift" \
   "$SCRIPT_DIR/OPDUnlockSettingsView.swift" \
+  "$REPO_ROOT/tools/tablet/OPDUpdater/OPDUpdaterCore.swift" \
+  "$SCRIPT_DIR/OPDUpdateStateCore.swift" \
+  "$SCRIPT_DIR/OPDUpdateStore.swift" \
+  "$SCRIPT_DIR/OPDUpdateView.swift" \
   "$SCRIPT_DIR/ControlWidgetReload.swift" \
   "$SCRIPT_DIR/Keyboard/OPDInputSourceManager.swift" \
   "$SCRIPT_DIR/Keyboard/OPDKeyboardEngine.swift" \
@@ -70,7 +74,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$OUT_DIR/OPDTelemetryBridge.o" \
   -framework AppKit -framework SwiftUI -framework Combine -framework Charts -framework QuartzCore \
   -framework IOKit -framework CoreFoundation -framework WidgetKit -framework Carbon \
-  -framework ApplicationServices -framework AVFoundation \
+  -framework ApplicationServices -framework AVFoundation -framework CryptoKit -framework UniformTypeIdentifiers \
   -Xlinker -lc++ \
   -o "$APP/Contents/MacOS/OPDTouchControl"
 
@@ -222,7 +226,13 @@ cat > "$OUT_DIR/widget.entitlements" <<'ENT'
 </plist>
 ENT
 
-echo "==> [5/5] Signing appex & app..."
+echo "==> [4.5/5] Building & bundling opd-updater CLI/daemon + LaunchDaemon plist..."
+UPDATER_STAGE="$OUT_DIR/OPDUpdater"
+bash "$REPO_ROOT/tools/tablet/OPDUpdater/build_and_install.sh" "$UPDATER_STAGE"
+cp "$UPDATER_STAGE/opd-updater" "$APP/Contents/Helpers/opd-updater"
+cp "$UPDATER_STAGE/org.unixnu.opd-updaterd.plist" "$APP/Contents/Library/LaunchDaemons/org.unixnu.opd-updaterd.plist"
+
+echo "==> [5/5] Signing appex, opd-updater helper & app..."
 # Prefer a stable local signing identity so macOS TCC (Accessibility / Device Control)
 # binds by Team ID + Bundle ID instead of volatile ad-hoc CDHash across rebuilds.
 # Override explicitly via OPD_CODESIGN_ID="-" for ad-hoc or a specific SHA-1/name.
@@ -241,6 +251,7 @@ if [ -z "$SIGN_ID" ]; then
   SIGN_DESC="ad-hoc (fallback)"
 fi
 echo "    Signing mode: $SIGN_DESC"
+codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/opd-updater"
 codesign --force --sign "$SIGN_ID" --entitlements "$OUT_DIR/widget.entitlements" "$APPEX"
 codesign --force --sign "$SIGN_ID" "$APP"
 

@@ -714,6 +714,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    swift_update_ui = ROOT / "tools/tablet/OPDTouchControl/OPDUpdateStateCore.swift"
+    swift_update_ui_test = ROOT / "tests/update_ui_state_swift_test.swift"
+    if swift_ota.is_file() and swift_update_ui.is_file() and swift_update_ui_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "update_ui_state_swift_test",
+                [swift_ota, swift_update_ui, swift_update_ui_test],
+                frameworks=["Foundation", "CryptoKit"],
+            )
+        )
+
     ota_pipeline_test = ROOT / "tests/test_ota_pipeline.py"
     if sys.platform == "darwin" and ota_pipeline_test.is_file():
         ota_watched = [

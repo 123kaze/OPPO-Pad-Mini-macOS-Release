@@ -14,6 +14,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
     case keyboard
     case display
     case power
+    case update
 
     var id: String { rawValue }
     var title: String {
@@ -23,6 +24,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
         case .keyboard: return "虚拟键盘"
         case .display:  return "显示与传感"
         case .power:    return "电源与系统"
+        case .update:   return "系统更新"
         }
     }
     var symbol: String {
@@ -32,6 +34,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
         case .keyboard: return "keyboard"
         case .display:  return "display"
         case .power:    return "battery.75percent"
+        case .update:   return "arrow.triangle.2.circlepath.circle"
         }
     }
 }
@@ -157,6 +160,7 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
     private let store: TouchControlStore
     private let kbd: OPDKeyboardController
     private let telemetry: OPDTelemetryStore
+    private let updateStore = OPDUpdateStore()
     private let rootContainer = OPDPersistentDetailRootView()
     private var controllers: [OPDControlCenterSection: NSViewController] = [:]
     private(set) var activeSection: OPDControlCenterSection?
@@ -219,6 +223,8 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
             if section == .power {
                 telemetry.refreshRecorderStatus()
                 store.unlockStore.refresh()
+            } else if section == .update {
+                updateStore.refreshStatus()
             }
         }
     }
@@ -235,6 +241,8 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
             return NSHostingController(rootView: AnyView(OPDDisplaySensorsSettingsView(store: store, telemetry: telemetry)))
         case .power:
             return NSHostingController(rootView: AnyView(OPDPowerSystemSettingsView(store: store, telemetry: telemetry)))
+        case .update:
+            return NSHostingController(rootView: AnyView(OPDUpdateView(updateStore: updateStore, telemetry: telemetry)))
         }
     }
 }

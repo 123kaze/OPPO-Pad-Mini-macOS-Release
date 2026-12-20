@@ -362,6 +362,82 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         self.assertFalse(bg_changed2)
         self.assertEqual(bg_patched2, bg_patched)
 
+    def test_display_rounded_corners_text_fixups_and_adt(self) -> None:
+        board_toml = (BOARD_DIR / "board.toml").read_text(encoding="utf-8")
+
+        # 1. [adt.product.u32] invariants for OPD2515's 4-corner rounded display (no camera notch/island)
+        prod_m = re.search(r"\[adt\.product\.u32\](.*?)(?:\n\[|\Z)", board_toml, re.S)
+        self.assertIsNotNone(prod_m, "board.toml missing [adt.product.u32] section")
+        prod_sec = prod_m.group(1)
+        self.assertRegex(prod_sec, r'(?m)^"artwork-device-subtype"\s*=\s*1986\b')
+        self.assertRegex(prod_sec, r'(?m)^"has-round-cornered-mac-display"\s*=\s*1\b')
+        self.assertRegex(prod_sec, r'(?m)^"partially-occluded-display"\s*=\s*0\b')
+
+        # 2. Validate every text_fixups entry against XNU native-text-fixup.patch constraints
+        tf_m = re.search(r"(?m)^text_fixups\s*=\s*\[(.*?)^\]", board_toml, re.S)
+        self.assertIsNotNone(tf_m, "board.toml missing text_fixups array")
+        tf_body = re.sub(r"#.*", "", tf_m.group(1))
+        entries = re.findall(r'"([^"]+)"', tf_body)
+        self.assertLessEqual(
+            len(entries), 32,
+            f"text_fixups exceeds CS_TEXT_FIXUP_MAX=32 ({len(entries)} entries)",
+        )
+        seen_keys: set[tuple[str, int]] = set()
+        parsed: dict[tuple[str, int], tuple[bytes, bytes]] = {}
+        for entry in entries:
+            self.assertLess(len(entry), 160, f"text_fixup entry exceeds 160-byte XNU buffer: {entry}")
+            parts = entry.split(",")
+            self.assertEqual(len(parts), 4, f"Malformed text_fixup entry: {entry}")
+            name, off_hex, orig_hex, repl_hex = parts
+            self.assertTrue(name, f"Empty target name in text_fixup: {entry}")
+            off = int(off_hex, 16)
+            self.assertEqual(off % 4, 0, f"Unaligned ARM64 instruction offset 0x{off:x} in {entry}")
+            orig = bytes.fromhex(orig_hex)
+            repl = bytes.fromhex(repl_hex)
+            self.assertEqual(len(orig), len(repl), f"Mismatched orig/repl length in {entry}")
+            self.assertGreater(len(orig), 0, f"Empty patch bytes in {entry}")
+            self.assertLessEqual(len(orig), 16, f"Fixup exceeds CS_TEXT_FIXUP_BYTES=16: {entry}")
+            self.assertNotEqual(orig, repl, f"No-op text_fixup entry: {entry}")
+            self.assertLessEqual(
+                (off & 0xFFF) + len(orig), 0x1000,
+                f"text_fixup crosses 4K page boundary: {entry}",
+            )
+            key = (name, off)
+            self.assertNotIn(key, seen_keys, f"Duplicate text_fixup target {name}+0x{off:x}")
+            seen_keys.add(key)
+            parsed[key] = (orig, repl)
+
+        # 3. Required rounded-corner, orientation-aware Menu Bar height & ATLM cursor fixups (26C5035r)
+        # CoreUI part=9 (Dynamic Island) suppression
+        self.assertIn(("dyld_shared_cache_arm64e.03", 0x6FCD28C), parsed)
+        self.assertIn(("dyld_shared_cache_arm64e.03", 0x6FCD7B4), parsed)
+        # SkyLight evaluate_display_parts 4-corner geometric-mean 117px radius
+        for base in (0x246C398, 0x246C40C, 0x246C480, 0x246C4F4):
+            self.assertIn(("dyld_shared_cache_arm64e.01", base), parsed)
+            self.assertIn(("dyld_shared_cache_arm64e.01", base + 0x10), parsed)
+        # SkyLight evaluate_display_parts orientation-aware Menu Bar height (Portrait 62pt / Landscape 40pt,
+        # external flat displays fall through to default 30pt)
+        for off in (0x246C614, 0x246C624, 0x246C634):
+            self.assertIn(("dyld_shared_cache_arm64e.01", off), parsed)
+        # SkyLight ATLM 117px 4-corner cursor clamping (get_simplified_corner_path 9 chunks + WSCursorRestriction commit)
+        for idx in range(9):
+            self.assertIn(("dyld_shared_cache_arm64e.01", 0x24C06E4 + idx * 16), parsed)
+        self.assertIn(("dyld_shared_cache_arm64e.01", 0x24C0AF8), parsed)
+        self.assertEqual(parsed[("dyld_shared_cache_arm64e.01", 0x24C0AF8)], (bytes.fromhex("60010037"), bytes.fromhex("20010037")))
+        # MenuBarAgent (+/-31.0 pt) + AppKit NSMenuBarRepresentation (+31.0 pt) outer horizontal padding
+        for off in (0x436410, 0x447874, 0x44802C, 0x448604, 0x448E74, 0x448E9C):
+            self.assertIn(("MenuBarAgent", off), parsed)
+            orig, repl = parsed[("MenuBarAgent", off)]
+            self.assertEqual(len(orig), 4)
+            o_word = int.from_bytes(orig, "little")
+            r_word = int.from_bytes(repl, "little")
+            self.assertEqual(o_word & 0xFFE01FE0, 0x1E601000)
+            self.assertEqual(r_word & 0xFFE01FE0, 0x1E601000)
+            self.assertEqual(o_word & 0x1F, r_word & 0x1F)
+            self.assertIn((o_word >> 13) & 0xFF, (0x34, 0xB4))
+            self.assertEqual((r_word >> 13) & 0xFF, ((o_word >> 13) & 0xFF) + 0x0B)
+        self.assertIn(("dyld_shared_cache_arm64e.03", 0x263F27C), parsed)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,11 +1,34 @@
 # 版本更新日志 / Changelog
 
 完整二进制发布包与 SHA-256 校验清单见 [GitHub Releases](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases) 与 [releases/SHA256SUMS.txt](releases/SHA256SUMS.txt)。  
-从任意旧版本（`v0.1.0`–`v0.3.1`）升级均 100% 保留个人数据（512 GB 与 12+256 GB 机型通用，升级时**严禁**使用 `--init-data`），详细步骤见 **[docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)**。
+从任意旧版本（`v0.1.0`–`v0.3.2`）升级均 100% 保留个人数据（512 GB 与 12+256 GB 机型通用，升级时**严禁**使用 `--init-data`），详细步骤见 **[docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)**。
 
 ---
 
-## [`v0.3.2`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.3.2)（当前最新）
+## [`v0.4.0`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.4.0)（当前最新）
+
+- **前后双摄像头 + 后置手电筒全链路落地（A5.1–A5.4）**（`8a205a3` / `3229fdb` / `33cd812` / `561d9f1` / `b226220`）：
+  - **PM8550 后置闪光灯/手电筒**：支持 4 档调光、熄灭零漏电与 `OPDTouchControl` UI 一键开关；
+  - **零固件双摄 RAW10 内核出流**：前摄 8 MP（`SC820CS`）与后摄 13 MP（`SC1320CS`）经 CSIPHY/CSID/TFE0 + SMMU 共享环稳定 30 fps 出流，消除 CSID/WM23 停顿并启用 4-slice 并行 ISP；
+  - **原生 macOS 27.3 `CMIOExtension` 双摄 Provider**（`releases/companion/OPDCamera-kit.tar.zst`）：RAW10→NV12 + AWB + 四向旋正与 720p/480p BT.709 格式，免 `sudo` 用户域 `LaunchAgent` 冷启自动注册前后双摄，兼容 QuickTime Player 与浏览器 WebRTC，关流后自动归零断电。
+- **原生双槽 OTA 系统更新系统（OTA M1–M4 + FDT-less Boot Guard）**（`1552fac` / `6181d09` / `a02dbfa` / `8570f5c` / `b58b254` / `36e2582` / `ddc4928` / `b6497c9`）：
+  - **租约受控 `p17 unixnu_esp` 安全写窗口**：开机默认只读 `IOMedia`，仅在受超时租约保护的更新窗口内放行写入并自动回锁；
+  - **Ed25519 签名 OTA 引擎与 Liquid Glass 系统更新界面**：新增 `opd-updater` / `opd-updaterd`（内嵌于新版 `OPDTouchControl.app`）与「系统更新」页签，支持在线查新、差异组件下载或拖入离线 `.opdpkg`/`.img` 写入 `macos-next` 试飞槽位，重启验证通过 `Opd2515BootGuard` 后一键晋升 `macos-stable`；
+  - **FDT-less Boot Guard 兜底**：更新 `releases/efi/UniXNU.efi`（`115,712 B`，`UniXNU@4af0386`），为无 FDT 的 BDS 引导路径补齐 `qcom-sm8845` SPMI v8 Boot Guard 兜底。
+- **原生 117 px 四角圆角、自适应菜单栏与鼠标四角防越界**（[#18](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/18) by [@NEORUAA](https://github.com/NEORUAA)）：
+  - 启用 `artwork-device-subtype = 1986`、`has-round-cornered-mac-display = 1` 与 CoreUI/SkyLight/MenuBarAgent/AppKit `text_fixups`（32/32），屏蔽 `part=9` 灵动岛避免黑边裁剪与触控比例偏移；
+  - 四方向旋转与各 HiDPI 挡位下物理圆角恒定 **117 px**（`58.71 pt @ 2x`），竖屏菜单栏 `62 pt` 对齐顶部挖孔、横屏 `40 pt` + 左右对称 `±31 pt` 边距（外接直角屏保持 `30 pt`），修复 ATLM 鼠标四角防越界让光标顺物理圆角滑动。
+- **「照片」应用启动闪退与 iCloud 同步卡住修复**（[#19](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/19) & [`AdrenoMetal#2`](https://github.com/GuangYiDing/AdrenoMetal/pull/2) by [@hikkiflove](https://github.com/hikkiflove)）：
+  - 移植 `AppleKeyStoreState#4` 的 macOS 系统钥匙串句柄 `-6` 分类识别（selector 17/35），修复 `dasd` 初始 Class C 状态缺失导致「照片」长期停留在「与 iCloud 同步」的问题；
+  - 在 `AdrenoMetal`（`d7451d4`）针对 `com.apple.Photos` 的 `MTKView.setColorPixelFormat:` 将不支持的 `BGR10_XR (554)` 回退为 `BGRA8Unorm (80)`，根治启动「照片」立即抛出 `CAMetalLayerInvalid` 闪退。
+- **GPU / 视频显示与 Wi-Fi 关键稳定性修复**：
+  - **QuickTime High 画质 3 帧闪烁根治**（`82a5d49` / `AdrenoMetal@cc2c1aa`）：GPU 写入 `IOSurface` 完成时自动递增 `IOSurfaceGetSeed()`，彻底消除 WindowServer YCbCr 缓存复用旧帧导致的反复闪烁；
+  - **Wi-Fi 2.4 GHz HE20 防 WPSS 崩溃**（`2d6d338`）：2.4 GHz HE20 改用 `MODE_11AX_HE20_2G (21)` 避免固件断言；
+  - **`gbl_root_canoe` 独立 Fork 迁移**（`ff23b58`）：`efisp` 补丁迁入 `GuangYiDing/gbl_root_canoe`（`opd2515` 分支）。
+
+---
+
+## [`v0.3.2`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.3.2)
 
 - **对齐原厂策略的 USB-C OTG 运行时开关与首次引导**（`9e4013f`）：
   - 冷启默认关闭（零启动写入，插电脑自动保持 USB-C CDC-ACM 串口与 `en1` 虚拟网卡即插即用）；

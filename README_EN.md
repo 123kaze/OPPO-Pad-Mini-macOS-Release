@@ -32,13 +32,13 @@
 > **Not remote desktop, VNC, or an emulator.**  
 > This is **native ARM64e macOS 27.3 (Golden Gate `26C5035r`)** running bare-metal on **Qualcomm Snapdragon 8 Gen 5 (SM8845P / 8-core Oryon) + Adreno 829 Metal GPU + 306 GiB UFS 4.0** — featuring **60/90/120/144Hz OLED with native brightness slider**, **native AirDrop**, **AV1 10-bit hardware decode**, **SuperVOOC 67W + 3rd-party USB-PD PPS fast charging**, **OPPO Pencil 3**, a full **iPadOS-style Liquid Glass touch/keyboard/auto-rotate/lockscreen suite**, and **untethered lossless Android ↔ macOS dual-boot**.
 
-[Changelog (v0.3.2)](CHANGELOG.md) · [AI One-Sentence Boot](#ai-agent-one-sentence-auto-boot) · [Unlock & Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [First-Time Setup (0→1)](docs/FIRST_TIME_INSTALL.md) · [Safe Upgrade (→v0.3.2)](docs/UPGRADE_GUIDE.md) · [Daily Boot](docs/BOOT_GUIDE.md) · [Dual-Boot](docs/DUALBOOT_GUIDE.md) · [Build from Source](docs/BUILD_FROM_SOURCE.md) · [Risk Warning](#risk-warning-and-disclaimer) · [SHA-256](releases/SHA256SUMS.txt)
+[Changelog (v0.4.0)](CHANGELOG.md) · [AI One-Sentence Boot](#ai-agent-one-sentence-auto-boot) · [Unlock & Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [First-Time Setup (0→1)](docs/FIRST_TIME_INSTALL.md) · [Safe Upgrade (→v0.4.0)](docs/UPGRADE_GUIDE.md) · [Daily Boot](docs/BOOT_GUIDE.md) · [Dual-Boot](docs/DUALBOOT_GUIDE.md) · [Build from Source](docs/BUILD_FROM_SOURCE.md) · [Risk Warning](#risk-warning-and-disclaimer) · [SHA-256](releases/SHA256SUMS.txt)
 
 </div>
 
 ---
 
-> **Latest Release [`v0.3.2`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.3.2)**: Stock-aligned USB-C OTG Control Center toggle, untethered dual-boot portrait `scale=4` / `0x3e` 0-button Android switch / Dual-Slot Boot Guard auto-fallback, and full 12+256 GB guides.  
+> **Latest Release [`v0.4.0`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.4.0)**: Native front/rear dual cameras + rear torch (`CMIOExtension`), native dual-slot OTA updater & Liquid Glass System Update UI, native 117 px rounded corners / adaptive Menu Bar / cursor clamping (PR #18), Photos launch crash & iCloud sync fixes (PR #19 + `AdrenoMetal#2`), plus QuickTime High 3-frame flicker & 2.4 GHz Wi-Fi fixes.  
 > See **[CHANGELOG.md](CHANGELOG.md)** for full release history and **[docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)** for 100% lossless upgrades from any older version.
 
 ---
@@ -56,8 +56,8 @@ This repo includes a safety-first runbook for AI agents in **[AGENTS.md](AGENTS.
 - **3. Deploy Untethered Lossless Dual-Boot**:
   > Strictly follow `AGENTS.md` and `docs/DUALBOOT_GUIDE.md`. Run the read-only check and full offline GPT/`efisp` backup, show me the exact partition plan and 1-minute rollback procedure for my confirmation, then deploy the `0700` FAT32 dual-boot setup.
 
-- **4. Safely Upgrade `v0.1.0`–`v0.3.1` → `v0.3.2` (Keeps All Personal Data, 512 GB & 256 GB)**:
-  > Strictly follow `AGENTS.md` and `docs/UPGRADE_GUIDE.md`, and NEVER pass `--init-data`. Verify/decompress `v0.3.2` and run a RAM-only canary boot; if I have `p17 unixnu_esp`, back it up and use `scripts/prepare_esp_upgrade.py --existing-toml ... --set-ui-scale 4 --enable-boot-guard` to stage the `next` slot (optionally also update `UniXNU.efi` to enable Dual-Slot Boot Guard auto-fallback; when upgrading from `v0.2.5` or earlier, **make sure to update BOTH `EFI/UniXNU/Drivers/DarwinBoot.efi` and `unixnu.toml` boot args**, leaving `stable` untouched), asking my confirmation before writing or promoting; then update companion apps (`OPDTouchControl.app`, optional `OPDPenBridge-kit`, `opd-colorspace`, and `OPDInputMethod.app`).
+- **4. Safely Upgrade `v0.1.0`–`v0.3.2` → `v0.4.0` (Keeps All Personal Data, 512 GB & 256 GB)**:
+  > Strictly follow `AGENTS.md` and `docs/UPGRADE_GUIDE.md`, and NEVER pass `--init-data`. Verify/decompress `v0.4.0` and run a RAM-only canary boot; if I have `p17 unixnu_esp`, back it up and use `scripts/prepare_esp_upgrade.py --existing-toml ... --set-ui-scale 4 --enable-boot-guard` to stage all 5 kernel payload files (including updated `.gpuaddon` & `.trustcache`) into the `next` slot (recommended to also update `UniXNU.efi` for FDT-less Boot Guard fallback; when upgrading from `v0.2.5` or earlier, **make sure to update BOTH `EFI/UniXNU/Drivers/DarwinBoot.efi` and `unixnu.toml` boot args**, leaving `stable` untouched), asking my confirmation before writing or promoting; then update companion apps (`OPDTouchControl.app` for System Update OTA & torch, plus `OPDCamera-kit.tar.zst` for dual cameras).
 
 - **5. One-Command Redacted Diagnostics for Troubleshooting (100% Read-Only)**:
   > Strictly follow `AGENTS.md` (read-only only, never write disks). Run `python3 scripts/collect_logs.py` to auto-detect the tablet mode and capture `opd2515-diag-*.zip` (or inspect the desktop bundle I share: `SUMMARY.md`, `hardware.json`, `sysctls.txt`, `klog-current.log`) and tell me the most likely root cause and safest next step.
@@ -190,9 +190,11 @@ All release binaries are covered by SHA-256 verification ([releases/SHA256SUMS.t
 
 | Path | Size | Description |
 |---|---:|---|
-| [`releases/opd2515-macos-27.3-boot.img.zst`](releases/opd2515-macos-27.3-boot.img.zst) | ~45 MiB | **Full Header v0 RAMDisk boot image (`v0.3.2`, `184 MiB` raw)**: complete driver stack, USB-C OTG runtime toggle, `0x3e` one-shot Android reboot, Boot Guard watchdog & all updates |
-| [`releases/efi/UniXNU.efi`](releases/efi/UniXNU.efi) / [`DarwinBoot.efi`](releases/efi/DarwinBoot.efi) / [`unixnu.toml.template`](releases/efi/unixnu.toml.template) | 113K / 60K / 1.7K | Untethered dual-boot EFI kit (`v0.3.2` `UniXNU.efi` adds Dual-Slot Boot Guard auto-fallback; `unixnu.toml.template` sets `[ui] scale = 4`; `DarwinBoot.efi` unchanged from `v0.3.0`) |
-| [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 2.7 MiB | **v0.3.2** Native AppKit Liquid Glass Control Center + USB-C OTG toggle + First-Run Onboarding + 6 ControlWidgets + Hardware Monitor + virtual keyboard + `0x3e`/`0x3d` dual-boot switch |
+| [`releases/opd2515-macos-27.3-boot.img.zst`](releases/opd2515-macos-27.3-boot.img.zst) | ~45 MiB | **Full Header v0 RAMDisk boot image (`v0.4.0`, `184 MiB` raw)**: dual cameras/torch, OTA p17 write lease, 117 px rounded corners/Menu Bar, Photos fixes, updated `AdrenoMetal` & all updates |
+| [`releases/efi/UniXNU.efi`](releases/efi/UniXNU.efi) / [`DarwinBoot.efi`](releases/efi/DarwinBoot.efi) / [`unixnu.toml.template`](releases/efi/unixnu.toml.template) | 113K / 60K / 1.7K | Untethered dual-boot EFI kit (`v0.4.0` `UniXNU.efi` adds FDT-less Boot Guard fallback; `unixnu.toml.template` sets `[ui] scale = 4`; `DarwinBoot.efi` unchanged from `v0.3.0`) |
+| [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 2.95 MiB | **v0.4.0** Native AppKit Liquid Glass Control Center + **System Update OTA (bundled `opd-updater`)** + **Rear Torch** + USB-C OTG + Onboarding + 6 ControlWidgets + Hardware Monitor + virtual keyboard |
+| [`releases/companion/OPDCamera-kit.tar.zst`](releases/companion/OPDCamera-kit.tar.zst) | 30 KiB | **New in v0.4.0** Native macOS 27.3 `CMIOExtension` front/rear dual-camera provider (zero-sudo `install.sh`, trustcache-matched to `v0.4.0`) |
+| `opd2515-v0.4.0.opdpkg` + `manifest.json[.sig]` (GitHub Release Assets) | 48 MiB | **New in v0.4.0** Ed25519-signed online/offline dual-slot OTA package (installable via `OPDTouchControl` System Update or `opd-updater`) |
 | [`releases/companion/OPDUnlock-kit.tar.zst`](releases/companion/OPDUnlock-kit.tar.zst) | 203 KiB | 8.8" large-button Liquid Glass PIN & 3×3 pattern lockscreen plugin (with `#+=` layer & 1-second recovery script) |
 | [`releases/companion/OPDPenBridge-kit.tar.zst`](releases/companion/OPDPenBridge-kit.tar.zst) | 1.3 MiB | **v0.3.1** OPPO Pencil 3 companion kit: new Liquid Glass icon, Dynamic Island HUD, BLE battery/dock state & double-tap bridge |
 | [`releases/companion/opd-hw-check.tar.zst`](releases/companion/opd-hw-check.tar.zst) | 7.3 KiB | Zero-dependency hardware health CLI (`opd-hw-check --doctor` / `--json`) |

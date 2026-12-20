@@ -1197,7 +1197,8 @@ inline uint32_t ddrAutoStepCpuOnly(const DdrCpuAutoConfig &cfg,
                                    uint32_t busiestPrime,
                                    uint32_t sumBusyPm,
                                    uint32_t gpuBusyPct,
-                                   bool uiActive = false) {
+                                   bool uiActive = false,
+                                   bool ufsActive = false) {
     const uint32_t maxBusy   = (busiestPerf >= busiestPrime) ? busiestPerf : busiestPrime;
     const bool gpuActive     = (gpuBusyPct >= cfg.gpuDeferPct);
     const bool multiHeavy    = gpuActive
@@ -1209,6 +1210,14 @@ inline uint32_t ddrAutoStepCpuOnly(const DdrCpuAutoConfig &cfg,
     const uint8_t streakCap  = (cfg.upSingleCoreStreakTicks > cfg.upStreakTicks)
         ? cfg.upSingleCoreStreakTicks
         : cfg.upStreakTicks;
+
+    // Wave 4B (P0 Data Integrity): UFS 4.0 Gear 5 DMA reads require LPDDR5X/NoC >= 9.6 GB/s
+    // (stock Android `ufshc@1d84000` "ufs-ddr" interconnect vote) regardless of GPU/UI/CPU load.
+    if (ufsActive) {
+        st.upStreak = streakCap;
+        st.downStreak = 0u;
+        return (st.state != 1) ? cfg.highKbps : 0u;
+    }
 
     if (heavyCpu) {
         if (st.upStreak < streakCap) ++st.upStreak;
@@ -1733,6 +1742,88 @@ inline void gpuBwDcvsStep(GpuBwDcvsState &st,
     outBwIdx = st.curBwIdx;
     outAbMbps = measuredAbMbps;
     st.lastAbMbps = outAbMbps;
+}
+
+// ============================================================================
+// 16. Wave 4B (docs/34 T4.3) AMP Background-QoS Cluster Frequency Cap
+//     Pairs with XNU sched_edge AMP stratification (0033 patch: DF/UT/BG -> E-cluster
+//     cpu0..5 with E->P weighted_spill on FIXPRI..DF and no_spill on UT/BG; FG/IN &
+//     user FIXPRI -> P-cluster cpu6..7) so pure QOS_CLASS_BACKGROUND work
+//     on Perf cluster (d0) is capped to ~1.80 GHz (~48% of Prime 3.80 GHz UI QoS),
+//     cutting BG power while lifting IMMEDIATELY (0-tick lag) on any FG/IN/DF/RT/UI
+//     or touch/120Hz activity.
+// ============================================================================
+constexpr uint32_t kQosMaskBg = 0x01u; // PERFCONTROL_CLASS_BACKGROUND running on cluster
+constexpr uint32_t kQosMaskUt = 0x02u; // PERFCONTROL_CLASS_UTILITY running on cluster
+constexpr uint32_t kQosMaskFg = 0x04u; // non-IDLE/non-BG/non-UT running on another CPU or queued in FIXPRI..DF / RT
+
+struct BgCapConfig {
+    uint32_t capKhz         = 1805000u; // ~1.80 GHz on Perf cluster (~47.5% of Prime 3.80 GHz)
+    uint8_t  enterTicks     = 2u;       // 24 ms consecutive pure-BG before capping
+    uint8_t  idleExitTicks  = 2u;       // 24 ms idle decay to clear cap
+    bool     includeUtility = false;    // default: cap pure BACKGROUND only; leave UTILITY uncapped
+};
+
+struct BgCapState {
+    bool     active;
+    uint8_t  enterStreak;
+    uint8_t  idleStreak;
+    uint32_t capTicks;
+
+    void init() {
+        active      = false;
+        enterStreak = 0u;
+        idleStreak  = 0u;
+        capTicks    = 0u;
+    }
+};
+
+// Returns capKhz (> 0) when Perf cluster should be capped for pure BG work, or 0 for uncapped.
+inline uint32_t bgCapStep(const BgCapConfig &cfg, BgCapState &st,
+                          uint32_t qosMask, bool enabled, bool uiActive) {
+    if (!enabled || uiActive || cfg.capKhz == 0u) {
+        st.active      = false;
+        st.enterStreak = 0u;
+        st.idleStreak  = 0u;
+        return 0u;
+    }
+    const bool hasFg = (qosMask & kQosMaskFg) != 0u;
+    const bool hasUt = (qosMask & kQosMaskUt) != 0u;
+    const bool hasBg = (qosMask & kQosMaskBg) != 0u;
+    // Instant 0-tick release whenever any FG/IN/DF/RT/KERNEL thread is running/queued,
+    // or when UTILITY runs and includeUtility is false.
+    if (hasFg || (hasUt && !cfg.includeUtility)) {
+        st.active      = false;
+        st.enterStreak = 0u;
+        st.idleStreak  = 0u;
+        return 0u;
+    }
+    const bool bgEligible = hasBg || (cfg.includeUtility && hasUt);
+    if (bgEligible) {
+        st.idleStreak = 0u;
+        if (!st.active) {
+            const uint8_t req = (cfg.enterTicks > 0u) ? cfg.enterTicks : 1u;
+            if (++st.enterStreak >= req) {
+                st.active = true;
+                st.enterStreak = req;
+            }
+        }
+    } else {
+        // Cluster completely idle (qosMask == 0): decay cleanly after idleExitTicks
+        st.enterStreak = 0u;
+        if (st.active) {
+            const uint8_t req = (cfg.idleExitTicks > 0u) ? cfg.idleExitTicks : 1u;
+            if (++st.idleStreak >= req) {
+                st.active     = false;
+                st.idleStreak = 0u;
+            }
+        }
+    }
+    if (st.active) {
+        st.capTicks++;
+        return cfg.capKhz;
+    }
+    return 0u;
 }
 
 } // namespace opd2515_power

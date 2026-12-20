@@ -1,0 +1,94 @@
+# Wave 4B (P0 Data Integrity): UFS 4.0 Gear 5 DMA Read DDR/ACV Interconnect Guard
+#
+# E3 silicon finding (p < 1e-6 on SM8845 / Alor):
+# - At LPDDR5X/NoC low floor (ddr <= 4.8 GB/s && acv == 0), UFS 4.0 Gear 5 DMA reads
+#   exhibit intermittent (~14% per 192 MiB: 8/56 runs, >100 bytes) single-bit 1->0 flips
+#   overwhelmingly on bit 200 (offset % 0x20 == 0x19 bit 0).
+# - Matching stock Android ufshc@1d84000 `interconnects = "ufs-ddr"` by ensuring
+#   MC0/SH0 >= 9.6 GB/s or ACV=0x4 during UFS I/O eliminates all errors (0/98 runs,
+#   18.8 GiB, 0 corrupted bytes).
+# - Exports lock-free UFS I/O counters + SEQ_CST read-active guard + pre-read boost
+#   hook so Opd2515ThermalPower raises DDR/ACV synchronously on cold UFS reads, blocks
+#   concurrent downshifts race-free while a read is active, and holds 480 ms after
+#   burst with 0 mW idle/120 Hz Metal overhead.
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -41,6 +41,9 @@ void sm8845_ufs_irq_handler(void *ctx);
+ void sm8845_ufs_enable_irq(int on);
+ void sm8845_ufs_dump_diag(void);
+ void sm8845_ufs_run_bench(void);
++uint64_t sm8845_ufs_get_io_ops(void);
++uint32_t sm8845_ufs_get_inflight(void);
++void sm8845_ufs_set_io_boost_hook(void (*fn)(void));
+ 
+ #define UFSHC_PHYS          0x01d84000UL
+ #define UFSHC_SIZE          0x3000UL
+@@ -146,6 +149,8 @@ static uint64_t g_write_blocks;
+ static uint64_t g_sync_ops;
+ static uint64_t g_read_ops;
+ static uint64_t g_read_blocks;
++static volatile uint32_t g_ufs_read_active;
++static void (*g_ufs_io_boost_hook)(void);
+ 
+ static inline uint32_t
+ rd32(vm_offset_t a)
+@@ -458,7 +463,7 @@ ufs_release_slot(uint32_t slot, bool timed_out)
+  * If c->write && src != NULL, copies write data into the slot's bounce buffer before submitting.
+  */
+ static const char *
+-run_cmd_slot(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us)
++run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us)
+ {
+ 	uint32_t slot = 0u;
+ 	uint32_t prdt = 0u, dw0, ocs;
+@@ -638,6 +643,22 @@ run_cmd_slot(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp,
+ 	return NULL;
+ }
+ 
++static const char *
++run_cmd_slot(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us)
++{
++	if (c->read) {
++		__atomic_fetch_add(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
++		void (*hook)(void) = __atomic_load_n(&g_ufs_io_boost_hook, __ATOMIC_ACQUIRE);
++		if (hook != NULL) {
++			hook();
++		}
++		const char *err = run_cmd_slot_inner(c, dst, src, resp, timeout_us);
++		__atomic_fetch_sub(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
++		return err;
++	}
++	return run_cmd_slot_inner(c, dst, src, resp, timeout_us);
++}
++
+ static bool
+ setup_own_list(uint32_t hw_nutrs)
+ {
+@@ -1256,6 +1277,26 @@ sm8845_ufs_store_stats(uint64_t *writes, uint64_t *blocks, uint64_t *syncs)
+ 	if (syncs)  *syncs  = __atomic_load_n(&g_sync_ops, __ATOMIC_RELAXED);
+ }
+ 
++uint64_t
++sm8845_ufs_get_io_ops(void)
++{
++	return __atomic_load_n(&g_read_ops, __ATOMIC_RELAXED) +
++	    __atomic_load_n(&g_write_ops, __ATOMIC_RELAXED);
++}
++
++uint32_t
++sm8845_ufs_get_inflight(void)
++{
++	return __atomic_load_n(&g_q.in_flight_mask, __ATOMIC_RELAXED) |
++	    __atomic_load_n(&g_ufs_read_active, __ATOMIC_SEQ_CST);
++}
++
++void
++sm8845_ufs_set_io_boost_hook(void (*fn)(void))
++{
++	__atomic_store_n(&g_ufs_io_boost_hook, fn, __ATOMIC_RELEASE);
++}
++
+ void
+ sm8845_ufs_dump_diag(void)
+ {

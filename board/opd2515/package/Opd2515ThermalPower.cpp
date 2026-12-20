@@ -44,6 +44,8 @@ void sm8845_usbcon_write_atomic(const char *buf, uint32_t len);
 void sm8845_usbcon_set_quiet(uint32_t sec);
 
 uint64_t opd2515_cpu_idle_mach(int cpu);
+uint32_t opd2515_cluster_qos_mask(int cluster_id);
+void     opd2515_sched_get_amp_status(uint32_t *mode, uint32_t *ready, uint32_t *p_pset);
 unsigned int ml_get_cpu_count(void);
 processor_t cpu_to_processor(int cpu);
 processor_t thread_bind(processor_t processor);
@@ -62,6 +64,9 @@ void opd2515_spmi_dump_thermal_ntc_live(void);
 int  opd2515_spmi_adc5_read_shell_ntc(int32_t *outBoardDeciC, int32_t *outOledDeciC, uint8_t *outValidMask);
 void sm8845_ufs_dump_diag(void);
 void sm8845_ufs_run_bench(void);
+uint64_t sm8845_ufs_get_io_ops(void);
+uint32_t sm8845_ufs_get_inflight(void);
+void sm8845_ufs_set_io_boost_hook(void (*fn)(void));
 int  opd2515_battery_chg_suspend(uint32_t sec);
 void opd2515_battery_chg_resume(void);
 void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
@@ -462,12 +467,19 @@ struct Stage7GovState {
     volatile int32_t  lastOledNtcDeciC;
     volatile uint32_t lastBusyPm[kScmiMaxDomains];
     volatile uint32_t curMhz[kScmiMaxDomains];
+    volatile uint32_t bgCapOn;          // Wave 4B T4.3: 1 = cap Perf (d0) during pure BG QoS work
+    volatile uint32_t bgCapKhz;         // target cap in kHz (default 1805000 = ~1.80 GHz)
+    volatile uint32_t bgCapIncludeUt;   // 0 = pure BG only (default), 1 = BG + UTILITY
+    volatile uint32_t bgCapActive;      // atomic snapshot of bgCapSt.active for serial status
+    volatile uint32_t bgCapTicks;       // atomic snapshot of bgCapSt.capTicks
+    volatile uint32_t lastQosMask[kScmiMaxDomains];
     int32_t           lastIopmWarn;
 
     ThermalDomainCap       tcap[kScmiMaxDomains];
     ThermalShutdownTracker shutdown;
     CpuGovConfig           cfg[kScmiMaxDomains];
     CpuGovDomainState      dom[kScmiMaxDomains];
+    BgCapState             bgCapSt;     // mutated solely by govTickBgCap on gov thread
     uint64_t               lastIdle[8];
     uint64_t               lastAbs;
     uint32_t               ticks;
@@ -479,6 +491,7 @@ static Stage7GovState gGov = {};
 // 3b. Stage 7B.4 DDR / LLCC BCM Voting (MC0 + SH0 via apps_rsc DRV2, DEFAULT OFF!)
 // ============================================================================
 struct DdrBcmState {
+    IOLock           *voteLock;
     volatile uint32_t probed;
     uint32_t          mcAddr, mcUnit, mcWidth;
     uint32_t          shAddr, shUnit, shWidth;
@@ -487,17 +500,22 @@ struct DdrBcmState {
     uint32_t          sh5Addr, sh5Unit, sh5Width;
     volatile uint32_t autoOn;
     volatile uint32_t pendingOffDownshift; // set on auto=0 so govTickOnce releases 16.5G -> 4.8G race-free
+    volatile uint32_t downshifting;        // Dekker SEQ_CST guard against concurrent UFS pre-read boost
     volatile uint32_t acvAutoMask;         // optional ACV one-hot bitmask paired with 16.5G (0=off, 0x4=BIT2, 0x8=APPS)
     volatile uint32_t acvCurMask;          // currently active APPS DRV2 ACV mask (0=released)
     volatile uint32_t curKbps;
     volatile uint32_t changes;
+    volatile uint32_t ufsBoosts;           // synchronous UFS pre-read DDR/ACV raises
+    uint64_t          lastUfsOps;          // mutated solely by govTickDdrAuto
     volatile int      state;      // -1=unvoted, 0=low(4.8G), 1=high(16.5G); mutated solely by govTickOnce
     DdrAutoState      autoSt;     // mutated solely by govTickOnce
 };
 
 static DdrBcmState gDdr = {
-    0u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, { -1, 0u, 0u }
+    nullptr, 0u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL, -1, { -1, 0u, 0u }
 };
+
+static void ufsPreReadDdrBoost(void);
 
 __attribute__((noinline))
 static bool ddrEnsureProbed() {
@@ -517,14 +535,16 @@ static bool ddrEnsureProbed() {
     gDdr.mc4Addr = mc4A; gDdr.mc4Unit = mc4U; gDdr.mc4Width = mc4W;
     gDdr.sh5Addr = sh5A; gDdr.sh5Unit = sh5U; gDdr.sh5Width = sh5W;
     __atomic_store_n(&gDdr.probed, 1u, __ATOMIC_RELEASE);
+    if (mcA != 0u && shA != 0u) {
+        sm8845_ufs_set_io_boost_hook(ufsPreReadDdrBoost);
+    }
     return (mcA != 0u && shA != 0u);
 }
 
 static volatile uint32_t gDdrSleepMcKbps = 0u;
 
 __attribute__((noinline))
-static int ddrVotePairKbps(uint32_t mcKbps, uint32_t shKbps, bool abEqIb, bool quiet) {
-    if (!ddrEnsureProbed()) return -2;
+static int ddrVotePairKbpsLocked(uint32_t mcKbps, uint32_t shKbps, bool abEqIb, bool quiet) {
     const uint32_t mcCmd = rpmhBcmVoteWord(mcKbps, gDdr.mcUnit, gDdr.mcWidth, 4u, abEqIb);
     const uint32_t shCmd = rpmhBcmVoteWord(shKbps, gDdr.shUnit, gDdr.shWidth, 16u, abEqIb);
     int r0 = opd2515_rpmh_bcm_vote("SH0", shCmd, quiet ? 1 : 0);
@@ -536,13 +556,22 @@ static int ddrVotePairKbps(uint32_t mcKbps, uint32_t shKbps, bool abEqIb, bool q
     return (r0 != 0) ? r0 : r1;
 }
 
+__attribute__((noinline))
+static int ddrVotePairKbps(uint32_t mcKbps, uint32_t shKbps, bool abEqIb, bool quiet) {
+    if (!ddrEnsureProbed()) return -2;
+    if (gDdr.voteLock) IOLockLock(gDdr.voteLock);
+    int rc = ddrVotePairKbpsLocked(mcKbps, shKbps, abEqIb, quiet);
+    if (gDdr.voteLock) IOLockUnlock(gDdr.voteLock);
+    return rc;
+}
+
 static int ddrVoteKbps(uint32_t kbps, bool abEqIb, bool quiet) {
     return ddrVotePairKbps(kbps, kbps, abEqIb, quiet);
 }
 
 __attribute__((noinline))
-static int ddrVoteAcv(uint32_t mask, bool quiet) {
-    if (!ddrEnsureProbed() || gDdr.acvAddr == 0u) return -2;
+static int ddrVoteAcvLocked(uint32_t mask, bool quiet) {
+    if (gDdr.acvAddr == 0u) return -2;
     const uint32_t m = mask & 0xfu;
     const uint32_t cmd = rpmhBcmMaskVoteWord(m, m != 0u);
     const int rc = opd2515_rpmh_bcm_vote("ACV", cmd, quiet ? 1 : 0);
@@ -550,6 +579,54 @@ static int ddrVoteAcv(uint32_t mask, bool quiet) {
         __atomic_store_n(&gDdr.acvCurMask, m, __ATOMIC_RELEASE);
     }
     return rc;
+}
+
+__attribute__((noinline))
+static int ddrVoteAcv(uint32_t mask, bool quiet) {
+    if (!ddrEnsureProbed() || gDdr.acvAddr == 0u) return -2;
+    if (gDdr.voteLock) IOLockLock(gDdr.voteLock);
+    const int rc = ddrVoteAcvLocked(mask, quiet);
+    if (gDdr.voteLock) IOLockUnlock(gDdr.voteLock);
+    return rc;
+}
+
+// Synchronous UFS 4.0 Gear 5 pre-read interconnect guard (Wave 4B P0 data integrity fix):
+// Called from sm8845_ufs.c run_cmd_slot() AFTER incrementing g_ufs_read_active (SEQ_CST).
+// Zero-lock fast path when DDR >= 9.6 GB/s and not mid-downshift; slow path raises
+// MC0/SH0=16.5G (+ ACV if configured) under gDdr.voteLock before UFS DMA submission.
+__attribute__((noinline))
+static void ufsPreReadDdrBoost(void) {
+    if (__atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) == 0u) return;
+    if (__atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE) == 0u) return;
+    if (opd2515_lpm_is_sleeping()) return;
+    const uint32_t wantAcv = __atomic_load_n(&gDdr.acvAutoMask, __ATOMIC_ACQUIRE) & 0xfu;
+    if (__atomic_load_n(&gDdr.downshifting, __ATOMIC_SEQ_CST) == 0u &&
+        __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE) >= 9600000u &&
+        (wantAcv == 0u || __atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) != 0u)) {
+        return;
+    }
+    if (!gDdr.voteLock) return;
+    IOLockLock(gDdr.voteLock);
+    if (__atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) != 0u &&
+        !opd2515_lpm_is_sleeping() &&
+        gDdr.mcAddr != 0u && gDdr.shAddr != 0u) {
+        bool raised = false;
+        if (__atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE) < 9600000u) {
+            if (ddrVotePairKbpsLocked(16500000u, 16500000u, true, true) == 0) {
+                raised = true;
+            }
+        }
+        const uint32_t m = __atomic_load_n(&gDdr.acvAutoMask, __ATOMIC_ACQUIRE) & 0xfu;
+        if (m != 0u && __atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) == 0u) {
+            if (ddrVoteAcvLocked(m, true) == 0) {
+                raised = true;
+            }
+        }
+        if (raised) {
+            __atomic_fetch_add(&gDdr.ufsBoosts, 1u, __ATOMIC_RELAXED);
+        }
+    }
+    IOLockUnlock(gDdr.voteLock);
 }
 
 __attribute__((noinline))
@@ -568,11 +645,12 @@ __attribute__((noinline))
 static void dumpDdrStatus() {
     (void)ddrEnsureProbed();
     sm8845_usbcon_printf(
-        "\r\n[ddr] auto=%u cur_kbps=%u state=%d changes=%u mode=cpu_only acv=0x%x(acv_auto=0x%x,@0x%x) MC0@0x%x(u=%u,w=%u) SH0@0x%x(u=%u,w=%u) MC4@0x%x SH5@0x%x\r\n",
+        "\r\n[ddr] auto=%u cur_kbps=%u state=%d changes=%u ufs_boost=%u mode=cpu_only acv=0x%x(acv_auto=0x%x,@0x%x) MC0@0x%x(u=%u,w=%u) SH0@0x%x(u=%u,w=%u) MC4@0x%x SH5@0x%x\r\n",
         __atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gDdr.state, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gDdr.changes, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gDdr.ufsBoosts, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gDdr.acvAutoMask, __ATOMIC_ACQUIRE),
         gDdr.acvAddr,
@@ -629,18 +707,43 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
         return;
     }
 
-    // Keep state synchronized with actual hardware curKbps so redundant auto=1 or manual
-    // 16.5G votes can never leave MC0/SH0 permanently pinned at high bandwidth.
+    // Keep state synchronized with actual hardware curKbps so redundant auto=1, manual 16.5G,
+    // or synchronous UFS pre-read boosts can never leave MC0/SH0 permanently pinned high.
     ddrAutoSyncState(kDdrCpuCfg, gDdr.autoSt, __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE));
+    const uint64_t ufsOps = sm8845_ufs_get_io_ops();
+    const bool ufsActive  = (ufsOps != gDdr.lastUfsOps) || (sm8845_ufs_get_inflight() != 0u);
+    gDdr.lastUfsOps = ufsOps;
     Opd2515GpuTelemetry gt = {};
     opd2515_gpu_get_telemetry(&gt);
     const uint32_t targetKbps = ddrAutoStepCpuOnly(kDdrCpuCfg, gDdr.autoSt,
-                                                   busiestPerf, busiestPrime, sumBusyPm, gt.busyPct, uiActive);
+                                                   busiestPerf, busiestPrime, sumBusyPm, gt.busyPct,
+                                                   uiActive, ufsActive);
     if (targetKbps != 0u) {
-        if (ddrVoteKbps(targetKbps, true, true) == 0) {
-            const int8_t ns = (targetKbps >= kDdrCpuCfg.highKbps) ? 1 : 0;
-            gDdr.autoSt.state = ns;
-            __atomic_store_n(&gDdr.state, ns, __ATOMIC_RELEASE);
+        if (targetKbps >= kDdrCpuCfg.highKbps) {
+            if (ddrVoteKbps(targetKbps, true, true) == 0) {
+                gDdr.autoSt.state = 1;
+                __atomic_store_n(&gDdr.state, 1, __ATOMIC_RELEASE);
+            }
+        } else if (ddrEnsureProbed() && gDdr.voteLock) {
+            // Dekker SEQ_CST downshift guard: never drop DDR below 9.6 GB/s while a UFS read is active.
+            IOLockLock(gDdr.voteLock);
+            __atomic_store_n(&gDdr.downshifting, 1u, __ATOMIC_SEQ_CST);
+            const bool ufsBusyNow = (sm8845_ufs_get_inflight() != 0u) ||
+                                    (sm8845_ufs_get_io_ops() != gDdr.lastUfsOps);
+            if (!ufsBusyNow) {
+                if (ddrVotePairKbpsLocked(targetKbps, targetKbps, true, true) == 0) {
+                    gDdr.autoSt.state = 0;
+                    __atomic_store_n(&gDdr.state, 0, __ATOMIC_RELEASE);
+                }
+                const uint32_t curAcv = __atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE);
+                if (gDdr.autoSt.state == 0 && curAcv != 0u) {
+                    (void)ddrVoteAcvLocked(0u, true);
+                }
+            } else {
+                gDdr.autoSt.downStreak = 0u;
+            }
+            __atomic_store_n(&gDdr.downshifting, 0u, __ATOMIC_SEQ_CST);
+            IOLockUnlock(gDdr.voteLock);
         }
     }
     // Continuously reconcile ACV with current ddrAuto state + acvAutoMask so hot-disable
@@ -648,8 +751,26 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
     const uint32_t wantAcv = ddrAcvDesiredMask(gDdr.autoSt.state,
                                                __atomic_load_n(&gDdr.acvAutoMask, __ATOMIC_ACQUIRE));
     if (wantAcv != __atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE)) {
-        (void)ddrVoteAcv(wantAcv, true);
+        if (wantAcv != 0u || sm8845_ufs_get_inflight() == 0u) {
+            (void)ddrVoteAcv(wantAcv, true);
+        }
     }
+}
+
+__attribute__((noinline))
+static uint32_t govTickBgCap(bool uiActive) {
+    const uint32_t q0 = opd2515_cluster_qos_mask(0);
+    const uint32_t q1 = opd2515_cluster_qos_mask(1);
+    __atomic_store_n(&gGov.lastQosMask[0], q0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGov.lastQosMask[1], q1, __ATOMIC_RELEASE);
+    BgCapConfig cfg = {};
+    cfg.capKhz         = __atomic_load_n(&gGov.bgCapKhz, __ATOMIC_ACQUIRE);
+    cfg.includeUtility = (__atomic_load_n(&gGov.bgCapIncludeUt, __ATOMIC_ACQUIRE) != 0u);
+    const bool enabled = (__atomic_load_n(&gGov.bgCapOn, __ATOMIC_ACQUIRE) != 0u);
+    const uint32_t capKhz = bgCapStep(cfg, gGov.bgCapSt, q0, enabled, uiActive);
+    __atomic_store_n(&gGov.bgCapActive, gGov.bgCapSt.active ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGov.bgCapTicks, gGov.bgCapSt.capTicks, __ATOMIC_RELEASE);
+    return capKhz;
 }
 
 // ============================================================================
@@ -968,8 +1089,13 @@ static void govTickOnce() {
         const bool turbo = (__atomic_load_n(&gGov.turboOn, __ATOMIC_ACQUIRE) != 0u);
 
         const bool allCoreHot = (busiest[0] >= 750u && busiest[1] >= 750u && ts.overallMaxDeciC >= 650);
+        const uint32_t bgCapPerfKhz = govTickBgCap(uiActive);
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
             uint32_t effShellCap = shellCapIdx[d];
+            if (d == 0u && bgCapPerfKhz > 0u) {
+                const uint32_t bidx = scmiLevelAtMostKhz(gScmi.dom[0].levels, gScmi.dom[0].numLevels, bgCapPerfKhz);
+                if (bidx < effShellCap) effShellCap = bidx;
+            }
             if (allCoreHot) {
                 const uint32_t mcap = __atomic_load_n(&gMcHotCapKhz[d], __ATOMIC_ACQUIRE);
                 if (mcap > 0u) {
@@ -1984,6 +2110,42 @@ static int parseStage7Cmd(const char *line) {
                              gGov.cfg[0].nonTouchMaxUpStep);
         return 1;
     }
+    if (strncmp(line, "freq bgcap", 10) == 0 && (line[10] == '\0' || line[10] == ' ')) {
+        const char *p = line + 10;
+        while (*p == ' ') p++;
+        if (strncmp(p, "on", 2) == 0 && (p[2] == '\0' || p[2] == ' ')) {
+            p += 2;
+            while (*p == ' ') p++;
+            if (*p != '\0') {
+                uint32_t mhz = parseU32(p);
+                if (mhz >= 600u && mhz <= 3322u) {
+                    __atomic_store_n(&gGov.bgCapKhz, mhz * 1000u, __ATOMIC_RELEASE);
+                }
+            }
+            __atomic_store_n(&gGov.bgCapOn, 1u, __ATOMIC_RELEASE);
+        } else if (strcmp(p, "off") == 0 || strcmp(p, "0") == 0) {
+            __atomic_store_n(&gGov.bgCapOn, 0u, __ATOMIC_RELEASE);
+        } else if (strcmp(p, "1") == 0) {
+            __atomic_store_n(&gGov.bgCapOn, 1u, __ATOMIC_RELEASE);
+        } else if (strcmp(p, "ut on") == 0 || strcmp(p, "ut 1") == 0) {
+            __atomic_store_n(&gGov.bgCapIncludeUt, 1u, __ATOMIC_RELEASE);
+        } else if (strcmp(p, "ut off") == 0 || strcmp(p, "ut 0") == 0) {
+            __atomic_store_n(&gGov.bgCapIncludeUt, 0u, __ATOMIC_RELEASE);
+        }
+        uint32_t ampMode = 0u, ampReady = 0u, ampP = 0xffu;
+        opd2515_sched_get_amp_status(&ampMode, &ampReady, &ampP);
+        sm8845_usbcon_printf(
+            "\r\n[freq] bgcap=%u(active=%u,cap=%uMHz,ut=%u,ticks=%u) qmask=0x%x/0x%x amp=%u(ready=%u,p=%u)\r\n",
+            __atomic_load_n(&gGov.bgCapOn, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gGov.bgCapActive, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gGov.bgCapKhz, __ATOMIC_ACQUIRE) / 1000u,
+            __atomic_load_n(&gGov.bgCapIncludeUt, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gGov.bgCapTicks, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gGov.lastQosMask[0], __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gGov.lastQosMask[1], __ATOMIC_ACQUIRE),
+            ampMode, ampReady, ampP);
+        return 1;
+    }
     if (strncmp(line, "bench ", 6) == 0) {
         const char *arg = line + 6;
         if (strncmp(arg, "begin ", 6) == 0) {
@@ -2162,8 +2324,13 @@ extern "C" void opd2515_thermal_power_init(void) {
     if (sInit) return;
     sInit = true;
     gScmi.lock = IOLockAlloc();
+    gDdr.voteLock = IOLockAlloc();
     gGov.turboOn = 1u; // Ready when user hot-toggles `freq gov on` (governor itself defaults OFF at boot!)
     gGov.ntcShellOn = 1u; // Wave 3B T3.1: prefer physical board/OLED NTCs by default (never clobbered by govInitDomains)
+    gGov.bgCapOn = 1u;    // Wave 4B T4.3: cap Perf (d0) during pure BG QoS work (hot-toggle `freq bgcap off|on`)
+    gGov.bgCapKhz = BgCapConfig{}.capKhz;
+    gGov.bgCapIncludeUt = 0u;
+    gGov.bgCapSt.init();
     gGov.shellGear = -1;
     gGov.peakDieDeciC = kTsensInvalidDeciC;
     gGov.lastShellDeciC = kTsensInvalidDeciC;

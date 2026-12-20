@@ -1,0 +1,198 @@
+# Wave 4B (docs/34 T4.3): Enable __ARM_AMP__ + XNU Edge Scheduler stratification for OPD2515
+# (6x Perf cpu0..5 @ 3.32 GHz as E-cluster pset 0 + 2x Prime cpu6..7 @ 3.80 GHz as P-cluster pset 1).
+#
+# Safety & invariants:
+# - Keeps HAS_CLUSTER strictly undefined (SM8845 Aff1=0..5/Aff2=0..1 uses phys_cluster_id from cluster_type).
+# - Preserves CONFIG_SCHED_CLUTCH + arm64-ui-critical-tg-ageout + 0025-connectivity-tg-isolation.
+# - Without Apple CLPC, stock sched_edge pins all buckets to boot_pset (E) with E->P=no_spill, starving Prime.
+#   We gate AMP preference behind opd2515_amp_ready (released only after sched_edge_cpu_init_completed() pushes
+#   the full Edge matrix), keeping early boot 100% identical to stock.
+# - Default policy (opd2515_amp_mode=1):
+#   * FG (USER_INTERACTIVE), IN (USER_INITIATED), and non-system FIXPRI -> P-cluster (cpu6..7, Prime 3.80 GHz)
+#     with stock P->E weighted_spill (saturates all 8 cores on multi-thread workloads).
+#   * DF (DEFAULT), UT, BG, tg_background (id=1), and tg_system FIXPRI (kernel_task, id=0) -> E-cluster (cpu0..5)
+#     so lit-idle daemons and 120 Hz Metal stay power-efficient on Perf while E->P allows weighted_spill for
+#     FIXPRI..DF (full 8-core DF scaling) and strictly enforces no_spill for UT/BG (0% Prime wakeup on BG).
+# - Instant boot-arg rollback: opd2515_amp_mode=0 sets P<->E free_spill and routes all buckets to boot_pset.
+# - Exports lock-free opd2515_cluster_qos_mask() and opd2515_sched_get_amp_status() for Opd2515ThermalPower.
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -17,6 +17,7 @@
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
++#define __ARM_AMP__               1
+ 
+ /* Native ARMv8.1+ targets select PAN explicitly; the original A53 target has none. */
+ #if defined(XNU_NATIVE_PAN) && XNU_NATIVE_PAN
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1471,10 +1471,39 @@
+  * preference stored at the clutch_bucket_group.
+  */
+ 
++static uint32_t opd2515_amp_mode = 1;
++static pset_id_t opd2515_p_pset_id = PSET_ID_INVALID;
++static _Atomic bool opd2515_amp_ready = false;
++
+ static pset_id_t
+ sched_edge_clutch_bucket_group_preferred_pset(sched_clutch_bucket_group_t clutch_bucket_group)
+ {
+-	return os_atomic_load(&clutch_bucket_group->scbg_preferred_pset, relaxed);
++	if (opd2515_amp_mode != 0 && os_atomic_load(&opd2515_amp_ready, acquire)) {
++		const sched_bucket_t bucket = clutch_bucket_group->scbg_bucket;
++		struct thread_group *tg = (clutch_bucket_group->scbg_clutch != NULL)
++		    ? clutch_bucket_group->scbg_clutch->sc_tg : NULL;
++		const uint64_t tg_id = (tg != NULL) ? thread_group_get_id(tg) : 0;
++		/*
++		 * Keep DF/UT/BG buckets, tg_background (id=1), and tg_system FIXPRI
++		 * (kernel_task workers, id=0) on E-cluster so lit-idle daemons, 120 Hz
++		 * Metal DF frames, and BG tasks do not wake Prime cores. Route FG (UI),
++		 * IN (User-Initiated), and user FIXPRI to Prime (3.80 GHz).
++		 */
++		if (bucket >= TH_BUCKET_SHARE_DF || tg_id == 1 ||
++		    (bucket == TH_BUCKET_FIXPRI && tg_id == 0)) {
++			return sched_boot_pset->pset_id;
++		}
++		if (opd2515_p_pset_id != PSET_ID_INVALID &&
++		    os_atomic_load(&pset_array[opd2515_p_pset_id], acquire) != PROCESSOR_SET_NULL) {
++			return opd2515_p_pset_id;
++		}
++		return sched_boot_pset->pset_id;
++	}
++	pset_id_t pset_id = os_atomic_load(&clutch_bucket_group->scbg_preferred_pset, relaxed);
++	if (__improbable(os_atomic_load(&pset_array[pset_id], acquire) == PROCESSOR_SET_NULL)) {
++		return sched_boot_pset->pset_id;
++	}
++	return pset_id;
+ }
+ 
+ static pset_id_t
+@@ -4368,6 +4396,9 @@ sched_edge_init(void)
+ 	if (!PE_parse_boot_argn("sched_clutch_bucket_group_interactive_pri", &sched_clutch_bucket_group_interactive_pri, sizeof(sched_clutch_bucket_group_interactive_pri))) {
+ 		sched_clutch_bucket_group_interactive_pri = SCHED_CLUTCH_BUCKET_GROUP_INTERACTIVE_PRI_DEFAULT;
+ 	}
++	if (!PE_parse_boot_argn("opd2515_amp_mode", &opd2515_amp_mode, sizeof(opd2515_amp_mode))) {
++		opd2515_amp_mode = 1;
++	}
+ 	sched_timeshare_init();
+ 	sched_clutch_tunables_init();
+ 	assert3s(sched_num_psets, >, 0);
+@@ -6481,6 +6512,9 @@ sched_edge_cpu_init_completed(void)
+ 	/* Now that all cores have registered, compute bitmaps for different core types */
+ 	for (int pset_id = 0; pset_id < sched_num_psets; pset_id++) {
+ 		processor_set_t pset = pset_for_id(pset_id);
++		if (opd2515_p_pset_id == PSET_ID_INVALID && pset->pset_type == PSET_AMP_P) {
++			opd2515_p_pset_id = (pset_id_t)pset_id;
++		}
+ 		if (sched_edge_stir_the_pot_core_type_is_desired(pset)) {
+ 			os_atomic_or(&sched_edge_p_core_map, pset->cpu_bitmask, relaxed);
+ 		} else {
+@@ -6498,6 +6532,11 @@ sched_edge_cpu_init_completed(void)
+ 	edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = weighted_spill;
+ 	/* E -> P */
+ 	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = no_spill;
++	if (opd2515_amp_mode == 0) {
++		/* Boot-arg rollback: symmetric free-spill across all 8 cores */
++		edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = free_spill;
++		edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = free_spill;
++	}
+ #if HAS_MCORE
+ 	/* M -> M */
+ 	edge_config_defaults[PSET_AMP_M][PSET_AMP_M] = free_spill;
+@@ -6562,6 +6601,11 @@ sched_edge_cpu_init_completed(void)
+ 			for (sched_bucket_t bucket = 0; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
+ 				/* Set tunables for an edge based on the pset types at either ends of it */
+ 				sched_clutch_edge edge_config = edge_config_defaults[src_pset->pset_type][dst_pset->pset_type];
++				if (opd2515_amp_mode != 0 &&
++				    src_pset->pset_type == PSET_AMP_E && dst_pset->pset_type == PSET_AMP_P &&
++				    bucket <= TH_BUCKET_SHARE_DF) {
++					edge_config = weighted_spill;
++				}
+ #if HAS_MCORE && CONFIG_SCHED_PERF_ISLANDS
+ 				if ((src_pset->pset_type == PSET_AMP_M) && (dst_pset->pset_type == PSET_AMP_M)) {
+ 					if (bucket == TH_BUCKET_SHARE_BG) {
+@@ -6598,7 +6642,14 @@ sched_edge_cpu_init_completed(void)
+ #if DEVELOPMENT || DEBUG
+ 	assert(sched_edge_config_verify());
+ #endif /* DEVELOPMENT || DEBUG */
++	if (opd2515_amp_mode != 0 && opd2515_p_pset_id != PSET_ID_INVALID) {
++		os_atomic_store(&opd2515_amp_ready, true, release);
++	}
+ 	splx(s);
++	printf("[sched_edge] OPD2515 AMP init: mode=%u ready=%u E=pset%u P=pset%u\n",
++	    opd2515_amp_mode,
++	    os_atomic_load(&opd2515_amp_ready, relaxed) ? 1u : 0u,
++	    (unsigned)sched_boot_pset->pset_id, (unsigned)opd2515_p_pset_id);
+ }
+ 
+ static bool
+@@ -6781,6 +6832,66 @@ sched_edge_qos_max_parallelism(int qos, uint64_t options)
+ 	}
+ }
+ 
++/*
++ * OPD2515 Wave 4B (T4.3) governor helpers: lock-free inspection of AMP state and
++ * active/queued QoS workload classes on each cluster without exposing private structs.
++ *
++ * Returned bitmask from opd2515_cluster_qos_mask(cluster_id):
++ *   bit 0 (0x01): at least one CPU in cluster running PERFCONTROL_CLASS_BACKGROUND (4)
++ *   bit 1 (0x02): at least one CPU in cluster running PERFCONTROL_CLASS_UTILITY (5)
++ *   bit 2 (0x04): any non-IDLE/non-BG/non-UT thread running on another CPU in cluster
++ *                 (skipping the caller CPU when executing a kernel governor thread)
++ *                 OR queued in FIXPRI..DF / RT runq on that cluster.
++ */
++void opd2515_sched_get_amp_status(uint32_t *mode, uint32_t *ready, uint32_t *p_pset);
++void
++opd2515_sched_get_amp_status(uint32_t *mode, uint32_t *ready, uint32_t *p_pset)
++{
++	if (mode)   *mode   = opd2515_amp_mode;
++	if (ready)  *ready  = os_atomic_load(&opd2515_amp_ready, acquire) ? 1u : 0u;
++	if (p_pset) *p_pset = (opd2515_p_pset_id != PSET_ID_INVALID) ? (uint32_t)opd2515_p_pset_id : 0xffu;
++}
++
++uint32_t opd2515_cluster_qos_mask(int cluster_id);
++uint32_t
++opd2515_cluster_qos_mask(int cluster_id)
++{
++	if (cluster_id < 0 || cluster_id >= MAX_PSETS) {
++		return 0;
++	}
++	processor_set_t pset = os_atomic_load(&pset_array[cluster_id], acquire);
++	if (pset == PROCESSOR_SET_NULL) {
++		return 0;
++	}
++	uint32_t mask = 0;
++	disable_preemption();
++	const int self_cpu = current_processor()->cpu_id;
++	for (int cpu = pset->cpu_set_low; cpu <= pset->cpu_set_hi; cpu++) {
++		processor_t p = cpu_to_processor(cpu);
++		if (p == PROCESSOR_NULL || p->processor_set != pset) {
++			continue;
++		}
++		const perfcontrol_class_t cls = p->current_perfctl_class;
++		if (cpu == self_cpu && cls == PERFCONTROL_CLASS_KERNEL) {
++			continue;
++		}
++		if (cls == PERFCONTROL_CLASS_IDLE || cls == 0) {
++			continue;
++		} else if (cls == PERFCONTROL_CLASS_BACKGROUND) {
++			mask |= 0x01u;
++		} else if (cls == PERFCONTROL_CLASS_UTILITY) {
++			mask |= 0x02u;
++		} else {
++			mask |= 0x04u;
++		}
++	}
++	enable_preemption();
++	if (os_atomic_load(&pset->pset_clutch_root.scr_cumulative_run_count[TH_BUCKET_SHARE_DF], relaxed) > 0 ||
++	    rt_runq_count(pset) > 0) {
++		mask |= 0x04u;
++	}
++	return mask;
++}
+ 
+ #endif /* CONFIG_SCHED_EDGE */
+ 

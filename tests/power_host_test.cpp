@@ -616,6 +616,19 @@ static void testWave1CpuOnlyDdrAuto() {
     }
     assert(dualUp == 16500000u);
 
+    // 7b. Wave 4B P0 UFS DMA read interconnect guard: ufsActive=true triggers 0-tick upshift
+    //     even when CPU is idle and GPU/UI are active, then cleanly decays back to 4.8G after 40 ticks (480 ms)!
+    DdrAutoState stUfs = { 0, 0u, 0u };
+    assert(ddrAutoStepCpuOnly(cfg, stUfs, 50u, 0u, 80u, 70u, true, true) == 16500000u);
+    stUfs.state = 1;
+    // Sustained UFS activity holds state=1 with downStreak=0
+    assert(ddrAutoStepCpuOnly(cfg, stUfs, 50u, 0u, 80u, 70u, true, true) == 0u && stUfs.downStreak == 0u);
+    // Once UFS burst stops, decays back to 4.8 GB/s in exactly downStreakTicks (40 ticks = 480 ms)
+    for (uint32_t i = 0; i + 1u < cfg.downStreakTicks; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, stUfs, 50u, 0u, 80u, 0u, false, false) == 0u);
+    }
+    assert(ddrAutoStepCpuOnly(cfg, stUfs, 50u, 0u, 80u, 0u, false, false) == 4800000u);
+
     // 8. State sync after redundant auto=1 or manual 16.5G vote prevents permanent 16.5G pinning
     DdrAutoState stSync = { -1, 0u, 0u };
     ddrAutoSyncState(cfg, stSync, 16500000u);
@@ -829,6 +842,44 @@ static void testWave3BGen8BwDcvs() {
     assert(gxCap == 17u && bwIdx == 10u && st.capEntries == 0u);
 }
 
+static void testWave4BBgCapPolicy() {
+    BgCapConfig cfg = {};
+    BgCapState st = {};
+    st.init();
+
+    // 1. Pure BG on Perf cluster requires enterTicks=2 consecutive ticks (24 ms)
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, false) == 0u && !st.active);
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, false) == cfg.capKhz && st.active && st.capTicks == 1u);
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, false) == cfg.capKhz && st.capTicks == 2u);
+
+    // 2. Instant 0-tick release when ANY FG/IN/DF/RT/other-KERNEL work arrives (even alongside BG)
+    assert(bgCapStep(cfg, st, kQosMaskBg | kQosMaskFg, true, false) == 0u && !st.active);
+    // Re-enter cleanly once FG clears
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, false) == 0u && !st.active);
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, false) == cfg.capKhz && st.active);
+
+    // 3. Instant 0-tick release on uiActive (touch / HID / 120 Hz fast-swap)
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, true) == 0u && !st.active);
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, false) == 0u && !st.active);
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, false) == cfg.capKhz && st.active);
+
+    // 4. Default includeUtility=false releases immediately on UTILITY; includeUtility=true caps UT
+    assert(bgCapStep(cfg, st, kQosMaskBg | kQosMaskUt, true, false) == 0u && !st.active);
+    cfg.includeUtility = true;
+    assert(bgCapStep(cfg, st, kQosMaskUt, true, false) == 0u && !st.active);
+    assert(bgCapStep(cfg, st, kQosMaskUt, true, false) == cfg.capKhz && st.active);
+    cfg.includeUtility = false;
+
+    // 5. Idle decay clears cap cleanly after idleExitTicks=2 ticks (24 ms)
+    assert(bgCapStep(cfg, st, 0u, true, false) == cfg.capKhz && st.active);
+    assert(bgCapStep(cfg, st, 0u, true, false) == 0u && !st.active);
+
+    // 6. Hot-toggle off (`freq bgcap off`) releases immediately
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, false) == 0u);
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, false) == cfg.capKhz && st.active);
+    assert(bgCapStep(cfg, st, kQosMaskBg, false, false) == 0u && !st.active);
+}
+
 int main() {
     ScmiPerfLevel opp[4] = {};
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;
@@ -849,6 +900,7 @@ int main() {
     testWave3BAdc5Gen3Ntc();
     testWave3BAlorLlccEncoding();
     testWave3BGen8BwDcvs();
-    std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
+    testWave4BBgCapPolicy();
+    std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + Wave4B AMP/BgCap + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
     return 0;
 }

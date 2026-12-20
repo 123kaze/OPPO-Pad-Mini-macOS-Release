@@ -106,7 +106,7 @@ kernel_args = [
   "cpus=8",
   "smp=1",
   "armcpu-self-ipi=1",
-  "armcpu-diagnostics=1",
+  "armcpu-edge=1",
   "debug=0x14e",
   "kt_fixed_zones=120",
   "-no_slto_panic",

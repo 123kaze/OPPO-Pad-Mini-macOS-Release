@@ -129,12 +129,30 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "native_rosv_volgroup_excluded_proc",
                 "native_owner_macos_materialize_library_apple",
             ],
+            "0033-opd2515-arm64-amp-edge-scheduler.patch": [
+                "#define __ARM_AMP__",
+                "opd2515_amp_mode",
+                "opd2515_amp_ready",
+                "opd2515_cluster_qos_mask",
+                "opd2515_sched_get_amp_status",
+            ],
+            "0034-opd2515-ufs-ddr-qos-guard.patch": [
+                "sm8845_ufs_get_io_ops",
+                "sm8845_ufs_get_inflight",
+                "sm8845_ufs_set_io_boost_hook",
+                "g_ufs_read_active",
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")
             text = (XNU_DIR / name).read_text(encoding="utf-8")
             for needle in needles:
                 self.assertIn(needle, text, f"Expected invariant {needle!r} missing in {name}")
+        # SM8845 Aff1=0..5/Aff2=0..1 MUST NOT define HAS_CLUSTER (breaks phys_cluster_id assert).
+        amp_patch = (XNU_DIR / "0033-opd2515-arm64-amp-edge-scheduler.patch").read_text(encoding="utf-8")
+        self.assertNotIn("#define HAS_CLUSTER", amp_patch, "0033 must never define HAS_CLUSTER on SM8845")
+        board_toml = (BOARD_DIR / "board.toml").read_text(encoding="utf-8")
+        self.assertIn('"armcpu-edge=1"', board_toml, "board.toml must pass armcpu-edge=1 for sched_edge_cpu_init_completed")
 
     def test_upstream_p0_patches_do_not_overlap_each_other(self) -> None:
         touched: dict[str, list[str]] = {}

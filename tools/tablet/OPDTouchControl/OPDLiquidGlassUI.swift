@@ -581,6 +581,9 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var hudController: OPDGlassHUDController?
     private var panelController: OPDGlassPanelController?
     private var mainWindowController: OPDMainWindowController?
+    private var onboardingController: OPDOnboardingWindowController?
+    private var mainWindowVisible = false
+    private var onboardingWindowVisible = false
     private var transitionController: OPDRotationTransitionController?
     private var windowAdapter: OPDRotationWindowAdapter?
     private var lockKeyMonitor: Any?
@@ -649,8 +652,26 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         windowAdapter = adapter
         mainWindowController = OPDMainWindowController(store: store, kbd: kbd, telemetry: telemetry) { [weak self] vis in
             self?.telemetry.setMainWindowVisible(vis)
-            self?.updateActivationPolicy(windowVisible: vis)
+            self?.mainWindowVisible = vis
+            self?.reconcileActivationPolicy()
         }
+        onboardingController = OPDOnboardingWindowController(
+            store: store,
+            kbd: kbd,
+            telemetry: telemetry,
+            onVisibilityChanged: { [weak self] vis in
+                self?.onboardingWindowVisible = vis
+                self?.reconcileActivationPolicy()
+            },
+            onCompleted: { [weak self] launchOPDMark in
+                guard let self, !launchOPDMark else { return }
+                self.hudController?.show(content: OPDHUDContent(
+                    icon: "sparkles",
+                    title: "欢迎使用 macOS 27.3",
+                    subtitle: "OPPO Pad 控制中心已在顶部菜单栏就绪"
+                ))
+            }
+        )
         adapter.localMainWindowProvider = { [weak self] in self?.mainWindowController?.currentWindow }
         store.onAutoResizeWindowChanged = { [weak adapter] enabled in
             adapter?.isEnabled = enabled
@@ -800,6 +821,20 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 self?.store.autoResizeWindowOnRotation = on
             }
         }
+        dnc.addObserver(forName: Notification.Name("org.unixnu.opdtouch.OpenOnboarding"), object: nil, queue: .main) { [weak self] note in
+            let raw = note.object as? String
+            let step = OPDOnboardingLaunchPolicy.parseStepArgument(raw)
+            let includeAll = (raw?.lowercased() == "all")
+            Task { @MainActor [weak self] in
+                self?.panelController?.hide()
+                self?.onboardingController?.present(initialStep: step, includeAllOptional: includeAll)
+            }
+        }
+        dnc.addObserver(forName: Notification.Name("org.unixnu.opdtouch.CloseOnboarding"), object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.onboardingController?.dismiss(markCompleted: true, launchOPDMark: false)
+            }
+        }
 
         store.start()
         adapter.start()
@@ -808,6 +843,16 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         telemetry.reconcilePolling()
         syncControlWidgets()
         updateKeyboardStatusItem()
+
+        if OPDOnboardingWindowController.shouldAutoPresentNow(isLoginWindow: Self.isLoginWindowSession) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    guard OPDOnboardingWindowController.shouldAutoPresentNow(isLoginWindow: Self.isLoginWindowSession) else { return }
+                    self.onboardingController?.present()
+                }
+            }
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -861,9 +906,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         store.stop()
     }
 
-    private func updateActivationPolicy(windowVisible: Bool) {
-        NSApp.setActivationPolicy(windowVisible ? .regular : .accessory)
-        if windowVisible {
+    private func reconcileActivationPolicy() {
+        let anyVisible = mainWindowVisible || onboardingWindowVisible
+        NSApp.setActivationPolicy(anyVisible ? .regular : .accessory)
+        if anyVisible {
             NSApp.activate(ignoringOtherApps: true)
         }
     }
@@ -991,6 +1037,17 @@ struct OPDTouchControlMain {
         if args.count >= 2 && args[1] == "--open-window" {
             let sec = args.count >= 3 ? args[2] : "overview"
             OPDTouchBridge.postRemoteCommand("org.unixnu.opdtouch.OpenWindow", object: sec); return
+        }
+        if args.count >= 2 && args[1] == "--onboarding" {
+            let step = args.count >= 3 ? args[2] : nil
+            OPDTouchBridge.postRemoteCommand("org.unixnu.opdtouch.OpenOnboarding", object: step); return
+        }
+        if args.count >= 2 && args[1] == "--close-onboarding" {
+            OPDTouchBridge.postRemoteCommand("org.unixnu.opdtouch.CloseOnboarding", object: nil); return
+        }
+        if args.count >= 2 && args[1] == "--reset-onboarding" {
+            UserDefaults.standard.removeObject(forKey: OPDOnboardingLaunchPolicy.completedVersionKey)
+            return
         }
         if args.count >= 3 && args[1] == "--set-rotation" {
             OPDTouchBridge.postRemoteCommand("org.unixnu.opdtouch.SetRotation", object: args[2]); return

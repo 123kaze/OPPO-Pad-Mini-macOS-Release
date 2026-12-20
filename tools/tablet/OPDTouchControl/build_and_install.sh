@@ -61,6 +61,11 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/Keyboard/OPDMultiTouchKeyView.swift" \
   "$SCRIPT_DIR/Keyboard/OPDKeyboardPanel.swift" \
   "$SCRIPT_DIR/Keyboard/OPDFocusMonitor.swift" \
+  "$SCRIPT_DIR/Onboarding/OPDOnboardingCore.swift" \
+  "$SCRIPT_DIR/Onboarding/OPDOnboardingEnvironmentProbe.swift" \
+  "$SCRIPT_DIR/Onboarding/OPDOnboardingAnimations.swift" \
+  "$SCRIPT_DIR/Onboarding/OPDOnboardingViews.swift" \
+  "$SCRIPT_DIR/Onboarding/OPDOnboardingWindowController.swift" \
   "$OUT_DIR/OPDHidBridge.o" \
   "$OUT_DIR/OPDTelemetryBridge.o" \
   -framework AppKit -framework SwiftUI -framework Combine -framework Charts -framework QuartzCore \

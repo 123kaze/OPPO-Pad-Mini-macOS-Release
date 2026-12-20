@@ -416,6 +416,16 @@ struct OPDPowerSystemSettingsView: View {
                 .padding(.vertical, 4)
             }
 
+            Section("初次使用引导") {
+                HStack {
+                    Label("OPPO Pad 随行生态引导", systemImage: "sparkles")
+                    Spacer()
+                    Button("重新体验…") {
+                        OPDTouchBridge.postRemoteCommand("org.unixnu.opdtouch.OpenOnboarding", object: nil)
+                    }
+                }
+            }
+
             Section("双系统重启") {
                 HStack(spacing: 12) {
                     Button {

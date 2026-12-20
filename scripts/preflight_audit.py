@@ -690,6 +690,11 @@ def gate_c_host_unit_test(
     if swift_interact.is_file() and swift_interact_test.is_file():
         jobs.append(lambda: _run_swift("interaction_core_swift_test", [swift_interact, swift_interact_test]))
 
+    swift_onboard = ROOT / "tools/tablet/OPDTouchControl/Onboarding/OPDOnboardingCore.swift"
+    swift_onboard_test = ROOT / "tests/onboarding_core_swift_test.swift"
+    if swift_onboard.is_file() and swift_onboard_test.is_file():
+        jobs.append(lambda: _run_swift("onboarding_core_swift_test", [swift_onboard, swift_onboard_test]))
+
     swift_ui_srcs = [
         kbd_dir / "OPDKeyboardEngine.swift",
         kbd_dir / "OPDKeyboardIPC.swift",

@@ -134,7 +134,7 @@ zstd -dc releases/companion/opd-hw-check.tar.zst | tar -xf - -C /tmp/
 ~/bin/opd-hw-check --doctor
 ```
 
-> 已有 `v0.1.0`–`v0.2.4` 环境的用户请直接查阅 **[安全升级至 v0.2.5 完整指南](UPGRADE_GUIDE.md)**（无需重建根盘或清空数据）。
+> 已有 `v0.1.0`–`v0.2.5` 环境的用户请直接查阅 **[安全升级至 v0.3.0 完整指南](UPGRADE_GUIDE.md)**（无需重建根盘或清空数据）。
 
 ---
 

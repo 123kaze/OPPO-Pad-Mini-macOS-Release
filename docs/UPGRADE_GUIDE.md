@@ -1,32 +1,32 @@
-# 从 v0.1.0–v0.2.4 安全升级至 v0.2.5 完整指南
+# 从 v0.1.0–v0.2.5 安全升级至 v0.3.0 完整指南
 
 > **好消息：这是一次 100% 无损平滑升级！**  
-> 本次 `v0.2.5` 的 `kernel.macho.vroot`（`51a95d311f3d`）、`scratch-data.img`（`adc71c25f5f3`）与 `UniXNU.efi`（`765ef1b57ee5`）与所有旧版（`v0.1.0`–`v0.2.4`）**逐字节一致**。你**不需要**重建 `16.395 GiB` macOS 根盘，**不需要**清空 `306 GiB` 个人数据卷，也**不需要**重提外置固件或改写 `BOOTENTRIES` / GPT / `sde88`。  
-> 如果你当前已是 **`v0.2.4`**，所有伴侣套件（`OPDTouchControl.app`、`OPDUnlock-kit`、`opd-hw-check`、`OPDPenBridge-kit`、`OPDInputMethod.app`）、`DarwinBoot.efi`、`unixnu.toml` `args`、`kernel.macho.gpuaddon` 与 `kernel.macho.trustcache` **全部无需改动**，只需更新启动镜像 / ESP 内的内核即可；如果你是从 **`v0.2.3` 及更早版本**跨版升级，请使用 `scripts/prepare_esp_upgrade.py` 完整替换 `kernel-<slot>.macho` 的**全部 5 个组件**，进桌面后按需更新新版 `OPDTouchControl.app` 并安装 `opd-colorspace`。
+> 本次 `v0.3.0` 的 `kernel.macho.vroot`（`51a95d311f3d`）、`scratch-data.img`（`adc71c25f5f3`）与 `UniXNU.efi`（`765ef1b57ee5`）与所有旧版（`v0.1.0`–`v0.2.5`）**逐字节一致**。你**不需要**重建 `16.395 GiB` macOS 根盘，**不需要**清空 `306 GiB` 个人数据卷，也**不需要**重提外置固件或改写 `BOOTENTRIES` / GPT / `sde88`。  
+> **但请特别注意（`v0.3.0` 重要变化）**：本次版本同时升级了 **`DarwinBoot.efi`**（每机独立硬件身份与 Apple ID）、**全部 5 个内核/GPU 组件**（新版 `kernel.macho` / `.adt` / `.gpuaddon` / `.trustcache`）以及 **`unixnu.toml` `args`**（新增 `armcpu-edge=1`、`gpuprobe=215`，并移除旧 `vmm-hide=` 以启用内核 16 进程 `PE_builtin_boot_args`）。脱线双系统用户升级时，请务必按下方步骤 B.3–B.4 使用 `scripts/prepare_esp_upgrade.py --existing-toml` 同步更新全部 5 个内核组件、**`DarwinBoot.efi`** 与 **`unixnu.toml`**！
 
 ---
 
-## 一、升级兼容性对照表（`v0.1.0`–`v0.2.4` → `v0.2.5`）
+## 一、升级兼容性对照表（`v0.1.0`–`v0.2.5` → `v0.3.0`）
 
-| 组件 | 从 `v0.2.4` 升级 | 从 `v0.2.2`/`v0.2.3` 升级 | 从 `v0.1.0`–`v0.2.1` 升级 | 说明 |
+| 组件 | 从 `v0.2.5` 升级 | 从 `v0.2.2`–`v0.2.4` 升级 | 从 `v0.1.0`–`v0.2.1` 升级 | 说明 |
 |---|:-:|:-:|:-:|---|
-| `16.395 GiB SHNGROOT v2` 系统根盘 | **无需改动** | **无需改动** | **无需改动** | `kernel.macho.vroot` SHA-256 与前版完全一致 |
+| `16.395 GiB SHNGROOT v2` 系统根盘 | **无需改动** | **无需改动** | **无需改动** | `kernel.macho.vroot` SHA-256（`51a95d31…`）与所有旧版完全一致 |
 | `306 GiB SHNGDATA` 持久化数据卷 | **无需改动** | **无需改动** | **无需改动** | **严禁**在升级时运行 `boot_macos.sh --init-data`（会清空 macOS 数据卷！） |
 | 本机外置固件（`vpu40_1v.mbn` / `sensors_registry.bin`） | **无需改动** | **无需改动** | **无需改动** | `/Users/macos/Library/Firmware/` 原样保留即可 |
 | `UniXNU.efi` / `BOOTENTRIES` / `sde88` / GPT | **无需改动** | **无需改动** | **无需改动** | 引导器本体与引导菜单 0 字节变化，无需碰任何底层分区 |
-| `DarwinBoot.efi`（脱线双系统） | **无需改动** | **无需改动** | **强烈建议更新** | 与 `v0.2.2`–`v0.2.4` 逐字节一致（`51,200 B`，SHA-256 `b2a49511…`）；从 `v0.2.1` 及更早升级请同步替换 |
-| **启动镜像 / ESP 全部 5 个内核组件** | **必须更新** | **必须更新** | **必须更新** | `v0.2.5` 更新 `kernel.macho`（`8c9cf343…`）与 `.adt`（`3cf90eba…`）；`.gpuaddon`（`a5fa7ec0…`）与 `.trustcache`（`f5b49742…`）与 `v0.2.4` 一致。新增原生 OLED 亮度滑块（#8）、息屏 DSI ULPS 真休眠 + 电源键秒醒/3 s 锁屏过渡修复（#9）、第三方 USB-PD PPS 双电荷泵直充 + Fixed 9V/12V 回退（#14） |
-| `unixnu.toml` 启动参数 `args` | **无需改动** | **无需改动** | `v0.1.0` 需更新 | `v0.2.0–v0.2.4 → v0.2.5` 逐字节一致；`v0.1.0 → v0.2.5` 移除 `diag=1` 并新增 `opd-fastchg=61` |
-| `OPDTouchControl.app` | **无需改动** | **推荐更新** | **强烈建议更新** | 与 `v0.2.4` 逐字节一致（含黑匣子日志记录与脱敏诊断导出，签名 `NCZGHKR266`） |
-| `opd-colorspace`（Display P3 守护进程） | **已装则无需改动** | **强烈建议安装** | **强烈建议安装** | 仓库内置 `tools/tablet/install-opd-colorspace.sh`：冷开机自动绑定 `Display P3.icc`，消除 `WindowServer` `ColorSync/pow()` 软解空转 |
-| `OPDUnlock-kit.tar.zst`（锁屏插件） | **无需改动** | **无需改动** | **建议更新** | 与 `v0.2.2`–`v0.2.4` 逐字节一致 |
-| `OPDInputMethod.app.tar.zst`（GitHub Release） | **无需改动** | **无需改动**（`v0.2.2` 可按需更新） | **可选安装** | 与 `v0.2.3`/`v0.2.4` 逐字节一致（`39.1 MiB`，仅托管在 GitHub Release Assets） |
-| `opd-hw-check`（CLI） | **无需改动** | **无需改动** | `v0.1.0` 建议安装 | 与 `v0.2.0–v0.2.4` 逐字节一致 |
-| `OPDPenBridge-kit.tar.zst` | **无需改动** | **无需改动** | **可选安装** | 仅 `OPPO Pencil 3` 用户需要；与 `v0.2.1–v0.2.4` 逐字节一致 |
+| **`DarwinBoot.efi`（脱线双系统）** | **必须更新** | **必须更新** | **必须更新** | `v0.3.0` 升级至 **`60,928 B`**（SHA-256 `5f0c2ef9…`）：自动派生并持久化每机独立 ECID / 序列号 / MLB / `ROM` / `mac-address-wifi0`（`EFI\UniXNU\IDENTITY.BIN`），是 Apple ID / iCloud 登录的必需前提 |
+| **启动镜像 / ESP 全部 5 个内核组件** | **必须更新** | **必须更新** | **必须更新** | `v0.3.0` 全部更新 `kernel.macho`（`34737e2c…`）、`.adt`（`63797d4e…`）、`.gpuaddon`（`3f713bee…`）与 `.trustcache`（`f22fe6ab…`）：新增 Apple ID / App Store 登录（#16）、Wave 1–4B（Mesa `ir3` 7×/12×、4 槽并发 `MTLCodeGen` + 沙盒缓存、CPUSS/GPU LLCC v6、ARM64 AMP Edge 调度、物理 NTC 温控、UFS DDR QoS 护栏、Wi-Fi STA PS）、以及 `VtParavirt` 4 MiB / Iris 4 码率控帧 + `MTLViewport` 深度钳位（#15 + `AdrenoMetal#1`） |
+| **`unixnu.toml` 启动参数 `args`** | **必须更新** | **必须更新** | **必须更新** | 新增 `armcpu-edge=1`、`gpuprobe=7 → 215`、**移除旧短版 `vmm-hide=`**（避免覆盖内核 16 进程 `PE_builtin_boot_args` 导致 Apple ID 登录失败）；`prepare_esp_upgrade.py --existing-toml` 会自动精准更新 |
+| `OPDTouchControl.app` | **推荐更新** | **推荐更新** | **强烈建议更新** | `v0.3.0`（`873,902 B`，签名 `NCZGHKR266`）：虚拟键盘音频引擎改为按需启停，彻底消除空载 `coreaudiod` 驻留与 ADSP 功耗 |
+| `opd-colorspace`（Display P3 守护进程） | **已装则无需改动** | **已装则无需改动 / 建议安装** | **强烈建议安装** | 仓库内置 `tools/tablet/install-opd-colorspace.sh`：冷开机自动绑定 `Display P3.icc`，消除 `WindowServer` `ColorSync/pow()` 软解空转 |
+| `OPDUnlock-kit.tar.zst`（锁屏插件） | **无需改动** | **无需改动** | **建议更新** | 与 `v0.2.2`–`v0.2.5` 逐字节一致 |
+| `OPDInputMethod.app.tar.zst`（GitHub Release） | **无需改动** | **无需改动**（`v0.2.2` 可按需更新） | **可选安装** | 与 `v0.2.3`–`v0.2.5` 逐字节一致（`39.1 MiB`，仅托管在 GitHub Release Assets） |
+| `opd-hw-check`（CLI） | **无需改动** | **无需改动** | `v0.1.0` 建议安装 | 与 `v0.2.0`–`v0.2.5` 逐字节一致 |
+| `OPDPenBridge-kit.tar.zst` | **无需改动** | **无需改动** | **可选安装** | 仅 `OPPO Pencil 3` 用户需要；与 `v0.2.1`–`v0.2.5` 逐字节一致 |
 
 > **关键提醒（脱线双系统用户必看）**：
-> - 升级 `p17 unixnu_esp` 时，请同时替换 `EFI/UniXNU/Drivers/DarwinBoot.efi`（`prepare_esp_upgrade.py` 仅处理 5 个内核组件与 `unixnu.toml`，下方步骤 B.4 已包含替换命令）。
-> - 从 **`v0.1.0`** 跨版升级时，请务必保留 `--existing-toml` 以同步更新 `unixnu.toml` 的 `args`（从 `v0.2.0` / `v0.2.1` 升级时脚本会显示 `args` 无差异）。
+> - 升级 `p17 unixnu_esp` 时，**务必同时替换 `EFI/UniXNU/Drivers/DarwinBoot.efi` 并用 `prepare_esp_upgrade.py --existing-toml` 更新 `unixnu.toml`**（仅换内核而不移除旧 `unixnu.toml` 里的 `vmm-hide=` 会导致 Apple ID 16 进程隐藏列表被旧命令行覆盖，下方步骤 B.3–B.4 已包含完整命令）。
+> - 首次使用 `v0.3.0` `DarwinBoot.efi` 引导时，会自动在现有 `EFI\UniXNU\` 目录下生成 64 字节的 `IDENTITY.BIN`（不会覆盖已有文件，也不会触碰 `efisp`），之后每次重启均保持同一套本机独立硬件身份。
 > - **存量旧 Data 分区修复 `xcode-select --install` / `.pkg` 安装（Issue #4，含 `0030` 补丁的内核）**：因 SIP 开启时 `rootless.conf` 会阻止用户态替换 `/Library/Apple` 软链，包含 `0030` 的内核会在早期启动（`native_owner_macos_data_prepare`）中**自动、幂等地**将旧版 `/System/Volumes/Data/Library/Apple` 软链拆分为与新版 Data seed 一致的目录布局（`Extensions` / `LaunchAgents` / `LaunchDaemons` / `Receipts` 实体化为真实目录，总计约 `2.2 MiB`，避免 `kernelmanagerd` 因 `Extensions` 为软链报 `ENOTDIR`；`InstallerSandboxes` 为可写实体目录；其余大体积只读目录 `Library` / `usr` / `CoreServices` / `PrivateFrameworks` 仍保持软链指向只读模板）。升级进桌面后可执行 `bash tools/tablet/opd-materialize-library-apple.sh --check` 确认返回 `OK`（如需在关闭 SIP / 恢复环境下离线完整实体化副本，亦可运行 `sudo bash tools/tablet/opd-materialize-library-apple.sh`）。
 
 ---
@@ -41,7 +41,7 @@ git pull --ff-only origin main
 bash scripts/boot_macos.sh --decompress-only
 ```
 
-核对解压后 `releases/opd2515-macos-27.3-boot.img` 的 SHA-256 与 `releases/SHA256SUMS.txt` 一致（`e91f588ee411f6314adfd457d6eccf9b23b8711834d6954eaee1c7103406a1f0`）。
+核对解压后 `releases/opd2515-macos-27.3-boot.img` 的 SHA-256 与 `releases/SHA256SUMS.txt` 一致（`3c91e928a8d45eac5f6a10cfe3ebfb782bcb8b583c984b256605f784f4cf8b4a`）。
 
 ---
 
@@ -66,7 +66,7 @@ bash scripts/boot_macos.sh --decompress-only
 
 ### B.1 零写盘 RAM 试跑（强烈建议，30 秒验证兼容性）
 
-得益于 `UniXNU.efi` 的 RAMDisk 优先补丁，直接从 GBL Fastboot 执行 `bash scripts/boot_macos.sh` 即可在不修改 `p17 unixnu_esp` 的前提下试跑 `v0.2.5`：
+得益于 `UniXNU.efi` 的 RAMDisk 优先补丁，直接从 GBL Fastboot 执行 `bash scripts/boot_macos.sh` 即可在不修改 `p17 unixnu_esp` 的前提下试跑 `v0.3.0`：
 
 ```bash
 bash scripts/boot_macos.sh
@@ -110,7 +110,7 @@ python3 scripts/prepare_esp_upgrade.py releases/opd2515-macos-27.3-boot.img \
 脚本会：
 - 从新镜像解出 5 个内核组件并重命名为 `kernel-next.macho{,.adt,.vroot,.trustcache,.gpuaddon}`；
 - 生成 `esp-stage/next/Payloads/SHA256SUMS-next.txt`；
-- 生成 `esp-stage/next/unixnu.toml`，**仅修改 `id = "macos-next"` 的 `args`**，并在终端打印启动参数 diff（从 `v0.2.0` 升级时无 diff；从 `v0.1.0` 升级时预期 `removed: diag=1`、`added: opd-fastchg=61`），`macos-stable` 保持 100% 不变。
+- 生成 `esp-stage/next/unixnu.toml`，**仅修改 `id = "macos-next"` 的 `args`**，并在终端打印启动参数 diff（从 `v0.2.5` 升级时预期 `added: armcpu-edge=1, gpuprobe=215`、`removed: gpuprobe=7, vmm-hide=...`），`macos-stable` 保持 100% 不变。
 
 ### B.4 写入 `next` 槽位与 `DarwinBoot.efi` 并校验 SHA-256
 
@@ -136,7 +136,7 @@ adb shell su -c '
   mkdir -p "$DST/Drivers"
   cp /data/local/tmp/opd_next/DarwinBoot.efi "$DST/Drivers/DarwinBoot.efi.tmp"
   mv -f "$DST/Drivers/DarwinBoot.efi.tmp" "$DST/Drivers/DarwinBoot.efi"
-  echo "b2a49511b51f080c26dda32628b208265d3178e487d7ef9153bfdf5709dae45f  $DST/Drivers/DarwinBoot.efi" | sha256sum -c -
+  echo "5f0c2ef968cb5da36d1df37b2b3af312f4a5ff843f5b640d9d94029354a56d61  $DST/Drivers/DarwinBoot.efi" | sha256sum -c -
 
   cp /data/local/tmp/opd_next/unixnu.toml "$DST/unixnu.toml.tmp"
   mv -f "$DST/unixnu.toml.tmp" "$DST/unixnu.toml"
@@ -155,7 +155,7 @@ adb shell su -c '
 2. 在 UniXNU 3 秒菜单内用音量键选中 **`OPPO Pad Mini (OPD2515) - macOS 27.3 (Next / Canary)`** 按电源键启动。
 3. 进入桌面后，先完成下方 **[第五节](#五更新随行套件opdtouchcontrolapp--opdunlock--可选-opdinputmethod)** 与 **[第六节：升级后验收](#六升级后验收清单)**。
 
-### B.6 确认无误后，将 `v0.2.5` 升格至默认 `stable` 槽位
+### B.6 确认无误后，将 `v0.3.0` 升格至默认 `stable` 槽位
 
 确认 `next` 槽位日常使用稳定后，重启回原厂 Android（Root ADB），执行：
 
@@ -200,13 +200,13 @@ adb shell su -c '
 '
 ```
 
-至此，`stable` 与 `next` 双槽位均已同步至 `v0.2.5`，平时直接按电源键即可脱线启动最新版 macOS！
+至此，`stable` 与 `next` 双槽位均已同步至 `v0.3.0`，平时直接按电源键即可脱线启动最新版 macOS！
 
 ---
 
 ## 五、更新随行套件（`OPDTouchControl.app` + `opd-colorspace` + 可选套件）
 
-进入 `v0.2.5` macOS 桌面后，通过 Wi-Fi SSH 或 USB-C `en1` IPv6 SSH 在宿主机执行（如你已从 `v0.2.4` 升级且已安装，可跳过本节）：
+进入 `v0.3.0` macOS 桌面后，通过 Wi-Fi SSH 或 USB-C `en1` IPv6 SSH 在宿主机执行（推荐更新 `OPDTouchControl.app` 以启用按需键盘音频引擎）：
 
 ```bash
 TABLET="macos@<TABLET_IP>"   # 或 USB-C IPv6：macos@fe80::...%enX
@@ -278,7 +278,7 @@ ssh -t "$TABLET" '
 
 ### 可选：安装 `OPDInputMethod`（`librime` + 预编译雾凇拼音 `rime-ice`）
 
-> 从 GitHub Release `v0.2.5` Assets 下载 **`OPDInputMethod.app.tar.zst`**（`39.1 MiB`，SHA-256 `bab4f62afee0c2d587e004dca2331088fe74c996404a171c45aa77b291b2b1fa`，与 `v0.2.3`/`v0.2.4` 一致）：
+> 从 GitHub Release `v0.3.0` Assets 下载 **`OPDInputMethod.app.tar.zst`**（`39.1 MiB`，SHA-256 `bab4f62afee0c2d587e004dca2331088fe74c996404a171c45aa77b291b2b1fa`，与 `v0.2.3`–`v0.2.5` 一致）：
 
 ```bash
 rm -rf /tmp/opd-ime && mkdir -p /tmp/opd-ime
@@ -339,8 +339,11 @@ sysctl kern.opd2515.fb_perf
 # 3. 核验内核启动参数（应包含 opd-fastchg=61 且不含 diag=1）
 sysctl -n kern.bootargs | tr ' ' '\n' | grep -E '^(diag=|opd-fastchg=|opd-stage7=)'
 
-# 4. 核验 v0.2.5 原生亮度服务（开机 ~45 s 后就绪）、跨容器 ROSV 与 512 KiB klog 环
+# 4. 核验 v0.3.0 每机身份、AMP Edge 调度、原生亮度、跨容器 ROSV 与 512 KiB klog 环
+ioreg -rd1 -c IOPlatformExpertDevice | grep -E "IOPlatformSerialNumber|IOPlatformUUID"
+ioreg -r -p IODeviceTree -n chosen -l | grep -E "darwinboot-identity-source|mac-address-wifi0"
 ioreg -r -c Opd2515Backlight -l | grep -E "Opd2515Backlight|backlight-control|rawBrightness"
+sysctl -n kern.bootargs | tr ' ' '\n' | grep -E '^(armcpu-edge=|gpuprobe=|vmm-hide=)'
 df -h / /System/Volumes/Data
 bash tools/tablet/opd-materialize-library-apple.sh --check
 sysctl kern.opd2515.build_info

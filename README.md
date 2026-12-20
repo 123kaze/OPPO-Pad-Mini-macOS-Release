@@ -32,7 +32,7 @@
 > **不是远程桌面、VNC 或模拟器。**  
 > 这是直接裸金属运行在高通 **骁龙 8 Gen 5（SM8845P / 8 核 Oryon）+ Adreno 829 Metal GPU + 306 GiB UFS 4.0** 上的**原生 ARM64e macOS 27.3（Golden Gate `26C5035r`）**——支持 **60/90/120/144Hz OLED 真高刷与原生亮度滑块**、**原生 AirDrop**、**AV1 10-bit 硬解**、**SuperVOOC 67W + 第三方 USB-PD PPS 快充**、**OPPO Pencil 3 主动笔**、**类 iPadOS 触控/软键盘/自动旋屏/锁屏套件**，以及**脱线无损 Android ↔ macOS 双系统**。
 
-[近期版本 (v0.2.5)](#近期版本更新) · [AI 一句话引导](#ai-agent-一句话自动引导启动) · [降级解锁与 Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [从零装机 (0→1)](docs/FIRST_TIME_INSTALL.md) · [安全升级 (→v0.2.5)](docs/UPGRADE_GUIDE.md) · [日常启动](docs/BOOT_GUIDE.md) · [无损双系统](docs/DUALBOOT_GUIDE.md) · [从源码构建](docs/BUILD_FROM_SOURCE.md) · [风险说明](#风险说明与免责声明) · [校验清单](releases/SHA256SUMS.txt)
+[近期版本 (v0.3.0)](#近期版本更新) · [AI 一句话引导](#ai-agent-一句话自动引导启动) · [降级解锁与 Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [从零装机 (0→1)](docs/FIRST_TIME_INSTALL.md) · [安全升级 (→v0.3.0)](docs/UPGRADE_GUIDE.md) · [日常启动](docs/BOOT_GUIDE.md) · [无损双系统](docs/DUALBOOT_GUIDE.md) · [从源码构建](docs/BUILD_FROM_SOURCE.md) · [风险说明](#风险说明与免责声明) · [校验清单](releases/SHA256SUMS.txt)
 
 </div>
 
@@ -42,7 +42,11 @@
 
 完整更新日志与二进制包见 [GitHub Releases](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases)，从任意旧版本升级均保留全部数据（详见 [docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)）：
 
-- **`v0.2.5`（当前最新）**：原生 macOS 控制中心 / 系统设置 OLED 亮度滑块（#8）；息屏面板真休眠（`0x28/0x10` + 5-lane DSI ULPS）与锁屏节流、修复快速按电源键秒醒零闪屏（#9）；第三方 **USB-PD PPS 双电荷泵直充 + Fixed 9V/12V 回退**（#14）。
+- **`v0.3.0`（当前最新）**：
+  - **Apple ID / iCloud / App Store 登录与每机独立硬件身份**（#16 + `DarwinBoot#1`）：`DarwinBoot.efi` 按本机硬件自动生成并持久化独立 ECID / 序列号 / MLB / `ROM` / `mac-address-wifi0`（`EFI\UniXNU\IDENTITY.BIN`），内建 16 进程 `vmm-hide`（`PE_builtin_boot_args`）+ `appstoreagent` 跨容器补丁 + `en0` 主网卡与每机独立蓝牙 MAC；
+  - **GPU / Metal / 内存 / 调度全栈性能大跃升（Wave 1–4B）**：Mesa `ir3` 循环 `fmad` 保融合（FP32 算力 **7×** / FP16 **12×**）、`AdrenoMetal` 4 槽并发 `MTLCodeGen` 与 Apple 沙盒原生着色器缓存、**4.5 MiB CPUSS + GPU/HTW LLCC v6 缓存激活**、**ARM64 AMP Edge 异构调度器**（Prime 3.80 GHz vs Perf 3.32 GHz）、物理 NTC 壳温双段温控与 CPU/DDR 解耦调频（含 UFS 4.0 Gear 5 DDR QoS 数据完整性护栏）、Wi-Fi STA PS 与键盘音频按需启停；
+  - **远控与硬件视频编码修复**（#15 + `AdrenoMetal#1`）：`VtParavirt` 队列扩容至 `4 MiB` + 防死锁反压、接通 Iris 4 码率/GOP/FPS/强制关键帧控制，以及 `MTLViewport` 深度 `[0, 1]` 钳位，彻底修复网易 UU 远程等远控/录屏黑屏与 `-12894` 编码掉帧；新增 `tools/tablet/OPDMark` 无人值守全栈基准认证应用。
+- **`v0.2.5`**：原生 macOS 控制中心 / 系统设置 OLED 亮度滑块（#8）；息屏面板真休眠（`0x28/0x10` + 5-lane DSI ULPS）与锁屏节流、修复快速按电源键秒醒零闪屏（#9）；第三方 **USB-PD PPS 双电荷泵直充 + Fixed 9V/12V 回退**（#14）。
 - **`v0.2.4`**：**120 Hz 全栈深度降温**（AGX RT-NC 零 `dc civac`、0.3 ms GMU IFPC、触控 SPI 智能休眠、`AdrenoMetal` `IOSurface` 缓存与 Display P3 持久化守护进程）；Wi-Fi 全面增强（WPSS 崩溃自恢复 #10、WPA3 SAE H2E #7、CoreLocation 定位 #13、RX Block Ack REO & HE80 #12）；**ROSV 共享空间 + `/Library/Apple` 自动迁移**（#4，支持 `xcode-select --install` / `.pkg`）；`512 KiB klog` 黑匣子与 `scripts/collect_logs.py` 一键诊断；USB-C Host/OTG 5V 与 PSCI CL5 深睡底座（默认关闭）。
 - **`v0.2.0` – `v0.2.3`**：**SuperVOOC v5 原厂快充**（最高 67W）与 80% 护电池上限；**OPPO Pencil 3 主动笔**（HID + 磁吸无线充 + 灵动岛 HUD）；自包含 **Rime `rime-ice` 中文输入法**（`OPDInputMethod.app`）；`OPDTouchControl` v3.0（iPadOS 27 虚拟键盘 / 6 ControlWidget / 13 子系统硬件监控）；纯 UFS 冷启自动初始化高通 UEFI USB 控制器（`DarwinBoot.efi`）。
 
@@ -61,8 +65,8 @@
 - **③ 部署脱离电脑线无损双系统**：
   > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/DUALBOOT_GUIDE.md`，先做只读体检和 GPT/`efisp` 完整备份，展示变更清单与 1 分钟回滚方案并经我明确确认后，再部署 `0700` FAT32 双系统引导。
 
-- **④ 从 `v0.1.0`–`v0.2.4` 无损升级至 `v0.2.5`（保留全部 306 GiB 数据）**：
-  > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/UPGRADE_GUIDE.md`，绝不要使用 `--init-data`。先校验解压 `v0.2.5` 镜像并完成纯内存试跑；若已部署 `p17 unixnu_esp`，先备份并用 `scripts/prepare_esp_upgrade.py` 写入 `next` 槽位（从 `v0.2.1` 及更早版本升级时同步更新 `DarwinBoot.efi`，保持 `stable` 不动），经我确认后再写入升格；最后按需更新随行套件（`OPDTouchControl.app`、`opd-colorspace` 与可选 `OPDInputMethod.app`）。
+- **④ 从 `v0.1.0`–`v0.2.5` 无损升级至 `v0.3.0`（保留全部 306 GiB 数据）**：
+  > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/UPGRADE_GUIDE.md`，绝不要使用 `--init-data`。先校验解压 `v0.3.0` 镜像并完成纯内存试跑；若已部署 `p17 unixnu_esp`，先备份并用 `scripts/prepare_esp_upgrade.py` 写入 `next` 槽位（**务必同步更新 `EFI/UniXNU/Drivers/DarwinBoot.efi` 与 `unixnu.toml` 启动参数**，保持 `stable` 不动），经我确认后再写入升格；最后按需更新随行套件（`OPDTouchControl.app`、`opd-colorspace` 与可选 `OPDInputMethod.app`）。
 
 - **⑤ 一键采集脱敏诊断包排查问题（100% 只读）**：
   > 请严格遵守 `AGENTS.md`（仅只读，绝不写盘）。运行 `python3 scripts/collect_logs.py` 自动探测平板状态并生成脱敏诊断包 `opd2515-diag-*.zip`（或阅读我提供的桌面导出包中的 `SUMMARY.md`、`hardware.json`、`sysctls.txt` 与 `klog-current.log`），给出最可能的根因和最小安全排查步骤。
@@ -194,9 +198,9 @@
 
 | 路径 | 体积 | 说明 |
 |---|---:|---|
-| [`releases/opd2515-macos-27.3-boot.img.zst`](releases/opd2515-macos-27.3-boot.img.zst) | ~45 MiB | **完整 Header v0 RAMDisk 启动镜像（`v0.2.5`，解压 `184 MiB`）**：含全量驱动与 `v0.2.5` 全部更新 |
-| [`releases/efi/UniXNU.efi`](releases/efi/UniXNU.efi) / [`DarwinBoot.efi`](releases/efi/DarwinBoot.efi) / [`unixnu.toml.template`](releases/efi/unixnu.toml.template) | 109K / 50K / 1.5K | 脱线双系统 EFI 套件（`DarwinBoot.efi` `v0.2.2+` 含纯 UFS 冷启 USB 控制器自动初始化补丁） |
-| [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 853 KiB | **v0.2.4+** Liquid Glass 控制中心 + 6 ControlWidget + 硬件监控 + 虚拟键盘 + 黑匣子日志导出 + 双系统切换 |
+| [`releases/opd2515-macos-27.3-boot.img.zst`](releases/opd2515-macos-27.3-boot.img.zst) | ~45 MiB | **完整 Header v0 RAMDisk 启动镜像（`v0.3.0`，解压 `184 MiB`）**：含全量驱动、新版 Turnip/AdrenoMetal 插件与 `v0.3.0` 全部更新 |
+| [`releases/efi/UniXNU.efi`](releases/efi/UniXNU.efi) / [`DarwinBoot.efi`](releases/efi/DarwinBoot.efi) / [`unixnu.toml.template`](releases/efi/unixnu.toml.template) | 109K / 60K / 1.5K | 脱线双系统 EFI 套件（`DarwinBoot.efi` `v0.3.0` 新增每机独立身份 `DRID v2` / `IDENTITY.BIN` 与纯 UFS 冷启 USB 初始化） |
+| [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 853 KiB | **v0.3.0** Liquid Glass 控制中心 + 6 ControlWidget + 硬件监控 + 虚拟键盘（按需音频引擎）+ 黑匣子日志导出 + 双系统切换 |
 | [`releases/companion/OPDUnlock-kit.tar.zst`](releases/companion/OPDUnlock-kit.tar.zst) | 203 KiB | 8.8 寸大按钮 Liquid Glass PIN & 3×3 手势锁屏解锁插件（含 `#+=` 符号层与 1 秒恢复脚本） |
 | [`releases/companion/OPDPenBridge-kit.tar.zst`](releases/companion/OPDPenBridge-kit.tar.zst) | 31 KiB | OPPO Pencil 3 随行套件：液态玻璃灵动岛 HUD、BLE 电量/磁吸态与双击侧键桥接 |
 | [`releases/companion/opd-hw-check.tar.zst`](releases/companion/opd-hw-check.tar.zst) | 7.3 KiB | 零依赖硬件体检终端 CLI（`opd-hw-check --doctor` / `--json`） |

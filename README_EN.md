@@ -32,7 +32,7 @@
 > **Not remote desktop, VNC, or an emulator.**  
 > This is **native ARM64e macOS 27.3 (Golden Gate `26C5035r`)** running bare-metal on **Qualcomm Snapdragon 8 Gen 5 (SM8845P / 8-core Oryon) + Adreno 829 Metal GPU + 306 GiB UFS 4.0** — featuring **60/90/120/144Hz OLED with native brightness slider**, **native AirDrop**, **AV1 10-bit hardware decode**, **SuperVOOC 67W + 3rd-party USB-PD PPS fast charging**, **OPPO Pencil 3**, a full **iPadOS-style Liquid Glass touch/keyboard/auto-rotate/lockscreen suite**, and **untethered lossless Android ↔ macOS dual-boot**.
 
-[Latest (v0.2.5)](#recent-releases) · [AI One-Sentence Boot](#ai-agent-one-sentence-auto-boot) · [Unlock & Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [First-Time Setup (0→1)](docs/FIRST_TIME_INSTALL.md) · [Safe Upgrade (→v0.2.5)](docs/UPGRADE_GUIDE.md) · [Daily Boot](docs/BOOT_GUIDE.md) · [Dual-Boot](docs/DUALBOOT_GUIDE.md) · [Build from Source](docs/BUILD_FROM_SOURCE.md) · [Risk Warning](#risk-warning-and-disclaimer) · [SHA-256](releases/SHA256SUMS.txt)
+[Latest (v0.3.0)](#recent-releases) · [AI One-Sentence Boot](#ai-agent-one-sentence-auto-boot) · [Unlock & Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [First-Time Setup (0→1)](docs/FIRST_TIME_INSTALL.md) · [Safe Upgrade (→v0.3.0)](docs/UPGRADE_GUIDE.md) · [Daily Boot](docs/BOOT_GUIDE.md) · [Dual-Boot](docs/DUALBOOT_GUIDE.md) · [Build from Source](docs/BUILD_FROM_SOURCE.md) · [Risk Warning](#risk-warning-and-disclaimer) · [SHA-256](releases/SHA256SUMS.txt)
 
 </div>
 
@@ -42,7 +42,11 @@
 
 Full changelogs and binaries are on [GitHub Releases](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases); upgrading from any older build preserves all data ([docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)):
 
-- **`v0.2.5` (Latest)**: Native macOS Control Center / System Settings OLED brightness slider (#8); true panel sleep (`0x28/0x10` + 5-lane DSI ULPS) + lock-screen pacing with responsive zero-flash power-key wake (#9); 3rd-party **USB-PD PPS dual-CP direct charging + Fixed 9V/12V fallback** (#14).
+- **`v0.3.0` (Latest)**:
+  - **Apple ID / iCloud / Mac App Store Sign-In & Per-Device Hardware Identity** (#16 + `DarwinBoot#1`): `DarwinBoot.efi` derives & persists unique per-tablet ECID / Serial / MLB / `ROM` / `mac-address-wifi0` (`EFI\UniXNU\IDENTITY.BIN`), paired with kernel built-in 16-daemon `vmm-hide` (`PE_builtin_boot_args`), `appstoreagent` cross-container fixup, `en0` `IOPrimaryInterface`, and per-device Bluetooth MAC.
+  - **Full-Stack Performance & Efficiency Leap (Waves 1–4B)**: Mesa `ir3` loop `fmad` fusion fix (**7× FP32 / 12× FP16** GPU compute), `AdrenoMetal` 4-slot concurrent `MTLCodeGen` pool & Apple-sandbox-native shader cache, **4.5 MiB CPUSS + GPU/HTW LLCC v6 activation**, **ARM64 AMP Edge scheduler** (Prime 3.80 GHz vs Perf 3.32 GHz), physical NTC shell-temp two-stage thermal profiles, decoupled CPU/DDR auto-scaling with UFS 4.0 Gear 5 DDR QoS data-integrity guard, Wi-Fi STA PS, and lazy keyboard audio teardown.
+  - **Remote Desktop & HW Video Encoding Fixes** (#15 + `AdrenoMetal#1`): `4 MiB` `VtParavirt` queue with deadlock-free backpressure, Iris 4 encoder bitrate/GOP/FPS/ForceKeyframe controls, and `MTLViewport` `[0, 1]` depth clamping (fixing NetEase UU Remote black screens & `-12894` IDR drops); plus `tools/tablet/OPDMark` unattended full-stack benchmark app.
+- **`v0.2.5`**: Native macOS Control Center / System Settings OLED brightness slider (#8); true panel sleep (`0x28/0x10` + 5-lane DSI ULPS) + lock-screen pacing with responsive zero-flash power-key wake (#9); 3rd-party **USB-PD PPS dual-CP direct charging + Fixed 9V/12V fallback** (#14).
 - **`v0.2.4`**: **120 Hz thermal & graphics overhaul** (AGX RT-NC zero `dc civac`, 0.3 ms GMU IFPC, touch SPI smart sleep, `AdrenoMetal` `IOSurface` cache & Display P3 LaunchDaemon); Wi-Fi upgrades (WPSS self-recovery #10, WPA3 SAE H2E #7, CoreLocation positioning #13, RX Block Ack REO & HE80 #12); **ROSV shared space + `/Library/Apple` auto-migration** (#4, enabling `xcode-select --install` / `.pkg`); `512 KiB klog` black-box recorder & `scripts/collect_logs.py`; USB-C Host/OTG 5V & PSCI CL5 sleep foundations (default OFF).
 - **`v0.2.0` – `v0.2.3`**: **SuperVOOC v5 fast charging** (up to 67W) & 80% battery limit; **OPPO Pencil 3** (active stylus HID + magnetic wireless charging + Dynamic Island HUD); self-contained **Rime `rime-ice` Chinese IME** (`OPDInputMethod.app`); `OPDTouchControl` v3.0 (iPadOS 27 virtual keyboard / 6 ControlWidgets / 13-subsystem Hardware Monitor); `DarwinBoot.efi` pure-UFS cold-boot UEFI USB init.
 
@@ -61,8 +65,8 @@ This repo includes a safety-first runbook for AI agents in **[AGENTS.md](AGENTS.
 - **3. Deploy Untethered Lossless Dual-Boot**:
   > Strictly follow `AGENTS.md` and `docs/DUALBOOT_GUIDE.md`. Run the read-only check and full offline GPT/`efisp` backup, show me the exact partition plan and 1-minute rollback procedure for my confirmation, then deploy the `0700` FAT32 dual-boot setup.
 
-- **4. Safely Upgrade `v0.1.0`–`v0.2.4` → `v0.2.5` (Keeps All `306 GiB` Data)**:
-  > Strictly follow `AGENTS.md` and `docs/UPGRADE_GUIDE.md`, and NEVER pass `--init-data`. Verify/decompress `v0.2.5` and run a RAM-only canary boot; if I have `p17 unixnu_esp`, back it up and use `scripts/prepare_esp_upgrade.py` to stage the `next` slot (updating `DarwinBoot.efi` too if coming from `v0.2.1` or earlier, leaving `stable` untouched), asking my confirmation before writing or promoting; then update companion apps (`OPDTouchControl.app`, `opd-colorspace`, optional `OPDInputMethod.app`).
+- **4. Safely Upgrade `v0.1.0`–`v0.2.5` → `v0.3.0` (Keeps All `306 GiB` Data)**:
+  > Strictly follow `AGENTS.md` and `docs/UPGRADE_GUIDE.md`, and NEVER pass `--init-data`. Verify/decompress `v0.3.0` and run a RAM-only canary boot; if I have `p17 unixnu_esp`, back it up and use `scripts/prepare_esp_upgrade.py` to stage the `next` slot (**make sure to update BOTH `EFI/UniXNU/Drivers/DarwinBoot.efi` and `unixnu.toml` boot args**, leaving `stable` untouched), asking my confirmation before writing or promoting; then update companion apps (`OPDTouchControl.app`, `opd-colorspace`, optional `OPDInputMethod.app`).
 
 - **5. One-Command Redacted Diagnostics for Troubleshooting (100% Read-Only)**:
   > Strictly follow `AGENTS.md` (read-only only, never write disks). Run `python3 scripts/collect_logs.py` to auto-detect the tablet mode and capture `opd2515-diag-*.zip` (or inspect the desktop bundle I share: `SUMMARY.md`, `hardware.json`, `sysctls.txt`, `klog-current.log`) and tell me the most likely root cause and safest next step.
@@ -194,9 +198,9 @@ All release binaries are covered by SHA-256 verification ([releases/SHA256SUMS.t
 
 | Path | Size | Description |
 |---|---:|---|
-| [`releases/opd2515-macos-27.3-boot.img.zst`](releases/opd2515-macos-27.3-boot.img.zst) | ~45 MiB | **Full Header v0 RAMDisk boot image (`v0.2.5`, `184 MiB` raw)**: complete driver stack & all `v0.2.5` updates |
-| [`releases/efi/UniXNU.efi`](releases/efi/UniXNU.efi) / [`DarwinBoot.efi`](releases/efi/DarwinBoot.efi) / [`unixnu.toml.template`](releases/efi/unixnu.toml.template) | 109K / 50K / 1.5K | Untethered dual-boot EFI kit (`DarwinBoot.efi` `v0.2.2+` includes pure-UFS cold-boot UEFI USB init) |
-| [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 853 KiB | **v0.2.4+** Liquid Glass Control Center + 6 ControlWidgets + Hardware Monitor + virtual keyboard + black-box log export + dual-boot switch |
+| [`releases/opd2515-macos-27.3-boot.img.zst`](releases/opd2515-macos-27.3-boot.img.zst) | ~45 MiB | **Full Header v0 RAMDisk boot image (`v0.3.0`, `184 MiB` raw)**: complete driver stack, updated Turnip/AdrenoMetal plugin & all `v0.3.0` updates |
+| [`releases/efi/UniXNU.efi`](releases/efi/UniXNU.efi) / [`DarwinBoot.efi`](releases/efi/DarwinBoot.efi) / [`unixnu.toml.template`](releases/efi/unixnu.toml.template) | 109K / 60K / 1.5K | Untethered dual-boot EFI kit (`DarwinBoot.efi` `v0.3.0` adds per-device `DRID v2` / `IDENTITY.BIN` + pure-UFS cold-boot UEFI USB init) |
+| [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 853 KiB | **v0.3.0** Liquid Glass Control Center + 6 ControlWidgets + Hardware Monitor + virtual keyboard (lazy audio teardown) + black-box log export + dual-boot switch |
 | [`releases/companion/OPDUnlock-kit.tar.zst`](releases/companion/OPDUnlock-kit.tar.zst) | 203 KiB | 8.8" large-button Liquid Glass PIN & 3×3 pattern lockscreen plugin (with `#+=` layer & 1-second recovery script) |
 | [`releases/companion/OPDPenBridge-kit.tar.zst`](releases/companion/OPDPenBridge-kit.tar.zst) | 31 KiB | OPPO Pencil 3 companion kit: Liquid Glass Dynamic Island HUD, BLE battery/dock state & double-tap bridge |
 | [`releases/companion/opd-hw-check.tar.zst`](releases/companion/opd-hw-check.tar.zst) | 7.3 KiB | Zero-dependency hardware health CLI (`opd-hw-check --doctor` / `--json`) |

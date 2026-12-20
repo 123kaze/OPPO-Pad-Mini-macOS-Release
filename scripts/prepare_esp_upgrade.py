@@ -18,7 +18,7 @@ What it does:
      and prints a token-level diff of kernel boot-args.
 
 Examples:
-  # Stage v0.2.5 into the `next` canary slot (leaves `stable` untouched):
+  # Stage v0.3.0 into the `next` canary slot (leaves `stable` untouched):
   python3 scripts/prepare_esp_upgrade.py releases/opd2515-macos-27.3-boot.img \\
       --slot next --existing-toml esp-backup/unixnu.toml.orig --out esp-stage/next
 

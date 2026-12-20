@@ -147,6 +147,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)setHallEnable:(BOOL)enable;
 - (int32_t)readFbPerfMode;            // -1 unavailable, 0=off, 1=light, 2=full
 - (BOOL)setFbPerfMode:(int32_t)mode;
+- (int32_t)readUsbOtgMode;            // -1 unavailable, 0=off, 1=USB 2.0, 2=USB 3.x exp
+- (BOOL)setUsbOtgMode:(int32_t)mode;
+- (int32_t)readUsbIdleTimeoutSec;     // -1 unavailable, 0=off, 30..3600
+- (BOOL)setUsbIdleTimeoutSec:(int32_t)sec;
+- (int32_t)readUsbVbusMa;             // -1 unavailable, 100..1500
+- (BOOL)setUsbVbusMa:(int32_t)ma;
+- (nullable NSString *)readUsbStatusString;
 
 // Export sanitized desktop report (.json + .md), returns base path or nil on error.
 - (nullable NSString *)exportSanitizedReportWithError:(NSError *_Nullable *_Nullable)error;

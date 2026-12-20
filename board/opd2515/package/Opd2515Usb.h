@@ -36,11 +36,22 @@ void opd2515_usb_on_battmgr_soccp(uint32_t op, uint32_t prop, int32_t val, int32
 int  opd2515_usb_enter_host(uint32_t returnSec, int enableSs);
 void opd2515_usb_leave_host(const char *reason);
 
+// User-facing OTG mode & status hooks (exported via kern.opd2515.usb_* sysctls).
+// mode: 0=off, 1=USB 2.0 OTG + guarded 5V VBUS, 2=USB 3.x OTG + guarded 5V VBUS.
+int      opd2515_usb_get_otg_mode(void);
+int      opd2515_usb_set_otg_mode(int mode);
+uint32_t opd2515_usb_get_idle_timeout_sec(void);
+int      opd2515_usb_set_idle_timeout_sec(uint32_t sec);
+uint32_t opd2515_usb_get_vbus_ma(void);
+int      opd2515_usb_set_vbus_ma(uint32_t ma);
+void     opd2515_usb_format_status(char *buf, uint32_t bufSize);
+
 // Late-registered AppleUSBXHCI subclass hooks (Opd2515XhciHost.cpp).
-int  opd2515_xhci_enter(void);
-void opd2515_xhci_leave(void);
-void opd2515_xhci_devon(void);
-void opd2515_xhci_dump_status(void);
+int      opd2515_xhci_enter(void);
+void     opd2515_xhci_leave(void);
+void     opd2515_xhci_devon(void);
+void     opd2515_xhci_dump_status(void);
+uint32_t opd2515_xhci_get_dev_count(void);
 
 // XNU patch 0032 hooks (bsd/dev/sm8845_usbcon.c & iokit/Kernel/IOServicePM.cpp).
 int  sm8845_usbcon_suspend_for_host(void);

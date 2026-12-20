@@ -192,7 +192,8 @@
 | **传感器中枢** | ADSP SSC（IMU / ALS / 霍尔 / 地磁） | 已完备 | 四向自动旋屏 + 屏下光感自动亮度 + 霍尔磁吸皮套合盖息屏/唤醒 + 3 轴地磁 |
 | **电池、双协议快充与 RTC** | PMIC-GLINK + 双 `SC8547D` + PMK8550 RTC | 已完备 | **SuperVOOC v5 原厂快充（最高 67W）+ 第三方 USB-PD PPS 双电荷泵直充 / Fixed 9V/12V 回退（#14）** + 80% 护电池上限 + 跨重启硬件 RTC |
 | **存储、系统与诊断** | 512 GB UFS 4.0（LUN0） | 已完备 | `QD=16` GIC 并发（**`73,648 IOPS` / `1,079 MB/s`**）、306 GiB 持久 Data 卷、**ROSV 共享空间 + `/Library/Apple` 自动迁移（#4，支持 Xcode CLT / `.pkg`）**、脱线双系统、`512 KiB klog` 黑匣子与 `collect_logs.py` |
-| **实验性 / 路线图** | USB-C Host/OTG、PSCI CL5、DP AltMode、摄像头 | 演进中 | USB-C Host/UCSI/OTG 5V 与 PSCI CL5 深睡已落盘底座（默认关闭，串口热启）；DP AltMode 视频输出、完整 SS3 深睡与摄像头规划中，见 [FAQ 与路线图](docs/FAQ_AND_RECOVERY.md) |
+| **USB-C 外设 / OTG** | DWC3 xHCI + UCSI 2.1 + OTG 5V | 可选开启 | 对齐原厂 ColorOS 策略：冷启零写入默认关闭，可在 **OPPO Pad 控制中心**（菜单栏弹窗或「电源与系统」设置页）一键开启 USB-C OTG（默认 USB 2.0 稳定模式 + 受保护 5V 反向供电，外接键鼠/扩展坞不限使用时长，无外设闲置 10 分钟自动关闭，可选登录后自动启用与 USB 3.x 实验模式；插电脑自动优先保持串口与 `en1` 网卡） |
+| **实验性 / 路线图** | PSCI CL5、DP AltMode、摄像头 | 演进中 | PSCI CL5 深睡底座已落盘（默认关闭）；DP AltMode 视频输出、完整 SS3 深睡与摄像头规划中，见 [FAQ 与路线图](docs/FAQ_AND_RECOVERY.md) |
 
 ---
 

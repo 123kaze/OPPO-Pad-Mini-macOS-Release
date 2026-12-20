@@ -499,6 +499,15 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
 - (BOOL)setHallEnable:(BOOL)enable { return writeSysctlInt("kern.opd2515.hall_enable", enable ? 1 : 0); }
 - (int32_t)readFbPerfMode { return readSysctlInt("kern.opd2515.fb_perf", -1); }
 - (BOOL)setFbPerfMode:(int32_t)mode { return writeSysctlInt("kern.opd2515.fb_perf", mode); }
+- (int32_t)readUsbOtgMode { return readSysctlInt("kern.opd2515.usb_otg", -1); }
+- (BOOL)setUsbOtgMode:(int32_t)mode { return writeSysctlInt("kern.opd2515.usb_otg", mode); }
+- (int32_t)readUsbIdleTimeoutSec { return readSysctlInt("kern.opd2515.usb_idle_timeout", -1); }
+- (BOOL)setUsbIdleTimeoutSec:(int32_t)sec { return writeSysctlInt("kern.opd2515.usb_idle_timeout", sec); }
+- (int32_t)readUsbVbusMa { return readSysctlInt("kern.opd2515.usb_vbus_ma", -1); }
+- (BOOL)setUsbVbusMa:(int32_t)ma { return writeSysctlInt("kern.opd2515.usb_vbus_ma", ma); }
+- (nullable NSString *)readUsbStatusString {
+    return [self readSysctlString:@"kern.opd2515.usb_status" maxBytes:1024];
+}
 
 - (uint64_t)readKlogHead {
     uint64_t v = 0;

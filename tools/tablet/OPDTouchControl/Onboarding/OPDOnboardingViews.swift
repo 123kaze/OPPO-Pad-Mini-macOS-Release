@@ -148,6 +148,10 @@ struct OPDOnboardingRootView: View {
             OPDDisplayStepView(store: store, telemetry: telemetry) { title, sub in
                 showTransientHud(title: title, sub: sub, symbol: "display")
             }
+        case .usb:
+            OPDUsbOtgStepView(telemetry: telemetry) { title, sub in
+                showTransientHud(title: title, sub: sub, symbol: "cable.connector.horizontal")
+            }
         case .unlock:
             OPDUnlockStepView(store: store) { title, sub in
                 showTransientHud(title: title, sub: sub, symbol: "lock.shield.fill")
@@ -1001,6 +1005,224 @@ private struct OPDDisplayStepView: View {
         CGBeginDisplayConfiguration(&cfg)
         CGConfigureDisplayWithDisplayMode(cfg, d, best, nil)
         CGCompleteDisplayConfiguration(cfg, .permanently)
+    }
+}
+
+// MARK: - Screen 3.5: USB-C OTG & Peripherals
+
+@available(macOS 26.0, *)
+private struct OPDUsbOtgStepView: View {
+    @ObservedObject var telemetry: OPDTelemetryStore
+    let onFeedback: (String, String) -> Void
+
+    @Namespace private var usbModeNS
+    @State private var pulseActive = false
+
+    private var autoModeSelected: Bool { telemetry.usbAutoEnableOnLogin }
+
+    var body: some View {
+        VStack(spacing: 18) {
+            VStack(spacing: 6) {
+                Text("USB-C 外设与 OTG")
+                    .font(.system(size: 26, weight: .bold, design: .rounded))
+                    .opdStaggered(0)
+                Text("支持外接键盘、鼠标、U 盘与扩展坞，连接电脑时自动保持串口与网卡")
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .opdStaggered(1)
+            }
+
+            // 2 Tactile Liquid Glass Strategy Cards (On-Demand Stock ColorOS vs Auto-On Desktop)
+            HStack(spacing: 16) {
+                strategyCard(
+                    selected: !autoModeSelected,
+                    badge: "推荐 · 原厂策略",
+                    symbol: "cable.connector",
+                    accent: OPDOnboardingTheme.lavender,
+                    title: "按需一键开启",
+                    subtitle: "平时默认关闭省电，需要接键鼠或扩展坞时在顶部控制中心一键开启；插着使用不限时，拔线闲置 10 分钟自动关闭。",
+                    footer: "顶部菜单栏随时切换 · 冷启零写入"
+                ) {
+                    withAnimation(OPDOnboardingTheme.snappySpring) {
+                        telemetry.usbAutoEnableOnLogin = false
+                        telemetry.setUsbIdleAutoOff(true)
+                        telemetry.setUsbOtgEnabled(false)
+                    }
+                    onFeedback("按需开启（原厂策略）", "随时可在顶部控制中心一键开启 OTG")
+                }
+
+                strategyCard(
+                    selected: autoModeSelected,
+                    badge: "桌面外设党",
+                    symbol: "keyboard.badge.ellipsis",
+                    accent: OPDOnboardingTheme.green,
+                    title: "登录后自动就绪",
+                    subtitle: "每次进入桌面自动开启 USB-C OTG（USB 2.0 稳定模式 + 5V 反向供电），随插随用；连电脑仍自动让路给调试与网卡。",
+                    footer: "键鼠 / 扩展坞即插即用 · 不断电"
+                ) {
+                    withAnimation(OPDOnboardingTheme.snappySpring) {
+                        telemetry.usbAutoEnableOnLogin = true
+                        telemetry.setUsbIdleAutoOff(false)
+                        telemetry.setUsbOtgEnabled(true)
+                    }
+                    onFeedback("已设为登录自动启用", "USB 2.0 外设模式已开启，即插即用")
+                }
+            }
+            .frame(maxWidth: 580)
+            .opdStaggered(2)
+
+            // Compact Live Status & Quick Controls Row
+            HStack(spacing: 12) {
+                Button {
+                    let next = !telemetry.usbStatus.isEnabled
+                    withAnimation(OPDOnboardingTheme.snappySpring) {
+                        telemetry.setUsbOtgEnabled(next)
+                    }
+                    onFeedback(
+                        next ? "USB-C OTG 已开启" : "USB-C OTG 已关闭",
+                        next ? "拔掉电脑线即可直连键盘、鼠标或扩展坞" : "冷启零写入 · 随时可再次开启"
+                    )
+                } label: {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(telemetry.usbStatus.hostActive
+                                  ? OPDOnboardingTheme.green
+                                  : (telemetry.usbStatus.isEnabled ? Color.cyan : Color.secondary.opacity(0.45)))
+                            .frame(width: 8, height: 8)
+                            .scaleEffect(pulseActive && telemetry.usbStatus.isEnabled ? 1.25 : 1.0)
+                        Text(telemetry.usbStatus.isEnabled ? "当前：\(telemetry.usbStatus.shortStatusText)" : "点此立即开启 OTG")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: 38)
+                    .background(
+                        telemetry.usbStatus.isEnabled ? OPDOnboardingTheme.indigo.opacity(0.24) : Color.primary.opacity(0.07),
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule().stroke(
+                            telemetry.usbStatus.isEnabled ? OPDOnboardingTheme.lavender.opacity(0.65) : Color.primary.opacity(0.14),
+                            lineWidth: 1
+                        )
+                    )
+                }
+                .buttonStyle(OPDTouchSpringButtonStyle())
+                .disabled(!telemetry.usbStatus.available)
+
+                Button {
+                    let next = !telemetry.usbIdleAutoOff
+                    withAnimation(OPDOnboardingTheme.snappySpring) {
+                        telemetry.setUsbIdleAutoOff(next)
+                    }
+                    onFeedback(
+                        next ? "10 分钟无外设自动关闭" : "已关闭空闲自动倒计时",
+                        next ? "插着外设正常使用时绝不断电" : "保持常开直至手动关闭"
+                    )
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: telemetry.usbIdleAutoOff ? "timer" : "infinity")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(telemetry.usbIdleAutoOff ? OPDOnboardingTheme.green : .secondary)
+                        Text(telemetry.usbIdleAutoOff ? "闲置 10 分自动关" : "常开不自动关")
+                            .font(.system(size: 12.5, weight: .semibold))
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(height: 38)
+                    .background(
+                        telemetry.usbIdleAutoOff ? OPDOnboardingTheme.indigo.opacity(0.18) : Color.primary.opacity(0.07),
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule().stroke(
+                            telemetry.usbIdleAutoOff ? OPDOnboardingTheme.lavender.opacity(0.55) : Color.primary.opacity(0.14),
+                            lineWidth: 1
+                        )
+                    )
+                }
+                .buttonStyle(OPDTouchSpringButtonStyle())
+                .disabled(!telemetry.usbStatus.available)
+            }
+            .opdStaggered(3)
+        }
+        .onAppear {
+            telemetry.refreshUsbStatusFromKernel()
+            withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
+                pulseActive = true
+            }
+        }
+    }
+
+    private func strategyCard(
+        selected: Bool,
+        badge: String,
+        symbol: String,
+        accent: Color,
+        title: String,
+        subtitle: String,
+        footer: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(selected ? accent.opacity(0.24) : Color.primary.opacity(0.08))
+                            .frame(width: 40, height: 40)
+                        Image(systemName: symbol)
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(selected ? accent : .secondary)
+                    }
+                    Spacer()
+                    Text(badge)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(selected ? accent : .secondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            (selected ? accent.opacity(0.18) : Color.primary.opacity(0.07)),
+                            in: Capsule()
+                        )
+                }
+
+                Text(title)
+                    .font(.system(size: 15.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(.primary)
+
+                Text(subtitle)
+                    .font(.system(size: 11.8))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .lineSpacing(2)
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 5) {
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(selected ? accent : .secondary.opacity(0.6))
+                    Text(footer)
+                        .font(.system(size: 10.8, weight: .medium))
+                        .foregroundStyle(selected ? Color.primary.opacity(0.88) : Color.secondary)
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, minHeight: 196, maxHeight: 196, alignment: .topLeading)
+            .background(Color.primary.opacity(selected ? 0.10 : 0.05), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay {
+                if selected {
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .stroke(OPDOnboardingTheme.lavender, lineWidth: 2)
+                        .matchedGeometryEffect(id: "usbStrategyBorder", in: usbModeNS)
+                } else {
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .stroke(Color.primary.opacity(0.12), lineWidth: 1)
+                }
+            }
+        }
+        .buttonStyle(OPDTouchSpringButtonStyle())
     }
 }
 

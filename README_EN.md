@@ -192,7 +192,8 @@ This repo includes a safety-first runbook for AI agents in **[AGENTS.md](AGENTS.
 | **Sensor Hub** | ADSP SSC (IMU / ALS / Hall / Mag) | Complete | 4-way auto-rotation + under-display ALS auto-brightness + Hall magnetic cover sleep/wake + magnetometer |
 | **Battery, Fast Charge & RTC** | PMIC-GLINK + Dual `SC8547D` + PMK8550 RTC | Complete | **SuperVOOC v5 (up to 67W) + 3rd-party USB-PD PPS dual-CP direct charge / Fixed 9V/12V fallback (#14)** + 80% charge limit + persistent hardware RTC |
 | **Storage, OS & Diagnostics** | 512 GB UFS 4.0 (LUN0) | Complete | `QD=16` GIC concurrency (**`73,648 IOPS` / `1,079 MB/s`**), 306 GiB persistent Data, **ROSV shared space + `/Library/Apple` auto-migration (#4, Xcode CLT / `.pkg`)**, untethered dual-boot, `512 KiB klog` black-box & `collect_logs.py` |
-| **Experimental / Roadmap** | USB-C Host/OTG, PSCI CL5, DP AltMode, Cameras | Evolving | USB-C Host/UCSI/OTG 5V & PSCI CL5 sleep foundations shipped (default OFF, runtime serial toggle); DP AltMode video out, full SS3 deep sleep & cameras planned — see [FAQ & Roadmap](docs/FAQ_AND_RECOVERY.md) |
+| **USB-C Host / OTG** | DWC3 xHCI + UCSI 2.1 + 5V Boost | Opt-in UI | Follows stock ColorOS behavior: zero boot-time writes (default OFF) with a one-tap **USB-C OTG** toggle in **OPPO Pad Control Center** (menu bar popover & Power/System settings; USB 2.0 stable mode + guarded 5V VBUS boost, unlimited active peripheral runtime, 10-min idle auto-off when unplugged, optional login auto-restore & experimental USB 3.x; connecting to a computer automatically stays in serial/`en1` device mode) |
+| **Experimental / Roadmap** | PSCI CL5, DP AltMode, Cameras | Evolving | PSCI CL5 sleep foundation shipped (default OFF); DP AltMode video out, full SS3 deep sleep & cameras planned — see [FAQ & Roadmap](docs/FAQ_AND_RECOVERY.md) |
 
 ---
 

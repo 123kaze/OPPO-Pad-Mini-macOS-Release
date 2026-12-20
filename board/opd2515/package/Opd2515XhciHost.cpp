@@ -456,3 +456,16 @@ extern "C" __attribute__((noinline)) void opd2515_xhci_dump_status(void) {
                          made, count, gIrqs, gSecCalls, gPolls, devs, hids, mass,
                          lastVidPid >> 16, lastVidPid & 0xffffu, gToldSelf, gToldState, gCreateCalls, gCreateRc);
 }
+
+extern "C" __attribute__((noinline)) uint32_t opd2515_xhci_get_dev_count(void) {
+    if (!gHost) return 0u;
+    uint32_t devs = 0u;
+    if (OSDictionary *match = IOService::serviceMatching("IOUSBHostDevice")) {
+        if (OSIterator *it = IOService::getMatchingServices(match)) {
+            while (it->getNextObject()) devs++;
+            it->release();
+        }
+        match->release();
+    }
+    return devs;
+}

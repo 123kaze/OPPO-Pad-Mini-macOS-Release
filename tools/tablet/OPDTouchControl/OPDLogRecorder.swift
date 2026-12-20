@@ -421,6 +421,7 @@ final class OPDLogRecorder {
             "kern.bootargs",
             "hw.model",
             "kern.opd2515.wifi_diag",
+            "kern.opd2515.usb_status",
             "kern.opd2515_fastchg_log",
             "kern.opd2515_penchg_status",
             "kern.qbt_firmware"

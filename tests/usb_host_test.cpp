@@ -305,14 +305,21 @@ static void testOtgVbusPolicyAndPackets() {
     CHECK(clampOtgBoostMa(500u, 25) == 500u);
     CHECK(clampOtgBoostMa(3000u, 25) == 1500u);
     CHECK(clampOtgBoostMa(1000u, 5) == 500u); // silicon-anode cold clamp (< 10 C)
+    CHECK(clampOtgLimitSec(0u) == 0u);        // 0 = unlimited active usage (stock behavior)
     CHECK(clampOtgLimitSec(1u) == 15u);
     CHECK(clampOtgLimitSec(99999u) == 3600u);
+    CHECK(clampOtgIdleTimeoutSec(0u) == 0u);
+    CHECK(clampOtgIdleTimeoutSec(5u) == 30u);
+    CHECK(clampOtgIdleTimeoutSec(600u) == 600u);
+    CHECK(clampOtgIdleTimeoutSec(9999u) == 3600u);
 
     OtgVbusInput ok = {};
     ok.enabled = true; ok.glinkUp = true; ok.haveTel = true; ok.haveTemp = true;
     ok.haveCid = true; ok.cidPresent = true; ok.usbOnline = false; ok.sourcing = true;
     ok.partnerDfp = false; ok.usbconConfigured = false; ok.refused = false;
-    ok.vbatMv = 4200; ok.socPct = 80; ok.degC = 30; ok.onSec = 0; ok.limitSec = 1200;
+    ok.overCurrentTripped = false;
+    ok.vbatMv = 4200; ok.socPct = 80; ok.degC = 30; ok.batDischgMa = 450;
+    ok.onSec = 7200; ok.limitSec = 0; // stock: active peripheral stays powered indefinitely
     CHECK(evaluateOtgVbus(ok) == kDenyNone);
 
     // Every single safety gate must fail closed.
@@ -331,8 +338,34 @@ static void testOtgVbusPolicyAndPackets() {
     bad = ok; bad.haveTemp = false;         CHECK((evaluateOtgVbus(bad) & kDenyTempOutOfRange) != 0u);
     bad = ok; bad.degC = -1;                CHECK((evaluateOtgVbus(bad) & kDenyTempOutOfRange) != 0u);
     bad = ok; bad.degC = 46;                CHECK((evaluateOtgVbus(bad) & kDenyTempOutOfRange) != 0u);
-    bad = ok; bad.onSec = 1200;             CHECK((evaluateOtgVbus(bad) & kDenyTimeLimit) != 0u);
-    bad = ok; bad.limitSec = 0;             CHECK((evaluateOtgVbus(bad) & kDenyTimeLimit) != 0u);
+    bad = ok; bad.limitSec = 1200; bad.onSec = 1200; CHECK((evaluateOtgVbus(bad) & kDenyTimeLimit) != 0u);
+    bad = ok; bad.overCurrentTripped = true; CHECK((evaluateOtgVbus(bad) & kDenyOverCurrent) != 0u);
+
+    // Over-current protection: normal 15W macOS CPU burst (3.8 A) must NOT trip while USB draw is healthy.
+    CHECK(!isOtgOutputOrBatteryUnsafe(194, 500u, 3789, 32, 71));
+    CHECK(!isOtgOutputOrBatteryUnsafe(366, 500u, 5500, 32, 71));
+    CHECK(isOtgOutputOrBatteryUnsafe(900, 500u, 1000, 30, 80));  // USB draw > effMa + 350 mA
+    CHECK(isOtgOutputOrBatteryUnsafe(1800, 1500u, 2000, 30, 80)); // >= 1.8 A absolute USB cap
+    CHECK(isOtgOutputOrBatteryUnsafe(200, 500u, 6000, 30, 80));  // >= 6.0 A sustained battery cap
+    CHECK(!isOtgOutputOrBatteryUnsafe(200, 500u, 3999, 5, 80));  // cold < 10 C derated cap
+    CHECK(isOtgOutputOrBatteryUnsafe(200, 500u, 4000, 5, 80));
+    CHECK(isOtgOutputOrBatteryUnsafe(200, 500u, 4000, 30, 14));  // low SOC derated cap
+    uint8_t ocCnt = 0u;
+    bool ocTripped = false;
+    CHECK(!updateOtgOverCurrentLatch(&ocCnt, &ocTripped, true) && ocCnt == 1u);
+    CHECK(!updateOtgOverCurrentLatch(&ocCnt, &ocTripped, false) && ocCnt == 0u);
+    CHECK(!updateOtgOverCurrentLatch(&ocCnt, &ocTripped, true) && ocCnt == 1u);
+    CHECK(!updateOtgOverCurrentLatch(&ocCnt, &ocTripped, true) && ocCnt == 2u);
+    CHECK(updateOtgOverCurrentLatch(&ocCnt, &ocTripped, true) && ocTripped);
+    CHECK(updateOtgOverCurrentLatch(&ocCnt, &ocTripped, false) && ocTripped); // stays latched until unplug
+
+    // Stock ColorOS idle auto-off: active peripheral never times out; idle trips at timeoutSec.
+    uint32_t rem = 0u;
+    CHECK(!shouldOtgIdleAutoOff(true, true, 1000ULL, 9999999ULL, 600u, &rem) && rem == 600u);
+    CHECK(!shouldOtgIdleAutoOff(true, false, 1000ULL, 301000ULL, 600u, &rem) && rem == 300u);
+    CHECK(shouldOtgIdleAutoOff(true, false, 1000ULL, 601000ULL, 600u, &rem) && rem == 0u);
+    CHECK(!shouldOtgIdleAutoOff(true, false, 1000ULL, 9999999ULL, 0u, &rem) && rem == 0u); // 0 = disabled
+    CHECK(!shouldOtgIdleAutoOff(false, false, 1000ULL, 9999999ULL, 600u, &rem) && rem == 0u);
 
     CHECK(isOwnBusOrVbus(false, false, false, true));
     CHECK(!isOwnBusOrVbus(true, true, false, false));

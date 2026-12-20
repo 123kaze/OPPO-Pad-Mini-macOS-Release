@@ -25,6 +25,113 @@ enum OPDHistoryWindow: Int, CaseIterable, Identifiable {
     }
 }
 
+struct OPDUsbOtgStatus: Equatable {
+    var available: Bool = false
+    var mode: Int = 0              // 0=off, 1=USB 2.0, 2=USB 3.x exp
+    var hostActive: Bool = false
+    var superSpeed: Bool = false
+    var devCount: Int = 0
+    var vbusOn: Bool = false
+    var vbusMv: Int = 0
+    var ibusMa: Int = 0
+    var vbusMaLimit: Int = 500
+    var idleTimeoutSec: Int = 600
+    var idleRemainSec: Int = 0
+    var cid: Int = -1
+    var partner: String = "NONE"
+    var isDfp: Bool = false
+    var usbconLive: Bool = false
+    var denyMask: UInt32 = 0
+
+    var isEnabled: Bool { mode > 0 }
+
+    static func parse(_ raw: String?, fallbackMode: Int32) -> OPDUsbOtgStatus {
+        guard let raw, !raw.isEmpty else {
+            var st = OPDUsbOtgStatus()
+            if fallbackMode >= 0 {
+                st.available = true
+                st.mode = Int(fallbackMode)
+            }
+            return st
+        }
+        var st = OPDUsbOtgStatus()
+        st.available = true
+        for tok in raw.split(separator: " ") {
+            let parts = tok.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let k = parts[0]
+            let v = String(parts[1])
+            switch k {
+            case "mode": st.mode = Int(v) ?? 0
+            case "host": st.hostActive = (Int(v) ?? 0) != 0
+            case "ss": st.superSpeed = (Int(v) ?? 0) != 0
+            case "devs": st.devCount = Int(v) ?? 0
+            case "vbus": st.vbusOn = (Int(v) ?? 0) != 0
+            case "vbus_mv": st.vbusMv = Int(v) ?? 0
+            case "ibus_ma": st.ibusMa = Int(v) ?? 0
+            case "vbus_ma": st.vbusMaLimit = Int(v) ?? 500
+            case "idle_s": st.idleTimeoutSec = Int(v) ?? 600
+            case "idle_rem": st.idleRemainSec = Int(v) ?? 0
+            case "cid": st.cid = Int(v) ?? -1
+            case "partner": st.partner = v
+            case "dfp": st.isDfp = (Int(v) ?? 0) != 0
+            case "con": st.usbconLive = (Int(v) ?? 0) != 0
+            case "deny":
+                if v.hasPrefix("0x") || v.hasPrefix("0X") {
+                    st.denyMask = UInt32(v.dropFirst(2), radix: 16) ?? 0
+                } else {
+                    st.denyMask = UInt32(v) ?? 0
+                }
+            default: break
+            }
+        }
+        return st
+    }
+
+    var shortStatusText: String {
+        if !available { return "内核未支持" }
+        if !isEnabled {
+            return usbconLive ? "已关闭 · 电脑调试" : "已关闭"
+        }
+        if hostActive {
+            let vstr = vbusOn ? String(format: " · %.2fV %dmA", Double(vbusMv) / 1000.0, abs(ibusMa)) : ""
+            return devCount > 0 ? "已连接 \(devCount) 台\(vstr)" : "主机已就绪\(vstr)"
+        }
+        if isDfp || usbconLive {
+            return "已连接电脑（调试优先）"
+        }
+        if idleTimeoutSec > 0 && idleRemainSec > 0 {
+            let m = idleRemainSec / 60
+            let s = idleRemainSec % 60
+            return String(format: "等待外设 · %d:%02d", m, s)
+        }
+        return "等待外设（常开）"
+    }
+
+    var detailStatusText: String {
+        if !available { return "当前内核未暴露 kern.opd2515.usb_otg，请升级至最新镜像。" }
+        if !isEnabled {
+            return usbconLive ? "已关闭（当前处于 USB-C 电脑调试 / en1 网卡模式）。" : "已关闭（冷启零写入，点击即可启用外接键鼠/扩展坞）。"
+        }
+        let speed = superSpeed ? "USB 3.x（实验）" : "USB 2.0"
+        if hostActive {
+            let pwr = vbusOn
+                ? String(format: "5V 反向供电中（%.2fV / %dmA，上限 %dmA）", Double(vbusMv) / 1000.0, abs(ibusMa), vbusMaLimit)
+                : "外设自供电 / 边充边用"
+            return "\(speed) 主机在线 · 已枚举 \(devCount) 台设备 · \(pwr)"
+        }
+        if isDfp || usbconLive {
+            return "\(speed) 已就绪 · 检测到电脑主机（DFP），自动保持串口与 en1 网卡模式。"
+        }
+        if idleTimeoutSec > 0 && idleRemainSec > 0 {
+            let m = idleRemainSec / 60
+            let s = idleRemainSec % 60
+            return String(format: "%@ 等待插入外设 · 无外设闲置 %d:%02d 后自动关闭（插着使用不限时）", speed, m, s)
+        }
+        return "\(speed) 等待插入外设 · 常开模式（插着使用不限时）"
+    }
+}
+
 @MainActor
 final class OPDTelemetryStore: ObservableObject {
     let bridge = OPDTelemetryBridge()
@@ -41,6 +148,20 @@ final class OPDTelemetryStore: ObservableObject {
     @Published var chargeLimitOn: Bool = false
     @Published var chargeLimitPct: Int = 80
     @Published var hallEnable: Bool = false
+    // USB-C OTG / Host status & user preferences (kernel cold-boot default OFF; login auto-restore opt-in)
+    @Published var usbStatus = OPDUsbOtgStatus()
+    @Published var usbAutoEnableOnLogin: Bool {
+        didSet { UserDefaults.standard.set(usbAutoEnableOnLogin, forKey: "OPDUsbAutoEnableOnLogin") }
+    }
+    @Published var usbPreferUsb3: Bool {
+        didSet { UserDefaults.standard.set(usbPreferUsb3, forKey: "OPDUsbPreferUsb3") }
+    }
+    @Published var usbIdleAutoOff: Bool {
+        didSet { UserDefaults.standard.set(usbIdleAutoOff, forKey: "OPDUsbIdleAutoOff") }
+    }
+    @Published var usbVbusMaPreset: Int {
+        didSet { UserDefaults.standard.set(usbVbusMaPreset, forKey: "OPDUsbVbusMaPreset") }
+    }
     // On-demand 120Hz frame pacing depth (false = mode 1 light, true = mode 2 full)
     @Published var fbPerfDeep: Bool = false
 
@@ -80,6 +201,15 @@ final class OPDTelemetryStore: ObservableObject {
         } else {
             self.blackBoxEnabled = true
         }
+        self.usbAutoEnableOnLogin = UserDefaults.standard.bool(forKey: "OPDUsbAutoEnableOnLogin")
+        self.usbPreferUsb3 = UserDefaults.standard.bool(forKey: "OPDUsbPreferUsb3")
+        if let storedIdle = UserDefaults.standard.object(forKey: "OPDUsbIdleAutoOff") as? Bool {
+            self.usbIdleAutoOff = storedIdle
+        } else {
+            self.usbIdleAutoOff = true
+        }
+        let storedMa = UserDefaults.standard.integer(forKey: "OPDUsbVbusMaPreset")
+        self.usbVbusMaPreset = (storedMa == 1000) ? 1000 : 500
         bridge.onSampleUpdated = { [weak self] s, subs in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -105,6 +235,9 @@ final class OPDTelemetryStore: ObservableObject {
                         self.hallEnable = s.hallEnable
                         changed = true
                     }
+                    if self.popoverVisible || self.mainWindowVisible {
+                        self.refreshUsbStatusFromKernel()
+                    }
                     if changed {
                         self.onControlSwitchesChanged?()
                     }
@@ -115,6 +248,7 @@ final class OPDTelemetryStore: ObservableObject {
             }
         }
         refreshSwitchesFromKernel()
+        applyUsbAutoRestoreIfNeeded()
         refreshRecorderStatus()
         reconcilePolling()
     }
@@ -137,6 +271,60 @@ final class OPDTelemetryStore: ObservableObject {
             chargeLimitOn = false
         }
         hallEnable = bridge.readHallEnable()
+        refreshUsbStatusFromKernel()
+    }
+
+    func refreshUsbStatusFromKernel() {
+        let mode = bridge.readUsbOtgMode()
+        let raw = bridge.readUsbStatusString()
+        let parsed = OPDUsbOtgStatus.parse(raw, fallbackMode: mode)
+        if usbStatus != parsed {
+            usbStatus = parsed
+        }
+    }
+
+    private func applyUsbAutoRestoreIfNeeded() {
+        guard usbAutoEnableOnLogin, usbStatus.available, !usbStatus.isEnabled else { return }
+        _ = bridge.setUsbIdleTimeoutSec(usbIdleAutoOff ? 600 : 0)
+        _ = bridge.setUsbVbusMa(Int32(usbVbusMaPreset))
+        _ = bridge.setUsbOtgMode(usbPreferUsb3 ? 2 : 1)
+        refreshUsbStatusFromKernel()
+    }
+
+    func setUsbOtgEnabled(_ enabled: Bool) {
+        if enabled {
+            _ = bridge.setUsbIdleTimeoutSec(usbIdleAutoOff ? 600 : 0)
+            _ = bridge.setUsbVbusMa(Int32(usbVbusMaPreset))
+            _ = bridge.setUsbOtgMode(usbPreferUsb3 ? 2 : 1)
+        } else {
+            _ = bridge.setUsbOtgMode(0)
+        }
+        refreshUsbStatusFromKernel()
+    }
+
+    func setUsbPreferUsb3(_ usb3: Bool) {
+        usbPreferUsb3 = usb3
+        if usbStatus.isEnabled {
+            _ = bridge.setUsbOtgMode(usb3 ? 2 : 1)
+            refreshUsbStatusFromKernel()
+        }
+    }
+
+    func setUsbIdleAutoOff(_ autoOff: Bool) {
+        usbIdleAutoOff = autoOff
+        if usbStatus.available {
+            _ = bridge.setUsbIdleTimeoutSec(autoOff ? 600 : 0)
+            refreshUsbStatusFromKernel()
+        }
+    }
+
+    func setUsbVbusMaPreset(_ ma: Int) {
+        let clamped = (ma == 1000) ? 1000 : 500
+        usbVbusMaPreset = clamped
+        if usbStatus.available {
+            _ = bridge.setUsbVbusMa(Int32(clamped))
+            refreshUsbStatusFromKernel()
+        }
     }
 
     func setAlsEnable(_ on: Bool) {
@@ -199,11 +387,13 @@ final class OPDTelemetryStore: ObservableObject {
 
     func setPopoverVisible(_ visible: Bool) {
         popoverVisible = visible
+        if visible { refreshUsbStatusFromKernel() }
         reconcilePolling()
     }
 
     func setMainWindowVisible(_ visible: Bool) {
         mainWindowVisible = visible
+        if visible { refreshUsbStatusFromKernel() }
         reconcilePolling()
     }
 
@@ -377,6 +567,10 @@ struct OPDPopoverView: View {
                 socCard
                 // 3. Frame Pacing & Wi-Fi
                 frameAndWifiCard
+                // 3.5. USB-C OTG Quick Toggle (ColorOS-style on-demand peripheral switch)
+                if telemetry.usbStatus.available {
+                    usbOtgStrip
+                }
                 // 4. SMMU 7-LED Strip + Entry Capsules
                 healthAndEntryRow
                 // 5. Dual-OS Reboot Row (Confirmation-guarded)
@@ -546,6 +740,43 @@ struct OPDPopoverView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
         .glassEffect(.clear.tint(kCCGlassTint), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private var usbOtgStrip: some View {
+        let st = telemetry.usbStatus
+        let activeColor: Color = st.hostActive ? .green : (st.isEnabled ? .cyan : .white.opacity(0.75))
+        return HStack(spacing: 8) {
+            Image(systemName: st.hostActive ? "cable.connector.horizontal" : "cable.connector")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(activeColor)
+            Text("USB-C OTG")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.92))
+            Text(st.shortStatusText)
+                .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(st.isEnabled ? activeColor : .white.opacity(0.68))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
+            Button {
+                telemetry.setUsbOtgEnabled(!st.isEnabled)
+            } label: {
+                Text(st.isEnabled ? "已开启" : "开启")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .frame(height: 22)
+                    .background(
+                        (st.isEnabled ? Color.accentColor.opacity(0.85) : Color.white.opacity(0.16)),
+                        in: Capsule()
+                    )
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .glassEffect(.clear.tint(kCCGlassTint), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private var healthAndEntryRow: some View {

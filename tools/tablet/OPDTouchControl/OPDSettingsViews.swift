@@ -352,6 +352,46 @@ struct OPDPowerSystemSettingsView: View {
                 }
             }
 
+            Section("USB-C 外设与 OTG 连接") {
+                Toggle("启用 USB-C OTG 连接", isOn: Binding(
+                    get: { telemetry.usbStatus.isEnabled },
+                    set: { telemetry.setUsbOtgEnabled($0) }
+                ))
+                .disabled(!telemetry.usbStatus.available)
+
+                Text(telemetry.usbStatus.detailStatusText)
+                    .font(.caption)
+                    .foregroundStyle(telemetry.usbStatus.hostActive ? .green : .secondary)
+
+                Toggle("无外设闲置 10 分钟自动关闭（原厂策略）", isOn: Binding(
+                    get: { telemetry.usbIdleAutoOff },
+                    set: { telemetry.setUsbIdleAutoOff($0) }
+                ))
+                .disabled(!telemetry.usbStatus.available)
+
+                Toggle("登录后自动启用 OTG", isOn: $telemetry.usbAutoEnableOnLogin)
+                    .disabled(!telemetry.usbStatus.available)
+
+                Picker("5V 反向供电限流", selection: Binding(
+                    get: { telemetry.usbVbusMaPreset },
+                    set: { telemetry.setUsbVbusMaPreset($0) }
+                )) {
+                    Text("500 mA（推荐 · 键鼠/Hub）").tag(500)
+                    Text("1000 mA（大功率外设）").tag(1000)
+                }
+                .disabled(!telemetry.usbStatus.available)
+
+                Toggle("启用 USB 3.x 高速模式（实验性）", isOn: Binding(
+                    get: { telemetry.usbPreferUsb3 },
+                    set: { telemetry.setUsbPreferUsb3($0) }
+                ))
+                .disabled(!telemetry.usbStatus.available)
+
+                Text("参考原厂 ColorOS 策略：冷启保持零写入，插着键鼠或扩展坞使用不限时长；低温 <10°C 自动钳位 500 mA，低电 <15%、超温或高放电电流自动熔断；连接电脑（DFP）时自动保持串口与 en1 网卡模式。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("菜单栏状态指示") {
                 Toggle("菜单栏显示精简功耗与温度", isOn: $telemetry.showMenuBarMetrics)
                 Text("开启后按 3 秒低频采样并在息屏/锁屏时自动暂停。")

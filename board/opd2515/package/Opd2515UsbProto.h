@@ -824,14 +824,36 @@ constexpr uint32_t kOtgVbusDefaultMa       = 500u;
 constexpr uint32_t kOtgVbusMinMa           = 100u;
 constexpr uint32_t kOtgVbusMaxMa           = 1500u; // stock DT usbtemp_otg_cc_boot_current_limit=2000 mA
 constexpr uint32_t kOtgVbusColdClampMa     = 500u;  // matches oplus_chg_8350_set_otg_boost_curr_limit silicon clamp
-constexpr uint32_t kOtgVbusDefaultLimitS   = 1200u;
+// Stock oplus_otg_status_check_work has NO active usage duration cap; 0 = unlimited active use
+// (guarded by VBAT/SOC/temp/discharge-current protection). Non-zero still allowed for serial tests.
+constexpr uint32_t kOtgVbusDefaultLimitS   = 0u;
 constexpr uint32_t kOtgVbusMinLimitS       = 15u;
 constexpr uint32_t kOtgVbusMaxLimitS       = 3600u;
+// Battery & USB VBUS over-current protection thresholds:
+// - OPD2515 (7500 mAh / SM8845P) legitimately bursts 15-18 W (3.8-4.5 A) under normal macOS CPU/GPU
+//   load, so total battery discharge shedding must sit well above desktop bursts (6.0 A hard /
+//   4.0 A when cold/warm/low-SOC, 3 consecutive samples ~6 s) to avoid false drops on keyboards/mice.
+// - Separately guard actual USB VBUS output current (ibusMa) against runaway/shorted peripherals.
+constexpr int32_t  kOtgVbusHardMaxBatDischgMa   = 6000; // ~24 W sustained battery load
+constexpr int32_t  kOtgVbusDerateBatDischgMa    = 4000; // ~16 W when cold (<10C) / hot / low-SOC
+constexpr int32_t  kOtgVbusMaxUsbIbusMa         = 1800; // absolute USB VBUS output over-current cap
+constexpr uint32_t kOtgVbusUsbOverMarginMa      = 350u; // tolerance above configured effMa
+constexpr uint8_t  kOtgVbusProtectTripCount     = 3u;   // 3 consecutive samples (~6 s) debounce
+// Stock ColorOS OTG switch idle auto-off (no peripheral connected for 10 min -> auto OFF).
+constexpr uint32_t kOtgIdleTimeoutDefaultS = 600u;
+constexpr uint32_t kOtgIdleTimeoutMinS     = 30u;
+constexpr uint32_t kOtgIdleTimeoutMaxS     = 3600u;
 constexpr uint32_t kOtgVbusMaxApRetries    = 3u;
 constexpr uint32_t kOtgVbusApRetryMs       = 3000u;
 constexpr uint32_t kOtgVbusCidPollMs       = 2000u;
 constexpr uint32_t kOtgVbusIdlePollMs      = 5000u;
 constexpr uint32_t kOtgVbusGraceMs         = 500u;
+
+enum UsbOtgMode : int32_t {
+    kUsbOtgModeOff  = 0,
+    kUsbOtgModeUsb2 = 1,
+    kUsbOtgModeUsb3 = 2,
+};
 
 enum OtgVbusDeny : uint32_t {
     kDenyNone           = 0u,
@@ -848,6 +870,7 @@ enum OtgVbusDeny : uint32_t {
     kDenyLowSoc         = 1u << 10,
     kDenyTempOutOfRange = 1u << 11,
     kDenyTimeLimit      = 1u << 12,
+    kDenyOverCurrent    = 1u << 13, // stock oplus_otg_status_check_work 2-sample battery discharge latch
 };
 
 struct OtgVbusInput {
@@ -862,11 +885,13 @@ struct OtgVbusInput {
     bool     partnerDfp;
     bool     usbconConfigured;
     bool     refused;
+    bool     overCurrentTripped;
     int32_t  vbatMv;
     int32_t  socPct;
     int32_t  degC;
+    int32_t  batDischgMa;
     uint32_t onSec;
-    uint32_t limitSec;
+    uint32_t limitSec; // 0 = unlimited active use (stock behavior)
 };
 
 static inline uint32_t buildBattmgrSoccpGet(uint8_t out[kBattmgrSoccpPktBytes], uint32_t prop) {
@@ -898,9 +923,60 @@ static inline uint32_t clampOtgBoostMa(uint32_t reqMa, int32_t degC) {
 }
 
 static inline uint32_t clampOtgLimitSec(uint32_t reqSec) {
+    if (reqSec == 0u) return 0u;
     if (reqSec < kOtgVbusMinLimitS) return kOtgVbusMinLimitS;
     if (reqSec > kOtgVbusMaxLimitS) return kOtgVbusMaxLimitS;
     return reqSec;
+}
+
+static inline uint32_t clampOtgIdleTimeoutSec(uint32_t reqSec) {
+    if (reqSec == 0u) return 0u;
+    if (reqSec < kOtgIdleTimeoutMinS) return kOtgIdleTimeoutMinS;
+    if (reqSec > kOtgIdleTimeoutMaxS) return kOtgIdleTimeoutMaxS;
+    return reqSec;
+}
+
+static inline bool isOtgOutputOrBatteryUnsafe(int32_t usbIbusMa, uint32_t effMa,
+                                              int32_t batDischgMa, int32_t degC, int32_t socPct) {
+    const int32_t absUsbMa = (usbIbusMa < 0) ? -usbIbusMa : usbIbusMa;
+    const int32_t usbCapMa = static_cast<int32_t>(effMa + kOtgVbusUsbOverMarginMa);
+    if (absUsbMa >= kOtgVbusMaxUsbIbusMa || (effMa > 0u && absUsbMa > usbCapMa)) return true;
+    if (batDischgMa >= kOtgVbusHardMaxBatDischgMa) return true;
+    if (batDischgMa >= kOtgVbusDerateBatDischgMa &&
+        (degC < kOtgVbusColdDegC || degC > kOtgVbusMaxDegC || socPct < kOtgVbusMinSocPct)) {
+        return true;
+    }
+    return false;
+}
+
+static inline bool updateOtgOverCurrentLatch(uint8_t *consecCnt, bool *tripped, bool unsafe) {
+    if (!consecCnt || !tripped) return false;
+    if (unsafe) {
+        if (*consecCnt < 255u) (*consecCnt)++;
+        if (*consecCnt >= kOtgVbusProtectTripCount) *tripped = true;
+    } else {
+        *consecCnt = 0u;
+    }
+    return *tripped;
+}
+
+static inline bool shouldOtgIdleAutoOff(bool enabled, bool peripheralActive, uint64_t idleStartMs,
+                                        uint64_t nowMs, uint32_t timeoutSec, uint32_t *outRemainSec) {
+    if (!enabled || timeoutSec == 0u) {
+        if (outRemainSec) *outRemainSec = 0u;
+        return false;
+    }
+    if (peripheralActive) {
+        if (outRemainSec) *outRemainSec = timeoutSec;
+        return false;
+    }
+    const uint64_t elapsedSec = (nowMs > idleStartMs) ? ((nowMs - idleStartMs) / 1000ULL) : 0ULL;
+    if (elapsedSec >= static_cast<uint64_t>(timeoutSec)) {
+        if (outRemainSec) *outRemainSec = 0u;
+        return true;
+    }
+    if (outRemainSec) *outRemainSec = timeoutSec - static_cast<uint32_t>(elapsedSec);
+    return false;
 }
 
 // Fail-closed policy: returns kDenyNone (0) strictly when every safety condition passes.
@@ -919,7 +995,8 @@ static inline uint32_t evaluateOtgVbus(const OtgVbusInput &in) {
     if (!in.haveTel || in.socPct < kOtgVbusMinSocPct)        deny |= kDenyLowSoc;
     if (!in.haveTemp || in.degC < kOtgVbusMinDegC ||
         in.degC > kOtgVbusMaxDegC)                           deny |= kDenyTempOutOfRange;
-    if (in.limitSec == 0u || in.onSec >= in.limitSec)        deny |= kDenyTimeLimit;
+    if (in.limitSec > 0u && in.onSec >= in.limitSec)         deny |= kDenyTimeLimit;
+    if (in.overCurrentTripped)                               deny |= kDenyOverCurrent;
     return deny;
 }
 

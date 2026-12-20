@@ -61,6 +61,7 @@ enum UsbCmdMask : uint32_t {
     kCmdHostLeave  = 1u << 10,
     kCmdHostStatus = 1u << 11,
     kCmdVbusStatus = 1u << 12,
+    kCmdVbusDisarm = 1u << 13,
 };
 
 struct UsbState {
@@ -88,6 +89,9 @@ struct UsbState {
     bool              otgEnabled;
     bool              otgAllowSink;
     bool              otgEnableSs;
+    bool              otgIdleManaged;
+    uint32_t          otgIdleTimeoutSec;
+    uint64_t          otgIdleStartMs;
     HostGate          gate;
 
     // A3.4 OTG 5V VBUS boost state (default OFF; zero boot-time writes)
@@ -99,6 +103,8 @@ struct UsbState {
     bool              vbusReleased;
     bool              vbusApSent;
     bool              vbusWantSw;
+    uint8_t           vbusOcConsec;
+    bool              vbusOcTripped;
     uint32_t          vbusMa;
     uint32_t          vbusLimitSec;
     uint64_t          vbusOnStartMs;
@@ -890,23 +896,51 @@ bool isUsbconCableLive(const Opd2515BatteryTelemetry &tel) {
     return (!boostOn && tel.vbusMv > 1500);
 }
 
+bool isPeripheralActiveLocked(const Opd2515BatteryTelemetry &tel, bool inHost) {
+    if (inHost || __atomic_load_n(&gUsb.vbusOn, __ATOMIC_ACQUIRE) != 0u) return true;
+    const bool partnerDfp = gUsb.ucsi.statusValid && gUsb.ucsi.conn.connected &&
+                            (gUsb.ucsi.conn.partnerType == kPartnerDfp);
+    if (gUsb.ucsi.statusValid && gUsb.ucsi.conn.connected && !partnerDfp) return true;
+    if (gUsb.cidValid && gUsb.cidVal == 1 && tel.usbOnline == 0u && !partnerDfp) return true;
+    return false;
+}
+
+void queueCmd(uint32_t bits);
+int setOtgModeInternal(int mode, const char *reason);
+
 void onOtg(thread_call_param_t, thread_call_param_t) {
     if (!gUsb.lock) return;
     Opd2515BatteryTelemetry tel = {};
     opd2515_battery_get_telemetry(&tel);
     const bool cableLive = isUsbconCableLive(tel);
+    const uint64_t now = nowMs();
 
     IOLockLock(gUsb.lock);
     if (!gUsb.otgEnabled) { IOLockUnlock(gUsb.lock); return; }
     const bool inHost = __atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE) != 0u;
-    const bool open = !cableLive &&
+    const bool periphActive = isPeripheralActiveLocked(tel, inHost);
+    bool idleExpired = false;
+    uint32_t idleTimeoutS = gUsb.otgIdleTimeoutSec;
+    if (periphActive) {
+        gUsb.otgIdleStartMs = now;
+    } else if (gUsb.otgIdleManaged) {
+        uint32_t rem = 0u;
+        idleExpired = shouldOtgIdleAutoOff(true, false, gUsb.otgIdleStartMs, now, idleTimeoutS, &rem);
+    }
+    const bool open = !cableLive && !idleExpired &&
                       hostGateOpen(gUsb.ucsi.statusValid, gUsb.ucsi.conn.connected,
                                    gUsb.ucsi.conn.partnerType, gUsb.ucsi.conn.powerSource,
                                    gUsb.otgAllowSink);
-    const int act = hostGateStep(&gUsb.gate, open, gUsb.ucsi.conn.connected,
-                                 gUsb.ucsi.generation, inHost, nowMs(), 1000u);
+    const int act = idleExpired ? 0 :
+                    hostGateStep(&gUsb.gate, open, gUsb.ucsi.conn.connected,
+                                 gUsb.ucsi.generation, inHost, now, 1000u);
     IOLockUnlock(gUsb.lock);
 
+    if (idleExpired) {
+        sm8845_usbcon_printf("[usb] otg: idle auto-off after %us (no peripheral)\r\n", idleTimeoutS);
+        (void)setOtgModeInternal(kUsbOtgModeOff, "idle-timeout");
+        return;
+    }
     if (act > 0) (void)enterHostInternal(0u, gUsb.otgEnableSs, true);
     else if (act < 0 && gUsb.hostByOtg) leaveHostInternal("cable");
     armCallMs(gUsb.otgCall, 250u);
@@ -937,10 +971,12 @@ uint32_t vbusBuildInputLocked(uint64_t now, const Opd2515BatteryTelemetry &tel,
                            (gUsb.ucsi.conn.partnerType == kPartnerDfp);
     in->usbconConfigured = isUsbconCableLive(tel);
     in->refused          = gUsb.vbusRefused;
+    in->overCurrentTripped = gUsb.vbusOcTripped;
     in->vbatMv           = tel.vbatMv;
     in->socPct           = tel.socPct;
     const int32_t cc     = haveOemTemp ? oemCentiC : tel.batCentiC;
     in->degC             = cc / 100;
+    in->batDischgMa      = (tel.ibatMa < 0) ? -tel.ibatMa : 0;
     uint64_t ms          = gUsb.vbusOnMsAccum;
     if (__atomic_load_n(&gUsb.vbusOn, __ATOMIC_ACQUIRE) && now > gUsb.vbusOnStartMs) {
         ms += (now - gUsb.vbusOnStartMs);
@@ -1051,8 +1087,16 @@ void onVbus(thread_call_param_t, thread_call_param_t) {
 
     IOLockLock(gUsb.lock);
     if (!gUsb.vbusEnabled) { IOLockUnlock(gUsb.lock); return; }
-    deny  = vbusBuildInputLocked(tNow, tel, haveOem, oemCc, &in);
     wasOn = __atomic_load_n(&gUsb.vbusOn, __ATOMIC_ACQUIRE) != 0u;
+    if (wasOn) {
+        const int32_t cc = haveOem ? oemCc : tel.batCentiC;
+        const int32_t dischgMa = (tel.ibatMa < 0) ? -tel.ibatMa : 0;
+        const uint32_t curEffMa = clampOtgBoostMa(gUsb.vbusMa, cc / 100);
+        (void)updateOtgOverCurrentLatch(
+            &gUsb.vbusOcConsec, &gUsb.vbusOcTripped,
+            isOtgOutputOrBatteryUnsafe(tel.ibusMa, curEffMa, dischgMa, cc / 100, tel.socPct));
+    }
+    deny  = vbusBuildInputLocked(tNow, tel, haveOem, oemCc, &in);
     effMa = clampOtgBoostMa(gUsb.vbusMa, in.degC);
     nmask = gUsb.vbusNotifMask;
 
@@ -1080,6 +1124,8 @@ void onVbus(thread_call_param_t, thread_call_param_t) {
             if (pastGrace) {
                 gUsb.vbusSourcing  = false;
                 gUsb.vbusRefused   = false;
+                gUsb.vbusOcConsec  = 0u;
+                gUsb.vbusOcTripped = false;
                 gUsb.vbusOnMsAccum = 0ULL;
                 gUsb.vbusRetries   = 0u;
                 if (!gUsb.vbusReleased) {
@@ -1126,8 +1172,8 @@ void onVbus(thread_call_param_t, thread_call_param_t) {
                              effMa, rcMa, rcEn, in.vbatMv, in.socPct, in.degC);
     } else if (doDisable) {
         const int rc = vbusSendSet(kSoccpPropOtgVbusEnable, 0);
-        sm8845_usbcon_printf("[usb] vbus: DISABLED deny=0x%x rc=%d t=%u/%us bus=%dmV/%dmA\r\n",
-                             deny, rc, in.onSec, in.limitSec, tel.vbusMv, tel.ibusMa);
+        sm8845_usbcon_printf("[usb] vbus: DISABLED deny=0x%x rc=%d t=%u/%us bus=%dmV/%dmA batMa=%d\r\n",
+                             deny, rc, in.onSec, in.limitSec, tel.vbusMv, tel.ibusMa, tel.ibatMa);
     }
     if (doRelease) {
         (void)vbusSendSet(kSoccpPropOtgVbusEnable, 0);
@@ -1184,6 +1230,18 @@ void onWork(thread_call_param_t, thread_call_param_t) {
             (void)enterHostInternal(sec, ss, false);
         }
         if (mask & kCmdHostLeave)  leaveHostInternal("cmd");
+        if (mask & kCmdVbusDisarm) {
+            IOLockLock(gUsb.lock);
+            const bool stillOff = !gUsb.vbusEnabled;
+            IOLockUnlock(gUsb.lock);
+            if (stillOff) {
+                if (__atomic_load_n(&gUsb.glinkUp, __ATOMIC_ACQUIRE)) {
+                    (void)vbusSendSet(kSoccpPropOtgVbusEnable, 0);
+                    (void)vbusSendSet(kSoccpPropOtgSwitch, 0);
+                }
+                __atomic_store_n(&gUsb.vbusOn, 0u, __ATOMIC_RELEASE);
+            }
+        }
         if (mask & kCmdHostStatus) opd2515_xhci_dump_status();
         if (mask & kCmdVbusStatus) dumpVbusStatus();
         if (mask & (kCmdStatus | kCmdAltStatus)) dumpStatus();
@@ -1193,6 +1251,63 @@ void onWork(thread_call_param_t, thread_call_param_t) {
 void queueCmd(uint32_t bits) {
     __atomic_fetch_or(&gUsb.pendingCmd, bits, __ATOMIC_ACQ_REL);
     if (gUsb.workCall) thread_call_enter(gUsb.workCall);
+}
+
+__attribute__((noinline))
+int setOtgModeInternal(int mode, const char *reason) {
+    if (!gUsb.inited || !gUsb.lock) return -1;
+    if (mode < kUsbOtgModeOff || mode > kUsbOtgModeUsb3) return -1;
+    if (mode == kUsbOtgModeOff) {
+        IOLockLock(gUsb.lock);
+        const bool byOtg = gUsb.hostByOtg;
+        gUsb.otgEnabled     = false;
+        gUsb.otgIdleManaged = false;
+        gUsb.vbusEnabled    = false;
+        gUsb.vbusApSent     = false;
+        gUsb.vbusWantSw     = false;
+        gUsb.vbusSourcing   = false;
+        gUsb.vbusRefused    = false;
+        gUsb.vbusOcConsec   = 0u;
+        gUsb.vbusOcTripped  = false;
+        gUsb.vbusOnMsAccum  = 0ULL;
+        gUsb.vbusHasLogged  = false;
+        IOLockUnlock(gUsb.lock);
+        if (gUsb.otgCall)  thread_call_cancel(gUsb.otgCall);
+        if (gUsb.vbusCall) thread_call_cancel(gUsb.vbusCall);
+        queueCmd(kCmdVbusDisarm | (byOtg ? kCmdHostLeave : 0u));
+        sm8845_usbcon_printf("[usb] otg: mode=0 (%s)\r\n", reason ? reason : "-");
+        return 0;
+    }
+
+    const uint64_t now = nowMs();
+    IOLockLock(gUsb.lock);
+    const bool wasArmed = gUsb.otgEnabled && gUsb.vbusEnabled && gUsb.vbusWantSw;
+    gUsb.otgEnabled     = true;
+    gUsb.otgAllowSink   = true;
+    gUsb.otgEnableSs    = (mode == kUsbOtgModeUsb3);
+    gUsb.otgIdleManaged = true;
+    gUsb.otgIdleStartMs = now;
+    gUsb.vbusEnabled    = true;
+    gUsb.vbusWantSw     = true;
+    gUsb.vbusRefused    = false;
+    gUsb.vbusOcConsec   = 0u;
+    gUsb.vbusOcTripped  = false;
+    gUsb.vbusHasLogged  = false;
+    gUsb.vbusRetries    = 0u;
+    if (!wasArmed) gUsb.vbusApSent = false;
+    const bool needUcsi = (gUsb.ucsi.state == kUcsiIdle || gUsb.ucsi.state == kUcsiFailed);
+    const bool needAlt  = !gUsb.altEnabled;
+    const uint32_t ma   = gUsb.vbusMa;
+    const uint32_t idle = gUsb.otgIdleTimeoutSec;
+    IOLockUnlock(gUsb.lock);
+
+    const uint32_t initBits = (needUcsi ? kCmdUcsiInit : 0u) | (needAlt ? kCmdAltEn : 0u);
+    if (initBits) queueCmd(initBits);
+    armCallMs(gUsb.otgCall, 250u);
+    armCallMs(gUsb.vbusCall, 100u);
+    sm8845_usbcon_printf("[usb] otg: mode=%d (ss=%u ma=%u idle=%us %s)\r\n",
+                         mode, (mode == kUsbOtgModeUsb3) ? 1u : 0u, ma, idle, reason ? reason : "-");
+    return 0;
 }
 
 static inline uint32_t parseU32(const char *s, const char **endOut) {
@@ -1256,6 +1371,19 @@ int cmdUsb(const char *line) {
         if (gUsb.otgCall) thread_call_cancel(gUsb.otgCall);
         if (byOtg) queueCmd(kCmdHostLeave);
         sm8845_usbcon_printf("[usb] otg: OFF\r\n");
+    } else if (strcmp(arg, "otg user off") == 0) {
+        (void)setOtgModeInternal(kUsbOtgModeOff, "cli");
+    } else if (strcmp(arg, "otg user on") == 0 || strcmp(arg, "otg user usb2") == 0) {
+        (void)setOtgModeInternal(kUsbOtgModeUsb2, "cli");
+    } else if (strcmp(arg, "otg user usb3") == 0 || strcmp(arg, "otg user ss") == 0) {
+        (void)setOtgModeInternal(kUsbOtgModeUsb3, "cli");
+    } else if (strncmp(arg, "otg idle ", 9) == 0) {
+        const uint32_t sec = clampOtgIdleTimeoutSec(parseU32(arg + 9, nullptr));
+        IOLockLock(gUsb.lock);
+        gUsb.otgIdleTimeoutSec = sec;
+        gUsb.otgIdleStartMs    = nowMs();
+        IOLockUnlock(gUsb.lock);
+        sm8845_usbcon_printf("[usb] otg: idle_timeout=%us (0=disabled)\r\n", sec);
     } else if (strcmp(arg, "otg sink on") == 0)  { gUsb.otgAllowSink = true;  sm8845_usbcon_printf("[usb] otg: sink=1\r\n"); }
     else if (strcmp(arg, "otg sink off") == 0)   { gUsb.otgAllowSink = false; sm8845_usbcon_printf("[usb] otg: sink=0\r\n"); }
     else if (strcmp(arg, "otg ss on") == 0)      { gUsb.otgEnableSs = true;   sm8845_usbcon_printf("[usb] otg: ss=1\r\n"); }
@@ -1306,9 +1434,9 @@ int cmdUsb(const char *line) {
     } else if (strncmp(arg, "vbus limit ", 11) == 0) {
         const uint32_t sec = clampOtgLimitSec(parseU32(arg + 11, nullptr));
         gUsb.vbusLimitSec = sec;
-        sm8845_usbcon_printf("[usb] vbus: limit=%us (clamped %u..%u)\r\n", sec, kOtgVbusMinLimitS, kOtgVbusMaxLimitS);
+        sm8845_usbcon_printf("[usb] vbus: limit=%us (0=unlimited, or %u..%u)\r\n", sec, kOtgVbusMinLimitS, kOtgVbusMaxLimitS);
     } else {
-        sm8845_usbcon_printf("[usb] usage: usb <status|regs|smmu|rptr|phy|ucsi|ucsi init|altmode|altmode en|all|host enter [sec] [ss]|host leave|host status|otg on|off|otg sink on|off|otg ss on|off|vbus [status|on|off|sw on|off|ma N|limit S]>\r\n");
+        sm8845_usbcon_printf("[usb] usage: usb <status|regs|smmu|rptr|phy|ucsi|ucsi init|altmode|altmode en|all|host enter [sec] [ss]|host leave|host status|otg on|off|otg user off|usb2|usb3|otg idle S|otg sink on|off|otg ss on|off|vbus [status|on|off|sw on|off|ma N|limit S]>\r\n");
     }
     return 1;
 }
@@ -1317,11 +1445,12 @@ int cmdUsb(const char *line) {
 
 extern "C" void opd2515_usb_init(void) {
     if (gUsb.inited) return;
-    gUsb.inited       = true;
-    gUsb.rptrApid     = -1;
-    gUsb.otgAllowSink = true;
-    gUsb.vbusMa       = kOtgVbusDefaultMa;
-    gUsb.vbusLimitSec = kOtgVbusDefaultLimitS;
+    gUsb.inited            = true;
+    gUsb.rptrApid          = -1;
+    gUsb.otgAllowSink      = true;
+    gUsb.otgIdleTimeoutSec = kOtgIdleTimeoutDefaultS;
+    gUsb.vbusMa            = kOtgVbusDefaultMa;
+    gUsb.vbusLimitSec      = kOtgVbusDefaultLimitS;
     gUsb.lock         = IOLockAlloc();
     gUsb.workCall     = thread_call_allocate(onWork, nullptr);
     gUsb.tickCall     = thread_call_allocate(onTick, nullptr);
@@ -1422,4 +1551,92 @@ extern "C" int opd2515_usb_enter_host(uint32_t returnSec, int enableSs) {
 
 extern "C" void opd2515_usb_leave_host(const char *reason) {
     leaveHostInternal(reason);
+}
+
+extern "C" int opd2515_usb_get_otg_mode(void) {
+    if (!gUsb.inited || !gUsb.lock) return kUsbOtgModeOff;
+    IOLockLock(gUsb.lock);
+    const int mode = gUsb.otgEnabled ? (gUsb.otgEnableSs ? kUsbOtgModeUsb3 : kUsbOtgModeUsb2) : kUsbOtgModeOff;
+    IOLockUnlock(gUsb.lock);
+    return mode;
+}
+
+extern "C" int opd2515_usb_set_otg_mode(int mode) {
+    return setOtgModeInternal(mode, "sysctl");
+}
+
+extern "C" uint32_t opd2515_usb_get_idle_timeout_sec(void) {
+    if (!gUsb.inited || !gUsb.lock) return kOtgIdleTimeoutDefaultS;
+    IOLockLock(gUsb.lock);
+    const uint32_t sec = gUsb.otgIdleTimeoutSec;
+    IOLockUnlock(gUsb.lock);
+    return sec;
+}
+
+extern "C" int opd2515_usb_set_idle_timeout_sec(uint32_t sec) {
+    if (!gUsb.inited || !gUsb.lock) return -1;
+    const uint32_t clamped = clampOtgIdleTimeoutSec(sec);
+    IOLockLock(gUsb.lock);
+    gUsb.otgIdleTimeoutSec = clamped;
+    gUsb.otgIdleStartMs    = nowMs();
+    IOLockUnlock(gUsb.lock);
+    sm8845_usbcon_printf("[usb] otg: idle_timeout=%us (sysctl)\r\n", clamped);
+    return 0;
+}
+
+extern "C" uint32_t opd2515_usb_get_vbus_ma(void) {
+    if (!gUsb.inited || !gUsb.lock) return kOtgVbusDefaultMa;
+    IOLockLock(gUsb.lock);
+    const uint32_t ma = gUsb.vbusMa;
+    IOLockUnlock(gUsb.lock);
+    return ma;
+}
+
+extern "C" int opd2515_usb_set_vbus_ma(uint32_t ma) {
+    if (!gUsb.inited || !gUsb.lock) return -1;
+    const uint32_t clamped = clampOtgBoostMa(ma, 25);
+    IOLockLock(gUsb.lock);
+    gUsb.vbusMa = clamped;
+    IOLockUnlock(gUsb.lock);
+    sm8845_usbcon_printf("[usb] vbus: ma=%u (sysctl)\r\n", clamped);
+    return 0;
+}
+
+extern "C" __attribute__((noinline)) void opd2515_usb_format_status(char *buf, uint32_t bufSize) {
+    if (!buf || bufSize == 0u) return;
+    if (!gUsb.inited || !gUsb.lock) {
+        snprintf(buf, bufSize, "mode=0 host=0 ready=0");
+        return;
+    }
+    Opd2515BatteryTelemetry tel = {};
+    opd2515_battery_get_telemetry(&tel);
+    const bool cableLive = isUsbconCableLive(tel);
+    const uint64_t now = nowMs();
+
+    IOLockLock(gUsb.lock);
+    const bool otgOn      = gUsb.otgEnabled;
+    const bool otgSs      = gUsb.otgEnableSs;
+    const int mode        = otgOn ? (otgSs ? kUsbOtgModeUsb3 : kUsbOtgModeUsb2) : kUsbOtgModeOff;
+    const bool inHost     = __atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE) != 0u;
+    const bool vbusOn     = __atomic_load_n(&gUsb.vbusOn, __ATOMIC_ACQUIRE) != 0u;
+    const uint32_t vbusMa = gUsb.vbusMa;
+    const uint32_t idleS  = gUsb.otgIdleTimeoutSec;
+    const bool periph     = isPeripheralActiveLocked(tel, inHost);
+    uint32_t idleRem      = 0u;
+    if (otgOn && gUsb.otgIdleManaged) {
+        (void)shouldOtgIdleAutoOff(true, periph, gUsb.otgIdleStartMs, now, idleS, &idleRem);
+    }
+    const int32_t cid     = gUsb.cidValid ? gUsb.cidVal : -1;
+    const uint8_t partner = (gUsb.ucsi.statusValid && gUsb.ucsi.conn.connected) ? gUsb.ucsi.conn.partnerType : 0u;
+    const bool dfp        = (partner == kPartnerDfp);
+    const uint32_t deny   = gUsb.vbusLastDeny;
+    IOLockUnlock(gUsb.lock);
+
+    const uint32_t devs = inHost ? opd2515_xhci_get_dev_count() : 0u;
+    snprintf(buf, bufSize,
+             "mode=%d host=%u ss=%u devs=%u vbus=%u vbus_mv=%d ibus_ma=%d vbus_ma=%u "
+             "idle_s=%u idle_rem=%u cid=%d partner=%s dfp=%u con=%u deny=0x%x",
+             mode, inHost ? 1u : 0u, otgSs ? 1u : 0u, devs, vbusOn ? 1u : 0u,
+             tel.vbusMv, tel.ibusMa, vbusMa, idleS, idleRem,
+             cid, partnerName(partner), dfp ? 1u : 0u, cableLive ? 1u : 0u, deny);
 }

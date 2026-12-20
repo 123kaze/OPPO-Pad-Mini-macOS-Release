@@ -38,26 +38,26 @@ struct OnboardingCoreSwiftTest {
 
     private static func testDynamicSteps() {
         let minimal = OPDOnboardingEnvironment(unlockDaemonReachable: false, penBridgeInstalled: false)
-        check(minimal.activeSteps() == [.hello, .touch, .keyboard, .display, .ready],
+        check(minimal.activeSteps() == [.hello, .touch, .keyboard, .display, .usb, .ready],
               "minimal suite should skip unlock and pencil")
 
         let withUnlock = OPDOnboardingEnvironment(unlockDaemonReachable: true, penBridgeInstalled: false)
-        check(withUnlock.activeSteps() == [.hello, .touch, .keyboard, .display, .unlock, .ready],
+        check(withUnlock.activeSteps() == [.hello, .touch, .keyboard, .display, .usb, .unlock, .ready],
               "unlock reachable should include .unlock only")
 
         let withPen = OPDOnboardingEnvironment(unlockDaemonReachable: false, penBridgeInstalled: true)
-        check(withPen.activeSteps() == [.hello, .touch, .keyboard, .display, .pencil, .ready],
+        check(withPen.activeSteps() == [.hello, .touch, .keyboard, .display, .usb, .pencil, .ready],
               "pen installed should include .pencil only")
 
         let full = OPDOnboardingEnvironment(unlockDaemonReachable: true, penBridgeInstalled: true)
-        check(full.activeSteps() == [.hello, .touch, .keyboard, .display, .unlock, .pencil, .ready],
-              "full suite should include all 7 screens")
+        check(full.activeSteps() == [.hello, .touch, .keyboard, .display, .usb, .unlock, .pencil, .ready],
+              "full suite should include all 8 screens")
 
         // Forced step overrides conditional hiding
         check(minimal.activeSteps(forcedStep: .pencil).contains(.pencil),
               "forcedStep=.pencil must include .pencil even if uninstalled")
-        check(minimal.activeSteps(includeAllOptional: true).count == 7,
-              "includeAllOptional must expose all 7 screens")
+        check(minimal.activeSteps(includeAllOptional: true).count == 8,
+              "includeAllOptional must expose all 8 screens")
 
         // Firmware missing helper
         check(!minimal.hasMissingFirmware, "default env has firmware present")
@@ -109,6 +109,8 @@ struct OnboardingCoreSwiftTest {
         check(OPDOnboardingLaunchPolicy.parseStepArgument("touch") == .touch, "parse touch")
         check(OPDOnboardingLaunchPolicy.parseStepArgument("kbd") == .keyboard, "parse kbd")
         check(OPDOnboardingLaunchPolicy.parseStepArgument("look") == .display, "parse look")
+        check(OPDOnboardingLaunchPolicy.parseStepArgument("usb") == .usb, "parse usb")
+        check(OPDOnboardingLaunchPolicy.parseStepArgument("OTG") == .usb, "parse OTG case-insensitive")
         check(OPDOnboardingLaunchPolicy.parseStepArgument("PIN") == .unlock, "parse PIN case-insensitive")
         check(OPDOnboardingLaunchPolicy.parseStepArgument("pen") == .pencil, "parse pen")
         check(OPDOnboardingLaunchPolicy.parseStepArgument("done") == .ready, "parse done")
@@ -151,8 +153,8 @@ struct OnboardingCoreSwiftTest {
         check(nav.jump(to: .hello) && nav.currentStep == .hello && nav.lastDirection == -1, "jump back -> hello (-1)")
 
         // Async probe reconciliation keeps current step intact
-        nav.updateSteps([.hello, .touch, .keyboard, .display, .unlock, .pencil, .ready])
-        check(nav.currentStep == .hello && nav.steps.count == 7, "updateSteps preserves current step")
+        nav.updateSteps([.hello, .touch, .keyboard, .display, .usb, .unlock, .pencil, .ready])
+        check(nav.currentStep == .hello && nav.steps.count == 8, "updateSteps preserves current step")
     }
 
     private static func testSharedStatePersistence() {

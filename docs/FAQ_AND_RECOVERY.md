@@ -16,7 +16,7 @@
 
 | 模块 | 当前状态 | 说明与规划 |
 |---|---|---|
-| **USB-C Host (xHCI) & DisplayPort 外接屏** | 🚧 待接入 | 当前 Type-C 工作在 Device 模式（提供复合串口 + `en1` 高速直连网卡）；后续将加入 xHCI Host + UCSI + DP Alt-Mode，实现扩展坞、外接键鼠 U 盘与 4K 外接双屏 |
+| **USB-C Host (xHCI) & DisplayPort 外接屏** | 🟡 USB-C OTG 已可一键启用 / 🚧 DP 外接屏规划中 | 对齐原厂 ColorOS 策略：冷启保持默认关闭（插电脑提供复合串口 + `en1` 高速直连网卡），在 **OPPO Pad 控制中心**（菜单栏弹窗或「电源与系统」设置页）一键开启 **USB-C OTG 连接** 即可外接键鼠、U 盘与扩展坞（支持无源 5V 反向供电、活动使用不限时、无外设闲置 10 分钟自动关闭，可选登录后自动启用与 USB 3.x 实验模式）；4K DP Alt-Mode 外接屏仍在后续规划中 |
 | **真深度休眠（`CL5/SS3` `< 800 mW`）与 DDR 动态调频** | 🚧 调优中 | 当前 DSI ULPS 息屏短时最低 `539 mW`、断充持续真息屏基线约 `2028 mW`；后续将解锁 PSCI `CL5/SS3` 与安全 DDR 降频进一步拉长合盖待机续航 |
 | **SuperVOOC v5 / PD-PPS 快充协议** | ✅ SuperVOOC 已完备 / 🚧 PD 规划中 | `v0.2.0` 已打通原厂 **SuperVOOC v5 67W 快充**（`WAS4783` + 双并联 `SC8547D`，默认 `opd-fastchg=61`，带主机 fail-closed 护栏与原厂单调降流曲线，并与 **80% 充电上限滞回护电池** 联动）；第三方标准 USB-PD/PPS 快充仍在后续规划中 |
 | **主动手写笔与磁吸无线笔充** | ✅ 已完备 | `v0.2.1` 已打通 **OPPO Pencil 3** 原生 Stylus HID（Goodix GT9966 压感/倾斜/手掌防误触 + 150 ms 笔优先 + 16× 亚像素 + 双模式单击镜像）与 **`MT5806@0x2b` 磁吸无线笔充**（100% 停充 / 80% 回充），配套 `OPDPenBridge-kit.tar.zst`（液态玻璃灵动岛 HUD + BLE 电量/双击侧键） |

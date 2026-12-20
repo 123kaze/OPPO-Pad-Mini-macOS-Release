@@ -24,6 +24,7 @@ extern "C" {
 #include "Opd2515PowerProto.h"
 #include "Opd2515Rproc.h"
 #include "Opd2515Sensors.h"
+#include "Opd2515Usb.h"
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiAwdlBridge.h"
 
@@ -113,6 +114,7 @@ static Opd2515WifiStatus       gWifiStBuf = {};
 static opd_awdl_status         gAwdlStBuf = {};
 static Opd2515CoreTelemetryV1  gHealthCore = {};
 static char                    gWifiDiagBuf[1024] = {};
+static char                    gUsbStatusBuf[512] = {};
 static char                    gKlogChunk[OPD_KLOG_SLICE_BYTES] = {};
 static char                    gBuildInfoBuf[256] = {};
 
@@ -127,6 +129,10 @@ static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidThermalProfile = {};
 static struct sysctl_oid       gOidDdrAuto = {};
 static struct sysctl_oid       gOidWifiDiag = {};
+static struct sysctl_oid       gOidUsbOtg = {};
+static struct sysctl_oid       gOidUsbIdleTimeout = {};
+static struct sysctl_oid       gOidUsbVbusMa = {};
+static struct sysctl_oid       gOidUsbStatus = {};
 static struct sysctl_oid       gOidKlogHead = {};
 static struct sysctl_oid       gOidKlogSize = {};
 static struct sysctl_oid       gOidKlog = {};
@@ -645,6 +651,46 @@ static int sysctlWifiDiag(struct sysctl_oid *, void *, int, struct sysctl_req *r
     return err;
 }
 
+static int sysctlUsbOtg(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_usb_get_otg_mode());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 2) return EINVAL;
+        if (opd2515_usb_set_otg_mode(val) != 0) return ENXIO;
+    }
+    return err;
+}
+
+static int sysctlUsbIdleTimeout(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_usb_get_idle_timeout_sec());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 3600) return EINVAL;
+        if (opd2515_usb_set_idle_timeout_sec(static_cast<uint32_t>(val)) != 0) return ENXIO;
+    }
+    return err;
+}
+
+static int sysctlUsbVbusMa(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_usb_get_vbus_ma());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 100 || val > 1500) return EINVAL;
+        if (opd2515_usb_set_vbus_ma(static_cast<uint32_t>(val)) != 0) return ENXIO;
+    }
+    return err;
+}
+
+static int sysctlUsbStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (!gHwMonLock) return ENXIO;
+    IOLockLock(gHwMonLock);
+    memset(gUsbStatusBuf, 0, sizeof(gUsbStatusBuf));
+    opd2515_usb_format_status(gUsbStatusBuf, static_cast<uint32_t>(sizeof(gUsbStatusBuf)));
+    int err = SYSCTL_OUT(req, gUsbStatusBuf, strlen(gUsbStatusBuf) + 1u);
+    IOLockUnlock(gHwMonLock);
+    return err;
+}
+
 static int sysctlKlogHead(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     uint64_t total = sm8845_usbcon_klog_info(nullptr);
     return SYSCTL_OUT(req, &total, sizeof(total));
@@ -780,6 +826,10 @@ static void registerSysctls() {
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
+    regChild(&gOidUsbOtg,      "usb_otg",      kRwInt,    sysctlUsbOtg,      "I", "USB-C OTG mode (0=off, 1=USB 2.0 + 5V VBUS, 2=USB 3.x exp)");
+    regChild(&gOidUsbIdleTimeout, "usb_idle_timeout", kRwInt, sysctlUsbIdleTimeout, "I", "USB-C OTG idle auto-off timeout in seconds (0=off, 30..3600)");
+    regChild(&gOidUsbVbusMa,   "usb_vbus_ma",  kRwInt,    sysctlUsbVbusMa,   "I", "USB-C OTG 5V VBUS current limit in mA (100..1500, <10C clamped 500)");
+    regChild(&gOidUsbStatus,   "usb_status",   kRoString, sysctlUsbStatus,   "A", "USB-C OTG live role, VBUS telemetry, idle countdown, and deny mask");
     regChild(&gOidKlogHead,    "klog_head",    kRoQuad,   sysctlKlogHead,    "Q", "Monotonic sm8845_usbcon kernel log byte offset");
     regChild(&gOidKlogSize,    "klog_size",    kRoInt,    sysctlKlogSize,    "I", "Active sm8845_usbcon kernel log ring capacity (bytes)");
     regChild(&gOidKlog,        "klog",         kRoString, sysctlKlog,        "A", "Newest tail of sm8845_usbcon kernel log ring");

@@ -10,6 +10,7 @@ public enum OPDOnboardingStep: String, CaseIterable, Identifiable, Sendable {
     case touch
     case keyboard
     case display
+    case usb
     case unlock
     case pencil
     case ready
@@ -68,7 +69,7 @@ public struct OPDOnboardingEnvironment: Equatable, Sendable {
         includeAllOptional: Bool = false,
         forcedStep: OPDOnboardingStep? = nil
     ) -> [OPDOnboardingStep] {
-        var steps: [OPDOnboardingStep] = [.hello, .touch, .keyboard, .display]
+        var steps: [OPDOnboardingStep] = [.hello, .touch, .keyboard, .display, .usb]
         if includeAllOptional || unlockDaemonReachable || forcedStep == .unlock {
             steps.append(.unlock)
         }
@@ -115,6 +116,7 @@ public enum OPDOnboardingLaunchPolicy {
         case "touch", "gesture", "1":     return .touch
         case "keyboard", "kbd", "ime", "2": return .keyboard
         case "display", "view", "look", "3": return .display
+        case "usb", "otg", "usbc", "peripherals": return .usb
         case "unlock", "pin", "4":        return .unlock
         case "pencil", "pen", "5":        return .pencil
         case "ready", "done", "6":        return .ready

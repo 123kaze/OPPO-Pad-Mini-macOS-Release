@@ -14,6 +14,13 @@ version = 1
 [boot]
 timeout = 3
 default = "macos-stable"
+fallback = "macos-stable"
+max_failures = 2
+
+[ui]
+# Portrait 1680x2520 defaults to scale=7 (~341 px/card, showing only 2 truncated entries).
+# scale = 4 reduces each card to ~188 px so all menu entries fit on one screen cleanly.
+scale = 4
 
 [kits]
 autoload = false

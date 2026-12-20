@@ -1,28 +1,30 @@
-# 从 v0.1.0–v0.3.0 安全升级至 v0.3.1 完整指南
+# 从 v0.1.0–v0.3.1 安全升级至 v0.3.2 完整指南
 
-> **好消息：这是一次 100% 无损平滑升级！**  
-> 本次 `v0.3.1` 的 `kernel.macho.vroot`（`51a95d311f3d`）、`scratch-data.img`（`adc71c25f5f3`）与 `UniXNU.efi`（`765ef1b57ee5`）与所有旧版（`v0.1.0`–`v0.3.0`）**逐字节一致**；且 `DarwinBoot.efi`（`5f0c2ef9…`）、`.gpuaddon`（`3f713bee…`）、`.trustcache`（`f22fe6ab…`）与 `unixnu.toml` `args` 与 **`v0.3.0` 完全一致**。你**不需要**重建 `16.395 GiB` macOS 根盘，**不需要**清空 `306 GiB` 个人数据卷，也**不需要**重提外置固件或改写 `BOOTENTRIES` / GPT / `sde88`。  
-> **跨版升级提醒（从 `v0.2.5` 及更早版本升级必看）**：如你当前停留在 `v0.1.0`–`v0.2.5`，请务必按下方步骤 B.3–B.4 使用 `scripts/prepare_esp_upgrade.py --existing-toml` 同步更新全部 5 个内核组件、**`DarwinBoot.efi`**（`60,928 B`）与 **`unixnu.toml`**（新增 `armcpu-edge=1`、`gpuprobe=215` 并移除旧 `vmm-hide=`）。
+> **好消息：这是一次 100% 无损平滑升级（512 GB 与 12+256 GB 机型通用）！**  
+> 本次 `v0.3.2` 的 `kernel.macho.vroot`（`51a95d311f3d`）与 `scratch-data.img`（`adc71c25f5f3`）与所有旧版（`v0.1.0`–`v0.3.1`）**逐字节一致**；且 `DarwinBoot.efi`（`5f0c2ef9…`）、`.gpuaddon`（`3f713bee…`）、`.trustcache`（`f22fe6ab…`）与 `unixnu.toml` `args` 与 **`v0.3.0`/`v0.3.1` 完全一致**。你**不需要**重建 `16.395 GiB` macOS 根盘，**不需要**清空 `SHNGDATA` 个人数据卷（无论 512 GB 的 `306 GiB` 还是 **256 GB 的 `96/128 GiB` 自定义种子**），也**不需要**重提外置固件或改写 `BOOTENTRIES` / GPT / `sde88`。  
+> **双槽位 Boot Guard（可选升级）**：`v0.3.2` 更新了 `releases/efi/UniXNU.efi`（`115,200 B`，SHA-256 `23832828…`）以支持 PMK8550 `sdam@7100@0xb8` 双槽位失败自动回退。不更新旧版 `UniXNU.efi` 仍可 **100% 正常启动**（`Config.c` 会静默忽略新增键）；如需启用 Boot Guard，按步骤 B.3–B.4 加上 `--enable-boot-guard` 并同步替换 `UniXNU.efi`（含 `/mnt/vendor/persist/efisp/UniXNU.efi`）。  
+> **跨版升级提醒（从 `v0.2.5` 及更早版本升级必看）**：如你当前停留在 `v0.1.0`–`v0.2.5`，请务必按下方步骤 B.3–B.4 使用 `scripts/prepare_esp_upgrade.py --existing-toml --set-ui-scale 4 --enable-boot-guard` 同步更新全部 5 个内核组件、**`DarwinBoot.efi`**（`60,928 B`）与 **`unixnu.toml`**（新增 `armcpu-edge=1`、`gpuprobe=215`、移除旧 `vmm-hide=` 并补齐竖屏 `[ui] scale = 4`）。
 
 ---
 
-## 一、升级兼容性对照表（`v0.1.0`–`v0.3.0` → `v0.3.1`）
+## 一、升级兼容性对照表（`v0.1.0`–`v0.3.1` → `v0.3.2`）
 
-| 组件 | 从 `v0.3.0` 升级 | 从 `v0.2.2`–`v0.2.5` 升级 | 从 `v0.1.0`–`v0.2.1` 升级 | 说明 |
+| 组件 | 从 `v0.3.0`–`v0.3.1` 升级 | 从 `v0.2.2`–`v0.2.5` 升级 | 从 `v0.1.0`–`v0.2.1` 升级 | 说明 |
 |---|:-:|:-:|:-:|---|
 | `16.395 GiB SHNGROOT v2` 系统根盘 | **无需改动** | **无需改动** | **无需改动** | `kernel.macho.vroot` SHA-256（`51a95d31…`）与所有旧版完全一致 |
-| `306 GiB SHNGDATA` 持久化数据卷 | **无需改动** | **无需改动** | **无需改动** | **严禁**在升级时运行 `boot_macos.sh --init-data`（会清空 macOS 数据卷！） |
+| `SHNGDATA` 持久化数据卷（512 GB `306 GiB` / 256 GB `96–150 GiB`） | **无需改动** | **无需改动** | **无需改动** | **严禁**在升级时运行 `boot_macos.sh --init-data`（会清空 macOS 数据卷！）；256 GB 机型继续保留原有自定义 `scratch-data.img`（`prepare_esp_upgrade.py` 不会覆盖它） |
 | 本机外置固件（`vpu40_1v.mbn` / `sensors_registry.bin`） | **无需改动** | **无需改动** | **无需改动** | `/Users/macos/Library/Firmware/` 原样保留即可 |
-| `UniXNU.efi` / `BOOTENTRIES` / `sde88` / GPT | **无需改动** | **无需改动** | **无需改动** | 引导器本体与引导菜单 0 字节变化，无需碰任何底层分区 |
-| **`DarwinBoot.efi`（脱线双系统）** | **无需改动** | **必须更新** | **必须更新** | 与 `v0.3.0` 逐字节一致（`60,928 B`，SHA-256 `5f0c2ef9…`）：自动派生并持久化每机独立 ECID / 序列号 / MLB / `ROM` / `mac-address-wifi0`（`EFI\UniXNU\IDENTITY.BIN`） |
-| **启动镜像 / ESP 内核组件** | **必须更新**（仅 `kernel.macho` / `.adt` 变化） | **必须更新**（全部 5 文件） | **必须更新**（全部 5 文件） | `v0.3.1` 更新 `kernel.macho`（`b6a3ee3e…`）与 `.adt`（`2df3e05e…`）：新增虚拟触控板防抖防漂修复（HBP 5×5 软底噪质心 + 1-Euro 参数收紧 + Q8 2D 速度自适应滑动锚点）；`.gpuaddon`（`3f713bee…`）与 `.trustcache`（`f22fe6ab…`）与 `v0.3.0` 一致 |
-| **`unixnu.toml` 启动参数 `args`** | **无需改动** | **必须更新** | **必须更新** | 与 `v0.3.0` 逐字节一致；从 `v0.2.5` 及更早版本升级时 `prepare_esp_upgrade.py --existing-toml` 会自动精准更新 |
-| `OPDTouchControl.app` | **强烈推荐更新** | **强烈推荐更新** | **强烈推荐更新** | `v0.3.1`（`2.6 MiB`，签名 `NCZGHKR266`）：纯 AppKit 侧边栏重构 + 根治跨线程 AX 崩溃/死锁、新增 Apple 风格 Liquid Glass 首次安装引导与统一图标、取消停靠虚拟键盘自动调窗 |
+| `BOOTENTRIES` / `sde88` / GPT | **无需改动** | **无需改动** | **无需改动** | 底层分区表与启动菜单 0 字节变化，无需碰任何底层分区 |
+| `UniXNU.efi`（脱线双系统） | **可选更新**（启用 Boot Guard） | **可选更新**（启用 Boot Guard） | **可选更新**（启用 Boot Guard） | `v0.3.2`（`115,200 B`，SHA-256 `23832828…`）：新增双槽位 Boot Guard 自动回退；保留旧版 `UniXNU.efi` 仍可 100% 正常启动 |
+| **`DarwinBoot.efi`（脱线双系统）** | **无需改动** | **必须更新** | **必须更新** | 与 `v0.3.0`–`v0.3.1` 逐字节一致（`60,928 B`，SHA-256 `5f0c2ef9…`）：自动派生并持久化每机独立 ECID / 序列号 / MLB / `ROM` / `mac-address-wifi0`（`EFI\UniXNU\IDENTITY.BIN`） |
+| **启动镜像 / ESP 内核组件** | **必须更新**（仅 `kernel.macho` / `.adt` 变化） | **必须更新**（全部 5 文件） | **必须更新**（全部 5 文件） | `v0.3.2` 更新 `kernel.macho`（`be16d6e5…`）与 `.adt`（`2b55d8b2…`）：新增对齐原厂策略的 USB-C OTG 运行时开关、`0x3e` 一键切回 Android 与 Boot Guard `WindowServer` 看门狗；`.gpuaddon`（`3f713bee…`）与 `.trustcache`（`f22fe6ab…`）与 `v0.3.0`–`v0.3.1` 一致 |
+| **`unixnu.toml` 启动参数 `args`** | **按需更新**（补 `[ui] scale = 4` / Boot Guard） | **必须更新** | **必须更新** | 内核 `args` 与 `v0.3.0`–`v0.3.1` 逐字节一致；推荐使用 `prepare_esp_upgrade.py --existing-toml --set-ui-scale 4 --enable-boot-guard` 自动补齐竖屏缩放与 Boot Guard |
+| `OPDTouchControl.app` | **强烈推荐更新** | **强烈推荐更新** | **强烈推荐更新** | `v0.3.2`（`2.7 MiB`，签名 `NCZGHKR266`）：新增 USB-C OTG 菜单栏/设置页/首次引导开关、`0x3e` 0 按键切回 Android 文案，沿用纯 AppKit 无卡顿侧边栏与同一 `Developer ID` 签名保留 TCC 授权 |
 | `opd-colorspace`（Display P3 守护进程） | **已装则无需改动** | **已装则无需改动 / 建议安装** | **强烈建议安装** | 仓库内置 `tools/tablet/install-opd-colorspace.sh`：冷开机自动绑定 `Display P3.icc`，消除 `WindowServer` `ColorSync/pow()` 软解空转 |
-| `OPDUnlock-kit.tar.zst`（锁屏插件） | **无需改动** | **无需改动** | **建议更新** | 与 `v0.2.2`–`v0.3.0` 逐字节一致 |
-| `OPDInputMethod.app.tar.zst`（GitHub Release） | **按需更新**（新图标） | **按需更新** | **可选安装** | `v0.3.1`（`40.4 MiB`，仅托管在 GitHub Release Assets）：换装统一 Liquid Glass 图标 |
-| `opd-hw-check`（CLI） | **无需改动** | **无需改动** | `v0.1.0` 建议安装 | 与 `v0.2.0`–`v0.3.0` 逐字节一致 |
-| `OPDPenBridge-kit.tar.zst` | **按需更新**（新图标） | **按需更新** | **可选安装** | `v0.3.1`（`1.3 MiB`，仅 `OPPO Pencil 3` 用户需要）：换装统一 Liquid Glass 图标 |
+| `OPDUnlock-kit.tar.zst`（锁屏插件） | **无需改动** | **无需改动** | **建议更新** | 与 `v0.2.2`–`v0.3.1` 逐字节一致 |
+| `OPDInputMethod.app.tar.zst`（GitHub Release） | **已装 `v0.3.1` 则无需改动** | **按需更新** | **可选安装** | 与 `v0.3.1` 一致（`40.4 MiB`，仅托管在 GitHub Release Assets，含统一 Liquid Glass 图标） |
+| `opd-hw-check`（CLI） | **无需改动** | **无需改动** | `v0.1.0` 建议安装 | 与 `v0.2.0`–`v0.3.1` 逐字节一致 |
+| `OPDPenBridge-kit.tar.zst` | **已装 `v0.3.1` 则无需改动** | **按需更新** | **可选安装** | 与 `v0.3.1` 一致（`1.3 MiB`，仅 `OPPO Pencil 3` 用户需要，含统一 Liquid Glass 图标） |
 
 > **关键提醒（脱线双系统用户必看）**：
 > - 升级 `p17 unixnu_esp` 时，**务必同时替换 `EFI/UniXNU/Drivers/DarwinBoot.efi` 并用 `prepare_esp_upgrade.py --existing-toml` 更新 `unixnu.toml`**（仅换内核而不移除旧 `unixnu.toml` 里的 `vmm-hide=` 会导致 Apple ID 16 进程隐藏列表被旧命令行覆盖，下方步骤 B.3–B.4 已包含完整命令）。
@@ -41,7 +43,7 @@ git pull --ff-only origin main
 bash scripts/boot_macos.sh --decompress-only
 ```
 
-核对解压后 `releases/opd2515-macos-27.3-boot.img` 的 SHA-256 与 `releases/SHA256SUMS.txt` 一致（`e3c4edd4dac3fcaa523badc09f081b22c9aad96a544d057b354749a172d5144e`）。
+核对解压后 `releases/opd2515-macos-27.3-boot.img` 的 SHA-256 与 `releases/SHA256SUMS.txt` 一致（`ed8ebb786a608409273a21ece937f62220198032b7dae2ea4d2fd1255732e256`）。
 
 ---
 
@@ -50,8 +52,13 @@ bash scripts/boot_macos.sh --decompress-only
 1. 让平板进入 **GBL Fastboot**（如正在运行 macOS，直接点 `OPDTouchControl` 底部 **「GBL Fastboot」** 或串口发 `reboot gbl`；关机态按「音量上键 + 电源键」→ `Entering Boot Menu` 松手等 3 秒 → `Enter Fastboot`）。
 2. 执行只读体检并直接纯内存启动（**切勿加 `--init-data`！**）：
    ```bash
+   # 512 GB 机型（默认 306 GiB 种子）
    bash scripts/check_prereqs.sh
    bash scripts/boot_macos.sh
+
+   # 12+256 GB 机型（务必继续传入装机时的同一份自定义种子，例如 data-128g.dbr.zst / data-96g.dbr.zst）
+   bash scripts/check_prereqs.sh --seed ./data-128g.dbr.zst
+   bash scripts/boot_macos.sh --seed ./data-128g.dbr.zst
    ```
 3. 进入桌面后，继续执行下方 **[第五节：更新随行套件](#五更新随行套件opdtouchcontrolapp--opdunlock--可选-opdinputmethod)** 即可完成全部升级！
 
@@ -66,7 +73,7 @@ bash scripts/boot_macos.sh --decompress-only
 
 ### B.1 零写盘 RAM 试跑（强烈建议，30 秒验证兼容性）
 
-得益于 `UniXNU.efi` 的 RAMDisk 优先补丁，直接从 GBL Fastboot 执行 `bash scripts/boot_macos.sh` 即可在不修改 `p17 unixnu_esp` 的前提下试跑 `v0.3.1`：
+得益于 `UniXNU.efi` 的 RAMDisk 优先补丁，直接从 GBL Fastboot 执行 `bash scripts/boot_macos.sh` 即可在不修改 `p17 unixnu_esp` 的前提下试跑 `v0.3.2`：
 
 ```bash
 bash scripts/boot_macos.sh
@@ -101,24 +108,32 @@ shasum -a 256 esp-backup/unixnu_esp-backup.img esp-backup/unixnu.toml.orig > esp
 ### B.3 在宿主机准备 `next` 试飞槽位（保持 `stable` 原封不动）
 
 ```bash
+# 推荐顺带加上 --set-ui-scale 4 与 --enable-boot-guard：
+# 为竖屏 1680x2520 补齐 `[ui] scale = 4` 并开启双槽位 Boot Guard 自动回退配置
 python3 scripts/prepare_esp_upgrade.py releases/opd2515-macos-27.3-boot.img \
   --slot next \
   --existing-toml esp-backup/unixnu.toml.orig \
+  --set-ui-scale 4 \
+  --enable-boot-guard \
   --out esp-stage/next
 ```
+
+> **256 GB 机型提示**：`prepare_esp_upgrade.py` 仅更新 5 个 `kernel-next.macho*` 文件与 `unixnu.toml`，**不会覆盖**你 `p17` 上原有的 256 GB 自定义 `Payloads/scratch-data.img`，全程与 512 GB 完全一致！
 
 脚本会：
 - 从新镜像解出 5 个内核组件并重命名为 `kernel-next.macho{,.adt,.vroot,.trustcache,.gpuaddon}`；
 - 生成 `esp-stage/next/Payloads/SHA256SUMS-next.txt`；
 - 生成 `esp-stage/next/unixnu.toml`，**仅修改 `id = "macos-next"` 的 `args`**，并在终端打印启动参数 diff（从 `v0.2.5` 升级时预期 `added: armcpu-edge=1, gpuprobe=215`、`removed: gpuprobe=7, vmm-hide=...`），`macos-stable` 保持 100% 不变。
 
-### B.4 写入 `next` 槽位与 `DarwinBoot.efi` 并校验 SHA-256
+### B.4 写入 `next` 槽位、`DarwinBoot.efi`（及可选 `UniXNU.efi`）并校验 SHA-256
 
 ```bash
 adb shell 'rm -rf /data/local/tmp/opd_next && mkdir -p /data/local/tmp/opd_next'
 adb push esp-stage/next/Payloads /data/local/tmp/opd_next/
 adb push esp-stage/next/unixnu.toml /data/local/tmp/opd_next/unixnu.toml
 adb push releases/efi/DarwinBoot.efi /data/local/tmp/opd_next/DarwinBoot.efi
+# 可选（启用双槽位 Boot Guard 自动回退时一并推送新版 UniXNU.efi）：
+adb push releases/efi/UniXNU.efi /data/local/tmp/opd_next/UniXNU.efi
 
 adb shell su -c '
   set -e
@@ -138,11 +153,30 @@ adb shell su -c '
   mv -f "$DST/Drivers/DarwinBoot.efi.tmp" "$DST/Drivers/DarwinBoot.efi"
   echo "5f0c2ef968cb5da36d1df37b2b3af312f4a5ff843f5b640d9d94029354a56d61  $DST/Drivers/DarwinBoot.efi" | sha256sum -c -
 
+  # 可选：同步更新 UniXNU.efi（启用双槽位 Boot Guard）
+  if [ -f /data/local/tmp/opd_next/UniXNU.efi ]; then
+    cp /data/local/tmp/opd_next/UniXNU.efi "$DST/UniXNU.efi.tmp"
+    mv -f "$DST/UniXNU.efi.tmp" "$DST/UniXNU.efi"
+    cp /data/local/tmp/opd_next/UniXNU.efi "/data/local/tmp/esp_mnt/EFI/BOOT/BOOTAA64.EFI.tmp"
+    mv -f "/data/local/tmp/esp_mnt/EFI/BOOT/BOOTAA64.EFI.tmp" "/data/local/tmp/esp_mnt/EFI/BOOT/BOOTAA64.EFI"
+    echo "23832828219f198b355d54c428efef5712718d498b02d0b48069135fe13396fd  $DST/UniXNU.efi" | sha256sum -c -
+  fi
+
   cp /data/local/tmp/opd_next/unixnu.toml "$DST/unixnu.toml.tmp"
   mv -f "$DST/unixnu.toml.tmp" "$DST/unixnu.toml"
 
   sync
   umount /data/local/tmp/esp_mnt
+
+  # 可选：若启用了双槽位 Boot Guard，也同步更新 SuperFb 入口的 /mnt/vendor/persist/efisp/UniXNU.efi
+  if [ -f /data/local/tmp/opd_next/UniXNU.efi ] && [ -f /mnt/vendor/persist/efisp/UniXNU.efi ]; then
+    cp /mnt/vendor/persist/efisp/UniXNU.efi /mnt/vendor/persist/efisp/UniXNU.efi.bak
+    cp /data/local/tmp/opd_next/UniXNU.efi /mnt/vendor/persist/efisp/UniXNU.efi.tmp
+    chmod 666 /mnt/vendor/persist/efisp/UniXNU.efi.tmp
+    mv -f /mnt/vendor/persist/efisp/UniXNU.efi.tmp /mnt/vendor/persist/efisp/UniXNU.efi
+    echo "23832828219f198b355d54c428efef5712718d498b02d0b48069135fe13396fd  /mnt/vendor/persist/efisp/UniXNU.efi" | sha256sum -c -
+  fi
+  sync
   echo "NEXT_SLOT_OK"
 '
 ```
@@ -155,7 +189,7 @@ adb shell su -c '
 2. 在 UniXNU 3 秒菜单内用音量键选中 **`OPPO Pad Mini (OPD2515) - macOS 27.3 (Next / Canary)`** 按电源键启动。
 3. 进入桌面后，先完成下方 **[第五节](#五更新随行套件opdtouchcontrolapp--opdunlock--可选-opdinputmethod)** 与 **[第六节：升级后验收](#六升级后验收清单)**。
 
-### B.6 确认无误后，将 `v0.3.1` 升格至默认 `stable` 槽位
+### B.6 确认无误后，将 `v0.3.2` 升格至默认 `stable` 槽位
 
 确认 `next` 槽位日常使用稳定后，重启回原厂 Android（Root ADB），执行：
 
@@ -200,13 +234,32 @@ adb shell su -c '
 '
 ```
 
-至此，`stable` 与 `next` 双槽位均已同步至 `v0.3.1`，平时直接按电源键即可脱线启动最新版 macOS！
+至此，`stable` 与 `next` 双槽位均已同步至 `v0.3.2`，平时直接按电源键即可脱线启动最新版 macOS！
+
+### B.7 （进阶快车道）0 切 Android：经 `0x3d` GBL Fastboot 极速更新 `p17 unixnu_esp`
+
+如果你已经完成过一次 `esp-backup/unixnu_esp-backup.img`（`512 MiB`）整分区备份，并已在 macOS 桌面配好 `0x3d` 0 按键进入 GBL Fastboot，后续升级无需反复切回 Android 挂载 `vfat`——可以直接在宿主机修改本地 `512 MiB` FAT32 镜像副本（保留其中的 `IDENTITY.BIN` 与 256 GB 机型的自定义 `scratch-data.img`），再通过 GBL Fastboot 一条命令更新 `unixnu_esp`（仅耗时约 11 秒）：
+
+> [!CAUTION]
+> **严守红线**：下方 `fastboot flash` 的目标分区名**只允许是 `unixnu_esp`（LUN0 `p17`）**！**严禁**对 `efisp`、`boot_a`、`abl_*`、`xbl_*`、`persist` 或 `unixnu` 执行 `fastboot flash`！执行前务必先确认 `fastboot getvar product` 为 `canoe` 且 `fsck_msdos -n` 零错误。
+
+```bash
+# 1. 在 macOS 宿主机复制一份本地备份，挂载并更新 next 槽位（保留原 IDENTITY.BIN 与 scratch-data.img）
+cp esp-backup/unixnu_esp-backup.img esp-stage/unixnu_esp-next.img
+# （用 mtools mcopy 或 hdiutil attach 将 esp-stage/next/Payloads/*、DarwinBoot.efi 与 unixnu.toml 拷入镜像并安全卸载）
+fsck_msdos -n esp-stage/unixnu_esp-next.img
+
+# 2. 在平板 macOS 点 OPDTouchControl「GBL Fastboot」（或串口 reboot gbl）免按键进入 FASTBOOT MODE
+fastboot getvar product   # 必须返回 canoe！
+fastboot flash unixnu_esp esp-stage/unixnu_esp-next.img
+fastboot reboot
+```
 
 ---
 
 ## 五、更新随行套件（`OPDTouchControl.app` + `opd-colorspace` + 可选套件）
 
-进入 `v0.3.1` macOS 桌面后，通过 Wi-Fi SSH 或 USB-C `en1` IPv6 SSH 在宿主机执行（强烈推荐更新 `OPDTouchControl.app` 以获得纯 AppKit 零卡顿侧边栏、首次安装引导与新版图标）：
+进入 `v0.3.2` macOS 桌面后，通过 Wi-Fi SSH 或 USB-C `en1` IPv6 SSH 在宿主机执行（强烈推荐更新 `OPDTouchControl.app` 以获得 USB-C OTG 一键控制、首次安装引导、`0x3e` 回 Android 提示与纯 AppKit 零卡顿侧边栏）：
 
 ```bash
 TABLET="macos@<TABLET_IP>"   # 或 USB-C IPv6：macos@fe80::...%enX

@@ -66,13 +66,13 @@
 3. 执行只读备份（导出 `sda-gpt-primary.bin`、`sda-gpt-backup.bin`、`efisp-sde88.bin`、`BOOTENTRIES.orig` 并校验 SHA-256），同时运行 `python3 scripts/extract_esp_kit.py releases/opd2515-macos-27.3-boot.img --out esp-stage` 在本地准备好双内核 ESP 文件树。
 4. **向用户展示精确分区规划与 1 分钟回滚方案，获得用户明确同意后**，再按 `docs/DUALBOOT_GUIDE.md` 创建 `0700` FAT32 `p17 unixnu_esp`、拷贝 `/EFI/`、追加 `/mnt/vendor/persist/efisp/BOOTENTRIES` 并验证重启。
 
-### 模式 C：从旧版（`v0.1.0`–`v0.3.0`）安全升级至新版（`v0.3.1`）
+### 模式 C：从旧版（`v0.1.0`–`v0.3.1`）安全升级至新版（`v0.3.2`）
 
-1. **严禁使用 `--init-data`**：`v0.3.1` 的 `kernel.macho.vroot`、`scratch-data.img` 与 `UniXNU.efi` 与所有旧版逐字节一致（`DarwinBoot.efi`、`.gpuaddon`、`.trustcache` 与 `unixnu.toml` `args` 与 `v0.3.0` 逐字节一致），**绝不能**在升级时执行 `boot_macos.sh --init-data`（会清空 `306 GiB SHNGDATA`）。若从 `v0.2.5` 及更早版本升级，必须同步更新 `DarwinBoot.efi`（每机独立身份 + Apple ID）、全部 5 个内核组件与 `unixnu.toml` `args`（新增 `armcpu-edge=1`、`gpuprobe=215` 并移除旧 `vmm-hide=` 以启用内核 16 进程 `PE_builtin_boot_args`）！
-2. 完整通读 [docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)，先执行 `bash scripts/boot_macos.sh --decompress-only` 与 `bash scripts/check_prereqs.sh`。
-3. 强制先走 **零写盘 RAM 试跑**（`bash scripts/boot_macos.sh`）；若用户已部署 `p17 unixnu_esp` 脱线双系统，先整分区备份 `unixnu_esp`（512 MiB）与 `unixnu.toml`，再用 `scripts/prepare_esp_upgrade.py --slot next --existing-toml ...` 更新 `next` 槽位的内核组件与 `unixnu.toml`（从 `v0.2.5` 及更早版本升级时**务必同步替换 `EFI/UniXNU/Drivers/DarwinBoot.efi`** `60,928 B`，保持 `stable` 不动；**写入前须征得用户明确确认**）。
+1. **严禁使用 `--init-data`**：`v0.3.2` 的 `kernel.macho.vroot` 与 `scratch-data.img` 与所有旧版逐字节一致（`DarwinBoot.efi`、`.gpuaddon`、`.trustcache` 与 `unixnu.toml` `args` 与 `v0.3.0`/`v0.3.1` 逐字节一致），**绝不能**在升级时执行 `boot_macos.sh --init-data`（会清空 `SHNGDATA`）。若从 `v0.2.5` 及更早版本升级，必须同步更新 `DarwinBoot.efi`（每机独立身份 + Apple ID）、全部 5 个内核组件与 `unixnu.toml` `args`（新增 `armcpu-edge=1`、`gpuprobe=215` 并移除旧 `vmm-hide=` 以启用内核 16 进程 `PE_builtin_boot_args`）！
+2. 完整通读 [docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)，先执行 `bash scripts/boot_macos.sh --decompress-only` 与 `bash scripts/check_prereqs.sh`（256 GB 机型加 `--seed ./data-128g.dbr.zst`）。
+3. 强制先走 **零写盘 RAM 试跑**（`bash scripts/boot_macos.sh`）；若用户已部署 `p17 unixnu_esp` 脱线双系统，先整分区备份 `unixnu_esp`（512 MiB）与 `unixnu.toml`，再用 `scripts/prepare_esp_upgrade.py --slot next --existing-toml ... --set-ui-scale 4 --enable-boot-guard` 更新 `next` 槽位的内核组件与 `unixnu.toml`（可选同步更新 `UniXNU.efi` 以启用双槽位 Boot Guard 自动回退；从 `v0.2.5` 及更早版本升级时**务必同步替换 `EFI/UniXNU/Drivers/DarwinBoot.efi`** `60,928 B`，保持 `stable` 不动；**写入前须征得用户明确确认**）。
 4. 实机验证 `next` 启动无误后，再征得用户确认升格至 `stable`（`--slot stable --promote-stable`）。
-5. 进入桌面后按来源版本更新随行套件：强烈推荐更新 `OPDTouchControl.app`（`v0.3.1` 重构纯 AppKit 侧边栏彻底根治 Tab 切换卡顿与跨线程 AX 崩溃、新增 Apple 风格 Liquid Glass 首次安装引导与统一图标、取消停靠虚拟键盘自动调窗，沿用同一 `Developer ID` 签名 `NCZGHKR266` 保留 TCC 授权）；使用 Rime 中文输入法或 `OPPO Pencil 3` 的用户可按需更新 `OPDInputMethod.app.tar.zst`（GitHub Release Assets）与 `OPDPenBridge-kit.tar.zst`（均换装 Liquid Glass 图标）；从 `v0.2.3` 及更早版本升级时推荐安装 `opd-colorspace`。最后运行 `opd-hw-check --doctor` 确认 `HEALTHY`。
+5. 进入桌面后按来源版本更新随行套件：强烈推荐更新 `OPDTouchControl.app`（`v0.3.2` 新增对齐原厂策略的 USB-C OTG 控制中心一键开关/引导页、`0x3e` 0 按键回 Android 提示文案，沿用同一 `Developer ID` 签名 `NCZGHKR266` 保留 TCC 授权）；使用 Rime 中文输入法或 `OPPO Pencil 3` 的用户可按需更新 `OPDInputMethod.app.tar.zst`（GitHub Release Assets）与 `OPDPenBridge-kit.tar.zst`；从 `v0.2.3` 及更早版本升级时推荐安装 `opd-colorspace`。最后运行 `opd-hw-check --doctor` 确认 `HEALTHY`。
 
 ---
 

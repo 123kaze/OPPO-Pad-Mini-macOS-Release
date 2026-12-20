@@ -98,6 +98,10 @@ void     opd2515_rtc_get_hwmon(uint8_t *outValid, uint64_t *outWallSec,
 void     opd2515_fastchg_get_hwmon(uint32_t *outArmed, uint8_t *outActive,
                                    uint8_t *outMasterOn, uint8_t *outSlaveOn,
                                    int32_t *outVbusMv, int32_t *outIbusMa);
+
+void     opd2515_boot_guard_format_status(char *buf, size_t cap);
+int      opd2515_boot_guard_is_confirmed(void);
+int      opd2515_boot_guard_ctl(int op);
 }
 
 namespace {
@@ -117,6 +121,7 @@ static char                    gWifiDiagBuf[1024] = {};
 static char                    gUsbStatusBuf[512] = {};
 static char                    gKlogChunk[OPD_KLOG_SLICE_BYTES] = {};
 static char                    gBuildInfoBuf[256] = {};
+static char                    gBootGuardBuf[256] = {};
 
 static struct sysctl_oid_list  gOpd2515Children = SLIST_HEAD_INITIALIZER(gOpd2515Children);
 static struct sysctl_oid       gOidNode = {};
@@ -137,6 +142,8 @@ static struct sysctl_oid       gOidKlogHead = {};
 static struct sysctl_oid       gOidKlogSize = {};
 static struct sysctl_oid       gOidKlog = {};
 static struct sysctl_oid       gOidBuildInfo = {};
+static struct sysctl_oid       gOidBootGuard = {};
+static struct sysctl_oid       gOidBootGuardConfirm = {};
 
 static uint64_t hwmonNowMs() {
     uint64_t abstime = mach_absolute_time();
@@ -778,6 +785,23 @@ static int sysctlBuildInfo(struct sysctl_oid *, void *, int, struct sysctl_req *
     return err;
 }
 
+static int sysctlBootGuard(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (!gHwMonLock) return ENXIO;
+    IOLockLock(gHwMonLock);
+    opd2515_boot_guard_format_status(gBootGuardBuf, sizeof(gBootGuardBuf));
+    int err = SYSCTL_OUT(req, gBootGuardBuf, strlen(gBootGuardBuf) + 1u);
+    IOLockUnlock(gHwMonLock);
+    return err;
+}
+
+static int sysctlBootGuardConfirm(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = opd2515_boot_guard_is_confirmed();
+    int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    if (val != 1 && val != 2) return EINVAL;
+    return (opd2515_boot_guard_ctl(val) == 0) ? 0 : EIO;
+}
+
 static void registerSysctls() {
     if (gSysctlRegistered) return;
     gSysctlRegistered = true;
@@ -834,6 +858,8 @@ static void registerSysctls() {
     regChild(&gOidKlogSize,    "klog_size",    kRoInt,    sysctlKlogSize,    "I", "Active sm8845_usbcon kernel log ring capacity (bytes)");
     regChild(&gOidKlog,        "klog",         kRoString, sysctlKlog,        "A", "Newest tail of sm8845_usbcon kernel log ring");
     regChild(&gOidBuildInfo,   "build_info",   kRoString, sysctlBuildInfo,   "A", "OPD2515 release, git SHA, build timestamp, and klog ring size");
+    regChild(&gOidBootGuard,   "boot_guard",   kRoString, sysctlBootGuard,   "A", "OPD2515 Dual-Slot Boot Guard status (PMK8550 sdam@7100@0xb8)");
+    regChild(&gOidBootGuardConfirm, "boot_guard_confirm", kRwInt, sysctlBootGuardConfirm, "I", "OPD2515 Dual-Slot Boot Guard control (1=confirm healthy, 2=reset cell)");
 }
 
 static void registerBuiltins() {

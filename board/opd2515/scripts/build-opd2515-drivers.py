@@ -1268,6 +1268,7 @@ fastchg_src = KITS / 'Opd2515FastChg.cpp'
 penchg_src = KITS / 'Opd2515PenChg.cpp'
 usb_src = KITS / 'Opd2515Usb.cpp'
 lpm_src = KITS / 'Opd2515Lpm.cpp'
+bootguard_src = KITS / 'Opd2515BootGuard.cpp'
 
 # 4c2. Stage 5C Wave P4: Remoteproc (SOCCP / ADSP / WPSS) + GLINK + PMIC-GLINK Battery + LUN4 RO Firmware
 QCOM_DIR = KITS / 'qcom'
@@ -1291,6 +1292,7 @@ board_tasks = [
     (compile_cpp, penchg_src, BOARD_OUT / 'Opd2515PenChg.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, usb_src, BOARD_OUT / 'Opd2515Usb.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, lpm_src, BOARD_OUT / 'Opd2515Lpm.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, bootguard_src, BOARD_OUT / 'Opd2515BootGuard.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
 ]
 for qname in qcom_c_names:
     qsrc = QCOM_DIR / qname
@@ -1317,12 +1319,12 @@ try:
         stderr=subprocess.DEVNULL, text=True, timeout=5
     ).strip() or 'unknown'
     try:
-        OPD_BUILD_RELEASE = subprocess.check_output(
+        OPD_BUILD_RELEASE = os.environ.get('OPD_BUILD_RELEASE') or subprocess.check_output(
             ['git', '-C', str(_repo_dir), 'describe', '--tags', '--abbrev=0'],
             stderr=subprocess.DEVNULL, text=True, timeout=5
         ).strip() or 'v0.2.3'
     except Exception:
-        OPD_BUILD_RELEASE = 'v0.2.3'
+        OPD_BUILD_RELEASE = os.environ.get('OPD_BUILD_RELEASE') or 'v0.2.3'
 except Exception:
     OPD_BUILD_SHA = 'unknown'
     OPD_BUILD_RELEASE = 'v0.2.3'
@@ -1883,6 +1885,7 @@ objects = [
     BOARD_OUT / 'Opd2515PenChg.o',
     BOARD_OUT / 'Opd2515Usb.o',
     BOARD_OUT / 'Opd2515Lpm.o',
+    BOARD_OUT / 'Opd2515BootGuard.o',
     *qcom_objs,
     BOARD_OUT / 'Opd2515Firmware.o',
     BOARD_OUT / 'Opd2515Rproc.o',

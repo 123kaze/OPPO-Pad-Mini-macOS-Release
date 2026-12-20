@@ -4,13 +4,13 @@
 
 ---
 
-> **首次全新装机提醒**：本页假定你的平板已完成 `p16 unixnu` 分区（`328 GiB`）与 **`16.395 GiB` `SHNGROOT v2` macOS 27.3 根镜像**写入。如果这是一台全新的 OPPO Pad Mini，单靠 `184 MiB` `boot.img` 无法开机，请先完成 **[docs/FIRST_TIME_INSTALL.md](FIRST_TIME_INSTALL.md)**！
+> **首次全新装机提醒**：本页假定你的平板已完成 `p16 unixnu` 分区（512 GB 机型 `328 GiB` / **12+256 GB 机型**推荐 `150` 或 `118 GiB`）与 **`16.395 GiB` `SHNGROOT v2` macOS 27.3 根镜像**写入。如果这是一台全新的 OPPO Pad Mini，单靠 `184 MiB` `boot.img` 无法开机，请先完成 **[docs/FIRST_TIME_INSTALL.md](FIRST_TIME_INSTALL.md)**！
 
 ## 一、软硬件前置条件
 
 | 项目 | 要求说明 |
 |---|---|
-| **设备型号（唯一实机验证）** | **OPPO Pad Mini（`OPD2515` / `OP6548L1` / `ivy`，高通 SM8845P / 12 GB LPDDR5X / 512 GB UFS 4.0 / BOE XN254 8.8" OLED / 基线固件 `OPD2515_16.0.8.310(CN01)`）** |
+| **设备型号（实机验证）** | **OPPO Pad Mini（`OPD2515` / `OP6548L1` / `ivy`，高通 SM8845P / 12 GB LPDDR5X / 512 GB 或 256 GB UFS 4.0 / BOE XN254 8.8" OLED / 基线固件 `OPD2515_16.0.8.310(CN01)`）** |
 | **Bootloader & GBL** | 已解锁 Bootloader，且已部署支持 AArch64 EFI 启动的 **GBL / SuperFb（`product=canoe`）** 环境 |
 | **macOS 磁盘镜像分区** | LUN0 `p16 unixnu` 已写入对应版本的只读 `VerifiedRoot` 系统镜像（`macOS 27.3 26C5035r`）与持久化 `SHNGDATA` APFS `Data` 卷 |
 | **宿主机工具** | macOS / Linux 宿主机安装 `fastboot`（Android Platform-Tools）、`zstd`、`python3`（可选，用于串口调试） |
@@ -76,6 +76,7 @@ bash scripts/boot_macos.sh --init-data
 
 # 【日常每次启动】设备进入 GBL Fastboot 后，直接执行纯内存启动（保留全部 Data 数据）
 bash scripts/boot_macos.sh
+# （12+256 GB 机型加上同一份自定义种子：bash scripts/boot_macos.sh --seed ./data-128g.dbr.zst）
 ```
 
 ### 手动分步命令
@@ -134,7 +135,7 @@ zstd -dc releases/companion/opd-hw-check.tar.zst | tar -xf - -C /tmp/
 ~/bin/opd-hw-check --doctor
 ```
 
-> 已有 `v0.1.0`–`v0.3.0` 环境的用户请直接查阅 **[安全升级至 v0.3.1 完整指南](UPGRADE_GUIDE.md)**（无需重建根盘或清空数据）。
+> 已有 `v0.1.0`–`v0.3.1` 环境的用户请直接查阅 **[安全升级至 v0.3.2 完整指南](UPGRADE_GUIDE.md)**（无需重建根盘或清空数据，512 GB 与 12+256 GB 机型通用）。
 
 ---
 

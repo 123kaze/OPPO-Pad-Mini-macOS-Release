@@ -60,6 +60,7 @@ STYLUS_HOST_TEST_CPP = ROOT / "tests/stylus_host_test.cpp"
 TELEMETRY_HOST_TEST_CPP = ROOT / "tests/telemetry_host_test.cpp"
 USB_HOST_TEST_CPP = ROOT / "tests/usb_host_test.cpp"
 LPM_HOST_TEST_CPP = ROOT / "tests/lpm_host_test.cpp"
+BOOT_GUARD_HOST_TEST_CPP = ROOT / "tests/boot_guard_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
@@ -489,6 +490,7 @@ def gate_c_host_unit_test(
         ("telemetry_host_test", TELEMETRY_HOST_TEST_CPP),
         ("usb_host_test", USB_HOST_TEST_CPP),
         ("lpm_host_test", LPM_HOST_TEST_CPP),
+        ("boot_guard_host_test", BOOT_GUARD_HOST_TEST_CPP),
     ]
 
     # Each task returns (label, status, line_or_err, cached)
@@ -724,8 +726,12 @@ def gate_c_host_unit_test(
         kpatch_watched = [
             ROOT / "board/opd2515/patches/xnu/series",
             ROOT / "scripts/setup_build.sh",
+            ROOT / "scripts/prepare_esp_upgrade.py",
             ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
+            ROOT / "board/opd2515/configs/unixnu.toml.template",
+            ROOT / "releases/efi/unixnu.toml.template",
             *sorted((ROOT / "board/opd2515/patches/xnu").glob("*.patch")),
+            *sorted((ROOT / "board/opd2515/patches/efisp").glob("*.patch")),
         ]
         for sub in ("xnuprelink", "ramblock", "armsmmu4k"):
             sub_dir = ROOT / "board/opd2515/patches" / sub

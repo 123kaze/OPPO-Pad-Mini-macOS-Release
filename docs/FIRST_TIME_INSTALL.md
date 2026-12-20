@@ -5,9 +5,11 @@
 > 如果你刚拿到一台干净的 OPPO Pad Mini，直接执行 `fastboot boot` 无法进入桌面。请严格按本文 **7 步流程**完成一次前置准备（全程使用本仓库提供的自动化脚本与哈希强校验），之后即可稳定复现与展示图 100% 一致的满血原生 macOS 27.3 体验。
 
 > [!CAUTION]
-> **动手前必读：重要数据备份与 `328 GiB` 存储空间划拨预警**
+> **动手前必读：重要数据备份与存储空间划拨预警（512 GB / 256 GB 双容量对照）**
 > - **请务必提前将平板内所有重要个人资料（照片、聊天记录、文档、应用数据等）完整备份到外部电脑或云盘！**
-> - 本教程会在 **512 GB** OPPO Pad Mini 上从 Android `userdata`（`p15`）尾部**划出 `328.00 GiB` 独立空间给 macOS（`p16 unixnu`）**，Android `userdata` 将从原厂约 `457.6 GiB` 收缩至约 **`129.59 GiB`**（因此请先确认 Android 当前已用空间显著小于 `120 GiB`，建议 `< 80 GiB`）。
+> - 本教程会从 Android `userdata`（`p15`）尾部划出独立空间给 macOS（`p16 unixnu`）：
+>   - **12+512 GB 机型（默认 `306 GiB` 种子）**：划出 **`328.00 GiB`** 给 `p16 unixnu`，Android `userdata` 从约 `457.6 GiB` 收缩至约 **`129.59 GiB`**（请确保 Android 当前已用空间 `< 80 GiB`）；
+>   - **12+256 GB 机型（社区已实机验证 `HEALTHY`，配合 `--seed`）**：推荐划出 **`150.00 GiB`**（配 `data-128g.dbr.zst`，Android 剩 `~69 GiB`）或 **`118.00 GiB`**（配 `data-96g.dbr.zst`，Android 剩 `~101 GiB`），请确保 Android 当前已用空间显著小于剩余配额。
 > - **数据丢失风险**：① 第 1 步解锁 Bootloader 与第 2 步首次部署 GBL 会触发格式化 Data 清空本机数据；② 第 3 步在线收缩 F2FS 与改写 LUN0 GPT 分区表属于底层写盘操作，一旦过程中断电、参数填错或异常中断，均可能导致 `userdata` 无法挂载或数据彻底丢失。**未经完整备份请勿操作！**
 
 ---
@@ -19,14 +21,14 @@
       ↓
 [2] 部署 GBL / SuperFb (gbl_root_canoe) -> 确认 fastboot getvar product == canoe
       ↓
-[3] 备份 LUN0 GPT -> 缩小 Android userdata (p15) -> 划出 328 GiB p16 unixnu
+[3] 备份 LUN0 GPT -> 缩小 Android userdata (p15) -> 划出 p16 unixnu（512GB 划 328 GiB / 256GB 推荐 150 或 118 GiB）
       ↓
 [4] 运行 scripts/build_shngroot.py 从 Apple 官方 26C5035r IPSW 构建并校验 16.395 GiB SHNGROOT v2
       -> 写入 /dev/block/by-name/unixnu 前端并校验回读
       ↓
 [5] 运行 scripts/extract_vendor_fw.sh 从本机原厂 Android 提取 vpu40_1v.mbn + sensors_registry.bin
       ↓
-[6] 进入 GBL Fastboot，首次执行一次 `bash scripts/boot_macos.sh --init-data` 初始化 306 GiB SHNGDATA
+[6] 进入 GBL Fastboot，首次执行一次 `boot_macos.sh --init-data`（256GB 加 `--seed ./data-128g.dbr.zst`）初始化持久化 SHNGDATA
       ↓
 [7] 拷贝外置固件与 OPDTouchControl / OPDUnlock 至 macOS Data 卷 -> 日常使用 `bash scripts/boot_macos.sh`
       （或继续按 docs/DUALBOOT_GUIDE.md 部署脱离电脑线双系统）
@@ -65,20 +67,23 @@
 
 ---
 
-## 第 3 步：备份 GPT、无损缩小 `userdata` 并划出 `p16 unixnu`（`328.00 GiB`）
+## 第 3 步：备份 GPT、无损缩小 `userdata` 并划出 `p16 unixnu`（512 GB `328 GiB` / 256 GB 推荐 `150` 或 `118 GiB`）
 
 > [!WARNING]
 > **高危改盘步骤 — 执行前请再次确认**：
 > 1. 个人重要数据已全部备份到电脑或云盘（下方 `backup-gpt-orig/` 仅备份 GPT 分区表头，**不能**恢复被覆写或损坏的文件内容）；
-> 2. 本步骤将从原厂 Android `userdata` 中**永久划出 `328.00 GiB` 专供 macOS 使用**，Android 剩余总空间将缩减为约 **`129.59 GiB`**；请先运行 `adb shell df -h /data` 确认 Android 当前已用空间远小于 `120 GiB`（建议 `< 80 GiB`），并确保平板电量 `>= 50%`、USB 连接稳固。
+> 2. 请按你的机器存储容量对照下表划出 `p16 unixnu`（先运行 `adb shell df -h /data` 与 `adb shell su -c "blockdev --getsize64 /dev/block/sda /dev/block/by-name/userdata"` 核对本机真实容量），并确保平板电量 `>= 50%`、USB 连接稳固。
 
-本步骤会在 UFS LUN0（`/dev/block/sda`，4096 B 逻辑扇区）末端划出独立的 macOS 分区 `p16 unixnu`。在 512 GB OPD2515 上，参考实机验证布局如下：
+本步骤会在 UFS LUN0（`/dev/block/sda`，4096 B 逻辑扇区）末端划出独立的 macOS 分区 `p16 unixnu`。**512 GB** 与 **12+256 GB** 推荐布局对照如下（内含 `512 MiB` 尾部余量供后续无损切出 `p17 unixnu_esp`）：
 
-| 分区 | 名称 | 参考 LBA 范围（4096 B 扇区） | 容量 | 说明 |
-|---|---|---|---:|---|
-| `p1..p14` | 原厂系统分区 | 原样不动 | 原样 | 0 字节改动 |
-| `p15` | `userdata`（Android） | `4,379,372 .. 38,350,591` | `129.59 GiB` | 无损收缩 F2FS 后保留原厂 Android 数据 |
-| **`p16`（新建）** | **`unixnu`（macOS）** | **`38,350,592 .. 124,333,823`** | **`328.00 GiB`** | 前 `20 GiB` 存只读 `SHNGROOT v2`，中 `306 GiB` 存持久化 `SHNGDATA`，尾 `1 GiB` 保护带 + `1 GiB` 余量（供后续切 `512 MiB` `p17 unixnu_esp`） |
+| 机型规格 | Data 种子 | `p15 userdata`（Android 剩余） | **`p16 unixnu`（macOS 分区）** | `unixnu` 严格下限 |
+|---|---:|---:|---:|---:|
+| **12+512 GB（默认内置）** | `306 GiB`（内置） | `~129.59 GiB` | **`328.00 GiB`** | `327.01 GiB` |
+| **12+256 GB · macOS 优先（推荐）** | `128 GiB`（`data-128g.dbr.zst`） | `~69 GiB` | **`150.00 GiB`** | `149.004 GiB` |
+| **12+256 GB · 均衡双系统** | `96 GiB`（`data-96g.dbr.zst`） | `~101 GiB` | **`118.00 GiB`** | `117.003 GiB` |
+| **12+256 GB · 轻量尝鲜** | `64 GiB`（`grow_data_seed.py`） | `~133 GiB` | **`86.00 GiB`** | `85.002 GiB` |
+
+> 512 GB 实机验证参考 LBA（4096 B 扇区）：`p15 userdata` `4,379,372 .. 38,350,591`（`129.59 GiB`）、`p16 unixnu` `38,350,592 .. 124,333,823`（`328.00 GiB`）。256 GB 机型请以本机 `sgdisk` / `gpt.py` 读取的实际末 LBA 为准，按 `1 MiB` 对齐。
 
 ### 3.1 改盘前强制全量备份原始 GPT（在 Root Android ADB 下执行）
 
@@ -182,27 +187,35 @@ bash scripts/extract_vendor_fw.sh
 ### 6.1 在原厂 Android（Root ADB）下运行全量只读体检
 
 ```bash
+# 512 GB 机型（默认 306 GiB 种子）
 bash scripts/check_prereqs.sh
+
+# 12+256 GB 机型（传入你选用的种子，例如 data-128g.dbr.zst / data-96g.dbr.zst）
+bash scripts/check_prereqs.sh --seed ./data-128g.dbr.zst
 ```
 
 此时你应该看到：
 - `[PASS]` 机型 `OPD2515`、Bootloader 已解锁、GBL `BOOTENTRIES` 就绪；
-- `[PASS]` `unixnu` 容量充足（`>= 327.01 GiB`）、前端 `SHNGROOT` 魔数命中；
+- `[PASS]` `unixnu` 容量充足（满足 `20 GiB` 根区 + 目标 Data 种子 + `1 GiB` 尾部护栏）、前端 `SHNGROOT` 魔数命中；
 - `[WARN]` `unixnu` 中段 `SHNGDATA` 尚未初始化（全新机器的正常提示）。
 
-### 6.2 首次进入 GBL Fastboot 并初始化 `306 GiB` 持久化 Data 卷（仅需执行一次！）
+### 6.2 首次进入 GBL Fastboot 并初始化持久化 Data 卷（仅需执行一次！）
 
 > **非常关键**：日常启动镜像默认不带 `data-reset=1` 以防误清数据；**全新机器第一次启动必须用 `--init-data` 引导一次**，否则 macOS 会停留在易失内存盘模式（不保存文件，且写满 ~1.1 GiB 内存盘后易耗尽内核内存）。
 
 1. 按第 2 步的方法进入 **GBL Fastboot**（`fastboot getvar product` 返回 `canoe`）。
 2. 执行首次初始化启动命令：
    ```bash
+   # 512 GB 机型（初始化 306 GiB 持久化 Data 卷）：
    bash scripts/boot_macos.sh --init-data
+
+   # 12+256 GB 机型（初始化 128 GiB / 96 GiB 持久化 Data 卷，不改动仓库原始 boot.img）：
+   bash scripts/boot_macos.sh --seed ./data-128g.dbr.zst --init-data
    ```
    按提示输入 `INIT-DATA` 确认。脚本会生成一份临时带 `data-reset=1` 的内存启动镜像并执行 `fastboot boot`（绝不改动仓库原始镜像）。
-3. 约 20–30 秒后，平板自动亮屏进入 **原生 macOS 27.3 桌面**（初始账户与密码均为 **`macos`**），同时 `p16 unixnu` 中段 `306 GiB` `SHNGDATA` 持久化 APFS Data 卷已完成初始化并落盘！
+3. 约 20–30 秒后，平板自动亮屏进入 **原生 macOS 27.3 桌面**（初始账户与密码均为 **`macos`**），同时 `p16 unixnu` 中段持久化 `SHNGDATA` APFS Data 卷已完成初始化并落盘！
 
-> **从第二次启动开始，绝对不要再加 `--init-data`！** 以后每次联机启动只需执行普通的 `bash scripts/boot_macos.sh`（你的所有 macOS 文件、App 和设置都会跨重启永久保留）。
+> **从第二次启动开始，绝对不要再加 `--init-data`！** 以后每次联机启动只需执行普通的 `bash scripts/boot_macos.sh`（256 GB 机型带上同一份 `--seed ./data-128g.dbr.zst`，你的所有 macOS 文件、App 和设置都会跨重启永久保留）。
 
 ---
 
@@ -250,7 +263,7 @@ scp -r /tmp/opd-unlock macos@<TABLET_IP>:/tmp/opd-unlock
 
 > [!NOTE]
 > **对 512 GB 存量用户零影响**：默认发布镜像（`opd2515-macos-27.3-boot.img.zst`）、内置 `306 GiB` 种子、内核与不带额外参数的 `boot_macos.sh` / `check_prereqs.sh` 均保持 100% 不变。  
-> **实机验证状态**：目前作者仅在 **`12 GB + 512 GB`（`OPD2515`）** 实机上完成全量验证；`12 GB + 256 GB` 与 `8 GB + 256 GB` 的适配方案已通过宿主机脚本与代码核验，但属于**社区实验性支持**，欢迎在 GitHub Issue 反馈实机日志。
+> **实机验证状态**：`12 GB + 512 GB`（`OPD2515`）由作者全量实机签收；**`12 GB + 256 GB`（`OPD2515`）已由社区实机验证通过**（GitHub Issue #5，`opd-hw-check --doctor` 全绿 `HEALTHY`、无损双系统与升级全部正常）；`8 GB + 256 GB` 仍属社区实验性支持，欢迎反馈实机日志。
 
 ### A.1 256 GB 机型分区容量公式与推荐档位
 

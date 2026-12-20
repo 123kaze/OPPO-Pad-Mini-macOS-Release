@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OPD2515 Bring-Up <opd2515@local>
+Date: Sun, 20 Dec 2026 02:45:00 -0800
+Subject: [PATCH 36] opd2515: add 0x3e one-shot Android reboot and export PSCI reset for Boot Guard
+
+1. Add REBOOT_REASON_ANDROID (0x3e, shifted << 1 -> 0x7c on PMK8550 sdam@7148)
+   so untethered dual-boot users who saved macOS 27.3 as BDS default can
+   one-shot reboot directly into Android (ABL_normal.efi) without touching
+   physical keys or overwriting the saved default.
+2. Wire `reboot android` on the USB-C serial console, update `reboot status`
+   to print the planned `android` byte, and update `kern.opd2515_reboot_gbl`:
+     - 1 = one-shot GBL Fastboot (0x3d)
+     - 2 = one-shot Android / Normal Boot (0x3e; falls back to plain PSCI
+           reset if sdam@7100 write channel is unavailable)
+     - 3 = plain PSCI SYSTEM_RESET (reboots into BDS default entry)
+3. Export `sm8845_usbcon_psci_reset(void)` so the pre-WindowServer Dual-Slot
+   Boot Guard watchdog can trigger a clean DWC3 disconnect + reset-hook +
+   PSCI SYSTEM_RESET when a canary slot fails to bring up WindowServer.
+---
+diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -115,6 +115,7 @@
+ #define SDAM_REG_RESTART_REASON  0x48u           /* bits [7:1], mask 0xfe, preserves bit 0 */
+ #define REBOOT_REASON_BOOTLOADER 0x02u           /* shifted << 1 -> 0x04 (ABL Fastboot) */
+ #define REBOOT_REASON_GBL        0x3du           /* shifted << 1 -> 0x7a (one-shot GBL Fastboot) */
++#define REBOOT_REASON_ANDROID    0x3eu           /* shifted << 1 -> 0x7c (one-shot Normal Boot / Android) */
+ #define SDAM_MAX_CANDS           4u
+ 
+ #define PSCI_FN_VERSION          0x84000000ULL
+@@ -750,10 +751,11 @@
+ 	int rc48 = sdam71_obs_rd8(SDAM_REG_RESTART_REASON, &r48, &st48);
+ 	uint8_t plan_gbl = (uint8_t)((r48 & 0x01u) | ((REBOOT_REASON_GBL << 1) & 0xfeu));
+ 	uint8_t plan_abl = (uint8_t)((r48 & 0x01u) | ((REBOOT_REASON_BOOTLOADER << 1) & 0xfeu));
++	uint8_t plan_and = (uint8_t)((r48 & 0x01u) | ((REBOOT_REASON_ANDROID << 1) & 0xfeu));
+ 	note("  sdam@7144 (size):    rc=%d st=%08x val=0x%02x (%uB; expected 0x04=128B)\r\n",
+ 	    rc44, st44, sz, (unsigned)sz * 32u);
+-	note("  sdam@7148 (restart): rc=%d st=%08x val=0x%02x (reason=0x%02x bit0=%u; gbl=0x%02x abl=0x%02x)\r\n",
+-	    rc48, st48, r48, (unsigned)(r48 >> 1), (unsigned)(r48 & 1u), plan_gbl, plan_abl);
++	note("  sdam@7148 (restart): rc=%d st=%08x val=0x%02x (reason=0x%02x bit0=%u; gbl=0x%02x android=0x%02x abl=0x%02x)\r\n",
++	    rc48, st48, r48, (unsigned)(r48 >> 1), (unsigned)(r48 & 1u), plan_gbl, plan_and, plan_abl);
+ }
+ 
+ static void
+@@ -809,6 +811,13 @@
+ 	psci_power_transition(PSCI_FN_SYSTEM_RESET, false);
+ }
+ 
++void sm8845_usbcon_psci_reset(void);
++void
++sm8845_usbcon_psci_reset(void)
++{
++	psci_power_transition(PSCI_FN_SYSTEM_RESET, true);
++}
++
+ static void
+ psci_system_off(void)
+ {
+@@ -1153,6 +1162,8 @@
+ 		u.mon_cmd = 8;
+ 	} else if (strcmp(u.mon, "reboot gbl") == 0) {
+ 		u.mon_cmd = 11;
++	} else if (strcmp(u.mon, "reboot android") == 0) {
++		u.mon_cmd = 13;
+ 	} else if (strcmp(u.mon, "reboot abl") == 0) {
+ 		u.mon_cmd = 9;
+ 	} else if (strcmp(u.mon, "reboot bootloader") == 0) {
+@@ -1187,7 +1198,7 @@
+ 			fb_status_hook();
+ 		}
+ 	} else if (c == 2) {
+-		note("\r\n[usbcon] commands: help | status | fb | gpu | dpu | kbd | touch | net | ips | smp | replay | reboot [status|gbl|abl]\r\n");
++		note("\r\n[usbcon] commands: help | status | fb | gpu | dpu | kbd | touch | net | ips | smp | replay | reboot [status|gbl|android|abl]\r\n");
+ 	} else if (c == 3) {
+ 		ring_rewind_all();
+ 	} else if (c == 4) {
+@@ -1202,6 +1213,8 @@
+ 		reboot_status_cmd();
+ 	} else if (c == 11) {
+ 		reboot_with_sdam_reason(REBOOT_REASON_GBL, "gbl");
++	} else if (c == 13) {
++		reboot_with_sdam_reason(REBOOT_REASON_ANDROID, "android");
+ 	} else if (c == 9) {
+ 		reboot_with_sdam_reason(REBOOT_REASON_BOOTLOADER, "abl");
+ 	} else if (c == 10) {
+@@ -2035,7 +2048,7 @@
+ 	if (err != 0 || req->newptr == USER_ADDR_NULL || val == 0) {
+ 		return err;
+ 	}
+-	if (val != 1 && val != 2) {
++	if (val != 1 && val != 2 && val != 3) {
+ 		return EINVAL;
+ 	}
+ 	if (val == 1) {
+@@ -2045,15 +2058,26 @@
+ 		if (!u.sdam_wr_ok || u.sdam_apid < 0 || !u.sdam_obs || !u.sdam_chn) {
+ 			return ENODEV;
+ 		}
++	} else if (val == 2) {
++		if (!u.sdam_probed) {
++			sdam71_probe_ro();
++		}
+ 	}
+-	if (u.state == S_RUN) {
++	uint32_t mapped = (val == 3) ? 4u : (uint32_t)val;
++	uint32_t st = os_atomic_load(&u.state, acquire);
++	if (st == S_RUN || st == S_HOST) {
+ 		os_atomic_store(&usbcon_quiet_until, 0ull, release);
+-		os_atomic_store(&usbcon_sysctl_req, (uint32_t)val, release);
++		os_atomic_store(&usbcon_sysctl_req, mapped, release);
+ 		return 0;
+ 	}
+ 	delay_for_interval(80, NSEC_PER_MSEC);
+ 	if (val == 1) {
+ 		reboot_with_sdam_reason(REBOOT_REASON_GBL, "gbl");
++	} else if (val == 2) {
++		if (u.sdam_wr_ok && u.sdam_apid >= 0 && u.sdam_obs && u.sdam_chn) {
++			reboot_with_sdam_reason(REBOOT_REASON_ANDROID, "android");
++		}
++		psci_system_reset();
+ 	} else {
+ 		psci_system_reset();
+ 	}
+@@ -2062,7 +2086,7 @@
+ SYSCTL_PROC(_kern, OID_AUTO, opd2515_reboot_gbl,
+     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+     0, 0, sysctl_opd2515_reboot_gbl, "I",
+-    "OPD2515 one-shot GBL reboot (1=GBL 0x3d, 2=PSCI reset)");
++    "OPD2515 one-shot reboot (1=GBL 0x3d, 2=Android 0x3e, 3=PSCI default reset)");
+ 
+ static int
+ sysctl_opd2515_usbcon_reconnect SYSCTL_HANDLER_ARGS
+@@ -2104,6 +2128,12 @@
+ 				delay_for_interval(80, NSEC_PER_MSEC);
+ 				reboot_with_sdam_reason(REBOOT_REASON_GBL, "gbl");
+ 			} else if (sreq == 2u) {
++				delay_for_interval(80, NSEC_PER_MSEC);
++				if (u.sdam_wr_ok && u.sdam_apid >= 0 && u.sdam_obs && u.sdam_chn) {
++					reboot_with_sdam_reason(REBOOT_REASON_ANDROID, "android");
++				}
++				psci_system_reset();
++			} else if (sreq == 4u) {
+ 				delay_for_interval(80, NSEC_PER_MSEC);
+ 				psci_system_reset();
+ 			}
+@@ -2126,9 +2156,17 @@
+ 			reboot_with_sdam_reason(REBOOT_REASON_GBL, "gbl");
+ 		} else if (sreq == 2u) {
+ 			delay_for_interval(80, NSEC_PER_MSEC);
+-			note("\r\n[usbcon] sysctl reboot: resetting via PSCI SYSTEM_RESET...\r\n");
++			if (u.sdam_wr_ok && u.sdam_apid >= 0 && u.sdam_obs && u.sdam_chn) {
++				reboot_with_sdam_reason(REBOOT_REASON_ANDROID, "android");
++			}
++			note("\r\n[usbcon] sysctl android reboot fallback: resetting via PSCI SYSTEM_RESET...\r\n");
+ 			flush_tx_before_reset();
+ 			psci_system_reset();
++		} else if (sreq == 4u) {
++			delay_for_interval(80, NSEC_PER_MSEC);
++			note("\r\n[usbcon] sysctl plain reboot: resetting via PSCI SYSTEM_RESET...\r\n");
++			flush_tx_before_reset();
++			psci_system_reset();
+ 		} else if (sreq == 3u) {
+ 			uncfg_since = 0;
+ 			susp_since = 0;

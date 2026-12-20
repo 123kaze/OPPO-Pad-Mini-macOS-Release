@@ -204,8 +204,8 @@ final class TouchControlStore: ObservableObject {
             alert.addButton(withTitle: "重启到 GBL")
         } else {
             alert.messageText = "重启到原厂 Android？"
-            alert.informativeText = "将同步磁盘缓存并重启平板进入当前默认系统（开机时按住「音量上键」可打开 Boot Menu 切换原厂 Android / macOS 27.3）。"
-            alert.addButton(withTitle: "立即重启")
+            alert.informativeText = "将同步磁盘缓存并写入一次性 Android 标记（sdam@7148 = 0x3e），0 按键直接启动原厂 Android（不改写 BDS 默认系统；如尚未更新含 0x3e 补丁的 BDS.efi，请在重启黑屏时按住「音量上键」打开 Boot Menu）。"
+            alert.addButton(withTitle: "立即切回 Android")
         }
         alert.addButton(withTitle: "取消")
         NSApp.activate(ignoringOtherApps: true)

@@ -2,8 +2,9 @@
 
 完成本教程后，你的 OPPO Pad Mini 将彻底告别电脑数据线：
 - **平时按电源键直接启动默认系统**（自动记住你上次选择的 Android 或 macOS）；
+- **0 按键一键切回 Android（`0x3e`）**：即便将 `macOS 27.3` 设为 BDS 默认启动项，在 macOS 桌面点 `OPDTouchControl`「重启到原厂 Android」或执行 `sysctl -w kern.opd2515_reboot_gbl=2` / 串口 `reboot android`，也能 0 按键一次性直启原厂 Android（不改写默认项，下次重启仍自动回 macOS）；
 - **开机按住「音量上键」1 秒**弹出 SuperFb 引导菜单，自由切换 **`macOS 27.3`** 与 **`Normal Boot`（原厂 Android）**；
-- **内置双内核保底槽位（`Stable` + `Next / Canary`）**：未来升级新内核测试翻车也能秒切回 `Stable`，永不失联（已部署双系统的用户升级至 `v0.3.1` 请直接查看 **[安全升级指南](UPGRADE_GUIDE.md)**）；
+- **内置双内核保底槽位（`Stable` + `Next / Canary`）与双槽 Boot Guard 自动回退**：UniXNU 竖屏菜单内置 `[ui] scale = 4` 一屏完整显示全部选项；启用 `[boot] fallback = "macos-stable"` + `max_failures = 2` 后，`next` 槽位若在 `WindowServer` 就绪前连续启动失败，会自动回退 `Stable` 槽位，永不失联（已部署双系统的用户升级请直接查看 **[安全升级指南](UPGRADE_GUIDE.md)**）；
 - **零破坏原厂系统**：全程 **0 字节改写** `boot_a`、`abl_*`、`xbl_*`、`sde88`（`efisp`）与 Android `userdata`！
 
 ---
@@ -20,13 +21,13 @@
 
 ## 一、无损分区布局参考（LUN0 `/dev/block/sda`，4096 B 扇区）
 
-| 分区号 | 分区名 | LBA 范围 / 容量 | GPT 类型 | 说明 |
-|---|---|---|---|---|
-| `p1..p15` | 原厂分区 / `userdata` | **原样不变（0 字节改动）** | 原样不变 | 原厂 Android 系统与全部数据 0 风险 |
-| `p16` | `unixnu` | 收缩尾部 `512 MiB`（`328.0 → 327.5 GiB`） | 原样不变 | 仅回收尾部未分配余量，距 `306 GiB SHNGDATA` 仍有 `1.49 GiB` 安全保护带 |
-| **`p17`（新增）** | **`unixnu_esp`** | 尾部 **`512.00 MiB`**（1 MiB 对齐） | **`0700` Microsoft Basic Data** | 4096 B 扇区 FAT32，存放双内核套件与 `DarwinBoot.efi` |
+| 分区号 | 分区名 | 512 GB 机型参考 | 256 GB 机型参考（`128 GiB` / `96 GiB` 种子） | GPT 类型 | 说明 |
+|---|---|---|---|---|---|
+| `p1..p15` | 原厂分区 / `userdata` | **原样不变（0 字节改动）** | **原样不变（0 字节改动）** | 原样不变 | 原厂 Android 系统与全部数据 0 风险 |
+| `p16` | `unixnu` | 收缩尾部 `512 MiB`（`328.0 → 327.5 GiB`） | 收缩尾部 `512 MiB`（`150.0 → 149.5 GiB` 或 `118.0 → 117.5 GiB`） | 原样不变 | 仅回收尾部未分配余量，距 `SHNGDATA` 仍有 `~1.5 GiB` 安全保护带 |
+| **`p17`（新增）** | **`unixnu_esp`** | 尾部 **`512.00 MiB`**（1 MiB 对齐） | 尾部 **`512.00 MiB`**（1 MiB 对齐） | **`0700` Microsoft Basic Data** | 4096 B 扇区 FAT32，存放双内核套件与 `DarwinBoot.efi` |
 
-> **空间精算**：单套内核套件（`kernel.macho` + `.gpuaddon` + `.trustcache` + `.adt` + `.vroot`）约 `145.8 MiB`，双槽位（`kernel-stable` + `kernel-next`）+ 共享 `scratch-data.img`（`18.99 MiB`，`PersistOverlay` 必需不可省略）合计约 **`310.7 MiB`**，`512 MiB` 分区余量充裕。
+> **空间精算**：单套内核套件（`kernel.macho` + `.gpuaddon` + `.trustcache` + `.adt` + `.vroot`）约 `145.8 MiB`，双槽位（`kernel-stable` + `kernel-next`）+ 共享 `scratch-data.img`（512 GB 默认 `18.99 MiB`，256 GB 自定义种子约 `19 MiB`，`PersistOverlay` 必需不可省略）合计约 **`310.7 MiB`**，`512 MiB` 分区余量充裕。**256 GB 机型**部署时，请将 `Payloads/scratch-data.img` 替换为你装机时使用的自定义 `.dbr` 种子（如解压后的 `data-128g.dbr` 或 `data-96g.dbr`）。
 
 ---
 
@@ -122,12 +123,18 @@ macOS 27.3:UniXNU.efi
 
 ---
 
-## 六、日常脱线双系统使用方式
+## 六、日常脱线双系统使用与安全防护（`scale=4` / `0x3e` / Boot Guard）
 
+- **竖屏完整菜单（`[ui] scale = 4`）**：最新 `releases/efi/unixnu.toml.template` 已内置 `[ui] scale = 4`，解决 OPD2515 `1680×2520` 竖屏默认 `scale=7` 一屏仅显示 2 项且标题截断的问题，所有菜单项（`Stable`、`Next`、`Restart`、`Power off`、`UEFI Tools`）一屏完整可见。老用户直接向 `p17` 上的 `\EFI\UniXNU\unixnu.toml` 补入 `[ui]` + `scale = 4` 即可生效，无需重编 `UniXNU.efi`。
 - **拔线冷开机切换系统**：不插 USB 线，关机状态下**按电源键开机并同时按住「音量上键」约 1 秒**，进入 SuperFb **Boot Menu**，用音量键选择 **`macOS 27.3`** 或 **`Normal Boot`（Android）** 按电源键启动（SuperFb 会自动记住上次选择作为下次直接按电源键的默认系统）。
-- **macOS 原生关机 / 重启 / 一键切系统**：
-  - 支持直接点左上角苹果菜单 **「重新启动…」/「关机…」**（已打通 XNU `PE_halt_restart` → PSCI `SYSTEM_RESET/SYSTEM_OFF`）；
-  - 或在桌面菜单栏打开 **`OPDTouchControl.app`**，点击底部清透液态玻璃胶囊 **「重启 / 切系统」** 或 **「GBL Fastboot」**（均带二次确认弹窗）。
+- **macOS 原生关机 / 重启 / 0 按键一键切 Android（`0x3e`）与 GBL Fastboot（`0x3d`）**：
+  - **重启保持默认系统**：点击左上角苹果菜单 **「重新启动…」/「关机…」**（或 `sysctl -w kern.opd2515_reboot_gbl=3` / 串口 `reboot`），通过 XNU `PE_halt_restart` → PSCI `SYSTEM_RESET/SYSTEM_OFF` 干净重启并继续进入 BDS 默认系统（若已设 macOS 为默认则直接回 macOS）；
+  - **0 按键一键切回原厂 Android（`0x3e`）**：在菜单栏 **`OPDTouchControl.app`** 点击底部 **「重启 / 切系统」**（或 SSH 执行 `sysctl -w kern.opd2515_reboot_gbl=2` / 串口输入 `reboot android`），内核向 PMK8550 `sdam@7148` 写入一次性标志 `0x3e`（`0x7c`）；搭配套用仓库 `board/opd2515/patches/efisp/0001-sfb-oneshot-gbl-fastboot-0x3d.patch` 编译的 `BDS.efi`（`fastboot getvar sfb-oneshot` 返回 `0x3d,0x3e-74ed59f`），引导器清零标志后以 `Temporary=TRUE` 直接一次性启动 `Normal Boot`（`ABL_normal.efi`），**不改写已保存的 macOS 默认项**；
+  - **0 按键一键直进 GBL Fastboot（`0x3d`）**：点击 `OPDTouchControl` **「GBL Fastboot」**（或 `sysctl -w kern.opd2515_reboot_gbl=1` / 串口 `reboot gbl`），写入 `0x3d`（`0x7a`）约 7 秒免按键直进 `FASTBOOT MODE`。
+- **双槽 Boot Guard 失败自动回退 `stable`**：
+  - `unixnu.toml` `[boot]` 支持 `fallback = "macos-stable"` 与 `max_failures = 2`（已默认写入 `unixnu.toml.template`）；
+  - 当将 `default = "macos-next"` 作为金丝雀槽位试飞时，`UniXNU.efi` 会通过 PMK8550 `sdam@7100@0xb8..0xbb`（带魔数 `0x47` + 校验和 + 异物字节拒写保护）标记 `pending=1`；macOS 内核内置 `WindowServer` 稳定启动看门狗（默认超时 `120 s`，可通过启动参数 `boot-guard-timeout=<30..600>` 调整或 `0` 关闭主动复位），确认 `WindowServer` 稳定运行后自动清零 `pending`；若连续失败达 `max_failures` 次，`UniXNU.efi` 会自动切换默认启动项回 `macos-stable` 并在菜单页脚提示；
+  - 日常可通过 `sysctl kern.opd2515.boot_guard` 或串口 `bootguard status` 查看当前状态（RAMDisk 联机 `fastboot boot` 启动会自动旁路，不干扰开发调试）。
 - **联机开发不冲突**：已内置 RAMDisk 优先补丁——连接电脑执行 `fastboot boot` 时，会自动优先启动内存镜像，不影响磁盘上的 `p17 unixnu_esp`。
 
 ---

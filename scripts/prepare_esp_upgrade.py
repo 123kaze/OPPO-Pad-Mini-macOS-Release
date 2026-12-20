@@ -18,9 +18,10 @@ What it does:
      and prints a token-level diff of kernel boot-args.
 
 Examples:
-  # Stage v0.3.1 into the `next` canary slot (leaves `stable` untouched):
+  # Stage v0.3.2 into the `next` canary slot (leaves `stable` untouched):
   python3 scripts/prepare_esp_upgrade.py releases/opd2515-macos-27.3-boot.img \\
-      --slot next --existing-toml esp-backup/unixnu.toml.orig --out esp-stage/next
+      --slot next --existing-toml esp-backup/unixnu.toml.orig \\
+      --set-ui-scale 4 --enable-boot-guard --out esp-stage/next
 
   # After verifying `next` boots cleanly, promote to `stable`:
   python3 scripts/prepare_esp_upgrade.py releases/opd2515-macos-27.3-boot.img \\
@@ -180,6 +181,112 @@ def patch_slot_toml(existing_text: str, entry_id: str, new_args: str) -> tuple[s
     return "".join(out), old_args
 
 
+def ensure_ui_scale(toml_text: str, scale: int) -> tuple[str, bool]:
+    """Ensure `[ui]` has `scale = <scale>` without disturbing other sections."""
+    lines = toml_text.splitlines(keepends=True)
+    out: list[str] = []
+    in_ui = False
+    found_ui = False
+    replaced = False
+    eol = "\r\n" if "\r\n" in toml_text else "\n"
+
+    for line in lines:
+        s = line.strip()
+        if s == "[ui]":
+            in_ui = True
+            found_ui = True
+            out.append(line)
+            continue
+        if s.startswith("["):
+            if in_ui and not replaced:
+                out.append(f"scale = {scale}{eol}")
+                replaced = True
+            in_ui = False
+            out.append(line)
+            continue
+        if in_ui and not replaced and re.match(r"^scale\s*=\s*\d+\s*$", s):
+            out.append(f"scale = {scale}{eol}")
+            replaced = True
+            continue
+        out.append(line)
+
+    if in_ui and not replaced:
+        out.append(f"scale = {scale}{eol}")
+        replaced = True
+
+    if not found_ui:
+        # Insert `[ui]\nscale = <scale>` right before the first `[[driver]]` or `[[entry]]` or `[kits]`.
+        block = f"[ui]{eol}scale = {scale}{eol}{eol}"
+        inserted = False
+        rebuilt: list[str] = []
+        for line in out:
+            s = line.strip()
+            if not inserted and s in ("[kits]", "[[driver]]", "[[entry]]"):
+                rebuilt.append(block)
+                inserted = True
+            rebuilt.append(line)
+        if not inserted:
+            if rebuilt and not rebuilt[-1].endswith(("\n", "\r")):
+                rebuilt.append(eol)
+            rebuilt.append(f"{eol}{block}")
+        return "".join(rebuilt), True
+
+    return "".join(out), "".join(out) != toml_text
+
+
+def ensure_boot_guard(toml_text: str, fallback: str = "macos-stable", max_failures: int = 2) -> tuple[str, bool]:
+    """Ensure `[boot]` contains `fallback = "<fallback>"` and `max_failures = <max_failures>`."""
+    lines = toml_text.splitlines(keepends=True)
+    out: list[str] = []
+    in_boot = False
+    found_boot = False
+    seen_fb = False
+    seen_mf = False
+    eol = "\r\n" if "\r\n" in toml_text else "\n"
+
+    def flush_missing() -> None:
+        nonlocal seen_fb, seen_mf
+        if not seen_fb:
+            out.append(f'fallback = "{fallback}"{eol}')
+            seen_fb = True
+        if not seen_mf:
+            out.append(f"max_failures = {max_failures}{eol}")
+            seen_mf = True
+
+    for line in lines:
+        s = line.strip()
+        if s == "[boot]":
+            in_boot = True
+            found_boot = True
+            out.append(line)
+            continue
+        if s.startswith("["):
+            if in_boot:
+                flush_missing()
+            in_boot = False
+            out.append(line)
+            continue
+        if in_boot and re.match(r'^fallback\s*=', s):
+            out.append(f'fallback = "{fallback}"{eol}')
+            seen_fb = True
+            continue
+        if in_boot and re.match(r'^max_failures\s*=', s):
+            out.append(f"max_failures = {max_failures}{eol}")
+            seen_mf = True
+            continue
+        out.append(line)
+
+    if in_boot:
+        flush_missing()
+
+    if not found_boot:
+        block = f'[boot]{eol}fallback = "{fallback}"{eol}max_failures = {max_failures}{eol}{eol}'
+        out.insert(0, block)
+
+    res = "".join(out)
+    return res, res != toml_text
+
+
 def format_args_diff(old_args: str, new_args: str) -> str:
     old_toks = old_args.split()
     new_toks = new_args.split()
@@ -216,6 +323,17 @@ def main() -> int:
         type=Path,
         default=None,
         help="Path to current unixnu.toml pulled from p17 unixnu_esp; writes patched copy to <out>/unixnu.toml",
+    )
+    ap.add_argument(
+        "--set-ui-scale",
+        type=int,
+        default=None,
+        help="Optional: ensure `[ui] scale = N` (e.g. 4 for OPD2515 portrait) in patched --existing-toml",
+    )
+    ap.add_argument(
+        "--enable-boot-guard",
+        action="store_true",
+        help="Optional: ensure `[boot]` has `fallback = \"macos-stable\"` and `max_failures = 2` in patched --existing-toml",
     )
     ap.add_argument("--out", type=Path, required=True, help="Local host output directory (never a block device)")
     args = ap.parse_args()
@@ -275,6 +393,17 @@ def main() -> int:
         existing_text = args.existing_toml.read_text(encoding="utf-8")
         entry_id = f"macos-{args.slot}"
         patched_text, old_args = patch_slot_toml(existing_text, entry_id, new_args)
+        if args.set_ui_scale is not None:
+            if args.set_ui_scale < 1 or args.set_ui_scale > 12:
+                print(f"ERROR: --set-ui-scale must be 1..12 (got {args.set_ui_scale})", file=sys.stderr)
+                return 2
+            patched_text, ui_changed = ensure_ui_scale(patched_text, args.set_ui_scale)
+            print(f"  Applied `[ui] scale = {args.set_ui_scale}` ({'updated' if ui_changed else 'already set'})")
+        elif "[ui]" not in patched_text:
+            print("  Tip: your existing unixnu.toml has no `[ui]` section; pass `--set-ui-scale 4` so all menu entries fit on portrait 1680x2520.")
+        if args.enable_boot_guard:
+            patched_text, bg_changed = ensure_boot_guard(patched_text)
+            print(f"  Applied `[boot]` Boot Guard (`fallback = \"macos-stable\"`, `max_failures = 2`, {'updated' if bg_changed else 'already set'})")
         out_toml = args.out / "unixnu.toml"
         out_toml.write_text(patched_text, encoding="utf-8")
         print(f"  Updated ONLY `id = \"{entry_id}\"` -> {out_toml}")

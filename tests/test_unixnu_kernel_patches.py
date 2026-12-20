@@ -146,6 +146,12 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "extern char PE_builtin_boot_args[];",
                 "PE_parse_boot_argn_internal(PE_builtin_boot_args",
             ],
+            "0036-opd2515-reboot-android-0x3e-and-bootguard.patch": [
+                "REBOOT_REASON_ANDROID",
+                "0x3eu",
+                "reboot android",
+                "sm8845_usbcon_psci_reset",
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")
@@ -280,6 +286,46 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         bt_svc = (BOARD_DIR / "package" / "Opd2515BtService.cpp").read_text(encoding="utf-8")
         self.assertIn("opd2515_bt_default_mac", bt_svc)
         self.assertIn('"unique-chip-id"', bt_svc)
+
+    def test_dualboot_ux_0x3e_scale4_and_boot_guard_contracts(self) -> None:
+        # 1. Both unixnu.toml.template copies stay in sync and carry [ui] scale = 4 + Boot Guard.
+        rel_tmpl = (RELEASE_ROOT / "releases" / "efi" / "unixnu.toml.template").read_text(encoding="utf-8")
+        brd_tmpl = (BOARD_DIR / "configs" / "unixnu.toml.template").read_text(encoding="utf-8")
+        self.assertEqual(rel_tmpl, brd_tmpl, "releases/efi and board/opd2515/configs unixnu.toml.template drifted")
+        self.assertRegex(rel_tmpl, r"(?m)^\[ui\]\s*$")
+        self.assertRegex(rel_tmpl, r"(?m)^scale\s*=\s*4\s*$")
+        self.assertRegex(rel_tmpl, r'(?m)^fallback\s*=\s*"macos-stable"\s*$')
+        self.assertRegex(rel_tmpl, r"(?m)^max_failures\s*=\s*2\s*$")
+
+        # 2. efisp patch supports both 0x3d (GBL Fastboot) and 0x3e (one-shot Normal Boot / Android).
+        efisp_patch = (PATCHES_DIR / "efisp" / "0001-sfb-oneshot-gbl-fastboot-0x3d.patch").read_text(encoding="utf-8")
+        for needle in (
+            "ResetReason == 0x3d",
+            "ResetReason == 0x3e",
+            "SfbLaunchNormalBootEntry",
+            "ABL_normal.efi",
+            "SfbLaunchEntry (&Menu.Entry[Match], TRUE, FALSE)",
+            "0x3d,0x3e-74ed59f",
+        ):
+            self.assertIn(needle, efisp_patch, f"efisp patch missing {needle!r}")
+
+        # 3. prepare_esp_upgrade.ensure_ui_scale injects or updates [ui] scale cleanly.
+        sys.path.insert(0, str(RELEASE_ROOT / "scripts"))
+        import prepare_esp_upgrade as peu
+        sample_no_ui = 'version = 1\n\n[boot]\ntimeout = 3\n\n[kits]\nautoload = false\n'
+        patched, changed = peu.ensure_ui_scale(sample_no_ui, 4)
+        self.assertTrue(changed)
+        self.assertIn("[ui]\nscale = 4\n", patched)
+        patched2, changed2 = peu.ensure_ui_scale(patched, 4)
+        self.assertFalse(changed2)
+        self.assertEqual(patched2, patched)
+        bg_patched, bg_changed = peu.ensure_boot_guard(patched2)
+        self.assertTrue(bg_changed)
+        self.assertIn('fallback = "macos-stable"\n', bg_patched)
+        self.assertIn("max_failures = 2\n", bg_patched)
+        bg_patched2, bg_changed2 = peu.ensure_boot_guard(bg_patched)
+        self.assertFalse(bg_changed2)
+        self.assertEqual(bg_patched2, bg_patched)
 
 
 if __name__ == "__main__":

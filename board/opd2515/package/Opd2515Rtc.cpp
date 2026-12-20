@@ -374,6 +374,61 @@ extern "C" int opd2515_rtc_sync(uint64_t unixSec) {
 }
 
 // ============================================================================
+// Serialized, strictly whitelisted PMK8550 sdam@7100 accessors for Boot Guard
+// (offset 0xb8..0xbb, sharing rtcLock() so APID 583 never races with RTC 0xbc).
+// ============================================================================
+extern "C" int opd2515_sdam71_read_u32(uint8_t off, uint32_t *outVal,
+                                       uint8_t *outSizeByte, uint8_t *outWrOk) {
+    if (!outVal || (off != 0xb8u && off != kSdamRtcOffCell)) return -1;
+    rtcLock();
+    const bool ok = ensureProbedLocked();
+    if (outWrOk) *outWrOk = (ok && gRtc.sdamWrOk) ? 1u : 0u;
+    if (!ok || !gRtc.sdamObsVa) {
+        rtcUnlock();
+        return -2;
+    }
+    uint32_t szWord = 0u;
+    int rcSz = obsRead(gRtc.sdamObsVa, 0x44u, 1u, &szWord);
+    if (outSizeByte) *outSizeByte = (rcSz == 0) ? static_cast<uint8_t>(szWord & 0xffu) : 0u;
+    uint32_t val = 0u;
+    int rc = obsRead(gRtc.sdamObsVa, off, 4u, &val);
+    rtcUnlock();
+    if (rc != 0) return rc;
+    *outVal = val;
+    return 0;
+}
+
+extern "C" int opd2515_sdam71_write_u32_bg(uint32_t newVal, uint32_t *outReadback) {
+    rtcLock();
+    if (!ensureProbedLocked() || !gRtc.sdamWrOk || !gRtc.sdamObsVa || !gRtc.sdamChnVa) {
+        rtcUnlock();
+        return -1;
+    }
+    uint32_t szWord = 0u;
+    if (obsRead(gRtc.sdamObsVa, 0x44u, 1u, &szWord) != 0 || (szWord & 0xffu) != 0x04u) {
+        rtcUnlock();
+        return -2;
+    }
+    mmioWr32(gRtc.sdamChnVa, 0x10u, newVal); // WDATA0
+    const uint32_t cmd = (0xb8u << 4) | 3u;  // EXT_WRITEL (0), offset 0xb8, bc=3 (4B)
+    mmioWr32(gRtc.sdamChnVa, 0x00u, cmd);
+    int wrc = -4;
+    for (uint32_t i = 0u; i < 20000u; ++i) {
+        const uint32_t st = mmioRd32(gRtc.sdamChnVa, 0x08u);
+        if (st & kStatusDone) {
+            wrc = (st == kStatusDone) ? 0 : -3;
+            break;
+        }
+    }
+    uint32_t rb = 0u;
+    int rrc = (wrc == 0) ? obsRead(gRtc.sdamObsVa, 0xb8u, 4u, &rb) : -1;
+    rtcUnlock();
+    if (outReadback) *outReadback = rb;
+    if (wrc != 0 || rrc != 0 || rb != newVal) return -5;
+    return 0;
+}
+
+// ============================================================================
 // Wave 3A (T3.1) Pure Read-Only SPMI v8 Board NTC & PMIC Temp-Alarm Probe
 // Strictly maps ONLY hardware-RO obsrvr@0x0c4c0000 (NEVER chnls@0x0c900000).
 // ============================================================================

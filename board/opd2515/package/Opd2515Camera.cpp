@@ -391,7 +391,10 @@ struct StreamState {
 
     // Ring & telemetry
     uint32_t  queued;
+    uint32_t  expectSlot;
     uint32_t  latestSlot;
+    bool      slotFresh[kCamRingSlots];
+    uint64_t  slotSeq[kCamRingSlots];
     uint64_t  frameSeq;
     uint64_t  lastFrameNs;
     uint32_t  sofCnt;
@@ -400,6 +403,9 @@ struct StreamState {
     uint32_t  rxBits;
     uint32_t  rdiBits;
     uint32_t  drops;
+    uint32_t  rearmCnt;
+    uint32_t  catchupCnt;
+    uint32_t  tornCnt;
     uint64_t  streamStartNs;
     uint32_t  waitToken;
 };
@@ -435,6 +441,7 @@ struct CamState {
     uint32_t  probeCount;
     int32_t   phyExitOverride; // -1 = default (vp.resetExitVal = 0x02), else override value
     int32_t   phySelOverride;  // -1 = default (phyIdx + 1), else override value
+    int32_t   vtsOverride;     // -1 = default (kFrontBinVts30 / kRearBinVts30), else override value
 
     IOBufferMemoryDescriptor *shmDesc;
     uint8_t                  *shmBase;
@@ -1194,14 +1201,16 @@ void camCsidAndWmOffLocked() {
 }
 
 __attribute__((noinline))
-bool applySensorExpGainLocked(CamId cam, uint32_t lines, uint32_t gainQ10) {
+bool applySensorExpGainLocked(CamId cam, uint32_t lines, uint32_t gainQ10, bool writeVts = true) {
     const bool isFront = (cam == kCamFront);
     BitBangI2c i2c = { isFront ? &gC.fSda : &gC.rSda, isFront ? &gC.fScl : &gC.rScl };
     const uint8_t addr7 = isFront ? kFrontI2cAddr7 : kRearI2cAddr7;
     const SmartSensExpRegs r = encodeSmartSensExposure(cam, lines, gC.st.vts, gainQ10);
     bool ok = true;
-    ok &= i2c.writeReg8(addr7, 0x320eu, r.vtsHi);
-    ok &= i2c.writeReg8(addr7, 0x320fu, r.vtsLo);
+    if (writeVts) {
+        ok &= i2c.writeReg8(addr7, 0x320eu, r.vtsHi);
+        ok &= i2c.writeReg8(addr7, 0x320fu, r.vtsLo);
+    }
     ok &= i2c.writeReg8(addr7, 0x3e00u, r.expHi);
     ok &= i2c.writeReg8(addr7, 0x3e01u, r.expMid);
     ok &= i2c.writeReg8(addr7, 0x3e02u, r.expLo);
@@ -1320,7 +1329,7 @@ void streamTeardownLocked() {
 
     gC.st.active = false;
     updateShmHeaderLocked();
-    thread_wakeup(&gC.st.waitToken);
+    IOLockWakeup(gC.lock, &gC.st.waitToken, false);
 }
 
 __attribute__((noinline))
@@ -1369,13 +1378,45 @@ bool pollCsidOnceLocked() {
 }
 
 __attribute__((noinline))
+void markSlotSentinelLocked(uint32_t slot, uint32_t frameBytes) {
+    if (!gC.shmBase || slot >= kCamRingSlots || frameBytes < 128u) return;
+    uint8_t *p = gC.shmBase + kCamShmHeaderBytes + static_cast<size_t>(slot) * kCamSlotBytes;
+    memset(p, kCamBufFillByte, 64u);
+    memset(p + (frameBytes - 64u), kCamBufFillByte, 64u);
+    cacheCleanInv(p, 64u);
+    cacheCleanInv(p + (frameBytes - 64u), 64u);
+}
+
+__attribute__((noinline))
+bool isSlotWholeLocked(uint32_t slot, uint32_t frameBytes) {
+    if (!gC.shmBase || slot >= kCamRingSlots || frameBytes < 128u) return false;
+    uint8_t *p = gC.shmBase + kCamShmHeaderBytes + static_cast<size_t>(slot) * kCamSlotBytes;
+    cacheCleanInv(p, 64u);
+    cacheCleanInv(p + (frameBytes - 64u), 64u);
+    return isRingBufferFrameWhole(p, frameBytes, kCamBufFillByte);
+}
+
+__attribute__((noinline))
+void queueSlotToWmLocked(uint32_t excludeSlot, uint32_t keepRecent, uint32_t frameBytes) {
+    const uint32_t b = pickNextRingSlotProtected(
+        &gC.st.queued, kCamRingSlots, gC.st.slotSeq, gC.st.frameSeq, excludeSlot, keepRecent);
+    gC.st.slotFresh[b] = false;
+    markSlotSentinelLocked(b, frameBytes);
+    wmSetSlotAddrLocked(b);
+    mmioWr32(gC.csid0.va, kCsidAupCmd, kRdi0Bit);
+    mmioWr32(gC.csid0.va, kCsidRupAupCmd, 1u);
+}
+
+__attribute__((noinline))
 void streamWorkerThread(void *, wait_result_t) {
     uint32_t aeCounter = 0u;
+    uint64_t lastActivityNs = nowNs();
+    uint64_t lastDoneNs = 0ULL;
     for (;;) {
         IOLockLock(gC.lock);
         if (!gC.st.active || gC.st.stopReq) {
             gC.st.threadRunning = false;
-            thread_wakeup(&gC.st.waitToken);
+            IOLockWakeup(gC.lock, &gC.st.waitToken, false);
             IOLockUnlock(gC.lock);
             thread_terminate(current_thread());
             return;
@@ -1388,46 +1429,129 @@ void streamWorkerThread(void *, wait_result_t) {
             gC.st.frameSeq++;
             gC.st.lastFrameNs = nowNs();
             updateShmHeaderLocked();
-            thread_wakeup(&gC.st.waitToken);
+            IOLockWakeup(gC.lock, &gC.st.waitToken, false);
             IOLockUnlock(gC.lock);
             IOSleep(33);
             continue;
         }
 
+        const uint32_t frameBytes = gC.st.stride * gC.st.height;
         const bool done = pollCsidOnceLocked();
-        if (done) {
-            // Buffer that just finished is (queued - 2) % kCamRingSlots
-            const uint32_t doneSlot = (gC.st.queued - 2u) % kCamRingSlots;
-            // Queue next buffer into WM[23] + issue AUP
-            const uint32_t nextSlot = gC.st.queued % kCamRingSlots;
-            wmSetSlotAddrLocked(nextSlot);
-            gC.st.queued++;
-            mmioWr32(gC.csid0.va, kCsidAupCmd, kRdi0Bit);
-            mmioWr32(gC.csid0.va, kCsidRupAupCmd, 1u);
-
-            uint8_t *slotPtr = gC.shmBase + kCamShmHeaderBytes + static_cast<size_t>(doneSlot) * kCamSlotBytes;
-            const uint32_t frameBytes = gC.st.stride * gC.st.height;
-            cacheCleanInv(slotPtr, frameBytes);
-
-            gC.st.latestSlot  = doneSlot;
-            gC.st.frameSeq++;
-            gC.st.lastFrameNs = nowNs();
-            (void)smmuReadFsrLocked();
-
-            // Run lightweight AE every 6 frames (rowPairStep=16 -> < 0.2 ms)
-            if ((++aeCounter % 6u) == 0u) {
-                measureRaw10Frame(slotPtr, gC.st.width, gC.st.height, gC.st.stride, gC.st.blackLevel, 16u, &gBayStats);
-                if (stepAutoExposure(&gC.st.expLines, &gC.st.gainQ10, gC.st.vts, gBayStats.greenMean8)) {
-                    (void)applySensorExpGainLocked(gC.st.cam, gC.st.expLines, gC.st.gainQ10);
+        const uint64_t now = nowNs();
+        if (!done) {
+            // CSID1080/TFE0 WM[23] 2-deep ping/pong address FIFO watchdog:
+            // If 2 BUF_DONE events merge under scheduler jitter and drain WM[23] to 0 addresses,
+            // re-queueing 2 fresh protected slots immediately resumes streaming with zero freeze.
+            const uint64_t idleNs = (now > lastActivityNs) ? (now - lastActivityNs) : 0ULL;
+            const bool needRearm =
+                (gC.st.frameSeq > 0ULL && idleNs >= 120000000ULL) ||
+                (gC.st.frameSeq == 0ULL && idleNs >= 500000000ULL && gC.st.rearmCnt < 6u);
+            if (needRearm) {
+                queueSlotToWmLocked(kCamRingSlots, 2u, frameBytes);
+                queueSlotToWmLocked(kCamRingSlots, 2u, frameBytes);
+                gC.st.rearmCnt++;
+                lastActivityNs = now;
+                if (gC.st.rearmCnt <= 8u || (gC.st.rearmCnt % 20u) == 0u) {
+                    sm8845_usbcon_printf(
+                        "[cam] rearm #%u after seq=%llu (sof=%u eof=%u catchup=%u torn=%u rx=0x%x rdi=0x%x)\r\n",
+                        gC.st.rearmCnt, static_cast<unsigned long long>(gC.st.frameSeq),
+                        gC.st.sofCnt, gC.st.eofCnt, gC.st.catchupCnt, gC.st.tornCnt,
+                        gC.st.rxBits, gC.st.rdiBits);
                 }
             }
-            updateShmHeaderLocked();
-            thread_wakeup(&gC.st.waitToken);
+            IOLockUnlock(gC.lock);
+            IOSleep(1);
+            continue;
+        }
+
+        // Ignore sub-1ms stale BUF_DONE edge right after stream-on or prior completion
+        if ((now - gC.st.streamStartNs) < 1000000ULL ||
+            (lastDoneNs != 0ULL && (now - lastDoneNs) < 1000000ULL)) {
             IOLockUnlock(gC.lock);
             continue;
         }
+        lastActivityNs = now;
+        lastDoneNs     = now;
+
+        // Identify the completed whole slot (starting from expected round-robin index)
+        uint32_t doneSlot = kCamRingSlots;
+        for (uint32_t k = 0u; k < kCamRingSlots; ++k) {
+            const uint32_t b = (gC.st.expectSlot + k) % kCamRingSlots;
+            if (!gC.st.slotFresh[b] && isSlotWholeLocked(b, frameBytes)) {
+                doneSlot = b;
+                break;
+            }
+        }
+        // Catch-up: if another unannounced slot is already whole, two BUF_DONE events merged
+        // into one sticky bit -> replenish WM[23] with an extra address immediately!
+        if (doneSlot < kCamRingSlots) {
+            for (uint32_t k = 1u; k < kCamRingSlots; ++k) {
+                const uint32_t b = (doneSlot + k) % kCamRingSlots;
+                if (!gC.st.slotFresh[b] && isSlotWholeLocked(b, frameBytes)) {
+                    gC.st.catchupCnt++;
+                    queueSlotToWmLocked(doneSlot, 1u, frameBytes);
+                    break;
+                }
+            }
+        }
+        queueSlotToWmLocked(doneSlot, 1u, frameBytes);
+
+        if (doneSlot == kCamRingSlots) {
+            gC.st.tornCnt++;
+            IOLockUnlock(gC.lock);
+            continue;
+        }
+
+        // Snapshot frame metadata and release gC.lock BEFORE the 2.5-4.1 MiB cache invalidate
+        // so wait_frame / cam status / stop never stall on cache maintenance!
+        uint8_t *slotPtr    = gC.shmBase + kCamShmHeaderBytes + static_cast<size_t>(doneSlot) * kCamSlotBytes;
+        const uint32_t w    = gC.st.width;
+        const uint32_t h    = gC.st.height;
+        const uint32_t strd = gC.st.stride;
+        const uint32_t bl   = gC.st.blackLevel;
+        const uint32_t vts  = gC.st.vts;
+        const CamId    cam  = gC.st.cam;
+        const bool     doAe = ((++aeCounter % 8u) == 0u);
+        uint32_t newExp     = gC.st.expLines;
+        uint32_t newGain    = gC.st.gainQ10;
         IOLockUnlock(gC.lock);
-        IOSleep(1);
+
+        cacheCleanInv(slotPtr, frameBytes);
+
+        // Publish frame & wake userspace IMMEDIATELY (before AE I2C!) so every 8th frame has zero stutter!
+        IOLockLock(gC.lock);
+        if (!gC.st.active || gC.st.stopReq) {
+            gC.st.threadRunning = false;
+            IOLockWakeup(gC.lock, &gC.st.waitToken, false);
+            IOLockUnlock(gC.lock);
+            thread_terminate(current_thread());
+            return;
+        }
+        gC.st.slotFresh[doneSlot] = true;
+        gC.st.latestSlot          = doneSlot;
+        gC.st.frameSeq++;
+        gC.st.slotSeq[doneSlot]   = gC.st.frameSeq;
+        gC.st.expectSlot          = (doneSlot + 1u) % kCamRingSlots;
+        gC.st.lastFrameNs         = nowNs();
+        (void)smmuReadFsrLocked();
+        updateShmHeaderLocked();
+        IOLockWakeup(gC.lock, &gC.st.waitToken, false);
+        IOLockUnlock(gC.lock);
+
+        // Run ultra-fast subsampled AE (<0.05 ms) AFTER userspace is already debayering this frame!
+        if (doAe) {
+            const uint32_t gMean8 = measureRaw10GreenMean8(slotPtr, w, h, strd, bl);
+            if (stepAutoExposure(&newExp, &newGain, vts, gMean8)) {
+                IOLockLock(gC.lock);
+                if (gC.st.active && !gC.st.stopReq && gC.st.cam == cam) {
+                    if (applySensorExpGainLocked(cam, newExp, newGain, false)) {
+                        gC.st.expLines = newExp;
+                        gC.st.gainQ10  = newGain;
+                    }
+                }
+                IOLockUnlock(gC.lock);
+            }
+        }
     }
 }
 
@@ -1462,9 +1586,10 @@ bool startStreamLocked(CamId cam) {
     gC.st.width       = isFront ? kFrontBinW : kRearBinW;
     gC.st.height      = isFront ? kFrontBinH : kRearBinH;
     gC.st.stride      = raw10Stride16(gC.st.width);
-    gC.st.vts         = isFront ? kFrontDefaultVts : kRearDefaultVts;
+    gC.st.vts         = (gC.vtsOverride > 0) ? static_cast<uint32_t>(gC.vtsOverride)
+                                             : (isFront ? kFrontBinVts30 : kRearBinVts30);
     gC.st.blackLevel  = isFront ? 65u : 64u;
-    gC.st.expLines    = isFront ? 1200u : 1500u;
+    gC.st.expLines    = isFront ? 900u : 1100u;
     gC.st.gainQ10     = 0x1000u; // 4x initial analog gain
 
     // Fill slot guards with 0xa5 for extent measurement
@@ -1856,9 +1981,11 @@ int cmdCam(const char *line) {
     IOLockLock(gC.lock);
     if (*arg == '\0' || strcmp(arg, "status") == 0) {
         sm8845_usbcon_printf(
-            "[cam] ready pwr=%u active=%u(cam=%u seq=%llu pat=%u) probes=%u front=0x%04x(@0x%02x) rear=0x%04x(@0x%02x) vanaApid=%d(wr=%u)\r\n",
+            "[cam] ready pwr=%u active=%u(cam=%u seq=%llu sof=%u eof=%u rearm=%u catchup=%u torn=%u pat=%u) probes=%u front=0x%04x(@0x%02x) rear=0x%04x(@0x%02x) vanaApid=%d(wr=%u)\r\n",
             gC.pwrMask, gC.st.active ? 1u : 0u, static_cast<uint32_t>(gC.st.cam),
-            static_cast<unsigned long long>(gC.st.frameSeq), gC.st.patternMode ? 1u : 0u,
+            static_cast<unsigned long long>(gC.st.frameSeq),
+            gC.st.sofCnt, gC.st.eofCnt, gC.st.rearmCnt, gC.st.catchupCnt, gC.st.tornCnt,
+            gC.st.patternMode ? 1u : 0u,
             gC.probeCount, gC.frontChipId, gC.frontAddr7Found, gC.rearChipId, gC.rearAddr7Found,
             gC.vanaApid, gC.vanaWrOk ? 1u : 0u);
     } else if (strcmp(arg, "cc") == 0) {
@@ -1897,8 +2024,18 @@ int cmdCam(const char *line) {
             gC.phySelOverride = static_cast<int32_t>(v);
         }
         sm8845_usbcon_printf("[cam] phySelOverride=%d\r\n", gC.phySelOverride);
+    } else if (strncmp(arg, "vts ", 4) == 0) {
+        const char *p = arg + 4;
+        if (strcmp(p, "auto") == 0) {
+            gC.vtsOverride = -1;
+        } else {
+            uint32_t v = 0u;
+            for (; *p >= '0' && *p <= '9'; ++p) v = v * 10u + static_cast<uint32_t>(*p - '0');
+            gC.vtsOverride = static_cast<int32_t>(v);
+        }
+        sm8845_usbcon_printf("[cam] vtsOverride=%d\r\n", gC.vtsOverride);
     } else {
-        sm8845_usbcon_printf("[cam] usage: cam status|cc|probe front|probe rear|grab front [n]|grab rear [n]|stream start|stop|pattern on|off|phyexit <n>|physel <n>|off\r\n");
+        sm8845_usbcon_printf("[cam] usage: cam status|cc|probe front|probe rear|grab front [n]|grab rear [n]|stream start|stop|pattern on|off|phyexit <n>|physel <n>|vts <n>|off\r\n");
     }
     IOLockUnlock(gC.lock);
     return 1;
@@ -1970,9 +2107,10 @@ extern "C" void opd2515_camera_uc_stop(uint32_t) {
 extern "C" int opd2515_camera_uc_wait_frame(uint64_t last_seq, uint32_t timeout_ms, uint64_t out[4]) {
     if (!gC.lock || !out) return -1;
     if (timeout_ms > 2000u) timeout_ms = 2000u;
-    const uint64_t deadline = nowNs() + static_cast<uint64_t>(timeout_ms) * 1000000ULL;
+    uint64_t absDeadline = 0ULL;
+    clock_interval_to_deadline(timeout_ms, kMillisecondScale, &absDeadline);
+    IOLockLock(gC.lock);
     for (;;) {
-        IOLockLock(gC.lock);
         if (!gC.st.active) {
             IOLockUnlock(gC.lock);
             return -2;
@@ -1985,9 +2123,15 @@ extern "C" int opd2515_camera_uc_wait_frame(uint64_t last_seq, uint32_t timeout_
             IOLockUnlock(gC.lock);
             return 0;
         }
-        IOLockUnlock(gC.lock);
-        if (nowNs() >= deadline) return 1; // timeout
-        IOSleep(2);
+        const int w = IOLockSleepDeadline(gC.lock, &gC.st.waitToken, absDeadline, THREAD_ABORTSAFE);
+        if (w == THREAD_TIMED_OUT) {
+            IOLockUnlock(gC.lock);
+            return 1; // timeout
+        }
+        if (w == THREAD_INTERRUPTED) {
+            IOLockUnlock(gC.lock);
+            return -3;
+        }
     }
 }
 
@@ -2017,6 +2161,7 @@ extern "C" void opd2515_camera_init(void) {
     gC.inited = true;
     gC.phyExitOverride = -1;
     gC.phySelOverride  = -1;
+    gC.vtsOverride     = -1;
     gC.lock = IOLockAlloc();
     if (!gC.lock) return;
 

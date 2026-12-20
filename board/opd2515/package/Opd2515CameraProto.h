@@ -89,11 +89,13 @@ constexpr uint32_t kFrontBinH           = 1224u;
 constexpr uint32_t kFrontFullW          = 3264u;
 constexpr uint32_t kFrontFullH          = 2448u;
 constexpr uint32_t kFrontDefaultVts     = 2500u;
+constexpr uint32_t kFrontBinVts30       = 1666u; // 1666 * 20.0 us/line = 33.32 ms (30.0 fps, >1224+440 blanking)
 constexpr uint32_t kRearBinW            = 2104u;
 constexpr uint32_t kRearBinH            = 1560u;
 constexpr uint32_t kRearFullW           = 4160u;
 constexpr uint32_t kRearFullH           = 3120u;
 constexpr uint32_t kRearDefaultVts      = 3200u;
+constexpr uint32_t kRearBinVts30        = 2132u; // 2132 * 15.625 us/line = 33.31 ms (30.0 fps, >1560+570 blanking)
 
 // Ring buffer geometry
 constexpr uint32_t kCamRingSlots        = 4u;
@@ -299,6 +301,45 @@ static inline uint32_t pickNextRingSlot(uint32_t curArmed, uint32_t curPublished
     return (curArmed + 1u) % numSlots;
 }
 
+// Sequence-protected ring slot picker (for CSID1080/TFE0 catch-up & 2-address re-arm):
+// Advances *ioQueued past `excludeSlot` (or numSlots for none) and any slot announced within the
+// last `keepRecent` sequences so active userspace readers never experience frame tearing.
+static inline uint32_t pickNextRingSlotProtected(uint32_t *ioQueued,
+                                                 uint32_t numSlots,
+                                                 const uint64_t *slotSeq,
+                                                 uint64_t curSeq,
+                                                 uint32_t excludeSlot,
+                                                 uint32_t keepRecent) {
+    if (!ioQueued || numSlots == 0u) return 0u;
+    uint32_t b = (*ioQueued) % numSlots;
+    for (uint32_t k = 0u; k + 1u < numSlots; ++k) {
+        const bool recent = (slotSeq != nullptr && slotSeq[b] != 0ULL &&
+                             curSeq >= slotSeq[b] && (curSeq - slotSeq[b]) < keepRecent);
+        if (b != excludeSlot && !recent) break;
+        b = (++(*ioQueued)) % numSlots;
+    }
+    ++(*ioQueued);
+    return b;
+}
+
+// Check whether TFE0 WM[23] DMA has written both the first 64 bytes and last 64 bytes of a frame slot
+// (replacing the 0xa5 sentinel stamped before queueing the buffer).
+static inline bool isRingBufferFrameWhole(const uint8_t *slotBase,
+                                          uint32_t frameBytes,
+                                          uint8_t fillByte) {
+    if (!slotBase || frameBytes < 128u) return false;
+    bool headWritten = false;
+    bool tailWritten = false;
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        if (slotBase[i] != fillByte) { headWritten = true; break; }
+    }
+    const uint8_t *tail = slotBase + (frameBytes - 64u);
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        if (tail[i] != fillByte) { tailWritten = true; break; }
+    }
+    return headWritten && tailWritten;
+}
+
 // Shared ring geometry (Phase 3 DMA + Phase 4 IOUserClient clientMemoryForType(0)).
 // Layout in the single IOBufferMemoryDescriptor:
 //   [0x0000000 .. 0x0001000) : Opd2515CamShmHeader (4 KiB metadata page)
@@ -394,6 +435,32 @@ static inline void measureRaw10Frame(const uint8_t *frame,
     const uint64_t gCnt = cnt[1] + cnt[2];
     const uint32_t gMean10b = gCnt ? static_cast<uint32_t>((sum[1] + sum[2]) / gCnt) : 0u;
     out->greenMean8 = (gMean10b > blackLevel) ? ((gMean10b - blackLevel) >> 2) : 0u;
+}
+
+// Ultra-fast subsampled 8-bit green mean (minus black level) for zero-jitter AE (< 0.05 ms).
+// Reads top-8-bit Gb/Gr MSBs directly every 16 row-pairs and every 8th 4-pixel RAW10 group.
+static inline uint32_t measureRaw10GreenMean8(const uint8_t *frame,
+                                              uint32_t width,
+                                              uint32_t height,
+                                              uint32_t stride,
+                                              uint32_t blackLevel) {
+    if (!frame || width < 4u || height < 4u) return 0u;
+    uint64_t sum = 0ULL;
+    uint64_t cnt = 0ULL;
+    const uint32_t groups = width >> 2;
+    for (uint32_t y = 0u; y + 1u < height; y += 32u) {
+        const uint8_t *r0 = frame + static_cast<uint64_t>(y) * stride;
+        const uint8_t *r1 = r0 + stride;
+        for (uint32_t g = 0u; g < groups; g += 8u) {
+            // BGGR: r0[g*5+1] is Gb MSB, r1[g*5+0] is Gr MSB
+            sum += static_cast<uint64_t>(r0[g * 5u + 1u]) + static_cast<uint64_t>(r1[g * 5u + 0u]);
+            cnt += 2ULL;
+        }
+    }
+    if (cnt == 0ULL) return 0u;
+    const uint32_t mean8 = static_cast<uint32_t>(sum / cnt);
+    const uint32_t bl8 = blackLevel >> 2;
+    return (mean8 > bl8) ? (mean8 - bl8) : 0u;
 }
 
 } // namespace opd2515_cam

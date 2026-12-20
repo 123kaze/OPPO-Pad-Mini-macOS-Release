@@ -126,6 +126,28 @@ static void testFourWayRotationsAndPillarbox() {
                                    yPlane.data(), dstW, uvPlane.data(), dstW, dstW, dstH, &st));
     EXPECT_TRUE(yPlane[(dstH / 2u) * dstW + 0u] == 16u);
     EXPECT_TRUE(yPlane[(dstH - 5u) * dstW + (dstW / 2u - 3u)] > 180u);
+
+    // Verify 4-slice parallel debayer is bit-exact against single-pass across all 4 rotations
+    std::vector<uint8_t> ySlice(dstW * dstH, 0u), uvSlice(dstW * (dstH / 2u), 0u);
+    for (uint32_t rot : { 0u, 90u, 180u, 270u }) {
+        IspState s1 = st, s2 = st;
+        EXPECT_TRUE(debayerRaw10ToNv12(raw.data(), rawW, rawH, stride, 64u, rot,
+                                       yPlane.data(), dstW, uvPlane.data(), dstW, dstW, dstH, &s1));
+        AwbAccum tot = {};
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            const uint32_t y0 = ((s * dstH) / 4u) & ~1u;
+            const uint32_t y1 = (s == 3u) ? dstH : ((((s + 1u) * dstH) / 4u) & ~1u);
+            AwbAccum part = {};
+            EXPECT_TRUE(debayerRaw10ToNv12Slice(raw.data(), rawW, rawH, stride, 64u, rot,
+                                                ySlice.data(), dstW, uvSlice.data(), dstW, dstW, dstH,
+                                                y0, y1, &s2, &part));
+            tot.sumR += part.sumR; tot.sumG += part.sumG; tot.sumB += part.sumB; tot.samples += part.samples;
+        }
+        updateIspAwb(&s2, tot);
+        EXPECT_TRUE(yPlane == ySlice);
+        EXPECT_TRUE(uvPlane == uvSlice);
+        EXPECT_TRUE(s1.gainRQ10 == s2.gainRQ10 && s1.gainBQ10 == s2.gainBQ10);
+    }
 }
 
 int main() {

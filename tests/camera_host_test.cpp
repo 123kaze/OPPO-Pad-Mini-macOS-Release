@@ -130,6 +130,28 @@ static void testAeRingAndRotation() {
     const uint32_t next = pickNextRingSlot(0u, 1u, kCamRingSlots);
     EXPECT_TRUE(next != 0u && next != 1u && next < kCamRingSlots);
 
+    // Sequence-protected ring slot picker (normal BUF_DONE keep=1, re-arm keep=2)
+    uint32_t q = 2u;
+    uint64_t slotSeq[kCamRingSlots] = { 10u, 9u, 8u, 7u };
+    // On BUF_DONE for slot 0 with curSeq=10 and keep=1: must skip slot 0
+    const uint32_t b1 = pickNextRingSlotProtected(&q, kCamRingSlots, slotSeq, 10u, 0u, 1u);
+    EXPECT_TRUE(b1 != 0u && b1 < kCamRingSlots);
+    // On 2-address re-arm with curSeq=10 and keep=2: must protect slots 0 (seq 10) & 1 (seq 9)
+    q = 0u;
+    const uint32_t r1 = pickNextRingSlotProtected(&q, kCamRingSlots, slotSeq, 10u, kCamRingSlots, 2u);
+    const uint32_t r2 = pickNextRingSlotProtected(&q, kCamRingSlots, slotSeq, 10u, kCamRingSlots, 2u);
+    EXPECT_TRUE(r1 != 0u && r1 != 1u);
+    EXPECT_TRUE(r2 != 0u && r2 != 1u && r2 != r1);
+
+    // Whole-frame head+tail sentinel detection
+    uint8_t dummySlot[256];
+    std::memset(dummySlot, kCamBufFillByte, sizeof(dummySlot));
+    EXPECT_TRUE(!isRingBufferFrameWhole(dummySlot, sizeof(dummySlot), kCamBufFillByte));
+    dummySlot[10] = 0x12u; // only head written -> still torn!
+    EXPECT_TRUE(!isRingBufferFrameWhole(dummySlot, sizeof(dummySlot), kCamBufFillByte));
+    dummySlot[250] = 0x34u; // head + tail both written -> whole!
+    EXPECT_TRUE(isRingBufferFrameWhole(dummySlot, sizeof(dummySlot), kCamBufFillByte));
+
     // Upright rotation (live-verified on OPD2515 Front SC820CS & Rear SC1320CS)
     EXPECT_EQ(computeUprightRotationCw(kCamFront, 0u), 270u);
     EXPECT_EQ(computeUprightRotationCw(kCamFront, 90u), 0u);
@@ -158,6 +180,9 @@ static void testAeRingAndRotation() {
     EXPECT_EQ(st.min[0], 256u);
     EXPECT_EQ(st.max[1], 512u);
     EXPECT_EQ(st.greenMean8, (384u - 64u) >> 2);
+    EXPECT_EQ(measureRaw10GreenMean8(tinyFrame, 4u, 4u, 16u, 64u), (384u - 64u) >> 2);
+    EXPECT_TRUE(kFrontBinVts30 > kFrontBinH + 400u);
+    EXPECT_TRUE(kRearBinVts30  > kRearBinH + 400u);
 
     // Verify both base init tables end with PLL lock {0x37f9, 0x10} and binned modes end with {0x5901, 0x04}
     constexpr size_t kFrontBaseN = sizeof(kFrontBaseInit) / sizeof(kFrontBaseInit[0]);

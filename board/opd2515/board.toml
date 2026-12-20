@@ -43,7 +43,6 @@ archives = [
   "component:ArmDTPlatform",
   "component:ArmCpu",
   "build-libpthread-kernel.py",
-  "component:AppleKeyStoreState",
   "build-opd2515-drivers.py",
 ]
 config_fragments = [
@@ -59,6 +58,7 @@ patch_series = [
 ]
 
 [kernel.embedded_components]
+AppleKeyStoreState = "build-opd2515-drivers.py"
 SoftwareAES = "build-opd2515-drivers.py"
 GopFramebuffer = "build-opd2515-drivers.py"
 RamBlock = "build-opd2515-drivers.py"

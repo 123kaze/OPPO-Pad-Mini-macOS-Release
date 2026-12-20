@@ -819,7 +819,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private static let prefKeyQuickType   = "KbdQuickTypeEnabled"
     private static let prefKeyQuickPath   = "KbdQuickPathEnabled"
     private static let prefKeyHitBias     = "KbdDynamicHitBiasEnabled"
-    private static let prefKeyAvoidance   = "KbdViewportAvoidanceEnabled"
     private static let prefKeyLongPress   = "TouchPrecisionLongPressRightClick"
 
     @Published private(set) var isVisible: Bool = false
@@ -897,11 +896,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         didSet {
             UserDefaults.standard.set(dynamicHitBiasEnabled, forKey: Self.prefKeyHitBias)
             keyView.enableDynamicHitBias = dynamicHitBiasEnabled
-        }
-    }
-    @Published var viewportAvoidanceEnabled: Bool = true {
-        didSet {
-            UserDefaults.standard.set(viewportAvoidanceEnabled, forKey: Self.prefKeyAvoidance)
         }
     }
     @Published var precisionLongPressRightClick: Bool = true {
@@ -1300,9 +1294,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if ud.object(forKey: Self.prefKeyHitBias) != nil {
             dynamicHitBiasEnabled = ud.bool(forKey: Self.prefKeyHitBias)
         }
-        if ud.object(forKey: Self.prefKeyAvoidance) != nil {
-            viewportAvoidanceEnabled = ud.bool(forKey: Self.prefKeyAvoidance)
-        }
         if ud.object(forKey: Self.prefKeyLongPress) != nil {
             precisionLongPressRightClick = ud.bool(forKey: Self.prefKeyLongPress)
         }
@@ -1339,8 +1330,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         case "quickpath:off": quickPathEnabled = false
         case "hitbias:on":    dynamicHitBiasEnabled = true
         case "hitbias:off":   dynamicHitBiasEnabled = false
-        case "avoidance:on":  viewportAvoidanceEnabled = true
-        case "avoidance:off": viewportAvoidanceEnabled = false
         case "layer:letters": keyView.currentLayer = .letters
         case "layer:numbers": keyView.currentLayer = .numbers
         case "layer:symbols": keyView.currentLayer = .symbols
@@ -1525,8 +1514,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
         let ff = perfContext?.focusedFrameInScreen ?? focusMonitor?.lastFocusedFrameInScreen ?? .zero
 
-        // Tier 2 (Floating): automatically select unobstructed quadrant before computing target frame
-        if viewportAvoidanceEnabled && presentationMode == .floating && !ff.isEmpty {
+        // Floating mode: automatically place the floating keyboard in an unobstructed quadrant
+        // without moving or resizing the active application window.
+        if presentationMode == .floating && !ff.isEmpty {
             let floatSize = NSSize(width: min(352, vf.width - 16), height: 258)
             floatingOrigin = OPDViewportAvoidancePlanner.planFloatingOrigin(
                 focusedFrame: ff,
@@ -1559,11 +1549,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         layoutContainerSubviews(in: target.size)
         panel.ignoresMouseEvents = false
-
-        // Tier 1 (Docked): gently lift/shrink the focused window via Accessibility (never force-shrink keyboard!)
-        if viewportAvoidanceEnabled && presentationMode == .docked && !ff.isEmpty {
-            focusMonitor?.applyDockedWindowAvoidance(keyboardFrameAppKit: target, focusedFrameAppKit: ff)
-        }
 
         if !isVisible {
             isVisible = true
@@ -1658,7 +1643,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             applyContextKind(.normal)
         }
         bridge?.clearDirectTouchRect()
-        focusMonitor?.restoreDockedWindowAvoidance()
 
         guard isVisible else {
             keyView.suspendAudio()
@@ -1942,7 +1926,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     func keyboardViewDidRequestPinchMorph(shrink: Bool) {
         if shrink && presentationMode != .floating {
-            focusMonitor?.restoreDockedWindowAvoidance()
             presentationMode = .floating
         } else if !shrink && presentationMode != .docked {
             presentationMode = .docked

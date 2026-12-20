@@ -15,8 +15,8 @@
 //      + Chord Slide (hold Cmd/Opt/Ctrl and slide to target key, lift to emit combo)
 //   4. OPDHidStateComposer: separates held 6KRO state from transient quick-tap pulses so
 //      enqueueQuickTap NEVER overwrites held keys or causes ghost double-typing
-//   5. OPDViewportAvoidancePlanner: 3-tier progressive avoidance (window lift/shrink +
-//      user-drag-aware lossless restore + floating quadrant selection)
+//   5. OPDViewportAvoidancePlanner: floating keyboard quadrant selection (never resizes or
+//      moves the active application window)
 //   6. OPDContrastMath & OPDKeyboardPalette: WCAG 2.1 contrast tokens (>= 4.5:1 guaranteed)
 //   7. OPDIPadOSVariants & OPDQuickPathDecoder (kept opt-in, default OFF)
 
@@ -682,75 +682,12 @@ public struct OPDModifierTracker: Sendable {
     }
 }
 
-// MARK: - 5. Three-Tier Progressive Viewport Avoidance Planner (AppKit bottom-left coords)
-
-public struct OPDWindowAvoidanceResult: Equatable, Sendable {
-    public let newWindowFrame: CGRect
-    public let didShift: Bool
-    public let didShrink: Bool
-}
+// MARK: - 5. Floating Keyboard Quadrant Avoidance Planner (AppKit bottom-left coords)
 
 public enum OPDViewportAvoidancePlanner {
-    /// Tier 1 (Docked): lift the focused window so `focusedFrame.minY >= keyboardFrame.maxY + clearance`.
-    /// If lifting hits `visibleScreenFrame.maxY` (menu bar), clamp top and shrink height down to `minHeight`.
-    /// Returns `nil` if the focused element is already completely clear.
-    public static func planDockedAvoidance(
-        windowFrame: CGRect,
-        focusedFrame: CGRect,
-        keyboardFrame: CGRect,
-        visibleScreenFrame: CGRect,
-        clearance: CGFloat = 16.0,
-        minWindowHeight: CGFloat = 240.0
-    ) -> OPDWindowAvoidanceResult? {
-        guard !windowFrame.isEmpty, !focusedFrame.isEmpty, !keyboardFrame.isEmpty else { return nil }
-        let requiredMinY = keyboardFrame.maxY + clearance
-        guard focusedFrame.minY < requiredMinY else { return nil }
-
-        let shiftNeeded = requiredMinY - focusedFrame.minY
-        var target = windowFrame
-        target.origin.y += shiftNeeded
-        var didShrink = false
-
-        if target.maxY > visibleScreenFrame.maxY {
-            let overflow = target.maxY - visibleScreenFrame.maxY
-            // Keep top pinned to visibleScreenFrame.maxY; shrink height if bottom would stay below keyboard
-            let shrunkH = max(minWindowHeight, target.height - overflow)
-            target.size.height = shrunkH
-            target.origin.y = visibleScreenFrame.maxY - shrunkH
-            didShrink = (abs(shrunkH - windowFrame.height) > 1.0)
-        }
-
-        let didShift = abs(target.origin.y - windowFrame.origin.y) > 1.0 || didShrink
-        guard didShift else { return nil }
-        return OPDWindowAvoidanceResult(
-            newWindowFrame: CGRect(
-                x: round(target.origin.x),
-                y: round(target.origin.y),
-                width: round(target.size.width),
-                height: round(target.size.height)
-            ),
-            didShift: true,
-            didShrink: didShrink
-        )
-    }
-
-    /// Returns `originalFrame` if the user did NOT manually move/resize the window since `appliedFrame`.
-    /// Returns `nil` if the user moved/resized it (respect user intent!).
-    public static func planDockedRestore(
-        originalFrame: CGRect,
-        appliedFrame: CGRect,
-        currentFrame: CGRect,
-        tolerance: CGFloat = 6.0
-    ) -> CGRect? {
-        let moved = abs(currentFrame.origin.x - appliedFrame.origin.x) > tolerance ||
-                    abs(currentFrame.origin.y - appliedFrame.origin.y) > tolerance ||
-                    abs(currentFrame.size.width - appliedFrame.size.width) > tolerance ||
-                    abs(currentFrame.size.height - appliedFrame.size.height) > tolerance
-        return moved ? nil : originalFrame
-    }
-
-    /// Tier 2 (Floating): pick the quadrant (preferring bottom-right, bottom-left, top-right, top-left)
+    /// Floating keyboard: pick the quadrant (preferring bottom-right, bottom-left, top-right, top-left)
     /// that minimizes overlap with `focusedFrame` expanded by `margin`.
+    /// Never moves or resizes the active application window.
     public static func planFloatingOrigin(
         focusedFrame: CGRect,
         floatingSize: CGSize,

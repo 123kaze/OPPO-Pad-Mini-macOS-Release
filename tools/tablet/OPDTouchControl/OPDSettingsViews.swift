@@ -175,7 +175,6 @@ struct OPDKeyboardSettingsView: View {
                 Toggle("QuickType 候选预测栏（英文）", isOn: $kbd.quickTypeEnabled)
                 Toggle("QuickPath 滑行输入（实验性）", isOn: $kbd.quickPathEnabled)
                 Toggle("动态相邻热区偏移（实验性）", isOn: $kbd.dynamicHitBiasEnabled)
-                Toggle("输入框防遮挡自动避让", isOn: $kbd.viewportAvoidanceEnabled)
                 Toggle("屏幕边缘呼出胶囊", isOn: $kbd.showEdgeCapsule)
                 Toggle("输入框自动弹出（设备控制权限）", isOn: $kbd.autoPopupEnabled)
                 Toggle("双击已聚焦输入框呼出键盘", isOn: $kbd.doubleTapToShowEnabled)

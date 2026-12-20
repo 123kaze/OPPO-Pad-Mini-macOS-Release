@@ -278,38 +278,19 @@ func testErgonomicsDoubleSpaceAutoCapAndWordBackspace(_ keys: [OPDEngineKeyRect]
     check(sm.handleBackspaceRepeatTick(timestamp: 4.3) == .emitBackspace(wordLevel: true), "1.3s word BS")
 }
 
-func testThreeTierViewportAvoidance() {
+func testFloatingKeyboardQuadrantAvoidance() {
     let screen = CGRect(x: 0, y: 0, width: 672, height: 980) // below 28pt menu bar
-    let kbd = CGRect(x: 6, y: 6, width: 660, height: 330)   // maxY = 336
+    let floatSize = CGSize(width: 340, height: 258)
 
-    // 1. Focused element already above keyboard + 16 -> nil
-    let clearFocus = CGRect(x: 40, y: 400, width: 300, height: 32)
-    let win = CGRect(x: 20, y: 80, width: 632, height: 500)
-    check(OPDViewportAvoidancePlanner.planDockedAvoidance(windowFrame: win, focusedFrame: clearFocus, keyboardFrame: kbd, visibleScreenFrame: screen) == nil, "Clear focus must not shift")
-
-    // 2. Covered focus -> lifts window so focused.minY + shift == 336 + 16 = 352
-    let covered = CGRect(x: 40, y: 120, width: 300, height: 32)
-    let p1 = OPDViewportAvoidancePlanner.planDockedAvoidance(windowFrame: win, focusedFrame: covered, keyboardFrame: kbd, visibleScreenFrame: screen)!
-    check(p1.didShift && !p1.didShrink, "Expected pure lift")
-    check(abs((covered.minY + (p1.newWindowFrame.minY - win.minY)) - 352.0) <= 1.0, "Lift clearance must be 16pt")
-
-    // 3. Tall window hits menu bar -> clamps top and shrinks height
-    let tallWin = CGRect(x: 20, y: 40, width: 632, height: 920)
-    let p2 = OPDViewportAvoidancePlanner.planDockedAvoidance(windowFrame: tallWin, focusedFrame: covered, keyboardFrame: kbd, visibleScreenFrame: screen)!
-    check(p2.didShrink && p2.newWindowFrame.maxY <= screen.maxY + 1.0, "Tall window must shrink at menu bar")
-
-    // 4. Restore unchanged window -> returns original
-    check(OPDViewportAvoidancePlanner.planDockedRestore(originalFrame: win, appliedFrame: p1.newWindowFrame, currentFrame: p1.newWindowFrame) == win, "Restore must return original")
-
-    // 5. User dragged window -> returns nil (respect user!)
-    let dragged = p1.newWindowFrame.offsetBy(dx: 0, dy: -40)
-    check(OPDViewportAvoidancePlanner.planDockedRestore(originalFrame: win, appliedFrame: p1.newWindowFrame, currentFrame: dragged) == nil, "User-dragged window must not be pulled back")
-
-    // 6. Floating quadrant selection avoids focused rect in bottom-right
+    // 1. Floating quadrant selection avoids focused rect in bottom-right
     let brFocus = CGRect(x: 450, y: 40, width: 200, height: 100)
-    let flOrigin = OPDViewportAvoidancePlanner.planFloatingOrigin(focusedFrame: brFocus, floatingSize: CGSize(width: 340, height: 258), visibleScreenFrame: screen)
-    let flRect = CGRect(origin: flOrigin, size: CGSize(width: 340, height: 258))
+    let flOrigin = OPDViewportAvoidancePlanner.planFloatingOrigin(focusedFrame: brFocus, floatingSize: floatSize, visibleScreenFrame: screen)
+    let flRect = CGRect(origin: flOrigin, size: floatSize)
     check(!flRect.intersects(brFocus), "Floating keyboard must avoid bottom-right focus, got \(flRect)")
+
+    // 2. Empty focused rect defaults to bottom-right quadrant
+    let emptyOrigin = OPDViewportAvoidancePlanner.planFloatingOrigin(focusedFrame: .zero, floatingSize: floatSize, visibleScreenFrame: screen)
+    check(emptyOrigin.x > screen.midX - 50 && emptyOrigin.y <= 20, "Empty focus should prefer bottom-right, got \(emptyOrigin)")
 }
 
 func testWCAGContrastAndThreeTiers() {
@@ -360,9 +341,9 @@ struct KbdEngineSwiftTestMain {
         testChineseTerminalPasswordGuards(keys)
         testKeyFlickSwipeDeleteAndModifiers(keys)
         testErgonomicsDoubleSpaceAutoCapAndWordBackspace(keys)
-        testThreeTierViewportAvoidance()
+        testFloatingKeyboardQuadrantAvoidance()
         testWCAGContrastAndThreeTiers()
         testVariantsAndQuickPath(keys)
-        print("PASS: kbd_engine_swift_test (9/9 suites: defaults + rollover/spacebar + HID composer + ZH/term/pw guards + flick/swipe-del/mods + ergonomics + 3-tier avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
+        print("PASS: kbd_engine_swift_test (9/9 suites: defaults + rollover/spacebar + HID composer + ZH/term/pw guards + flick/swipe-del/mods + ergonomics + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
     }
 }

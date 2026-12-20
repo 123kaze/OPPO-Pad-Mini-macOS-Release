@@ -340,3 +340,160 @@ struct OPDMiniFluidCloudPill: View {
         .shadow(color: .black.opacity(0.32), radius: 14, y: 6)
     }
 }
+
+// MARK: - Layered Liquid Glass Touch / Trackpad Medallion (Screen 1)
+
+@available(macOS 26.0, *)
+struct OPDTouchModeMedallion: View {
+    let isTrackpad: Bool
+    @State private var pulse = false
+
+    var body: some View {
+        ZStack {
+            // Soft outer aura
+            Circle()
+                .fill((isTrackpad ? OPDOnboardingTheme.indigo : OPDOnboardingTheme.lavender).opacity(0.38))
+                .frame(width: 82, height: 82)
+                .blur(radius: 18)
+
+            // Layered frosted glass squircle
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(LinearGradient(
+                    colors: isTrackpad
+                        ? [Color(red: 0.56, green: 0.51, blue: 0.98), Color(red: 0.28, green: 0.33, blue: 0.86)]
+                        : [Color(red: 0.72, green: 0.62, blue: 0.98), Color(red: 0.36, green: 0.40, blue: 0.94)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .fill(LinearGradient(
+                            colors: [Color.white.opacity(0.38), Color.clear, Color.black.opacity(0.14)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .stroke(LinearGradient(
+                            colors: [Color.white.opacity(0.68), Color.white.opacity(0.14)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ), lineWidth: 1.2)
+                )
+                .frame(width: 74, height: 74)
+                .shadow(color: OPDOnboardingTheme.indigo.opacity(0.45), radius: 16, y: 7)
+
+            if isTrackpad {
+                // Miniature frosted trackpad surface + 3-finger dots + crisp pointer
+                VStack(spacing: 4) {
+                    ZStack(alignment: .bottomTrailing) {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(Color.white.opacity(0.18))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .stroke(Color.white.opacity(0.48), lineWidth: 0.9)
+                            )
+                            .frame(width: 44, height: 32)
+                            .overlay(
+                                HStack(spacing: 5) {
+                                    ForEach(0..<3, id: \.self) { _ in
+                                        Circle()
+                                            .fill(Color.white.opacity(0.92))
+                                            .frame(width: 5.5, height: 5.5)
+                                    }
+                                }
+                                .offset(y: pulse ? -2.5 : 2.5)
+                            )
+
+                        Image(systemName: "cursorarrow.click.2")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
+                            .offset(x: 6, y: 6)
+                    }
+                }
+                .transition(.scale(scale: 0.78).combined(with: .opacity))
+            } else {
+                // Concentric direct-touch halo + luminous tap emblem
+                ZStack {
+                    Circle()
+                        .stroke(Color.white.opacity(pulse ? 0.14 : 0.45), lineWidth: 1.4)
+                        .frame(width: pulse ? 50 : 34, height: pulse ? 50 : 34)
+                    Circle()
+                        .fill(Color.white.opacity(0.22))
+                        .frame(width: 28, height: 28)
+                    Image(systemName: "hand.tap.fill")
+                        .font(.system(size: 28, weight: .medium))
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.22), radius: 4, y: 2)
+                }
+                .transition(.scale(scale: 0.78).combined(with: .opacity))
+            }
+        }
+        .animation(OPDOnboardingTheme.snappySpring, value: isTrackpad)
+        .onAppear {
+            withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        }
+    }
+}
+
+// MARK: - Miniature Liquid Glass Keyboard Preview (Screen 2)
+
+@available(macOS 26.0, *)
+struct OPDMiniKeyboardPreview: View {
+    let isFloating: Bool
+    let highlighted: Bool
+
+    var body: some View {
+        let keyFill = highlighted ? Color.white.opacity(0.34) : Color.primary.opacity(0.18)
+        let shellFill = highlighted
+            ? AnyShapeStyle(OPDOnboardingTheme.brandGradient.opacity(0.88))
+            : AnyShapeStyle(Color.primary.opacity(0.16))
+
+        VStack(spacing: 3) {
+            // Top candidate bar
+            HStack(spacing: 3) {
+                Capsule().fill(Color.white.opacity(highlighted ? 0.55 : 0.28)).frame(width: isFloating ? 16 : 26, height: 3)
+                Capsule().fill(Color.white.opacity(highlighted ? 0.35 : 0.18)).frame(width: isFloating ? 12 : 20, height: 3)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 4)
+
+            // Keycap rows
+            ForEach(0..<2, id: \.self) { _ in
+                HStack(spacing: 2.5) {
+                    ForEach(0..<(isFloating ? 6 : 9), id: \.self) { _ in
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(keyFill)
+                            .frame(height: 5.5)
+                    }
+                }
+            }
+
+            // Bottom row with spacebar
+            HStack(spacing: 2.5) {
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(keyFill)
+                    .frame(width: isFloating ? 12 : 18, height: 5.5)
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .fill(Color.white.opacity(highlighted ? 0.58 : 0.28))
+                    .frame(height: 5.5)
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(keyFill)
+                    .frame(width: isFloating ? 12 : 18, height: 5.5)
+            }
+        }
+        .padding(.horizontal, 5)
+        .padding(.vertical, 4.5)
+        .frame(width: isFloating ? 76 : nil)
+        .background(shellFill, in: RoundedRectangle(cornerRadius: isFloating ? 8 : 6, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: isFloating ? 8 : 6, style: .continuous)
+                .stroke(Color.white.opacity(highlighted ? 0.45 : 0.16), lineWidth: 0.7)
+        )
+        .shadow(color: highlighted ? OPDOnboardingTheme.indigo.opacity(0.32) : .clear, radius: 6, y: 2)
+    }
+}

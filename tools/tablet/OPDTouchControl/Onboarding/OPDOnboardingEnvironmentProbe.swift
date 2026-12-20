@@ -221,9 +221,19 @@ final class OPDOnboardingProbeStore: ObservableObject {
         return String(cString: buf)
     }
 
-    static func loadAppIcon(paths: [String], fallbackBundleMain: Bool = false) -> NSImage? {
+    static func loadSuiteIcon(
+        bundledName: String,
+        appPaths: [String] = [],
+        fallbackBundleMain: Bool = false
+    ) -> NSImage? {
         let fm = FileManager.default
-        for p in paths where fm.fileExists(atPath: p) {
+        // 1. Prefer bundled 256x256 Liquid Glass suite icon PNGs packaged at build time
+        if let url = Bundle.main.url(forResource: bundledName, withExtension: "png", subdirectory: "OnboardingIcons"),
+           let img = NSImage(contentsOf: url) {
+            return img
+        }
+        // 2. Fallback to installed companion .app/Contents/Resources/AppIcon.icns
+        for p in appPaths where fm.fileExists(atPath: p) {
             let icnsPath = "\(p)/Contents/Resources/AppIcon.icns"
             if fm.fileExists(atPath: icnsPath), let img = NSImage(contentsOfFile: icnsPath) {
                 img.size = NSSize(width: 128, height: 128)

@@ -310,13 +310,31 @@ private struct OPDHelloStepView: View {
                     .frame(width: pulseHalo ? 88 : 58, height: pulseHalo ? 88 : 58)
 
                 Button(action: onContinue) {
-                    Image(systemName: "arrow.right")
-                        .font(.system(size: 22, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 58, height: 58)
-                        .background(OPDOnboardingTheme.brandGradient, in: Circle())
-                        .overlay(Circle().stroke(Color.white.opacity(0.35), lineWidth: 1))
-                        .shadow(color: OPDOnboardingTheme.indigo.opacity(0.45), radius: 16, y: 6)
+                    ZStack {
+                        Circle()
+                            .fill(OPDOnboardingTheme.brandGradient)
+                            .overlay(
+                                Circle()
+                                    .fill(LinearGradient(
+                                        colors: [Color.white.opacity(0.36), Color.clear],
+                                        startPoint: .topLeading,
+                                        endPoint: .center
+                                    ))
+                            )
+                            .overlay(
+                                Circle()
+                                    .stroke(LinearGradient(
+                                        colors: [Color.white.opacity(0.62), Color.white.opacity(0.14)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ), lineWidth: 1.2)
+                            )
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                    .frame(width: 60, height: 60)
+                    .shadow(color: OPDOnboardingTheme.indigo.opacity(0.50), radius: 18, y: 7)
                 }
                 .buttonStyle(OPDTouchSpringButtonStyle(pressedScale: 0.92))
             }
@@ -429,19 +447,9 @@ private struct OPDTouchStepView: View {
                         .allowsHitTesting(false)
                 }
 
-                // Center Emblem + Live Mode Label
-                VStack(spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .fill(OPDOnboardingTheme.brandGradient.opacity(isTrackpad ? 0.92 : 0.72))
-                            .frame(width: 64, height: 64)
-                            .shadow(color: OPDOnboardingTheme.indigo.opacity(0.35), radius: 14, y: 6)
-
-                        Image(systemName: isTrackpad ? "rectangle.and.hand.point.up.left.filled" : "hand.point.up.left.fill")
-                            .font(.system(size: 26, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .contentTransition(.symbolEffect(.replace))
-                    }
+                // Center Layered Liquid Glass Touch / Trackpad Medallion
+                VStack(spacing: 12) {
+                    OPDTouchModeMedallion(isTrackpad: isTrackpad)
 
                     Text(isTrackpad ? "虚拟触控板 · 11 项手势" : "直触模式 · 像 iPad 点按")
                         .font(.system(size: 16, weight: .semibold))
@@ -559,10 +567,13 @@ private struct OPDKeyboardStepView: View {
 
     private var imeIcon: NSImage? {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return OPDOnboardingProbeStore.loadAppIcon(paths: [
-            "/Library/Input Methods/OPDInputMethod.app",
-            "\(home)/Library/Input Methods/OPDInputMethod.app",
-        ])
+        return OPDOnboardingProbeStore.loadSuiteIcon(
+            bundledName: "OPDInputMethod",
+            appPaths: [
+                "/Library/Input Methods/OPDInputMethod.app",
+                "\(home)/Library/Input Methods/OPDInputMethod.app",
+            ]
+        )
     }
 
     var body: some View {
@@ -584,13 +595,15 @@ private struct OPDKeyboardStepView: View {
                 if let icon = imeIcon {
                     Image(nsImage: icon)
                         .resizable()
-                        .frame(width: 34, height: 34)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 40, height: 40)
+                        .shadow(color: OPDOnboardingTheme.indigo.opacity(0.32), radius: 8, y: 3)
                 } else {
                     Image(systemName: "keyboard")
                         .font(.system(size: 20, weight: .semibold))
                         .foregroundStyle(OPDOnboardingTheme.indigo)
-                        .frame(width: 34, height: 34)
+                        .frame(width: 38, height: 38)
                 }
 
                 TextField("写一句「你好」…", text: $sampleText)
@@ -694,20 +707,29 @@ private struct OPDKeyboardStepView: View {
             onFeedback(isFloating ? "悬浮迷你键盘" : "底栏停靠键盘", "可随时拖拽或切换形态")
         } label: {
             VStack(spacing: 10) {
-                // Miniature tablet frame showing keyboard silhouette
+                // Miniature Liquid Glass tablet preview with real keycap rows
                 ZStack(alignment: isFloating ? .bottomTrailing : .bottom) {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.primary.opacity(0.08))
-                        .frame(height: 64)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(LinearGradient(
+                            colors: [
+                                Color.primary.opacity(0.09),
+                                OPDOnboardingTheme.indigo.opacity(selected ? 0.14 : 0.05),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.white.opacity(0.10), lineWidth: 0.7)
+                        )
+                        .frame(height: 72)
 
-                    RoundedRectangle(cornerRadius: isFloating ? 7 : 5, style: .continuous)
-                        .fill(selected ? AnyShapeStyle(OPDOnboardingTheme.brandGradient) : AnyShapeStyle(Color.primary.opacity(0.24)))
-                        .frame(width: isFloating ? 64 : nil, height: isFloating ? 26 : 22)
-                        .padding(isFloating ? 8 : 5)
+                    OPDMiniKeyboardPreview(isFloating: isFloating, highlighted: selected)
+                        .padding(isFloating ? 7 : 5)
                 }
 
                 Text(title)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
             }
             .padding(12)
             .frame(maxWidth: .infinity)
@@ -770,33 +792,75 @@ private struct OPDDisplayStepView: View {
                     } label: {
                         VStack(spacing: 10) {
                             ZStack {
-                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
                                     .fill(LinearGradient(
-                                        colors: [OPDOnboardingTheme.cobalt, OPDOnboardingTheme.indigo],
+                                        colors: [
+                                            Color(red: 0.24, green: 0.22, blue: 0.56),
+                                            OPDOnboardingTheme.indigo,
+                                            Color(red: 0.54, green: 0.45, blue: 0.88),
+                                        ],
                                         startPoint: .topLeading,
                                         endPoint: .bottomTrailing
                                     ))
-                                    .frame(height: 82)
 
-                                VStack(alignment: .leading, spacing: 3) {
+                                VStack(spacing: 0) {
+                                    // Miniature macOS translucent menu bar
                                     HStack(spacing: 3) {
-                                        Circle().fill(Color.red.opacity(0.85)).frame(width: 4, height: 4)
-                                        Circle().fill(Color.yellow.opacity(0.85)).frame(width: 4, height: 4)
-                                        Circle().fill(Color.green.opacity(0.85)).frame(width: 4, height: 4)
+                                        Circle().fill(Color.white.opacity(0.75)).frame(width: 3, height: 3)
+                                        Capsule().fill(Color.white.opacity(0.45)).frame(width: 16, height: 2.5)
+                                        Spacer()
+                                        Capsule().fill(Color.white.opacity(0.45)).frame(width: 10, height: 2.5)
                                     }
-                                    Text("OPPO Pad")
-                                        .font(.system(size: opt.sampleSize, weight: .bold))
-                                        .foregroundStyle(Color(white: 0.12))
-                                    Text("macOS 27.3")
-                                        .font(.system(size: max(opt.sampleSize - 2, 7.5)))
-                                        .foregroundStyle(Color(white: 0.42))
+                                    .padding(.horizontal, 6)
+                                    .frame(height: 11)
+                                    .background(Color.black.opacity(0.20))
+
+                                    Spacer(minLength: 4)
+
+                                    // Floating frosted miniature window
+                                    VStack(alignment: .leading, spacing: 2.5) {
+                                        HStack(spacing: 3) {
+                                            Circle().fill(Color(red: 1.0, green: 0.37, blue: 0.34)).frame(width: 4.5, height: 4.5)
+                                            Circle().fill(Color(red: 1.0, green: 0.74, blue: 0.18)).frame(width: 4.5, height: 4.5)
+                                            Circle().fill(Color(red: 0.16, green: 0.78, blue: 0.25)).frame(width: 4.5, height: 4.5)
+                                        }
+                                        Text("OPPO Pad")
+                                            .font(.system(size: opt.sampleSize, weight: .bold))
+                                            .foregroundStyle(Color(white: 0.10))
+                                        Text("macOS 27.3")
+                                            .font(.system(size: max(opt.sampleSize - 2.2, 7.5)))
+                                            .foregroundStyle(Color(white: 0.42))
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 6)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.white.opacity(0.92), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                    .shadow(color: .black.opacity(0.22), radius: 5, y: 2)
+                                    .padding(.horizontal, 10)
+                                    .scaleEffect(isSelected ? 1.03 : 0.97)
+
+                                    Spacer(minLength: 4)
+
+                                    // Miniature frosted Dock pill
+                                    HStack(spacing: 3) {
+                                        ForEach(0..<4, id: \.self) { _ in
+                                            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                                .fill(Color.white.opacity(0.75))
+                                                .frame(width: 6, height: 6)
+                                        }
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2.5)
+                                    .background(Color.white.opacity(0.24), in: Capsule())
+                                    .padding(.bottom, 4)
                                 }
-                                .padding(8)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color.white.opacity(0.92), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                .padding(10)
-                                .scaleEffect(isSelected ? 1.03 : 0.97)
                             }
+                            .frame(height: 96)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(Color.white.opacity(0.18), lineWidth: 0.7)
+                            )
 
                             VStack(spacing: 2) {
                                 Text(opt.label)
@@ -965,23 +1029,37 @@ private struct OPDUnlockStepView: View {
             }
 
             HStack(spacing: 16) {
-                // PIN Visual Tile
+                // PIN Visual Tile — Miniature Liquid Glass Numeric Keypad
                 Button {
                     store.unlockStore.updatePrefs(defaultMode: "pin")
                     showEnrollSheet = true
                 } label: {
                     VStack(spacing: 14) {
-                        LazyVGrid(columns: Array(repeating: GridItem(.fixed(20), spacing: 8), count: 3), spacing: 8) {
+                        LazyVGrid(columns: Array(repeating: GridItem(.fixed(24), spacing: 8), count: 3), spacing: 8) {
                             ForEach(0..<9, id: \.self) { idx in
                                 let lit = (idx == activePinDot)
-                                Circle()
-                                    .fill(lit ? OPDOnboardingTheme.lavender : Color.primary.opacity(0.16))
-                                    .frame(width: 20, height: 20)
-                                    .scaleEffect(lit ? 1.15 : 1.0)
-                                    .animation(.easeInOut(duration: 0.3), value: activePinDot)
+                                ZStack {
+                                    Circle()
+                                        .fill(lit
+                                              ? AnyShapeStyle(OPDOnboardingTheme.brandGradient)
+                                              : AnyShapeStyle(Color.white.opacity(0.11)))
+                                        .overlay(
+                                            Circle().stroke(
+                                                lit ? Color.white.opacity(0.65) : Color.white.opacity(0.22),
+                                                lineWidth: 0.9
+                                            )
+                                        )
+                                        .shadow(color: lit ? OPDOnboardingTheme.lavender.opacity(0.55) : .clear, radius: 6)
+                                    Text("\(idx + 1)")
+                                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(lit ? .white : .primary.opacity(0.75))
+                                }
+                                .frame(width: 24, height: 24)
+                                .scaleEffect(lit ? 1.14 : 1.0)
+                                .animation(.spring(response: 0.28, dampingFraction: 0.72), value: activePinDot)
                             }
                         }
-                        .frame(height: 76)
+                        .frame(height: 88)
 
                         VStack(spacing: 3) {
                             Text("数字 PIN")
@@ -1004,7 +1082,7 @@ private struct OPDUnlockStepView: View {
                 }
                 .buttonStyle(OPDTouchSpringButtonStyle())
 
-                // 3x3 Pattern Visual Tile
+                // 3x3 Pattern Visual Tile — Luminous Frosted Nodes + Glowing Trace
                 Button {
                     store.unlockStore.updatePrefs(defaultMode: "pattern")
                     showEnrollSheet = true
@@ -1014,20 +1092,35 @@ private struct OPDUnlockStepView: View {
                             OPDPatternPreviewPath()
                                 .trim(from: 0, to: patternTrace)
                                 .stroke(
+                                    OPDOnboardingTheme.lavender.opacity(0.50),
+                                    style: StrokeStyle(lineWidth: 7.5, lineCap: .round, lineJoin: .round)
+                                )
+                                .blur(radius: 4)
+                            OPDPatternPreviewPath()
+                                .trim(from: 0, to: patternTrace)
+                                .stroke(
                                     OPDOnboardingTheme.brandGradient,
                                     style: StrokeStyle(lineWidth: 3.2, lineCap: .round, lineJoin: .round)
                                 )
-                            LazyVGrid(columns: Array(repeating: GridItem(.fixed(20), spacing: 8), count: 3), spacing: 8) {
+                            LazyVGrid(columns: Array(repeating: GridItem(.fixed(24), spacing: 8), count: 3), spacing: 8) {
                                 ForEach(0..<9, id: \.self) { idx in
                                     let onPath = (idx == 0 || idx == 1 || idx == 5 || idx == 7)
-                                    Circle()
-                                        .fill(onPath ? OPDOnboardingTheme.lavender : Color.primary.opacity(0.18))
-                                        .frame(width: 9, height: 9)
-                                        .frame(width: 20, height: 20)
+                                    ZStack {
+                                        if onPath {
+                                            Circle()
+                                                .fill(OPDOnboardingTheme.lavender.opacity(0.24))
+                                                .frame(width: 22, height: 22)
+                                                .overlay(Circle().stroke(OPDOnboardingTheme.lavender.opacity(0.65), lineWidth: 0.9))
+                                        }
+                                        Circle()
+                                            .fill(onPath ? Color.white : Color.primary.opacity(0.24))
+                                            .frame(width: onPath ? 8 : 7, height: onPath ? 8 : 7)
+                                    }
+                                    .frame(width: 24, height: 24)
                                 }
                             }
                         }
-                        .frame(width: 76, height: 76)
+                        .frame(width: 88, height: 88)
 
                         VStack(spacing: 3) {
                             Text("九宫格手势")
@@ -1113,7 +1206,10 @@ private struct OPDPencilStepView: View {
     @State private var previewSnapped = false
 
     private var penIcon: NSImage? {
-        OPDOnboardingProbeStore.loadAppIcon(paths: ["/Applications/OPDPenBridge.app"])
+        OPDOnboardingProbeStore.loadSuiteIcon(
+            bundledName: "OPDPenBridge",
+            appPaths: ["/Applications/OPDPenBridge.app"]
+        )
     }
 
     private var isConnected: Bool {
@@ -1148,10 +1244,10 @@ private struct OPDPencilStepView: View {
                             Circle()
                                 .stroke(
                                     (isConnected ? OPDOnboardingTheme.green : OPDOnboardingTheme.lavender)
-                                        .opacity(wavePulse ? 0.0 : 0.45),
+                                        .opacity(wavePulse ? 0.0 : 0.48),
                                     lineWidth: 2
                                 )
-                                .frame(width: wavePulse ? 148 : 74, height: wavePulse ? 148 : 74)
+                                .frame(width: wavePulse ? 160 : 80, height: wavePulse ? 160 : 80)
                                 .animation(
                                     .easeOut(duration: 2.2)
                                         .repeatForever(autoreverses: false)
@@ -1160,21 +1256,28 @@ private struct OPDPencilStepView: View {
                                 )
                         }
 
+                        // Soft ambient icon halo
+                        Circle()
+                            .fill((isConnected ? OPDOnboardingTheme.green : OPDOnboardingTheme.indigo).opacity(0.28))
+                            .frame(width: 82, height: 82)
+                            .blur(radius: 18)
+
                         if let icon = penIcon {
                             Image(nsImage: icon)
                                 .resizable()
-                                .frame(width: 76, height: 76)
-                                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                                .shadow(color: OPDOnboardingTheme.indigo.opacity(0.42), radius: 16, y: 8)
+                                .interpolation(.high)
+                                .aspectRatio(contentMode: .fit)
+                                .frame(width: 92, height: 92)
+                                .shadow(color: OPDOnboardingTheme.indigo.opacity(0.46), radius: 18, y: 8)
                                 .offset(y: isConnected ? -4 : (floatUp ? -6 : 4))
                         } else {
                             Image(systemName: "applepencil.gen2")
-                                .font(.system(size: 40, weight: .medium))
+                                .font(.system(size: 42, weight: .medium))
                                 .foregroundStyle(OPDOnboardingTheme.lavender)
                                 .offset(y: isConnected ? -4 : (floatUp ? -6 : 4))
                         }
                     }
-                    .frame(height: 118)
+                    .frame(height: 124)
 
                     VStack(spacing: 4) {
                         Text(isConnected ? "OPPO Pencil 3 已就绪" : "等待磁吸靠近…")
@@ -1239,64 +1342,91 @@ private struct OPDReadyStepView: View {
                 id: "touch",
                 title: "控制中心",
                 symbol: "slider.horizontal.3",
-                image: OPDOnboardingProbeStore.loadAppIcon(paths: ["/Applications/OPDTouchControl.app"], fallbackBundleMain: true)
+                image: OPDOnboardingProbeStore.loadSuiteIcon(
+                    bundledName: "OPDTouchControl",
+                    appPaths: ["/Applications/OPDTouchControl.app"],
+                    fallbackBundleMain: true
+                )
             ),
             SuiteTile(
                 id: "ime",
                 title: "OPD 拼音",
                 symbol: "character.textbox",
-                image: OPDOnboardingProbeStore.loadAppIcon(paths: [
-                    "/Library/Input Methods/OPDInputMethod.app",
-                    "\(home)/Library/Input Methods/OPDInputMethod.app",
-                ])
+                image: OPDOnboardingProbeStore.loadSuiteIcon(
+                    bundledName: "OPDInputMethod",
+                    appPaths: [
+                        "/Library/Input Methods/OPDInputMethod.app",
+                        "\(home)/Library/Input Methods/OPDInputMethod.app",
+                    ]
+                )
             ),
             SuiteTile(
                 id: "pen",
                 title: "主动笔",
                 symbol: "pencil.tip",
-                image: OPDOnboardingProbeStore.loadAppIcon(paths: ["/Applications/OPDPenBridge.app"])
+                image: OPDOnboardingProbeStore.loadSuiteIcon(
+                    bundledName: "OPDPenBridge",
+                    appPaths: ["/Applications/OPDPenBridge.app"]
+                )
             ),
             SuiteTile(
                 id: "mark",
                 title: "OPDMark",
                 symbol: "gauge.with.dots.needle.67percent",
-                image: OPDOnboardingProbeStore.loadAppIcon(paths: ["/Applications/OPDMark.app"])
+                image: OPDOnboardingProbeStore.loadSuiteIcon(
+                    bundledName: "OPDMark",
+                    appPaths: ["/Applications/OPDMark.app"]
+                )
             ),
         ]
     }
 
+    private var markIcon: NSImage? {
+        OPDOnboardingProbeStore.loadSuiteIcon(
+            bundledName: "OPDMark",
+            appPaths: ["/Applications/OPDMark.app"]
+        )
+    }
+
     var body: some View {
         VStack(spacing: 22) {
-            // 4-Icon Liquid Glass Constellation with staggered spring pop-in
-            HStack(spacing: 18) {
+            // 4-Icon Real Studio Liquid Glass Constellation with staggered spring pop-in
+            HStack(spacing: 22) {
                 ForEach(Array(tiles.enumerated()), id: \.element.id) { idx, tile in
-                    VStack(spacing: 8) {
-                        Group {
+                    VStack(spacing: 9) {
+                        ZStack {
+                            Circle()
+                                .fill((tile.id == "mark" ? Color.orange : OPDOnboardingTheme.indigo).opacity(0.24))
+                                .frame(width: 58, height: 58)
+                                .blur(radius: 16)
+                                .offset(y: 6)
+
                             if let img = tile.image {
                                 Image(nsImage: img)
                                     .resizable()
-                                    .frame(width: 58, height: 58)
-                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                    .shadow(color: .black.opacity(0.24), radius: 10, y: 5)
+                                    .interpolation(.high)
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(width: 74, height: 74)
+                                    .shadow(color: .black.opacity(0.30), radius: 12, y: 6)
                             } else {
                                 ZStack {
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .fill(OPDOnboardingTheme.brandGradient.opacity(0.85))
-                                        .frame(width: 58, height: 58)
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .fill(OPDOnboardingTheme.brandGradient.opacity(0.88))
+                                        .frame(width: 62, height: 62)
                                     Image(systemName: tile.symbol)
-                                        .font(.system(size: 24, weight: .semibold))
+                                        .font(.system(size: 26, weight: .semibold))
                                         .foregroundStyle(.white)
                                 }
-                                .shadow(color: OPDOnboardingTheme.indigo.opacity(0.32), radius: 10, y: 5)
+                                .shadow(color: OPDOnboardingTheme.indigo.opacity(0.34), radius: 12, y: 6)
                             }
                         }
-                        .offset(y: gentleFloat ? (idx.isMultiple(of: 2) ? -3 : 3) : (idx.isMultiple(of: 2) ? 3 : -3))
+                        .offset(y: gentleFloat ? (idx.isMultiple(of: 2) ? -3.5 : 3.5) : (idx.isMultiple(of: 2) ? 3.5 : -3.5))
 
                         Text(tile.title)
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
-                    .scaleEffect(iconsPopped ? 1.0 : 0.65)
+                    .scaleEffect(iconsPopped ? 1.0 : 0.62)
                     .opacity(iconsPopped ? 1.0 : 0.0)
                     .animation(
                         OPDOnboardingTheme.bouncySpring.delay(Double(idx) * 0.07),
@@ -1318,12 +1448,23 @@ private struct OPDReadyStepView: View {
             HStack(spacing: 12) {
                 if probe.env.opdMarkInstalled {
                     Button(action: onLaunchOPDMark) {
-                        Label("测测性能", systemImage: "gauge.with.dots.needle.67percent")
-                            .font(.system(size: 14, weight: .semibold))
-                            .padding(.horizontal, 20)
-                            .frame(height: 44)
-                            .background(Color.primary.opacity(0.10), in: Capsule())
-                            .overlay(Capsule().stroke(Color.primary.opacity(0.16), lineWidth: 1))
+                        HStack(spacing: 8) {
+                            if let mImg = markIcon {
+                                Image(nsImage: mImg)
+                                    .resizable()
+                                    .interpolation(.high)
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(width: 24, height: 24)
+                            } else {
+                                Image(systemName: "gauge.with.dots.needle.67percent")
+                            }
+                            Text("测测性能")
+                        }
+                        .font(.system(size: 14, weight: .semibold))
+                        .padding(.horizontal, 20)
+                        .frame(height: 44)
+                        .background(Color.primary.opacity(0.10), in: Capsule())
+                        .overlay(Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 1))
                     }
                     .buttonStyle(OPDTouchSpringButtonStyle())
                 }

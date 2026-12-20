@@ -112,6 +112,17 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 cp "$SCRIPT_DIR/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
+# Bundle crisp 256x256 @2x PNG snapshots of all four Liquid Glass OPD suite AppIcon.icns
+# so Onboarding always renders authentic studio suite icons even before companion apps are updated.
+mkdir -p "$APP/Contents/Resources/OnboardingIcons"
+for suite_app in OPDTouchControl OPDInputMethod OPDPenBridge OPDMark; do
+  suite_icns="$REPO_ROOT/tools/tablet/$suite_app/Resources/AppIcon.icns"
+  if [ -f "$suite_icns" ]; then
+    sips -s format png -z 256 256 "$suite_icns" \
+      --out "$APP/Contents/Resources/OnboardingIcons/${suite_app}.png" >/dev/null 2>&1 || true
+  fi
+done
+
 echo "==> [3/5] Compiling Control Center ControlWidget extension (.appex) + swiftconstvalues..."
 cat > "$OUT_DIR/protocols.json" <<'JSON'
 [

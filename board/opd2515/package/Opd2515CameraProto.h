@@ -278,14 +278,15 @@ static inline bool stepAutoExposure(uint32_t *ioLineCount,
 }
 
 // Compute effective CW rotation (0/90/180/270) to make sensor image upright for current tablet display rotation.
-// Verified sensor mount angles (dumpsys): Front = 270 deg, Rear = 90 deg.
+// Live-verified on OPD2515:
+//   Front (SC820CS):  disp=270 -> 180° CW, disp=90 -> 0° CW, disp=0 -> 270° CW
+//   Rear  (SC1320CS): disp=270 -> 0° CW,   disp=90 -> 180° CW, disp=0 -> 270° CW
 static inline uint32_t computeUprightRotationCw(CamId cam, uint32_t displayRotCwDeg) {
     const uint32_t disp = (displayRotCwDeg / 90u) * 90u % 360u;
     if (cam == kCamFront) {
-        // Front faces user: as tablet rotates CW, sensor image needs opposite compensation.
         return (270u + disp) % 360u;
     }
-    return (90u + 360u - disp) % 360u;
+    return (270u + 360u - disp) % 360u;
 }
 
 // Ring buffer slot picker: choose next slot that is neither currently armed nor currently held by reader.

@@ -63,6 +63,7 @@ LPM_HOST_TEST_CPP = ROOT / "tests/lpm_host_test.cpp"
 BOOT_GUARD_HOST_TEST_CPP = ROOT / "tests/boot_guard_host_test.cpp"
 FLASH_HOST_TEST_CPP = ROOT / "tests/flash_host_test.cpp"
 CAMERA_HOST_TEST_CPP = ROOT / "tests/camera_host_test.cpp"
+CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
@@ -495,6 +496,7 @@ def gate_c_host_unit_test(
         ("boot_guard_host_test", BOOT_GUARD_HOST_TEST_CPP),
         ("flash_host_test", FLASH_HOST_TEST_CPP),
         ("camera_host_test", CAMERA_HOST_TEST_CPP),
+        ("camera_isp_host_test", CAMERA_ISP_HOST_TEST_CPP),
     ]
 
     # Each task returns (label, status, line_or_err, cached)
@@ -502,7 +504,7 @@ def gate_c_host_unit_test(
     def _run_cpp(label: str, src_path: Path):
         if not src_path.is_file():
             return label, "FAIL", f"Gate C: missing real-source host test {src_path}", False
-        deps = _collect_local_includes([src_path], [PKG_DIR, UNLOCK_DIR])
+        deps = _collect_local_includes([src_path], [PKG_DIR, UNLOCK_DIR, ROOT / "tools/tablet/OPDCamera"])
         flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined"]
         key = _compute_cache_key(label, deps, ["clang++", *flags])
         if use_cache:

@@ -130,11 +130,13 @@ static void testAeRingAndRotation() {
     const uint32_t next = pickNextRingSlot(0u, 1u, kCamRingSlots);
     EXPECT_TRUE(next != 0u && next != 1u && next < kCamRingSlots);
 
-    // Upright rotation
+    // Upright rotation (live-verified on OPD2515 Front SC820CS & Rear SC1320CS)
     EXPECT_EQ(computeUprightRotationCw(kCamFront, 0u), 270u);
     EXPECT_EQ(computeUprightRotationCw(kCamFront, 90u), 0u);
-    EXPECT_EQ(computeUprightRotationCw(kCamRear, 0u), 90u);
-    EXPECT_EQ(computeUprightRotationCw(kCamRear, 90u), 0u);
+    EXPECT_EQ(computeUprightRotationCw(kCamFront, 270u), 180u);
+    EXPECT_EQ(computeUprightRotationCw(kCamRear, 0u), 270u);
+    EXPECT_EQ(computeUprightRotationCw(kCamRear, 90u), 180u);
+    EXPECT_EQ(computeUprightRotationCw(kCamRear, 270u), 0u);
 
     // SHM layout, SMMU L3 PTE, RAW10 stats & E3 sensor tables
     EXPECT_TRUE(sizeof(Opd2515CamShmHeader) <= kCamShmHeaderBytes);

@@ -171,6 +171,7 @@ static inline void updateIspAwb(IspState *st, const AwbAccum &acc) {
 
 // Sliceable RAW10 BGGR -> NV12 ('420v') converter for row range [yBegin, yEnd) (both even!).
 // Thread-safe when multiple slices cover disjoint even row ranges of the same frame.
+// `mirrorX = true` horizontally mirrors the upright output image (left<->right, used for Front selfie camera).
 static inline bool debayerRaw10ToNv12Slice(const uint8_t *raw,
                                            uint32_t rawW, uint32_t rawH, uint32_t rawStride,
                                            uint32_t blackLevel,
@@ -180,7 +181,8 @@ static inline bool debayerRaw10ToNv12Slice(const uint8_t *raw,
                                            uint32_t dstW, uint32_t dstH,
                                            uint32_t yBegin, uint32_t yEnd,
                                            const IspState *st,
-                                           AwbAccum *outAwb) {
+                                           AwbAccum *outAwb,
+                                           bool mirrorX = false) {
     if (!raw || !dstY || !dstUV || !st) return false;
     const uint32_t srcW = rawW >> 1;
     const uint32_t srcH = rawH >> 1;
@@ -201,95 +203,104 @@ static inline bool debayerRaw10ToNv12Slice(const uint8_t *raw,
     const uint8_t *lut = st->gammaLut;
     AwbAccum acc = {};
 
-    if (rot == 0u && dstW == srcW && dstH == srcH) {
-        // Ultra-fast forward 1:1 path: 2 horizontal output pixels per 5-byte RAW10 group, 1 CbCr per 2x2
-        for (uint32_t y = yBegin; y < yEnd; y += 2u) {
-            uint8_t *yRow0 = dstY  + static_cast<size_t>(y) * dstYStride;
-            uint8_t *yRow1 = yRow0 + dstYStride;
-            uint8_t *uvRow = dstUV + static_cast<size_t>(y >> 1) * dstUVStride;
-            const uint8_t *r00 = raw + static_cast<size_t>(y << 1) * rawStride;
-            const uint8_t *r01 = r00 + rawStride;
-            const uint8_t *r10 = r01 + rawStride;
-            const uint8_t *r11 = r10 + rawStride;
-            const bool sampleAwb = ((y & 7u) == 0u);
-
-            for (uint32_t x = 0u, gOff = 0u; x < dstW; x += 2u, gOff += 5u) {
-                uint8_t ra0, ga0, ba0, rb0, gb0, bb0;
-                uint8_t ra1, ga1, ba1, rb1, gb1, bb1;
-                AwbAccum *awbPtr = (sampleAwb && ((x & 7u) == 0u)) ? &acc : nullptr;
-                sampleBggrPairFromGroup(r00 + gOff, r01 + gOff, blackLevel, gR, gB, lut,
-                                        &ra0, &ga0, &ba0, &rb0, &gb0, &bb0, awbPtr);
-                sampleBggrPairFromGroup(r10 + gOff, r11 + gOff, blackLevel, gR, gB, lut,
-                                        &ra1, &ga1, &ba1, &rb1, &gb1, &bb1, nullptr);
-
-                yRow0[x]     = rgbToY601(ra0, ga0, ba0);
-                yRow0[x + 1] = rgbToY601(rb0, gb0, bb0);
-                yRow1[x]     = rgbToY601(ra1, ga1, ba1);
-                yRow1[x + 1] = rgbToY601(rb1, gb1, bb1);
-                rgbToCbCr601((static_cast<uint32_t>(ra0) + rb0 + ra1 + rb1 + 2u) >> 2,
-                             (static_cast<uint32_t>(ga0) + gb0 + ga1 + gb1 + 2u) >> 2,
-                             (static_cast<uint32_t>(ba0) + bb0 + ba1 + bb1 + 2u) >> 2,
-                             &uvRow[x], &uvRow[x + 1]);
-            }
-        }
-    } else if (rot == 180u && dstW == srcW && dstH == srcH) {
-        // Ultra-fast 180-deg 1:1 path: 2 horizontal output pixels per 5-byte group (swapped left/right)
+    if ((rot == 0u || rot == 180u) && dstW == srcW && dstH == srcH) {
+        // Fast 1:1 full-frame landscape path: 2 horizontal output pixels per 5-byte RAW10 group, 1 CbCr per 2x2
+        const bool flipY = (rot == 180u);
+        const bool flipX = (rot == 180u) ^ mirrorX;
         const uint32_t maxGrpOff = ((srcW >> 1) - 1u) * 5u;
         for (uint32_t y = yBegin; y < yEnd; y += 2u) {
             uint8_t *yRow0 = dstY  + static_cast<size_t>(y) * dstYStride;
             uint8_t *yRow1 = yRow0 + dstYStride;
             uint8_t *uvRow = dstUV + static_cast<size_t>(y >> 1) * dstUVStride;
-            const uint32_t sy0 = srcH - 1u - y;
-            const uint32_t sy1 = srcH - 2u - y;
+            const uint32_t sy0 = flipY ? (srcH - 1u - y) : y;
+            const uint32_t sy1 = flipY ? (srcH - 2u - y) : (y + 1u);
             const uint8_t *r00 = raw + static_cast<size_t>(sy0 << 1) * rawStride;
             const uint8_t *r01 = r00 + rawStride;
             const uint8_t *r10 = raw + static_cast<size_t>(sy1 << 1) * rawStride;
             const uint8_t *r11 = r10 + rawStride;
             const bool sampleAwb = ((y & 7u) == 0u);
 
-            for (uint32_t x = 0u, gOff = maxGrpOff; x < dstW; x += 2u, gOff -= 5u) {
-                uint8_t ra0, ga0, ba0, rb0, gb0, bb0;
-                uint8_t ra1, ga1, ba1, rb1, gb1, bb1;
-                AwbAccum *awbPtr = (sampleAwb && ((x & 7u) == 0u)) ? &acc : nullptr;
-                // In 180 deg, dst x gets right half (B) and dst x+1 gets left half (A)
-                sampleBggrPairFromGroup(r00 + gOff, r01 + gOff, blackLevel, gR, gB, lut,
-                                        &ra0, &ga0, &ba0, &rb0, &gb0, &bb0, awbPtr);
-                sampleBggrPairFromGroup(r10 + gOff, r11 + gOff, blackLevel, gR, gB, lut,
-                                        &ra1, &ga1, &ba1, &rb1, &gb1, &bb1, nullptr);
+            if (!flipX) {
+                for (uint32_t x = 0u, gOff = 0u; x < dstW; x += 2u, gOff += 5u) {
+                    uint8_t ra0, ga0, ba0, rb0, gb0, bb0;
+                    uint8_t ra1, ga1, ba1, rb1, gb1, bb1;
+                    AwbAccum *awbPtr = (sampleAwb && ((x & 7u) == 0u)) ? &acc : nullptr;
+                    sampleBggrPairFromGroup(r00 + gOff, r01 + gOff, blackLevel, gR, gB, lut,
+                                            &ra0, &ga0, &ba0, &rb0, &gb0, &bb0, awbPtr);
+                    sampleBggrPairFromGroup(r10 + gOff, r11 + gOff, blackLevel, gR, gB, lut,
+                                            &ra1, &ga1, &ba1, &rb1, &gb1, &bb1, nullptr);
 
-                yRow0[x]     = rgbToY601(rb0, gb0, bb0);
-                yRow0[x + 1] = rgbToY601(ra0, ga0, ba0);
-                yRow1[x]     = rgbToY601(rb1, gb1, bb1);
-                yRow1[x + 1] = rgbToY601(ra1, ga1, ba1);
-                rgbToCbCr601((static_cast<uint32_t>(ra0) + rb0 + ra1 + rb1 + 2u) >> 2,
-                             (static_cast<uint32_t>(ga0) + gb0 + ga1 + gb1 + 2u) >> 2,
-                             (static_cast<uint32_t>(ba0) + bb0 + ba1 + bb1 + 2u) >> 2,
-                             &uvRow[x], &uvRow[x + 1]);
+                    yRow0[x]     = rgbToY601(ra0, ga0, ba0);
+                    yRow0[x + 1] = rgbToY601(rb0, gb0, bb0);
+                    yRow1[x]     = rgbToY601(ra1, ga1, ba1);
+                    yRow1[x + 1] = rgbToY601(rb1, gb1, bb1);
+                    rgbToCbCr601((static_cast<uint32_t>(ra0) + rb0 + ra1 + rb1 + 2u) >> 2,
+                                 (static_cast<uint32_t>(ga0) + gb0 + ga1 + gb1 + 2u) >> 2,
+                                 (static_cast<uint32_t>(ba0) + bb0 + ba1 + bb1 + 2u) >> 2,
+                                 &uvRow[x], &uvRow[x + 1]);
+                }
+            } else {
+                for (uint32_t x = 0u, gOff = maxGrpOff; x < dstW; x += 2u, gOff -= 5u) {
+                    uint8_t ra0, ga0, ba0, rb0, gb0, bb0;
+                    uint8_t ra1, ga1, ba1, rb1, gb1, bb1;
+                    AwbAccum *awbPtr = (sampleAwb && ((x & 7u) == 0u)) ? &acc : nullptr;
+                    sampleBggrPairFromGroup(r00 + gOff, r01 + gOff, blackLevel, gR, gB, lut,
+                                            &ra0, &ga0, &ba0, &rb0, &gb0, &bb0, awbPtr);
+                    sampleBggrPairFromGroup(r10 + gOff, r11 + gOff, blackLevel, gR, gB, lut,
+                                            &ra1, &ga1, &ba1, &rb1, &gb1, &bb1, nullptr);
+
+                    yRow0[x]     = rgbToY601(rb0, gb0, bb0);
+                    yRow0[x + 1] = rgbToY601(ra0, ga0, ba0);
+                    yRow1[x]     = rgbToY601(rb1, gb1, bb1);
+                    yRow1[x + 1] = rgbToY601(ra1, ga1, ba1);
+                    rgbToCbCr601((static_cast<uint32_t>(ra0) + rb0 + ra1 + rb1 + 2u) >> 2,
+                                 (static_cast<uint32_t>(ga0) + gb0 + ga1 + gb1 + 2u) >> 2,
+                                 (static_cast<uint32_t>(ba0) + bb0 + ba1 + bb1 + 2u) >> 2,
+                                 &uvRow[x], &uvRow[x + 1]);
+                }
             }
         }
     } else {
-        // Aspect-preserving fit inside dstW x dstH (covers 90/270 portrait pillarbox or scaled sizes)
+        // Scaled (e.g. 1280x720, 640x480) and/or 90/270 rotated path.
+        // - Landscape (0/180): aspect-fill center crop so 16:9 1280x720 fills the frame cleanly with zero black bars.
+        // - Portrait (90/270): aspect-preserving pillarbox fit inside dstW x dstH so nothing is cropped.
         const uint32_t effW = (rot == 90u || rot == 270u) ? srcH : srcW;
         const uint32_t effH = (rot == 90u || rot == 270u) ? srcW : srcH;
 
-        uint32_t fitW = dstW;
-        uint32_t fitH = dstH;
-        if (static_cast<uint64_t>(effW) * dstH > static_cast<uint64_t>(effH) * dstW) {
-            fitH = static_cast<uint32_t>((static_cast<uint64_t>(dstW) * effH) / effW) & ~1u;
+        uint32_t cropX0 = 0u, cropY0 = 0u, cropW = effW, cropH = effH;
+        uint32_t fitW = dstW, fitH = dstH, offX = 0u, offY = 0u;
+        if (rot == 0u || rot == 180u) {
+            // Aspect-fill center crop in landscape
+            if (static_cast<uint64_t>(effW) * dstH > static_cast<uint64_t>(effH) * dstW) {
+                cropW = static_cast<uint32_t>((static_cast<uint64_t>(effH) * dstW) / dstH);
+                if (cropW < 2u) cropW = 2u;
+                cropX0 = (effW - cropW) >> 1;
+            } else if (static_cast<uint64_t>(effW) * dstH < static_cast<uint64_t>(effH) * dstW) {
+                cropH = static_cast<uint32_t>((static_cast<uint64_t>(effW) * dstH) / dstW);
+                if (cropH < 2u) cropH = 2u;
+                cropY0 = (effH - cropH) >> 1;
+            }
         } else {
-            fitW = static_cast<uint32_t>((static_cast<uint64_t>(dstH) * effW) / effH) & ~1u;
+            // Aspect-preserving pillarbox in portrait
+            if (static_cast<uint64_t>(effW) * dstH > static_cast<uint64_t>(effH) * dstW) {
+                fitH = static_cast<uint32_t>((static_cast<uint64_t>(dstW) * effH) / effW) & ~1u;
+            } else {
+                fitW = static_cast<uint32_t>((static_cast<uint64_t>(dstH) * effW) / effH) & ~1u;
+            }
+            if (fitW < 2u) fitW = 2u;
+            if (fitH < 2u) fitH = 2u;
+            offX = ((dstW - fitW) >> 1) & ~1u;
+            offY = ((dstH - fitH) >> 1) & ~1u;
         }
-        if (fitW < 2u) fitW = 2u;
-        if (fitH < 2u) fitH = 2u;
-        const uint32_t offX = ((dstW - fitW) >> 1) & ~1u;
-        const uint32_t offY = ((dstH - fitH) >> 1) & ~1u;
 
-        // Fill black bars only for this slice [yBegin, yEnd)
-        for (uint32_t y = yBegin; y < yEnd; ++y) {
-            std::memset(dstY + static_cast<size_t>(y) * dstYStride, 16, dstW);
-        }
-        for (uint32_t y = (yBegin >> 1); y < (yEnd >> 1); ++y) {
-            std::memset(dstUV + static_cast<size_t>(y) * dstUVStride, 128, dstW);
+        // Fill black bars only when pillarboxed/letterboxed
+        if (fitW < dstW || fitH < dstH) {
+            for (uint32_t y = yBegin; y < yEnd; ++y) {
+                std::memset(dstY + static_cast<size_t>(y) * dstYStride, 16, dstW);
+            }
+            for (uint32_t y = (yBegin >> 1); y < (yEnd >> 1); ++y) {
+                std::memset(dstUV + static_cast<size_t>(y) * dstUVStride, 128, dstW);
+            }
         }
 
         // Precompute division-free coordinate LUTs (caps safely at 2048)
@@ -298,12 +309,13 @@ static inline bool debayerRaw10ToNv12Slice(const uint8_t *raw,
         const uint32_t lutW = (fitW <= 2048u) ? fitW : 2048u;
         const uint32_t lutH = (fitH <= 2048u) ? fitH : 2048u;
         for (uint32_t i = 0u; i < lutW; ++i) {
-            uint32_t v = (i * effW) / fitW;
+            const uint32_t srcI = mirrorX ? (fitW - 1u - i) : i;
+            uint32_t v = cropX0 + (srcI * cropW) / fitW;
             if (v >= effW) v = effW - 1u;
             mapEx[i] = static_cast<uint16_t>(v);
         }
         for (uint32_t i = 0u; i < lutH; ++i) {
-            uint32_t v = (i * effH) / fitH;
+            uint32_t v = cropY0 + (i * cropH) / fitH;
             if (v >= effH) v = effH - 1u;
             mapEy[i] = static_cast<uint16_t>(v);
         }
@@ -377,13 +389,14 @@ static inline bool debayerRaw10ToNv12(const uint8_t *raw,
                                       uint8_t *dstY, uint32_t dstYStride,
                                       uint8_t *dstUV, uint32_t dstUVStride,
                                       uint32_t dstW, uint32_t dstH,
-                                      IspState *st) {
+                                      IspState *st,
+                                      bool mirrorX = false) {
     if (!st) return false;
     if (!st->inited) initIspState(st);
     AwbAccum acc = {};
     const bool ok = debayerRaw10ToNv12Slice(raw, rawW, rawH, rawStride, blackLevel, rotCwDeg,
                                             dstY, dstYStride, dstUV, dstUVStride, dstW, dstH,
-                                            0u, dstH, st, &acc);
+                                            0u, dstH, st, &acc, mirrorX);
     if (ok) updateIspAwb(st, acc);
     return ok;
 }

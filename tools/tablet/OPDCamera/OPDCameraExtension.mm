@@ -105,14 +105,37 @@ private:
 @end
 
 @implementation OPDCameraStreamSource {
-    CMVideoFormatDescriptionRef _fmtDesc;
+    std::vector<std::pair<uint32_t, uint32_t>> _fmtDims;
+    std::vector<CMVideoFormatDescriptionRef>   _fmtDescs;
+    NSUInteger                  _activeFormatIdx;
     CVPixelBufferPoolRef        _pool;
+    std::mutex                  _poolMu;
     std::atomic<bool>           _running;
     std::atomic<int>            _startCount;
     std::thread                 _worker;
     std::mutex                  _ctlMu;
     CamStreamInfo               _hwInfo;
     IspState                    _isp;
+}
+
+- (void)rebuildPoolLockedForWidth:(uint32_t)w height:(uint32_t)h {
+    if (_pool) {
+        CVPixelBufferPoolRelease(_pool);
+        _pool = nullptr;
+    }
+    _outW = w;
+    _outH = h;
+    NSDictionary *poolAttrs = @{
+        (id)kCVPixelBufferPoolMinimumBufferCountKey : @6,
+    };
+    NSDictionary *pbAttrs = @{
+        (id)kCVPixelBufferPixelFormatTypeKey     : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        (id)kCVPixelBufferWidthKey               : @(w),
+        (id)kCVPixelBufferHeightKey              : @(h),
+        (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
+    };
+    CVPixelBufferPoolCreate(kCFAllocatorDefault, (__bridge CFDictionaryRef)poolAttrs,
+                            (__bridge CFDictionaryRef)pbAttrs, &_pool);
 }
 
 - (instancetype)initWithCamId:(CamId)camId
@@ -123,39 +146,54 @@ private:
     self = [super init];
     if (!self) return nil;
 
-    _camId      = camId;
-    _outW       = w;
-    _outH       = h;
-    _running    = false;
-    _startCount = 0;
+    _camId           = camId;
+    _activeFormatIdx = 0;
+    _pool            = nullptr;
+    _running         = false;
+    _startCount      = 0;
     initIspState(&_isp);
 
-    CMVideoFormatDescriptionCreate(kCFAllocatorDefault,
-                                   kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                                   static_cast<int32_t>(w),
-                                   static_cast<int32_t>(h),
-                                   nullptr,
-                                   &_fmtDesc);
+    // Expose standard 1280x720 (matches QuickTime High MG1280x720Video & WebRTC 720p directly with
+    // ZERO VTPixelTransferSession Metal blit!), 640x480 (MG640x480Video), and native 1:1 sensor quad.
+    _fmtDims.push_back({ 1280u, 720u });
+    _fmtDims.push_back({  640u, 480u });
+    if ((w != 1280u || h != 720u) && (w != 640u || h != 480u)) {
+        _fmtDims.push_back({ w, h });
+    }
 
-    NSDictionary *poolAttrs = @{
-        (id)kCVPixelBufferPoolMinimumBufferCountKey : @6,
-    };
-    NSDictionary *pbAttrs = @{
-        (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
-        (id)kCVPixelBufferWidthKey           : @(w),
-        (id)kCVPixelBufferHeightKey          : @(h),
-        (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
-    };
-    CVPixelBufferPoolCreate(kCFAllocatorDefault, (__bridge CFDictionaryRef)poolAttrs,
-                            (__bridge CFDictionaryRef)pbAttrs, &_pool);
-
+    NSMutableArray<CMIOExtensionStreamFormat *> *fmts = [NSMutableArray array];
     CMTime frameDur = CMTimeMake(1, 30);
-    CMIOExtensionStreamFormat *fmt =
-        [[CMIOExtensionStreamFormat alloc] initWithFormatDescription:_fmtDesc
-                                                    maxFrameDuration:frameDur
-                                                    minFrameDuration:frameDur
-                                                 validFrameDurations:nil];
-    _streamFormats = @[ fmt ];
+    for (const auto &dim : _fmtDims) {
+        const bool isHd = (dim.second >= 720u);
+        NSDictionary *fdExt = @{
+            (id)kCVImageBufferColorPrimariesKey   : (id)kCVImageBufferColorPrimaries_ITU_R_709_2,
+            (id)kCVImageBufferTransferFunctionKey : (id)kCVImageBufferTransferFunction_ITU_R_709_2,
+            (id)kCVImageBufferYCbCrMatrixKey      : (id)(isHd ? kCVImageBufferYCbCrMatrix_ITU_R_709_2
+                                                              : kCVImageBufferYCbCrMatrix_ITU_R_601_4),
+        };
+        CMVideoFormatDescriptionRef fd = nullptr;
+        CMVideoFormatDescriptionCreate(kCFAllocatorDefault,
+                                       kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                       static_cast<int32_t>(dim.first),
+                                       static_cast<int32_t>(dim.second),
+                                       (__bridge CFDictionaryRef)fdExt,
+                                       &fd);
+        if (fd) {
+            _fmtDescs.push_back(fd);
+            CMIOExtensionStreamFormat *fmt =
+                [[CMIOExtensionStreamFormat alloc] initWithFormatDescription:fd
+                                                            maxFrameDuration:frameDur
+                                                            minFrameDuration:frameDur
+                                                         validFrameDurations:nil];
+            [fmts addObject:fmt];
+        }
+    }
+    _streamFormats = [fmts copy];
+    {
+        std::lock_guard<std::mutex> plk(_poolMu);
+        [self rebuildPoolLockedForWidth:_fmtDims[0].first height:_fmtDims[0].second];
+    }
+
     _stream = [[CMIOExtensionStream alloc] initWithLocalizedName:name
                                                         streamID:streamID
                                                        direction:CMIOExtensionStreamDirectionSource
@@ -166,8 +204,14 @@ private:
 
 - (void)dealloc {
     [self stopWorkerLocked];
-    if (_pool) CVPixelBufferPoolRelease(_pool);
-    if (_fmtDesc) CFRelease(_fmtDesc);
+    {
+        std::lock_guard<std::mutex> plk(_poolMu);
+        if (_pool) { CVPixelBufferPoolRelease(_pool); _pool = nullptr; }
+    }
+    for (CMVideoFormatDescriptionRef fd : _fmtDescs) {
+        if (fd) CFRelease(fd);
+    }
+    _fmtDescs.clear();
 }
 
 - (NSArray<CMIOExtensionStreamFormat *> *)formats {
@@ -185,7 +229,8 @@ private:
                                                                     error:(NSError * _Nullable *)outError {
     CMIOExtensionStreamProperties *props = [CMIOExtensionStreamProperties streamPropertiesWithDictionary:@{}];
     if ([properties containsObject:CMIOExtensionPropertyStreamActiveFormatIndex]) {
-        props.activeFormatIndex = @0;
+        std::lock_guard<std::mutex> plk(_poolMu);
+        props.activeFormatIndex = @(_activeFormatIdx);
     }
     if ([properties containsObject:CMIOExtensionPropertyStreamFrameDuration]) {
         CMTime dur = CMTimeMake(1, 30);
@@ -196,6 +241,16 @@ private:
 
 - (BOOL)setStreamProperties:(CMIOExtensionStreamProperties *)streamProperties
                       error:(NSError * _Nullable *)outError {
+    if (streamProperties.activeFormatIndex != nil) {
+        const NSUInteger idx = streamProperties.activeFormatIndex.unsignedIntegerValue;
+        std::lock_guard<std::mutex> plk(_poolMu);
+        if (idx < _fmtDims.size() && idx != _activeFormatIdx) {
+            _activeFormatIdx = idx;
+            [self rebuildPoolLockedForWidth:_fmtDims[idx].first height:_fmtDims[idx].second];
+            os_log(gLog, "cam=%u switched format[%lu] -> %ux%u",
+                   static_cast<unsigned>(_camId), static_cast<unsigned long>(idx), _outW, _outH);
+        }
+    }
     return YES;
 }
 
@@ -209,6 +264,7 @@ private:
     dispatch_queue_t ispQueue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
 
     const uint32_t blackLevel = (_camId == kCamFront) ? 65u : 64u;
+    const bool mirrorX        = (_camId == kCamFront);
     uint64_t lastSeq = 0ULL;
     initIspState(&_isp);
 
@@ -226,11 +282,18 @@ private:
         lastSeq = ev.seq;
 
         const uint8_t *raw = HardwareCoordinator::shared().slotData(ev.slotIdx);
-        if (!raw || !_pool) continue;
+        if (!raw) continue;
 
         CVPixelBufferRef pb = nullptr;
-        if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, _pool, &pb) != kCVReturnSuccess || !pb) {
-            continue;
+        uint32_t outW = 0u, outH = 0u;
+        {
+            std::lock_guard<std::mutex> plk(_poolMu);
+            if (!_pool) continue;
+            outW = _outW;
+            outH = _outH;
+            if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, _pool, &pb) != kCVReturnSuccess || !pb) {
+                continue;
+            }
         }
 
         if (CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess) {
@@ -240,7 +303,7 @@ private:
             const uint32_t uvStride = static_cast<uint32_t>(CVPixelBufferGetBytesPerRowOfPlane(pb, 1));
             const uint32_t rotCw = computeUprightRotationCw(_camId, ev.displayRotDeg);
 
-            // 4-way parallel GCD slice debayer (< 1.5 ms on both Front & Rear across all 4 rotations)
+            // 4-way parallel GCD slice debayer (< 2.5 ms on both Front & Rear across all 4 rotations)
             constexpr size_t kSlices = 4;
             AwbAccum sliceAwb[kSlices] = {};
             AwbAccum *sliceAwbPtr = sliceAwb;
@@ -249,15 +312,13 @@ private:
             const uint32_t hwW = _hwInfo.width;
             const uint32_t hwH = _hwInfo.height;
             const uint32_t hwStride = _hwInfo.stride;
-            const uint32_t outW = _outW;
-            const uint32_t outH = _outH;
             dispatch_apply(kSlices, ispQueue, ^(size_t s) {
                 const uint32_t y0 = (static_cast<uint32_t>((s * outH) / kSlices)) & ~1u;
                 const uint32_t y1 = (s + 1 == kSlices)
                     ? outH : ((static_cast<uint32_t>(((s + 1) * outH) / kSlices)) & ~1u);
                 debayerRaw10ToNv12Slice(raw, hwW, hwH, hwStride, blackLevel, rotCw,
                                         dstY, yStride, dstUV, uvStride, outW, outH,
-                                        y0, y1, ispSnapPtr, &sliceAwbPtr[s]);
+                                        y0, y1, ispSnapPtr, &sliceAwbPtr[s], mirrorX);
             });
             AwbAccum totalAwb = {};
             for (size_t s = 0; s < kSlices; ++s) {
@@ -268,6 +329,15 @@ private:
             }
             updateIspAwb(&_isp, totalAwb);
             CVPixelBufferUnlockBaseAddress(pb, 0);
+
+            const bool isHd = (outH >= 720u);
+            CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey,
+                                  kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+            CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey,
+                                  kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+            CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey,
+                                  isHd ? kCVImageBufferYCbCrMatrix_ITU_R_709_2 : kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+                                  kCVAttachmentMode_ShouldPropagate);
 
             CMVideoFormatDescriptionRef fdesc = nullptr;
             if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fdesc) == noErr && fdesc) {

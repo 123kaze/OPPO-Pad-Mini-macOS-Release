@@ -148,6 +148,21 @@ static void testFourWayRotationsAndPillarbox() {
         EXPECT_TRUE(uvPlane == uvSlice);
         EXPECT_TRUE(s1.gainRQ10 == s2.gainRQ10 && s1.gainBQ10 == s2.gainBQ10);
     }
+
+    // Verify mirrorX flips left<->right cleanly in landscape (0/180) and portrait (90/270)
+    // Top-left bright at rot=0 -> with mirrorX=true, top-RIGHT is bright and top-LEFT is dark!
+    EXPECT_TRUE(debayerRaw10ToNv12(raw.data(), rawW, rawH, stride, 64u, 0u,
+                                   yPlane.data(), dstW, uvPlane.data(), dstW, dstW, dstH, &st, true));
+    EXPECT_TRUE(yPlane[2u * dstW + 2u] == 16u);
+    EXPECT_TRUE(yPlane[2u * dstW + (dstW - 3u)] > 180u);
+
+    // Verify 16:9 scaled output (64x36 from 32x24 4:3) fills edge-to-edge without black bars in landscape
+    const uint32_t hdW = 64u, hdH = 36u;
+    std::vector<uint8_t> yHd(hdW * hdH, 0u), uvHd(hdW * (hdH / 2u), 0u);
+    EXPECT_TRUE(debayerRaw10ToNv12(raw.data(), rawW, rawH, stride, 64u, 0u,
+                                   yHd.data(), hdW, uvHd.data(), hdW, hdW, hdH, &st, false));
+    EXPECT_TRUE(yHd[2u * hdW + 2u] > 180u);
+    EXPECT_TRUE(yHd[(hdH - 3u) * hdW + (hdW - 3u)] == 16u);
 }
 
 int main() {

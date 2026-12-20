@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Mac host ASan+UBSan unit test for Opd2515CameraProto.h.
 #include "../board/opd2515/package/Opd2515CameraProto.h"
+#include "../board/opd2515/package/Opd2515CameraSensorTables.h"
 
 #include <cstdio>
 #include <cstring>
@@ -87,6 +88,9 @@ static void testCsiphyAndRaw10Geometry() {
     EXPECT_EQ(front.reg14Val, 0x20u);
     EXPECT_EQ(rear.reg04Val, 0x0cu);
     EXPECT_EQ(rear.reg14Val, 0x60u);
+    EXPECT_EQ(front.reg28Clk, 0x04u);
+    EXPECT_EQ(rear.reg28Clk, 0x04u);
+    EXPECT_EQ(front.resetExitVal, 0x02u);
     EXPECT_EQ(front.ctrl7Val, 0x7au);
     EXPECT_EQ(front.laneEnable, 0xd5u);
 
@@ -131,6 +135,41 @@ static void testAeRingAndRotation() {
     EXPECT_EQ(computeUprightRotationCw(kCamFront, 90u), 0u);
     EXPECT_EQ(computeUprightRotationCw(kCamRear, 0u), 90u);
     EXPECT_EQ(computeUprightRotationCw(kCamRear, 90u), 0u);
+
+    // SHM layout, SMMU L3 PTE, RAW10 stats & E3 sensor tables
+    EXPECT_TRUE(sizeof(Opd2515CamShmHeader) <= kCamShmHeaderBytes);
+    EXPECT_TRUE(raw10SlotBytesPageAligned(kRearBinW, kRearBinH) <= kCamSlotBytes);
+    const uint64_t pte = buildSmmuL3Pte(0x88123456ULL);
+    EXPECT_EQ(pte & 0xfffULL, 3ULL | (1ULL << 10) | (2ULL << 8) | (1ULL << 6) | (1ULL << 11));
+    EXPECT_EQ((pte >> 53) & 3ULL, 3ULL);
+    EXPECT_EQ(pte & 0x0000fffffffff000ULL, 0x88123000ULL);
+    uint8_t tinyFrame[4 * 16] = {};
+    for (uint32_t y = 0; y < 4u; ++y) {
+        tinyFrame[y * 16 + 0] = 0x40u;
+        tinyFrame[y * 16 + 1] = 0x80u;
+        tinyFrame[y * 16 + 2] = 0x40u;
+        tinyFrame[y * 16 + 3] = 0x80u;
+        tinyFrame[y * 16 + 4] = 0x00u;
+    }
+    CamBayerStats st = {};
+    measureRaw10Frame(tinyFrame, 4u, 4u, 16u, 64u, 1u, &st);
+    EXPECT_EQ(st.min[0], 256u);
+    EXPECT_EQ(st.max[1], 512u);
+    EXPECT_EQ(st.greenMean8, (384u - 64u) >> 2);
+
+    // Verify both base init tables end with PLL lock {0x37f9, 0x10} and binned modes end with {0x5901, 0x04}
+    constexpr size_t kFrontBaseN = sizeof(kFrontBaseInit) / sizeof(kFrontBaseInit[0]);
+    constexpr size_t kRearBaseN  = sizeof(kRearBaseInit) / sizeof(kRearBaseInit[0]);
+    constexpr size_t kFrontModeN = sizeof(kFrontMode1632x1224) / sizeof(kFrontMode1632x1224[0]);
+    constexpr size_t kRearModeN  = sizeof(kRearMode2104x1560) / sizeof(kRearMode2104x1560[0]);
+    EXPECT_EQ(kFrontBaseInit[kFrontBaseN - 1].reg, 0x37f9u);
+    EXPECT_EQ(kFrontBaseInit[kFrontBaseN - 1].val, 0x10u);
+    EXPECT_EQ(kRearBaseInit[kRearBaseN - 1].reg, 0x37f9u);
+    EXPECT_EQ(kRearBaseInit[kRearBaseN - 1].val, 0x10u);
+    EXPECT_EQ(kFrontMode1632x1224[kFrontModeN - 1].reg, 0x5901u);
+    EXPECT_EQ(kFrontMode1632x1224[kFrontModeN - 1].val, 0x04u);
+    EXPECT_EQ(kRearMode2104x1560[kRearModeN - 1].reg, 0x5901u);
+    EXPECT_EQ(kRearMode2104x1560[kRearModeN - 1].val, 0x04u);
 }
 
 int main() {

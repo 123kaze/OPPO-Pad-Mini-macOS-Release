@@ -157,23 +157,24 @@ static inline uint32_t computeCsiphySettleCnt(uint64_t datarateBpsPerLane, uint3
     return (cnt > 6ULL) ? static_cast<uint32_t>(cnt - 6ULL) : 0u;
 }
 
-// CSIPHY v2.4.1 vs ivyfront per-lane differentiator (verified from camera.ko).
+// CSIPHY v2.4.1 vs ivyfront per-lane differentiator (verified verbatim from camera.ko:
+// cam_csiphy_program_lane_settings, oplus_cam_csiphy_config_dev, csiphy_reset_exit_reg_2_4_1).
 struct CsiphyVariantParams {
-    uint8_t reg00Val; // 0x8c on SM8845P alor (vs 0x8e on iceland)
-    uint8_t reg04Val; // 0x0c on v2.4.1 (Rear), 0x2e on ivyfront (Front)
-    uint8_t reg14Val; // 0x60 on v2.4.1 (Rear), 0x20 on ivyfront (Front)
-    uint8_t reg28Data;// 0x0a on data lanes
-    uint8_t reg28Clk; // 0x00 on clock lane
-    uint8_t ctrl7Val; // 0x7a on SM8845P alor
-    uint8_t laneEnable; // 0xd5 = clk bit7 | data bits 0,2,4,6
-    uint16_t reg94DelayUs; // 209 us on SM8845P alor
+    uint8_t reg00Val;     // 0x8c on SM8845P alor (vs 0x8e on iceland)
+    uint8_t reg04Val;     // 0x0c on v2.4.1 (Rear), 0x2e on ivyfront (Front)
+    uint8_t reg14Val;     // 0x60 on v2.4.1 (Rear), 0x20 on ivyfront (Front)
+    uint8_t reg28Clk;     // 0x04 on primary D-PHY clock lane (data lanes skip 0x28 when non-combo!)
+    uint8_t resetExitVal; // 0x02 for 2-phase non-combo D-PHY (csiphy_reset_exit_reg_2_4_1[0])
+    uint8_t ctrl7Val;     // 0x7a on SM8845P alor
+    uint8_t laneEnable;   // 0xd5 = clk bit7 | data bits 0,2,4,6
+    uint16_t reg94DelayUs;// 209 us on SM8845P alor
 };
 
 static inline CsiphyVariantParams getCsiphyParams(CamId cam) {
     CsiphyVariantParams p = {};
     p.reg00Val     = 0x8cu;
-    p.reg28Data    = 0x0au;
-    p.reg28Clk     = 0x00u;
+    p.reg28Clk     = 0x04u; // oplus_cam_csiphy_config_dev.c:273 (type 0x8000, primary clk -> 0x04)
+    p.resetExitVal = 0x02u; // csiphy_reset_exit_reg_2_4_1[0] (type 0x10 = 2-phase D-PHY)
     p.ctrl7Val     = 0x7au;
     p.laneEnable   = 0xd5u;
     p.reg94DelayUs = 209u;
@@ -295,6 +296,103 @@ static inline uint32_t pickNextRingSlot(uint32_t curArmed, uint32_t curPublished
         if (cand != curArmed && cand != curPublished) return cand;
     }
     return (curArmed + 1u) % numSlots;
+}
+
+// Shared ring geometry (Phase 3 DMA + Phase 4 IOUserClient clientMemoryForType(0)).
+// Layout in the single IOBufferMemoryDescriptor:
+//   [0x0000000 .. 0x0001000) : Opd2515CamShmHeader (4 KiB metadata page)
+//   [0x0001000 .. 0x1001000) : 4 x 4 MiB RAW10 DMA slots mapped contiguously at IOVA 0x10000000..0x11000000
+constexpr uint32_t kCamShmMagic         = 0x43414d31u; // "CAM1"
+constexpr uint32_t kCamShmVersion       = 1u;
+constexpr uint32_t kCamShmHeaderBytes   = 0x1000u;     // 4 KiB
+constexpr uint32_t kCamSlotBytes        = 0x400000u;   // 4 MiB per slot (covers 2104x1560 RAW10 = 4,118,400 B)
+constexpr uint32_t kCamRingDmaBytes     = kCamRingSlots * kCamSlotBytes; // 16 MiB (8 L3 tables)
+constexpr uint32_t kCamShmTotalBytes    = kCamShmHeaderBytes + kCamRingDmaBytes;
+constexpr uint8_t  kCamBufFillByte      = 0xa5u;
+
+// IOUserClient externalMethod selectors (Phase 4 CMIOExtension <-> Opd2515CameraUserClient).
+enum CamUcSelector : uint32_t {
+    kCamUcGetCaps   = 0u, // out[0]=flags, out[1]=frontChipId|(rearChipId<<16), out[2]=displayRotDeg, out[3]=shmBytes
+    kCamUcStart     = 1u, // in[0]=camId (0=front,1=rear), in[1]=mode (0=binned) -> out[0]=w, out[1]=h, out[2]=stride, out[3]=slotBytes
+    kCamUcStop      = 2u, // in[0]=camId
+    kCamUcWaitFrame = 3u, // in[0]=lastSeq, in[1]=timeoutMs -> out[0]=seq, out[1]=slotIdx, out[2]=timestampNs, out[3]=displayRotDeg
+    kCamUcGetStats  = 4u, // out[0]=frames, out[1]=drops, out[2]=smmuBank, out[3]=smmuFsr
+};
+
+struct Opd2515CamShmHeader {
+    uint32_t magic;         // kCamShmMagic
+    uint32_t version;       // kCamShmVersion
+    uint32_t activeCam;     // 0=front, 1=rear, 0xffffffff=idle
+    uint32_t streaming;     // 1 while actively capturing
+    uint32_t width;         // active frame width (1632 or 2104)
+    uint32_t height;        // active frame height (1224 or 1560)
+    uint32_t stride;        // RAW10 16-byte aligned row stride (2048 or 2640)
+    uint32_t blackLevel;    // 65 (SC820CS) or 64 (SC1320CS)
+    uint32_t slotCount;     // kCamRingSlots (4)
+    uint32_t slotBytes;     // kCamSlotBytes (0x400000)
+    uint32_t dataOffset;    // kCamShmHeaderBytes (0x1000)
+    uint32_t latestSlot;    // index [0..3] of newest complete frame
+    uint64_t frameSeq;      // monotonically increasing frame sequence number
+    uint64_t timestampNs;   // mach_absolute_time -> ns of newest frame
+    uint32_t displayRotDeg; // current tablet display CW rotation (0/90/180/270)
+    uint32_t sensorMountDeg;// 270 (front) or 90 (rear)
+    uint32_t patternMode;   // 1 if software test pattern active
+    uint32_t smmuFsr;       // last observed SMMU CB FSR
+    uint32_t expLines;      // current exposure lines
+    uint32_t gainQ10;       // current analog gain Q10
+};
+
+// ARMv8 stage-1 4 KiB L3 page descriptor for apps-smmu@0x15000000 camera DMA:
+// Normal Non-Cacheable (AttrIndx=0 -> MAIR0[7:0]=0x44), Outer Shareable (SH=2),
+// AF=1, AP=RW(EL0/1=1), nG=1, UXN+PXN=3, valid page (0x3).
+static inline uint64_t buildSmmuL3Pte(uint64_t pagePa) {
+    return (pagePa & ~0xfffULL) | 3ULL | (1ULL << 10) | (2ULL << 8) | (1ULL << 6) | (1ULL << 11) | (3ULL << 53);
+}
+
+struct CamBayerStats {
+    uint32_t min[4];
+    uint32_t max[4];
+    uint32_t mean10[4]; // mean * 10
+    uint32_t hist[4][8];
+    uint32_t greenMean8; // 8-bit green mean minus black level (for AE)
+};
+
+static inline void measureRaw10Frame(const uint8_t *frame,
+                                     uint32_t width,
+                                     uint32_t height,
+                                     uint32_t stride,
+                                     uint32_t blackLevel,
+                                     uint32_t rowPairStep,
+                                     CamBayerStats *out) {
+    if (!frame || !out || width < 4u || height < 4u) return;
+    if (rowPairStep == 0u) rowPairStep = 1u;
+    uint64_t sum[4] = {}, cnt[4] = {};
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        out->min[k] = 1023u;
+        out->max[k] = 0u;
+        out->mean10[k] = 0u;
+        for (uint32_t b = 0u; b < 8u; ++b) out->hist[k][b] = 0u;
+    }
+    for (uint32_t y = 0u; y + 1u < height; y += 2u * rowPairStep) {
+        for (uint32_t r = 0u; r < 2u; ++r) {
+            const uint8_t *row = frame + static_cast<uint64_t>(y + r) * stride;
+            for (uint32_t x = 0u; x < width; ++x) {
+                const uint32_t v = raw10UnpackPixel(row, x);
+                const uint32_t k = r * 2u + (x & 1u);
+                sum[k] += v;
+                cnt[k]++;
+                out->hist[k][(v >> 7) & 7u]++;
+                if (v < out->min[k]) out->min[k] = v;
+                if (v > out->max[k]) out->max[k] = v;
+            }
+        }
+    }
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        out->mean10[k] = cnt[k] ? static_cast<uint32_t>((sum[k] * 10ULL) / cnt[k]) : 0u;
+    }
+    const uint64_t gCnt = cnt[1] + cnt[2];
+    const uint32_t gMean10b = gCnt ? static_cast<uint32_t>((sum[1] + sum[2]) / gCnt) : 0u;
+    out->greenMean8 = (gMean10b > blackLevel) ? ((gMean10b - blackLevel) >> 2) : 0u;
 }
 
 } // namespace opd2515_cam

@@ -15,7 +15,7 @@ UNIXNU_DIR="$ROOT/work/UniXNU"
 UNIXNU_URL="https://github.com/GuangYiDing/UniXNU.git"
 UNIXNU_UPSTREAM_URL="https://github.com/UniXNU/UniXNU.git"
 UNIXNU_BRANCH="opd2515"
-UNIXNU_COMMIT="b44d34c"
+UNIXNU_COMMIT="0dc0ab7"
 RUNTIME_DIR="$UNIXNU_DIR/out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime"
 
 INIT_SUBMODULES=1

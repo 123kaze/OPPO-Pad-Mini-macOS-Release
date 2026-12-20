@@ -316,7 +316,7 @@ public final class OPDEspMountSession {
                 throw OPDUpdaterSysError.leaseFailed("sysctl kern.opd2515.esp_rw_lease=\(sec) errno=\(rc)")
             }
             leaseArmed = true
-            usleep(150_000) // Allow kIOMessageMediaParametersHaveChanged to propagate Writable=true to IOMedia
+            usleep(350_000) // Allow kIOMessageMediaParametersHaveChanged to propagate Writable=Yes to IOMedia
         }
 
         defer {
@@ -325,8 +325,11 @@ public final class OPDEspMountSession {
             }
         }
 
-        let opts = writable ? "nobrowse" : "rdonly,nobrowse"
-        _ = try OPDProcessRunner.check("/sbin/mount_msdos", ["-o", opts, dev, tmpMnt.path])
+        // macOS 27.3+ mounts FAT32 via FSKit (`diskutil mount`) because legacy msdosfs.kext is codeless.
+        var mountArgs = ["mount"]
+        if !writable { mountArgs.append("readOnly") }
+        mountArgs += ["-mountOptions", "nobrowse", "-mountPoint", tmpMnt.path, dev]
+        _ = try OPDProcessRunner.check("/usr/sbin/diskutil", mountArgs)
 
         var bodyErr: Error? = nil
         var result: T? = nil
@@ -339,7 +342,10 @@ public final class OPDEspMountSession {
         sync()
         var umountErr: Error? = nil
         do {
-            _ = try OPDProcessRunner.check("/sbin/umount", [tmpMnt.path])
+            let u1 = try OPDProcessRunner.run("/usr/sbin/diskutil", ["unmount", dev])
+            if u1.exitCode != 0 {
+                _ = try OPDProcessRunner.check("/usr/sbin/diskutil", ["unmount", "force", dev])
+            }
         } catch {
             umountErr = error
         }

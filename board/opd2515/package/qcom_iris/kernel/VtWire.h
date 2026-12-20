@@ -129,6 +129,183 @@ inline bool plistString(const uint8_t *p, uint32_t n, char *out, uint32_t outSiz
     return true;
 }
 
+// Bounds-checked, pure-integer reader for Apple binary property lists (bplist00).
+// Kernel code builds with -mgeneral-regs-only, so IEEE 754 float32/float64 objects
+// are converted to scaled int64_t with integer arithmetic only.
+struct BplistView {
+    const uint8_t *p = nullptr;
+    uint32_t bodyEnd = 0;
+    uint32_t offsetSize = 0, refSize = 0;
+    uint64_t objects = 0, top = 0, table = 0;
+
+    bool init(const uint8_t *data, uint32_t n) {
+        if (!data || n < 40 || memcmp(data, "bplist00", 8) != 0) return false;
+        const uint8_t *trailer = data + n - 32;
+        offsetSize = trailer[6];
+        refSize = trailer[7];
+        objects = be64(trailer + 8);
+        top = be64(trailer + 16);
+        table = be64(trailer + 24);
+        bodyEnd = n - 32;
+        if (!offsetSize || offsetSize > 8 || !refSize || refSize > 8) return false;
+        if (!objects || top >= objects) return false;
+        if (table < 8 || table > bodyEnd) return false;
+        if (objects > (bodyEnd - table) / offsetSize) return false;
+        p = data;
+        return true;
+    }
+
+    bool readBe(uint64_t at, uint32_t size, uint64_t &out) const {
+        if (!size || size > 8 || at > bodyEnd || size > bodyEnd - at) return false;
+        uint64_t v = 0;
+        for (uint32_t i = 0; i < size; ++i) v = (v << 8) | p[at + i];
+        out = v;
+        return true;
+    }
+
+    bool objectOffset(uint64_t idx, uint64_t &off) const {
+        if (idx >= objects) return false;
+        if (!readBe(table + idx * offsetSize, offsetSize, off)) return false;
+        return off >= 8 && off < bodyEnd;
+    }
+
+    bool readCount(uint64_t off, uint64_t &count, uint64_t &payload) const {
+        if (off >= bodyEnd) return false;
+        uint64_t low = p[off] & 0x0fu;
+        uint64_t at = off + 1;
+        if (low == 0x0fu) {
+            if (at >= bodyEnd || (p[at] & 0xf0u) != 0x10u) return false;
+            const uint32_t sz = 1u << (p[at] & 0x0fu);
+            if (sz > 8 || !readBe(at + 1, sz, low)) return false;
+            at += 1 + sz;
+        }
+        if (at > bodyEnd) return false;
+        count = low;
+        payload = at;
+        return true;
+    }
+
+    bool readString(uint64_t idx, char *out, uint32_t outSize) const {
+        uint64_t off = 0, len = 0, at = 0;
+        if (!out || !outSize || !objectOffset(idx, off)) return false;
+        if ((p[off] & 0xf0u) != 0x50u) return false;
+        if (!readCount(off, len, at)) return false;
+        if (len > bodyEnd - at || len >= outSize) return false;
+        memcpy(out, p + at, len);
+        out[len] = 0;
+        return true;
+    }
+
+    static bool ieee64ToScaledInt(uint64_t bits, uint64_t scaleNum, int64_t &out) {
+        const bool neg = (bits >> 63) != 0;
+        const int32_t expRaw = int32_t((bits >> 52) & 0x7ffu);
+        const uint64_t frac = bits & 0x000fffffffffffffull;
+        if (expRaw == 0x7ff) return false;   // NaN / Inf
+        if (expRaw == 0 && frac == 0) { out = 0; return true; }
+        const int32_t shift = (expRaw == 0 ? 1 : expRaw) - 1023 - 52;
+        const uint64_t mant = (expRaw == 0 ? 0ull : (1ull << 52)) | frac;
+        unsigned __int128 val = (unsigned __int128)mant * (unsigned __int128)scaleNum;
+        if (shift >= 0) {
+            if (shift >= 63) return false;
+            if (val > ((unsigned __int128)0x7fffffffffffffffull >> shift)) return false;
+            val <<= shift;
+        } else {
+            const int32_t rshift = -shift;
+            if (rshift >= 128) {
+                val = 0;
+            } else {
+                const unsigned __int128 half = (unsigned __int128)1 << (rshift - 1);
+                val = (val + half) >> rshift;
+            }
+        }
+        if (val > 0x7fffffffffffffffull) return false;
+        out = neg ? -int64_t(val) : int64_t(val);
+        return true;
+    }
+
+    static bool ieee32ToScaledInt(uint32_t bits, uint64_t scaleNum, int64_t &out) {
+        const uint64_t sign = uint64_t(bits >> 31) << 63;
+        const uint32_t exp = (bits >> 23) & 0xffu;
+        const uint32_t frac = bits & 0x7fffffu;
+        if (exp == 0xff) return false;
+        if (exp == 0) { out = 0; return true; }
+        const uint64_t d = sign | (uint64_t(exp - 127 + 1023) << 52) | (uint64_t(frac) << 29);
+        return ieee64ToScaledInt(d, scaleNum, out);
+    }
+
+    bool readScaledNumber(uint64_t idx, uint64_t scaleNum, int64_t &out) const {
+        uint64_t off = 0;
+        if (!objectOffset(idx, off)) return false;
+        const uint8_t m = p[off];
+        if (m == 0x08) { out = 0; return true; }
+        if (m == 0x09) { out = int64_t(scaleNum); return true; }
+        if ((m & 0xf0u) == 0x10u) {
+            const uint32_t sz = 1u << (m & 0x0fu);
+            uint64_t raw = 0;
+            if (sz > 8 || !readBe(off + 1, sz, raw)) return false;
+            const int64_t sv = int64_t(raw);
+            if (scaleNum == 1) { out = sv; return true; }
+            const __int128 prod = (__int128)sv * (__int128)scaleNum;
+            constexpr int64_t kMax64 = 0x7fffffffffffffffll;
+            constexpr int64_t kMin64 = -kMax64 - 1;
+            if (prod > kMax64 || prod < kMin64) return false;
+            out = int64_t(prod);
+            return true;
+        }
+        if (m == 0x22) {
+            uint64_t raw = 0;
+            if (!readBe(off + 1, 4, raw)) return false;
+            return ieee32ToScaledInt(uint32_t(raw), scaleNum, out);
+        }
+        if (m == 0x23) {
+            uint64_t raw = 0;
+            if (!readBe(off + 1, 8, raw)) return false;
+            return ieee64ToScaledInt(raw, scaleNum, out);
+        }
+        return false;
+    }
+
+    bool readInt64(uint64_t idx, int64_t &out) const { return readScaledNumber(idx, 1, out); }
+
+    bool readBool(uint64_t idx, bool &out) const {
+        uint64_t off = 0;
+        if (!objectOffset(idx, off)) return false;
+        const uint8_t m = p[off];
+        if (m == 0x08) { out = false; return true; }
+        if (m == 0x09) { out = true; return true; }
+        int64_t iv = 0;
+        if (readInt64(idx, iv)) { out = iv != 0; return true; }
+        return false;
+    }
+
+    // Reads a 2-element array [bytes, seconds] (DataRateLimits) into bytes and milliseconds.
+    bool readRateLimitPair(uint64_t idx, int64_t &bytes, int64_t &millis) const {
+        uint64_t off = 0, count = 0, at = 0;
+        if (!objectOffset(idx, off) || (p[off] & 0xf0u) != 0xa0u) return false;
+        if (!readCount(off, count, at) || count < 2) return false;
+        uint64_t ref0 = 0, ref1 = 0;
+        if (!readBe(at, refSize, ref0) || !readBe(at + refSize, refSize, ref1)) return false;
+        return readScaledNumber(ref0, 1, bytes) && readScaledNumber(ref1, 1000, millis);
+    }
+
+    template <typename Fn>
+    bool forEachDict(uint64_t idx, Fn &&fn) const {
+        uint64_t off = 0, count = 0, at = 0;
+        if (!objectOffset(idx, off) || (p[off] & 0xf0u) != 0xd0u) return false;
+        if (!readCount(off, count, at)) return false;
+        if (count > 256 || count * 2u * refSize > bodyEnd - at) return false;
+        for (uint64_t i = 0; i < count; ++i) {
+            uint64_t kref = 0, vref = 0;
+            if (!readBe(at + i * refSize, refSize, kref)) return false;
+            if (!readBe(at + (count + i) * refSize, refSize, vref)) return false;
+            char key[96];
+            if (!readString(kref, key, sizeof key)) continue;
+            fn(key, vref);
+        }
+        return true;
+    }
+};
+
 // A binary property list, built bottom up: leaves first, then the arrays and dictionaries that hold them, the last object made
 // the top one. Integers are written as 8 bytes, object references as 1 byte (at most 255 objects).
 class Plist {

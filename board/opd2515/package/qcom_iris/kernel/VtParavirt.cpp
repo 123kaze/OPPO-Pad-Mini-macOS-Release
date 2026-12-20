@@ -52,7 +52,7 @@ extern "C" int proc_selfpid(void);
 namespace {
 constexpr uint32_t FirstSendBytes = 0x4000;       // the framework's first request
 constexpr uint64_t MaxSendBytes = 64ull << 20;    // a message's limit (a compressed frame and its attachments)
-constexpr uint32_t QueueBytes = 256 * 1024;       // the host's messages waiting for the guest
+constexpr uint32_t QueueBytes = 4 * 1024 * 1024;  // host->guest ring (large enough for 4K/2520x1680 IDR Eemt bursts)
 constexpr uint32_t HeaderBytes = 48;              // the 'vtpv' atom
 constexpr uint32_t MaxSurfaces = 5;
 constexpr unsigned LogEntries = 32, CaptureEntries = 32, CaptureBytes = 8192;
@@ -133,6 +133,7 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     IOMemoryMap *queueMap;
     uint64_t capacity;
     IOLock *sendLock;     // the queue has one producer at a time: the guest's thread and the host's workers both send
+    bool closing;         // set under sendLock in clientClose() to wake any backpressured sendToGuest()
     void *host;
     static bool sendToGuest(void *transport, const uint8_t *bytes, uint32_t size);
 
@@ -152,6 +153,7 @@ OSDefineMetaClassAndStructors(AppleVideoToolboxParavirtualizationUserClient, IOU
 bool AppleVideoToolboxParavirtualizationUserClient::initWithTask(task_t task, void *token, UInt32 type, OSDictionary *properties) {
     if (type != 0 || !super::initWithTask(task, token, type, properties)) return false;
     owner = task;
+    closing = false;
     lock = IOLockAlloc();
     sendLock = IOLockAlloc();
     return lock && sendLock;
@@ -166,9 +168,15 @@ bool AppleVideoToolboxParavirtualizationUserClient::start(IOService *provider) {
 
 IOReturn AppleVideoToolboxParavirtualizationUserClient::clientClose() {
     vt_paravirt_closes = vt_paravirt_closes + 1;
-    void *closing = host;
+    if (sendLock) {
+        IOLockLock(sendLock);
+        closing = true;
+        IOLockWakeup(sendLock, &queue, false);
+        IOLockUnlock(sendLock);
+    }
+    void *closingHost = host;
     host = nullptr;
-    vt_host_client_close(closing);
+    vt_host_client_close(closingHost);
     if (!isInactive()) terminate();
     return kIOReturnSuccess;
 }
@@ -255,7 +263,22 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport,
     auto *self = static_cast<AppleVideoToolboxParavirtualizationUserClient *>(transport);
     captureMessage(bytes, size, 1);
     IOLockLock(self->sendLock);
-    const bool sent = self->queue && self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
+    bool sent = self->queue && !self->closing && self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
+    if (!sent && self->queue && !self->closing) {
+        // Backpressure instead of silently dropping chunks of multi-piece Eemt messages when the
+        // guest's dequeue loop lags behind a burst of large IDR frames. Woken immediately by
+        // selector 4 (queue drained) or clientClose(), and bounded at 200ms with 2ms polls so a
+        // wedged guest can never deadlock the host.
+        AbsoluteTime deadline;
+        clock_interval_to_deadline(200, kMillisecondScale, &deadline);
+        while (!sent && self->queue && !self->closing && mach_absolute_time() < deadline) {
+            AbsoluteTime step;
+            clock_interval_to_deadline(2, kMillisecondScale, &step);
+            IOLockSleepDeadline(self->sendLock, &self->queue, step, THREAD_UNINT);
+            if (!self->queue || self->closing) break;
+            sent = self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
+        }
+    }
     IOLockUnlock(self->sendLock);
     if (sent) vt_paravirt_sent = vt_paravirt_sent + 1;
     else vt_paravirt_dropped = vt_paravirt_dropped + 1;
@@ -265,6 +288,14 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport,
 IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
                                                                        IOExternalMethodDispatch *, OSObject *, void *) {
     if (selector < 8) vt_paravirt_selectors[selector] = vt_paravirt_selectors[selector] + 1;
+    // Selector 4 ("queue drained") must never block behind selector 3's lock, or a selector-3
+    // sendToGuest() waiting for queue space could deadlock against the guest's dequeue thread.
+    if (selector == 4) {
+        IOLockLock(sendLock);
+        IOLockWakeup(sendLock, &queue, false);
+        IOLockUnlock(sendLock);
+        return kIOReturnSuccess;
+    }
     IOReturn result = kIOReturnUnsupported;
     IOLockLock(lock);
     switch (selector) {

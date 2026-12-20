@@ -703,6 +703,35 @@ def gate_c_host_unit_test(
     if swift_onboard.is_file() and swift_onboard_test.is_file():
         jobs.append(lambda: _run_swift("onboarding_core_swift_test", [swift_onboard, swift_onboard_test]))
 
+    swift_ota = ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift"
+    swift_ota_test = ROOT / "tests/ota_updater_swift_test.swift"
+    if swift_ota.is_file() and swift_ota_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "ota_updater_swift_test",
+                [swift_ota, swift_ota_test],
+                frameworks=["Foundation", "CryptoKit"],
+            )
+        )
+
+    ota_pipeline_test = ROOT / "tests/test_ota_pipeline.py"
+    if sys.platform == "darwin" and ota_pipeline_test.is_file():
+        ota_watched = [
+            ROOT / "scripts/build_ota_manifest.py",
+            ROOT / "scripts/prepare_esp_upgrade.py",
+            ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift",
+            ROOT / "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
+            ROOT / "tools/tablet/OPDUpdater/main.swift",
+            ROOT / "board/opd2515/configs/unixnu.toml.template",
+        ]
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_ota_pipeline",
+                ota_pipeline_test,
+                ota_watched,
+            )
+        )
+
     swift_ui_srcs = [
         kbd_dir / "OPDKeyboardEngine.swift",
         kbd_dir / "OPDKeyboardIPC.swift",

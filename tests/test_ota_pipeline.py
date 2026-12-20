@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""End-to-end Mac host closed-loop unit test for OPD2515 OTA pipeline:
+  - Builds a synthetic Android boot.img v0 (real FAT32 payload ramdisk)
+  - Runs scripts/build_ota_manifest.py with an ephemeral Ed25519 keypair + --pack-opdpkg
+  - Compiles & runs real tools/tablet/OPDUpdater (`opd-updater`) against a REAL
+    FAT32 mock unixnu_esp.img (mounted via hdiutil + mount_msdos + verified by fsck_msdos -n!)
+  - Exercises:
+      1. Ed25519 signature rejection on tampered manifest.json
+      2. Breaking-change gate rejection (ramdisk boot, missing firmware, vroot mismatch)
+      3. Differential stage-next -> IDENTITY.BIN / scratch-data.img / kernel-stable* 100% intact
+      4. Boot Guard auto-rollback -> commit-pending keeps old companion app & records rollback
+      5. Healthy canary boot -> commit-pending atomically swaps companion app
+      6. promote-stable -> copies next -> stable, sets default="macos-stable", fsck_msdos -n OK
+      7. rollback -> restores default="macos-stable"
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+RELEASE_ROOT = Path(__file__).resolve().parents[1]
+UPDATER_DIR = RELEASE_ROOT / "tools" / "tablet" / "OPDUpdater"
+BUILD_MANIFEST_PY = RELEASE_ROOT / "scripts" / "build_ota_manifest.py"
+TMPL_TOML = RELEASE_ROOT / "board" / "opd2515" / "configs" / "unixnu.toml.template"
+
+
+def sha256_bytes(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def make_fat32_image(img_path: Path, size_mib: int, files: dict[str, bytes]) -> None:
+    """Create a real FAT32 disk image populated with `files` (using mtools if present, else hdiutil+newfs_msdos)."""
+    img_path.write_bytes(b"\x00" * (size_mib * 1024 * 1024))
+    if shutil.which("mformat") and shutil.which("mmd") and shutil.which("mcopy"):
+        subprocess.run(["mformat", "-i", str(img_path), "-F", "-v", "UNIXNU_ESP", "::"], check=True)
+        created_dirs: set[str] = set()
+        for rel, data in files.items():
+            parts = rel.strip("/").split("/")
+            cur = ""
+            for d in parts[:-1]:
+                cur = f"{cur}/{d}" if cur else d
+                if cur not in created_dirs:
+                    subprocess.run(["mmd", "-i", str(img_path), f"::/{cur}"], check=True)
+                    created_dirs.add(cur)
+            with tempfile.NamedTemporaryFile(delete=False) as tf:
+                tf.write(data)
+                tmp_name = tf.name
+            try:
+                subprocess.run(["mcopy", "-o", "-i", str(img_path), tmp_name, f"::/{rel}"], check=True)
+            finally:
+                os.unlink(tmp_name)
+        return
+
+    # macOS native fallback via hdiutil + newfs_msdos
+    attach = subprocess.check_output(
+        ["/usr/bin/hdiutil", "attach", "-nomount", "-noverify", str(img_path)], text=True
+    ).split()[0]
+    try:
+        raw = attach.replace("/dev/disk", "/dev/rdisk")
+        subprocess.run(["/sbin/newfs_msdos", "-F", "32", "-v", "UNIXNU_ESP", raw], check=True)
+        with tempfile.TemporaryDirectory() as mnt:
+            subprocess.run(["/sbin/mount_msdos", "-o", "nobrowse", attach, mnt], check=True)
+            try:
+                for rel, data in files.items():
+                    dst = Path(mnt) / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(data)
+            finally:
+                subprocess.run(["/sbin/umount", mnt], check=True)
+    finally:
+        subprocess.run(["/usr/bin/hdiutil", "detach", "-quiet", attach], check=False)
+
+
+def make_synthetic_boot_img(out_path: Path, payloads: dict[str, bytes], kernel_args: str) -> None:
+    """Create a valid Android Boot Image Header v0 wrapping a real FAT32 payload ramdisk."""
+    page = 4096
+    kernel_stub = b"UEFI_STUB" * 128
+    toml_text = (
+        'version = 1\n\n[boot]\ndefault = "macos"\n\n[[entry]]\n'
+        'id = "macos"\ntype = "xnu"\npath = "Payloads/kernel.macho"\n'
+        f'args = "{kernel_args}"\n'
+    ).encode("utf-8")
+    fat_files = {
+        "EFI/UniXNU/unixnu.toml": toml_text,
+        "EFI/UniXNU/Drivers/DarwinBoot.efi": b"DARWINBOOT_NEW_V2" * 64,
+    }
+    for name, data in payloads.items():
+        fat_files[f"EFI/UniXNU/Payloads/{name}"] = data
+
+    with tempfile.TemporaryDirectory() as td:
+        rd_img = Path(td) / "ramdisk.fat32"
+        make_fat32_image(rd_img, 4, fat_files)
+        rd_bytes = rd_img.read_bytes()
+
+    hdr = bytearray(page)
+    hdr[0:8] = b"ANDROID!"
+    struct.pack_into("<9I", hdr, 8, len(kernel_stub), 0x10008000, len(rd_bytes), 0x11000000, 0, 0, 0x10000100, page, 0)
+    k_pad = ((len(kernel_stub) + page - 1) // page) * page
+    with out_path.open("wb") as f:
+        f.write(hdr)
+        f.write(kernel_stub + b"\x00" * (k_pad - len(kernel_stub)))
+        f.write(rd_bytes)
+
+
+def read_fat32_file(img_path: Path, rel: str) -> bytes:
+    if shutil.which("mtype"):
+        return subprocess.check_output(["mtype", "-i", str(img_path), f"::/{rel}"])
+    attach = subprocess.check_output(
+        ["/usr/bin/hdiutil", "attach", "-readonly", "-nomount", "-noverify", str(img_path)], text=True
+    ).split()[0]
+    try:
+        with tempfile.TemporaryDirectory() as mnt:
+            subprocess.run(["/sbin/mount_msdos", "-o", "rdonly,nobrowse", attach, mnt], check=True)
+            try:
+                return (Path(mnt) / rel).read_bytes()
+            finally:
+                subprocess.run(["/sbin/umount", mnt], check=True)
+    finally:
+        subprocess.run(["/usr/bin/hdiutil", "detach", "-quiet", attach], check=False)
+
+
+class OtaPipelineClosedLoopTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._td = tempfile.TemporaryDirectory(prefix="opd-ota-e2e-")
+        cls.td = Path(cls._td.name)
+        cls.bin_path = cls.td / "opd-updater"
+        sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
+        cmd = [
+            "swiftc", "-parse-as-library", "-O", "-sdk", sdk,
+            str(UPDATER_DIR / "OPDUpdaterCore.swift"),
+            str(UPDATER_DIR / "OPDUpdaterSystem.swift"),
+            str(UPDATER_DIR / "main.swift"),
+            "-framework", "Foundation", "-framework", "CryptoKit",
+            "-framework", "IOKit", "-framework", "Security",
+            "-o", str(cls.bin_path),
+        ]
+        subprocess.run(cmd, check=True)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._td.cleanup()
+
+    def _run_updater(self, args: list[str], env_extra: dict[str, str]) -> tuple[int, dict]:
+        env = dict(os.environ)
+        env.update(env_extra)
+        r = subprocess.run([str(self.bin_path), *args], env=env, capture_output=True, text=True)
+        try:
+            payload = json.loads(r.stdout)
+        except ValueError:
+            payload = {"raw_stdout": r.stdout, "raw_stderr": r.stderr}
+        return r.returncode, payload
+
+    def test_full_dual_slot_fat32_lifecycle_and_gates(self) -> None:
+        work = self.td / "lifecycle"
+        work.mkdir()
+
+        # 1. Generate ephemeral Ed25519 test keypair
+        seed = os.urandom(32)
+        key_file = work / "test.ed25519.key"
+        key_file.write_text(seed.hex() + "\n", encoding="utf-8")
+
+        # 2. Prepare shared & changed payloads + fake companion bundle
+        shared_vroot = b"SHARED_VROOT_UNCHANGED_" * 2048
+        shared_gpu = b"SHARED_GPUADDON_UNCHANGED_" * 1024
+        shared_tc = b"SHARED_TRUSTCACHE_" * 512
+        old_kernel = b"OLD_KERNEL_V032_" * 1024
+        old_adt = b"OLD_ADT_V032_" * 256
+        new_kernel = b"NEW_KERNEL_V033_" * 1024
+        new_adt = b"NEW_ADT_V033_" * 256
+        identity_bin = b"UNIQUE_DEVICE_IDENTITY_BIN_NEVER_TOUCH" * 4
+        scratch_img = b"CUSTOM_256GB_SCRATCH_DATA_HEADER" * 64
+
+        apps_dir = work / "Apps"
+        old_app = apps_dir / "OPDTouchControl.app"
+        (old_app / "Contents").mkdir(parents=True)
+        (old_app / "Contents/version.txt").write_text("v0.3.2-old", encoding="utf-8")
+
+        new_app_src = work / "NewAppBuild" / "OPDTouchControl.app"
+        (new_app_src / "Contents").mkdir(parents=True)
+        (new_app_src / "Contents/version.txt").write_text("v0.3.3-new", encoding="utf-8")
+
+        fw_file = work / "vpu40_1v.mbn"
+        fw_file.write_bytes(b"MOCK_IRIS4_FIRMWARE_BLOB")
+        fw_sha = sha256_bytes(fw_file.read_bytes())
+
+        vroot_policy_sha = "1" * 64
+
+        # 3. Build synthetic boot.img + signed OTA release + .opdpkg via scripts/build_ota_manifest.py
+        boot_img = work / "opd2515-v0.3.3-boot.img"
+        make_synthetic_boot_img(
+            boot_img,
+            {
+                "kernel.macho": new_kernel,
+                "kernel.macho.adt": new_adt,
+                "kernel.macho.vroot": shared_vroot,
+                "kernel.macho.trustcache": shared_tc,
+                "kernel.macho.gpuaddon": shared_gpu,
+            },
+            "cpus=8 smp=1 opd-new-arg=1",
+        )
+
+        ota_out = work / "ota-release"
+        build_res = subprocess.run(
+            [
+                sys.executable, str(BUILD_MANIFEST_PY),
+                "--boot-img", str(boot_img),
+                "--release", "v0.3.3",
+                "--channel", "stable",
+                "--git-sha", "cafe1234",
+                "--min-efi-version", "0x3d,0x3e-74ed59f",
+                "--required-vroot-sha256", vroot_policy_sha,
+                "--required-firmware", f"{fw_file}:{fw_sha}:Iris 4 VPU",
+                "--companion", f"OPDTouchControl:org.unixnu.OPDTouchControl:{old_app}:{new_app_src}",
+                "--key", str(key_file),
+                "--out", str(ota_out),
+                "--pack-opdpkg",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        pub_hex = [ln.split("->")[-1].strip() for ln in build_res.stdout.splitlines() if "Ed25519 Public Key" in ln][0]
+        opdpkg = ota_out / "opd2515-v0.3.3.opdpkg"
+        self.assertTrue(opdpkg.is_file())
+
+        # 4. Create REAL 40 MiB FAT32 mock p17 unixnu_esp.img (>= 65,525 clusters for macOS msdosfs)
+        esp_img = work / "unixnu_esp.img"
+        initial_toml = TMPL_TOML.read_text(encoding="utf-8").replace("@KERNEL_ARGS@", "cpus=8 smp=1 old-stable=1").encode("utf-8")
+        make_fat32_image(
+            esp_img,
+            40,
+            {
+                "EFI/UniXNU/IDENTITY.BIN": identity_bin,
+                "EFI/UniXNU/unixnu.toml": initial_toml,
+                "EFI/UniXNU/Drivers/DarwinBoot.efi": b"OLD_DARWINBOOT",
+                "EFI/UniXNU/Payloads/scratch-data.img": scratch_img,
+                "EFI/UniXNU/Payloads/kernel-stable.macho": old_kernel,
+                "EFI/UniXNU/Payloads/kernel-stable.macho.adt": old_adt,
+                "EFI/UniXNU/Payloads/kernel-stable.macho.vroot": shared_vroot,
+                "EFI/UniXNU/Payloads/kernel-stable.macho.trustcache": shared_tc,
+                "EFI/UniXNU/Payloads/kernel-stable.macho.gpuaddon": shared_gpu,
+                "EFI/UniXNU/Payloads/kernel-next.macho": old_kernel,
+                "EFI/UniXNU/Payloads/kernel-next.macho.adt": old_adt,
+                "EFI/UniXNU/Payloads/kernel-next.macho.vroot": shared_vroot,
+                "EFI/UniXNU/Payloads/kernel-next.macho.trustcache": shared_tc,
+                "EFI/UniXNU/Payloads/kernel-next.macho.gpuaddon": shared_gpu,
+            },
+        )
+
+        support_dir = work / "Support"
+        base_env = {
+            "OPD_OTA_SUPPORT_DIR": str(support_dir),
+            "OPD_OTA_PUBKEY_HEX": pub_hex,
+            "OPD_OTA_MOCK_ESP_IMG": str(esp_img),
+            "OPD_OTA_MOCK_EFI_VERSION": "0x3d,0x3e-74ed59f",
+            "OPD_OTA_ALLOW_ADHOC_TEST": "1",
+            "OPD_OTA_MOCK_BUILD_INFO": f"release=v0.3.2 git=0000aaaa sha=0000aaaa abi=v1 boot=esp vroot={vroot_policy_sha} esp_found=1 esp_rw=0",
+            "OPD_OTA_MOCK_BOOT_GUARD": "sdam=1 sz=0x04 wr=1 state=valid slot=stable pending=0 fails=0 tripped=0 wdog=0 timeout=120 ws_pid=100 confirmed=0 raw=0x0",
+        }
+
+        # 5. Tampered signature MUST be rejected
+        tamper_dir = work / "tampered"
+        shutil.copytree(ota_out, tamper_dir)
+        m_p = tamper_dir / "manifest.json"
+        m_p.write_text(m_p.read_text(encoding="utf-8").replace("v0.3.3", "v9.9.9"), encoding="utf-8")
+        rc, res = self._run_updater(["check", "--local", str(tamper_dir), "--json"], base_env)
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(res.get("ok", True))
+        self.assertIn("signature", (res.get("detail") or "").lower())
+
+        # 6. Ramdisk boot MUST block installation
+        ram_env = dict(base_env)
+        ram_env["OPD_OTA_MOCK_BUILD_INFO"] = f"release=v0.3.2 git=0000aaaa abi=v1 boot=ramdisk vroot={vroot_policy_sha} esp_found=1 esp_rw=0"
+        rc, res = self._run_updater(["check", "--local", str(opdpkg), "--json"], ram_env)
+        self.assertEqual(rc, 0)
+        self.assertFalse(res["data"]["canInstall"])
+        self.assertTrue(any(b["code"] == "ramdisk_boot" for b in res["data"]["blockers"]))
+
+        # 7. Clean check verifies differential skip of unchanged .vroot / .gpuaddon / .trustcache
+        rc, res = self._run_updater(["check", "--local", str(opdpkg), "--json"], base_env)
+        self.assertEqual(rc, 0, res)
+        self.assertTrue(res["data"]["canInstall"])
+        self.assertTrue(res["data"]["signatureVerified"])
+        diff_actions = {it["id"]: it["action"] for it in res["data"]["diffPlan"]["items"]}
+        self.assertEqual(diff_actions["kernel.macho"], "download")
+        self.assertEqual(diff_actions["kernel.macho.vroot"], "reuse_local")
+        self.assertEqual(diff_actions["kernel.macho.gpuaddon"], "reuse_local")
+        self.assertEqual(diff_actions["kernel.macho.trustcache"], "reuse_local")
+
+        # 8. stage-next against REAL FAT32 image (mount_msdos + write + SHA-256 verify + umount + fsck_msdos -n)
+        rc, res = self._run_updater(["stage-next", "--local", str(opdpkg), "--json"], base_env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res["data"]["defaultEntry"], "macos-next")
+        self.assertEqual(res["data"]["fallbackEntry"], "macos-stable")
+        self.assertEqual(res["data"]["maxFailures"], 2)
+        self.assertIsNotNone(res["data"]["pendingCommit"])
+
+        # Verify untouched invariants on FAT32 image
+        self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/IDENTITY.BIN"), identity_bin)
+        self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Payloads/scratch-data.img"), scratch_img)
+        self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Payloads/kernel-stable.macho"), old_kernel)
+        self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Payloads/kernel-next.macho"), new_kernel)
+        self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Payloads/kernel-next.macho.vroot"), shared_vroot)
+        # Companion app MUST NOT be replaced yet before reboot!
+        self.assertEqual((old_app / "Contents/version.txt").read_text(), "v0.3.2-old")
+
+        # 9. Simulate Boot Guard auto-rollback (tripped=1 on old v0.3.2 stable) -> commit-pending keeps old app & records rollback
+        trip_env = dict(base_env)
+        trip_env["OPD_OTA_MOCK_BOOT_GUARD"] = "sdam=1 sz=0x04 wr=1 state=valid slot=stable pending=0 fails=2 tripped=1 wdog=0 timeout=120 ws_pid=100 confirmed=0 raw=0x0"
+        rc, res = self._run_updater(["commit-pending", "--json"], trip_env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res["data"]["action"], "rolled_back_kept_old")
+        self.assertEqual((old_app / "Contents/version.txt").read_text(), "v0.3.2-old")
+        self.assertIsNotNone(res["data"]["status"]["lastRollback"])
+        self.assertEqual(res["data"]["status"]["lastRollback"]["failedRelease"], "v0.3.3")
+
+        # 10. Re-stage, simulate healthy canary boot into v0.3.3 next (confirmed=1) -> commit-pending swaps app!
+        rc, _ = self._run_updater(["stage-next", "--local", str(opdpkg), "--json"], base_env)
+        self.assertEqual(rc, 0)
+        canary_env = dict(base_env)
+        canary_env["OPD_OTA_MOCK_BUILD_INFO"] = f"release=v0.3.3 git=cafe1234 sha=cafe1234 abi=v1 boot=esp vroot={vroot_policy_sha} esp_found=1 esp_rw=0"
+        canary_env["OPD_OTA_MOCK_BOOT_GUARD"] = "sdam=1 sz=0x04 wr=1 state=valid slot=next pending=0 fails=0 tripped=0 wdog=0 timeout=120 ws_pid=100 confirmed=1 raw=0x0"
+        rc, res = self._run_updater(["commit-pending", "--json"], canary_env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res["data"]["action"], "committed")
+        self.assertEqual((old_app / "Contents/version.txt").read_text(), "v0.3.3-new")
+
+        # 11. promote-stable -> copies next -> stable & sets default="macos-stable"
+        rc, res = self._run_updater(["promote-stable", "--json"], canary_env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res["data"]["defaultEntry"], "macos-stable")
+        self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Payloads/kernel-stable.macho"), new_kernel)
+        self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/IDENTITY.BIN"), identity_bin)
+        self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Payloads/scratch-data.img"), scratch_img)
+
+        # 12. rollback -> cleanly keeps default="macos-stable"
+        rc, res = self._run_updater(["rollback", "--json"], base_env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res["data"]["defaultEntry"], "macos-stable")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

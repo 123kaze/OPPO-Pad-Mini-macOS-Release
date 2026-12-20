@@ -4,7 +4,7 @@
   - Builds a synthetic Android boot.img v0 (real FAT32 payload ramdisk)
   - Runs scripts/build_ota_manifest.py with an ephemeral Ed25519 keypair + --pack-opdpkg
   - Compiles & runs real tools/tablet/OPDUpdater (`opd-updater`) against a REAL
-    FAT32 mock unixnu_esp.img (mounted via hdiutil + mount_msdos + verified by fsck_msdos -n!)
+    FAT32 mock unixnu_esp.img (mounted via hdiutil + verified by fsck_msdos -n!)
   - Exercises:
       1. Ed25519 signature rejection on tampered manifest.json
       2. Breaking-change gate rejection (ramdisk boot, missing firmware, vroot mismatch)
@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import plistlib
 import shutil
 import struct
 import subprocess
@@ -38,10 +39,40 @@ def sha256_bytes(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
+def _hdiutil_attach(img_path: Path, extra_args: list[str]) -> str:
+    raw = subprocess.check_output(
+        [
+            "/usr/bin/hdiutil",
+            "attach",
+            "-noverify",
+            "-imagekey",
+            "diskimage-class=CRawDiskImage",
+            "-plist",
+            *extra_args,
+            str(img_path),
+        ]
+    )
+    info = plistlib.loads(raw)
+    for ent in info.get("system-entities", []):
+        dev = ent.get("dev-entry", "")
+        if dev.startswith("/dev/disk"):
+            return dev
+    raise RuntimeError(f"hdiutil attach returned no /dev/disk entry for {img_path}")
+
+
+def _hdiutil_detach(dev: str) -> None:
+    r = subprocess.run(["/usr/bin/hdiutil", "detach", "-quiet", dev], check=False)
+    if r.returncode != 0:
+        subprocess.run(["/usr/bin/hdiutil", "detach", "-force", "-quiet", dev], check=False)
+
+
 def make_fat32_image(img_path: Path, size_mib: int, files: dict[str, bytes]) -> None:
-    """Create a real FAT32 disk image populated with `files` (using mtools if present, else hdiutil+newfs_msdos)."""
-    img_path.write_bytes(b"\x00" * (size_mib * 1024 * 1024))
-    if shutil.which("mformat") and shutil.which("mmd") and shutil.which("mcopy"):
+    """Create a real FAT32 disk image populated with `files` (using mtools if present, else native hdiutil+newfs_msdos)."""
+    has_mtools = bool(shutil.which("mformat") and shutil.which("mmd") and shutil.which("mcopy"))
+    # macOS newfs_msdos -F 32 enforces the FAT32 minimum cluster count (>= 65,525 clusters, ~33 MiB).
+    effective_mib = size_mib if has_mtools else max(size_mib, 36)
+    img_path.write_bytes(b"\x00" * (effective_mib * 1024 * 1024))
+    if has_mtools:
         subprocess.run(["mformat", "-i", str(img_path), "-F", "-v", "UNIXNU_ESP", "::"], check=True)
         created_dirs: set[str] = set()
         for rel, data in files.items():
@@ -61,24 +92,24 @@ def make_fat32_image(img_path: Path, size_mib: int, files: dict[str, bytes]) -> 
                 os.unlink(tmp_name)
         return
 
-    # macOS native fallback via hdiutil + newfs_msdos
-    attach = subprocess.check_output(
-        ["/usr/bin/hdiutil", "attach", "-nomount", "-noverify", str(img_path)], text=True
-    ).split()[0]
+    # macOS native fallback via CRawDiskImage + newfs_msdos + FSKit-compatible hdiutil -mountpoint
+    attach = _hdiutil_attach(img_path, ["-nomount"])
     try:
         raw = attach.replace("/dev/disk", "/dev/rdisk")
         subprocess.run(["/sbin/newfs_msdos", "-F", "32", "-v", "UNIXNU_ESP", raw], check=True)
-        with tempfile.TemporaryDirectory() as mnt:
-            subprocess.run(["/sbin/mount_msdos", "-o", "nobrowse", attach, mnt], check=True)
-            try:
-                for rel, data in files.items():
-                    dst = Path(mnt) / rel
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    dst.write_bytes(data)
-            finally:
-                subprocess.run(["/sbin/umount", mnt], check=True)
     finally:
-        subprocess.run(["/usr/bin/hdiutil", "detach", "-quiet", attach], check=False)
+        _hdiutil_detach(attach)
+
+    with tempfile.TemporaryDirectory(prefix="opd-fat32-mk-") as mnt:
+        mnt_dev = _hdiutil_attach(img_path, ["-nobrowse", "-mountpoint", mnt])
+        try:
+            for rel, data in files.items():
+                dst = Path(mnt) / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(data)
+            os.sync()
+        finally:
+            _hdiutil_detach(mnt_dev)
 
 
 def make_synthetic_boot_img(out_path: Path, payloads: dict[str, bytes], kernel_args: str) -> None:
@@ -98,8 +129,8 @@ def make_synthetic_boot_img(out_path: Path, payloads: dict[str, bytes], kernel_a
         fat_files[f"EFI/UniXNU/Payloads/{name}"] = data
 
     with tempfile.TemporaryDirectory() as td:
-        rd_img = Path(td) / "ramdisk.fat32"
-        make_fat32_image(rd_img, 4, fat_files)
+        rd_img = Path(td) / "ramdisk.fat32.img"
+        make_fat32_image(rd_img, 36, fat_files)
         rd_bytes = rd_img.read_bytes()
 
     hdr = bytearray(page)
@@ -115,18 +146,12 @@ def make_synthetic_boot_img(out_path: Path, payloads: dict[str, bytes], kernel_a
 def read_fat32_file(img_path: Path, rel: str) -> bytes:
     if shutil.which("mtype"):
         return subprocess.check_output(["mtype", "-i", str(img_path), f"::/{rel}"])
-    attach = subprocess.check_output(
-        ["/usr/bin/hdiutil", "attach", "-readonly", "-nomount", "-noverify", str(img_path)], text=True
-    ).split()[0]
-    try:
-        with tempfile.TemporaryDirectory() as mnt:
-            subprocess.run(["/sbin/mount_msdos", "-o", "rdonly,nobrowse", attach, mnt], check=True)
-            try:
-                return (Path(mnt) / rel).read_bytes()
-            finally:
-                subprocess.run(["/sbin/umount", mnt], check=True)
-    finally:
-        subprocess.run(["/usr/bin/hdiutil", "detach", "-quiet", attach], check=False)
+    with tempfile.TemporaryDirectory(prefix="opd-fat32-rd-") as mnt:
+        mnt_dev = _hdiutil_attach(img_path, ["-readonly", "-nobrowse", "-mountpoint", mnt])
+        try:
+            return (Path(mnt) / rel).read_bytes()
+        finally:
+            _hdiutil_detach(mnt_dev)
 
 
 class OtaPipelineClosedLoopTests(unittest.TestCase):
@@ -233,6 +258,9 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         pub_hex = [ln.split("->")[-1].strip() for ln in build_res.stdout.splitlines() if "Ed25519 Public Key" in ln][0]
         opdpkg = ota_out / "opd2515-v0.3.3.opdpkg"
         self.assertTrue(opdpkg.is_file())
+        manifest_obj = json.loads((ota_out / "manifest.json").read_text(encoding="utf-8"))
+        comp_ids = {c["id"] for c in manifest_obj.get("components", [])}
+        self.assertIn("DarwinBoot.efi", comp_ids)
 
         # 4. Create REAL 40 MiB FAT32 mock p17 unixnu_esp.img (>= 65,525 clusters for macOS msdosfs)
         esp_img = work / "unixnu_esp.img"

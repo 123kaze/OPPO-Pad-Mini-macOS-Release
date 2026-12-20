@@ -145,18 +145,15 @@ def build_ota_release(
         ramdisk_path.write_bytes(peu.extract_ramdisk_bytes(img_to_read))
         raw_dir = td_p / "raw"
         raw_dir.mkdir()
-        embedded_toml = peu.extract_from_fat32(ramdisk_path, raw_dir)
+        optional_extract = {"EFI/UniXNU/Drivers/DarwinBoot.efi": "DarwinBoot.efi"} if darwinboot_efi is None else None
+        embedded_toml = peu.extract_from_fat32(ramdisk_path, raw_dir, optional_files=optional_extract)
         kernel_args = peu.parse_xnu_args(embedded_toml)
 
-        # Also extract DarwinBoot.efi from ramdisk if not explicitly passed
+        # Also pick up DarwinBoot.efi extracted from ramdisk if not explicitly passed
         db_src = darwinboot_efi
-        if db_src is None and shutil.which("mcopy"):
+        if db_src is None:
             cand = raw_dir / "DarwinBoot.efi"
-            r = subprocess.run(
-                ["mcopy", "-o", "-i", str(ramdisk_path), "::/EFI/UniXNU/Drivers/DarwinBoot.efi", str(cand)],
-                capture_output=True,
-            )
-            if r.returncode == 0 and cand.is_file():
+            if cand.is_file():
                 db_src = cand
 
         comp_entries = []

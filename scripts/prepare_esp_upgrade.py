@@ -79,13 +79,23 @@ def extract_ramdisk_bytes(boot_img: Path) -> bytes:
         return f.read(ramdisk_size)
 
 
-def extract_from_fat32(ramdisk_path: Path, dst_dir: Path) -> str:
-    """Copy PAYLOAD_FILES into dst_dir and return unixnu.toml text."""
+def extract_from_fat32(
+    ramdisk_path: Path,
+    dst_dir: Path,
+    optional_files: dict[str, str] | None = None,
+) -> str:
+    """Copy PAYLOAD_FILES (and any existing optional_files) into dst_dir and return unixnu.toml text."""
     if shutil.which("mcopy") and shutil.which("mtype"):
         for name in PAYLOAD_FILES:
             subprocess.run(
                 ["mcopy", "-o", "-i", str(ramdisk_path), f"::/EFI/UniXNU/Payloads/{name}", str(dst_dir / name)],
                 check=True,
+            )
+        for fat_rel, dst_name in (optional_files or {}).items():
+            subprocess.run(
+                ["mcopy", "-o", "-i", str(ramdisk_path), f"::/{fat_rel.lstrip('/')}", str(dst_dir / dst_name)],
+                capture_output=True,
+                check=False,
             )
         toml_text = subprocess.check_output(
             ["mtype", "-i", str(ramdisk_path), "::/EFI/UniXNU/unixnu.toml"],
@@ -94,23 +104,43 @@ def extract_from_fat32(ramdisk_path: Path, dst_dir: Path) -> str:
         return toml_text
 
     if shutil.which("hdiutil"):
-        raw = subprocess.check_output(
-            ["hdiutil", "attach", "-readonly", "-nobrowse", "-plist", str(ramdisk_path)]
-        )
-        info = plistlib.loads(raw)
-        mount_point = None
-        for ent in info.get("system-entities", []):
-            if ent.get("mount-point"):
-                mount_point = Path(ent["mount-point"])
-                break
-        if mount_point is None:
-            raise RuntimeError("hdiutil attached ramdisk image without a mount-point")
-        try:
-            for name in PAYLOAD_FILES:
-                shutil.copy2(mount_point / "EFI" / "UniXNU" / "Payloads" / name, dst_dir / name)
-            return (mount_point / "EFI" / "UniXNU" / "unixnu.toml").read_text(encoding="utf-8")
-        finally:
-            subprocess.run(["hdiutil", "detach", "-quiet", str(mount_point)], check=False)
+        with tempfile.TemporaryDirectory(prefix="opd-fat32-mnt-") as mnt:
+            raw = subprocess.check_output(
+                [
+                    "hdiutil",
+                    "attach",
+                    "-readonly",
+                    "-nobrowse",
+                    "-noverify",
+                    "-mountpoint",
+                    mnt,
+                    "-imagekey",
+                    "diskimage-class=CRawDiskImage",
+                    "-plist",
+                    str(ramdisk_path),
+                ]
+            )
+            info = plistlib.loads(raw)
+            dev_entry = None
+            for ent in info.get("system-entities", []):
+                dev = ent.get("dev-entry", "")
+                if dev.startswith("/dev/disk"):
+                    dev_entry = dev
+                    break
+            mount_point = Path(mnt)
+            try:
+                for name in PAYLOAD_FILES:
+                    shutil.copy2(mount_point / "EFI" / "UniXNU" / "Payloads" / name, dst_dir / name)
+                for fat_rel, dst_name in (optional_files or {}).items():
+                    src = mount_point / fat_rel.lstrip("/")
+                    if src.is_file():
+                        shutil.copy2(src, dst_dir / dst_name)
+                return (mount_point / "EFI" / "UniXNU" / "unixnu.toml").read_text(encoding="utf-8")
+            finally:
+                target = dev_entry or str(mount_point)
+                r = subprocess.run(["hdiutil", "detach", "-quiet", target], check=False)
+                if r.returncode != 0:
+                    subprocess.run(["hdiutil", "detach", "-force", "-quiet", target], check=False)
 
     raise RuntimeError(
         "Neither `mtools` (mcopy/mtype) nor macOS `hdiutil` was found. "

@@ -1057,11 +1057,22 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
 # 3. AppleKeyStoreState (NativeKeyStoreEvents + KeyStoreProbe)
 keystore_probe = KITS / 'KeyStoreProbe.cpp'
 compile_cpp(keystore_probe, OUT / 'KeyStoreProbe.o')
-keyevents = ROOT / 'build/apple-key-store-state'
-keyevents_late = keyevents / 'NativeKeyStoreEvents.late.o'
+# Build a private copy of AppleKeyStoreState 309cf58, as for NativeLegacyDisplay.
+# Drop this backport once the OPD2515 pin includes UniXNU/AppleKeyStoreState#4.
+keyevents_original = ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp'
+keyevents_text = keyevents_original.read_text()
+state_check = '(int32_t)args->scalarInput[0] < -3'
+state_cases = keyevents_text.partition('case kSelExtendedDeviceState:')[2].partition('case kSelWrapKey:')[0]
+require(state_cases.count(state_check) == 1 and keyevents_text.count(state_check) == 1,
+        'AppleKeyStoreState query changed: recheck the OPD2515 system keychain backport')
+keyevents_src = BOARD_OUT / 'NativeKeyStoreEvents.cpp'
+write_if_changed(keyevents_src, '#include "Opd2515KeyStoreState.h"\n' + keyevents_text.replace(
+    state_check, 'opd2515_aks::isPerUserStateHandle(args->scalarInput[0])'))
+compile_cpp(keyevents_src, BOARD_OUT / 'NativeKeyStoreEvents.o', ('-I', str(KITS)))
+keyevents_late = BOARD_OUT / 'NativeKeyStoreEvents.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
-     keyevents / 'NativeKeyStoreEvents.o', keyevents_late])
+     BOARD_OUT / 'NativeKeyStoreEvents.o', keyevents_late])
 
 # 26C5035r AppleARMPlatform. The first 272 entries have the same IOService
 # discriminators as the display fixture. Entry 272 is handlePCCUpdate(int,int).
@@ -1984,7 +1995,8 @@ sources = [
     ROOT / 'drivers/GopFramebuffer/NativeScanReturn.h',
     ROOT / 'drivers/GopFramebuffer/NativeSnapshotPin.h',
     ROOT / 'drivers/GopFramebuffer/NativeTimedPresent.h',
-    ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+    keyevents_original,
+    KITS / 'Opd2515KeyStoreState.h',
     ROOT / 'drivers/SoftwareAES/NativeAES.cpp',
     ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
     ram_block_src,

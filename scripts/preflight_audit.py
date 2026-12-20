@@ -777,7 +777,6 @@ def gate_c_host_unit_test(
             ROOT / "board/opd2515/configs/unixnu.toml.template",
             ROOT / "releases/efi/unixnu.toml.template",
             *sorted((ROOT / "board/opd2515/patches/xnu").glob("*.patch")),
-            *sorted((ROOT / "board/opd2515/patches/efisp").glob("*.patch")),
         ]
         for sub in ("xnuprelink", "ramblock", "armsmmu4k"):
             sub_dir = ROOT / "board/opd2515/patches" / sub

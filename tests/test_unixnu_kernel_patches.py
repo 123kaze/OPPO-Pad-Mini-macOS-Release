@@ -187,11 +187,14 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         self.assertIn('UNIXNU_URL="https://github.com/GuangYiDing/UniXNU.git"', setup_text)
         self.assertIn('UNIXNU_BRANCH="opd2515"', setup_text)
         self.assertRegex(setup_text, r'UNIXNU_COMMIT="[0-9a-f]{7,40}"')
+        self.assertIn('GBL_URL="https://github.com/GuangYiDing/gbl_root_canoe.git"', setup_text)
+        self.assertIn('GBL_BRANCH="opd2515"', setup_text)
+        self.assertRegex(setup_text, r'GBL_COMMIT="[0-9a-f]{7,40}"')
         self.assertIn("submodule sync --recursive", setup_text)
         self.assertIn("submodule update --init --recursive", setup_text)
 
         # Migrated patch directories must not linger to avoid dual-source drift.
-        for migrated in ("unixnu", "darwinboot", "xnuprelink", "ramblock", "armsmmu4k", "adrenometal"):
+        for migrated in ("unixnu", "darwinboot", "xnuprelink", "ramblock", "armsmmu4k", "adrenometal", "efisp"):
             self.assertFalse(
                 (PATCHES_DIR / migrated).exists(),
                 f"Stale migrated patch dir still exists: {PATCHES_DIR / migrated}",
@@ -306,17 +309,40 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         self.assertRegex(rel_tmpl, r'(?m)^fallback\s*=\s*"macos-stable"\s*$')
         self.assertRegex(rel_tmpl, r"(?m)^max_failures\s*=\s*2\s*$")
 
-        # 2. efisp patch supports both 0x3d (GBL Fastboot) and 0x3e (one-shot Normal Boot / Android).
-        efisp_patch = (PATCHES_DIR / "efisp" / "0001-sfb-oneshot-gbl-fastboot-0x3d.patch").read_text(encoding="utf-8")
-        for needle in (
-            "ResetReason == 0x3d",
-            "ResetReason == 0x3e",
-            "SfbLaunchNormalBootEntry",
-            "ABL_normal.efi",
-            "SfbLaunchEntry (&Menu.Entry[Match], TRUE, FALSE)",
-            "0x3d,0x3e-74ed59f",
-        ):
-            self.assertIn(needle, efisp_patch, f"efisp patch missing {needle!r}")
+        # 2. gbl_root_canoe fork (opd2515 branch) supports both 0x3d (GBL Fastboot)
+        #    and 0x3e (one-shot Normal Boot / Android) when checked out locally.
+        gbl_dir = next(
+            (
+                cand
+                for cand in (
+                    RELEASE_ROOT / "work" / "gbl_root_canoe",
+                    RELEASE_ROOT.parent / "work" / "gbl_root_canoe",
+                )
+                if (cand / "submodules" / "uefi" / "edk2" / "QcomModulePkg").is_dir()
+            ),
+            None,
+        )
+        if gbl_dir is not None:
+            qcom_pkg = gbl_dir / "submodules" / "uefi" / "edk2" / "QcomModulePkg"
+            gbl_src = "\n".join(
+                (qcom_pkg / rel).read_text(encoding="utf-8")
+                for rel in (
+                    "Application/LinuxLoader/LinuxLoader.c",
+                    "Application/LinuxLoader/SuperFbEntries.c",
+                    "Application/LinuxLoader/SuperFbMenu.h",
+                    "Library/FastbootLib/FastbootCmds.c",
+                    "Library/FastbootLib/FastbootMain.c",
+                )
+            )
+            for needle in (
+                "ResetReason == 0x3d",
+                "ResetReason == 0x3e",
+                "SfbLaunchNormalBootEntry",
+                "ABL_normal.efi",
+                "SfbLaunchEntry (&Menu.Entry[Match], TRUE, FALSE)",
+                "0x3d,0x3e-74ed59f",
+            ):
+                self.assertIn(needle, gbl_src, f"gbl_root_canoe fork missing {needle!r}")
 
         # 3. prepare_esp_upgrade.ensure_ui_scale injects or updates [ui] scale cleanly.
         sys.path.insert(0, str(RELEASE_ROOT / "scripts"))

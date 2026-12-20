@@ -68,6 +68,7 @@ LEGACY_PATCH_DIRS = (
     "board/opd2515/patches/armsmmu4k/",
     "board/opd2515/patches/xnuprelink/",
     "board/opd2515/patches/adrenometal/",
+    "board/opd2515/patches/efisp/",
 )
 
 HIGH_RISK_PATHS = (

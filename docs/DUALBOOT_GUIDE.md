@@ -129,7 +129,7 @@ macOS 27.3:UniXNU.efi
 - **拔线冷开机切换系统**：不插 USB 线，关机状态下**按电源键开机并同时按住「音量上键」约 1 秒**，进入 SuperFb **Boot Menu**，用音量键选择 **`macOS 27.3`** 或 **`Normal Boot`（Android）** 按电源键启动（SuperFb 会自动记住上次选择作为下次直接按电源键的默认系统）。
 - **macOS 原生关机 / 重启 / 0 按键一键切 Android（`0x3e`）与 GBL Fastboot（`0x3d`）**：
   - **重启保持默认系统**：点击左上角苹果菜单 **「重新启动…」/「关机…」**（或 `sysctl -w kern.opd2515_reboot_gbl=3` / 串口 `reboot`），通过 XNU `PE_halt_restart` → PSCI `SYSTEM_RESET/SYSTEM_OFF` 干净重启并继续进入 BDS 默认系统（若已设 macOS 为默认则直接回 macOS）；
-  - **0 按键一键切回原厂 Android（`0x3e`）**：在菜单栏 **`OPDTouchControl.app`** 点击底部 **「重启 / 切系统」**（或 SSH 执行 `sysctl -w kern.opd2515_reboot_gbl=2` / 串口输入 `reboot android`），内核向 PMK8550 `sdam@7148` 写入一次性标志 `0x3e`（`0x7c`）；搭配套用仓库 `board/opd2515/patches/efisp/0001-sfb-oneshot-gbl-fastboot-0x3d.patch` 编译的 `BDS.efi`（`fastboot getvar sfb-oneshot` 返回 `0x3d,0x3e-74ed59f`），引导器清零标志后以 `Temporary=TRUE` 直接一次性启动 `Normal Boot`（`ABL_normal.efi`），**不改写已保存的 macOS 默认项**；
+  - **0 按键一键切回原厂 Android（`0x3e`）**：在菜单栏 **`OPDTouchControl.app`** 点击底部 **「重启 / 切系统」**（或 SSH 执行 `sysctl -w kern.opd2515_reboot_gbl=2` / 串口输入 `reboot android`），内核向 PMK8550 `sdam@7148` 写入一次性标志 `0x3e`（`0x7c`）；搭配由 [GuangYiDing/gbl_root_canoe](https://github.com/GuangYiDing/gbl_root_canoe)（`opd2515` 分支）编译的 `BDS.efi`（`fastboot getvar sfb-oneshot` 返回 `0x3d,0x3e-74ed59f`），引导器清零标志后以 `Temporary=TRUE` 直接一次性启动 `Normal Boot`（`ABL_normal.efi`），**不改写已保存的 macOS 默认项**；
   - **0 按键一键直进 GBL Fastboot（`0x3d`）**：点击 `OPDTouchControl` **「GBL Fastboot」**（或 `sysctl -w kern.opd2515_reboot_gbl=1` / 串口 `reboot gbl`），写入 `0x3d`（`0x7a`）约 7 秒免按键直进 `FASTBOOT MODE`。
 - **双槽 Boot Guard 失败自动回退 `stable`**：
   - `unixnu.toml` `[boot]` 支持 `fallback = "macos-stable"` 与 `max_failures = 2`（已默认写入 `unixnu.toml.template`）；

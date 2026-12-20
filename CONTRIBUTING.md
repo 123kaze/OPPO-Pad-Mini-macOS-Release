@@ -30,9 +30,9 @@
 
 ---
 
-## 三、跨仓库协作约定（6 个独立 Fork）
+## 三、跨仓库协作约定（7 个独立 Fork）
 
-本仓库仅保留 `board/opd2515/patches/xnu/` 与 `board/opd2515/patches/efisp/` 两类补丁目录。以下 6 个仓库均在 `GuangYiDing/*` 下独立维护，统一使用 **`opd2515`** 分支：
+本仓库仅保留 `board/opd2515/patches/xnu/` 补丁目录。以下 7 个仓库均在 `GuangYiDing/*` 下独立维护，统一使用 **`opd2515`** 分支：
 
 - `GuangYiDing/UniXNU`
 - `GuangYiDing/DarwinBoot`
@@ -40,8 +40,9 @@
 - `GuangYiDing/ArmSmmu4K`
 - `GuangYiDing/XnuPrelink`
 - `GuangYiDing/AdrenoMetal`
+- `GuangYiDing/gbl_root_canoe`
 
-**流程**：请勿在本仓库新建 `board/opd2515/patches/{unixnu,darwinboot,ramblock,armsmmu4k,xnuprelink,adrenometal}/` 目录。请直接向对应 Fork 仓的 `opd2515` 分支提 PR，并在本仓库的 PR 描述中附上链接；合入后同步更新 `scripts/setup_build.sh` 中的 `UNIXNU_COMMIT`。
+**流程**：请勿在本仓库新建 `board/opd2515/patches/{unixnu,darwinboot,ramblock,armsmmu4k,xnuprelink,adrenometal,efisp}/` 目录。请直接向对应 Fork 仓的 `opd2515` 分支提 PR，并在本仓库的 PR 描述中附上链接；合入后同步更新 `scripts/setup_build.sh` 中的 `UNIXNU_COMMIT` 或 `GBL_COMMIT`。
 
 ---
 

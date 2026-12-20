@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Bootstrap the gitignored work/UniXNU checkout from the OPD2515 fork.
 #
-# All OPD2515 changes to UniXNU and its 5 modified submodules (DarwinBoot,
-# RamBlock, ArmSmmu4K, XnuPrelink, AdrenoMetal) live directly as commits on
-# the `opd2515` branch under https://github.com/GuangYiDing/.
+# All OPD2515 changes to UniXNU, its 5 modified submodules (DarwinBoot,
+# RamBlock, ArmSmmu4K, XnuPrelink, AdrenoMetal), and gbl_root_canoe (efisp)
+# live directly as commits on the `opd2515` branch under
+# https://github.com/GuangYiDing/.
 #
 # Usage:
 #   bash scripts/setup_build.sh                 # clone/pin UniXNU fork & init submodules
+#   bash scripts/setup_build.sh --with-gbl      # also clone/pin GuangYiDing/gbl_root_canoe fork
 #   bash scripts/setup_build.sh --no-submodules # skip `git submodule update --init`
 set -euo pipefail
 
@@ -16,9 +18,15 @@ UNIXNU_URL="https://github.com/GuangYiDing/UniXNU.git"
 UNIXNU_UPSTREAM_URL="https://github.com/UniXNU/UniXNU.git"
 UNIXNU_BRANCH="opd2515"
 UNIXNU_COMMIT="4af0386"
+GBL_DIR="$ROOT/work/gbl_root_canoe"
+GBL_URL="https://github.com/GuangYiDing/gbl_root_canoe.git"
+GBL_UPSTREAM_URL="https://github.com/SuperTurtleDev/gbl_root_canoe.git"
+GBL_BRANCH="opd2515"
+GBL_COMMIT="121a168"
 RUNTIME_DIR="$UNIXNU_DIR/out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime"
 
 INIT_SUBMODULES=1
+WITH_GBL=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -26,8 +34,9 @@ while [[ $# -gt 0 ]]; do
       echo "Note: --with-adrenometal is now a no-op (AdrenoMetal opd2515 patches are included in the fork submodule)."
       shift
       ;;
+    --with-gbl)      WITH_GBL=1; shift ;;
     --no-submodules) INIT_SUBMODULES=0; shift ;;
-    -h|--help)       sed -n '2,10p' "$0"; exit 0 ;;
+    -h|--help)       sed -n '2,12p' "$0"; exit 0 ;;
     *)               echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -54,6 +63,22 @@ if [[ "$INIT_SUBMODULES" -eq 1 ]]; then
   git -C "$UNIXNU_DIR" submodule update --init --recursive
 else
   echo "==> [2/3] Skipping submodule update (--no-submodules)"
+fi
+
+if [[ "$WITH_GBL" -eq 1 ]]; then
+  if [[ ! -d "$GBL_DIR/.git" && ! -f "$GBL_DIR/.git" ]]; then
+    echo "==> [optional] Cloning gbl_root_canoe fork ($GBL_URL, branch $GBL_BRANCH)..."
+    git clone -b "$GBL_BRANCH" "$GBL_URL" "$GBL_DIR"
+    git -C "$GBL_DIR" checkout "$GBL_COMMIT"
+    git -C "$GBL_DIR" remote add upstream "$GBL_UPSTREAM_URL" 2>/dev/null || true
+  else
+    GBL_HEAD="$(git -C "$GBL_DIR" rev-parse --short HEAD)"
+    echo "==> [optional] Found existing $GBL_DIR (HEAD=$GBL_HEAD, pinned=$GBL_COMMIT)"
+    if [[ "$GBL_HEAD" != "$GBL_COMMIT" ]]; then
+      echo "  Hint: to sync to the pinned OPD2515 commit, run:"
+      echo "    git -C work/gbl_root_canoe fetch origin && git -C work/gbl_root_canoe checkout $GBL_COMMIT"
+    fi
+  fi
 fi
 
 echo "==> [3/3] Staging unixnu.local.toml & NativeAdrenoMetal.primelist..."

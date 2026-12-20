@@ -131,5 +131,5 @@ clang -arch arm64e -O2 tools/tablet/opd-hw-check.c -o out/opd-hw-check
 ## 五、常见问题
 
 - **Xcode 更新后 XNU 增量编译报 SDK 路径错误**：删除 `work/UniXNU/out/opd2515/.../tree/build/xnu/ios-obj` 缓存或重新运行 `(cd work/UniXNU && ./unixnu defconfig)`。
-- **GBL 0 按键重启补丁（可选）**：`board/opd2515/patches/efisp/0001-sfb-oneshot-gbl-fastboot-0x3d.patch` 适用于 `gbl_root_canoe` commit `74ed59f`，用于支持 macOS 串口 `reboot gbl` 一键进 GBL Fastboot。
+- **GBL 0 按键重启 Fork（可选）**：[GuangYiDing/gbl_root_canoe](https://github.com/GuangYiDing/gbl_root_canoe)（`opd2515` 分支，可通过 `bash scripts/setup_build.sh --with-gbl` 检出），基于 `SuperTurtleDev/gbl_root_canoe@74ed59f` 集成 `0x3d` 一键进 GBL Fastboot、`0x3e` 一次性切回原厂 Android 与链式启动 USB 恢复。
 - **许可证说明**：本仓库默认采用 `BSD-2-Clause-Patent`；`board/opd2515/package/qcom_iris/` 下源自 Linux kernel Iris 驱动的 25 个文件采用 `GPL-2.0-only`。详见根目录 `LICENSE`、`NOTICE` 与 `LICENSES/GPL-2.0-only.txt`。

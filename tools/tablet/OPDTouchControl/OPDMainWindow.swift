@@ -35,11 +35,129 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
 }
 
 @available(macOS 26.0, *)
+private struct OPDSidebarListView: View {
+    @ObservedObject var box: OPDMainWindowController.SelectionBox
+
+    var body: some View {
+        List(OPDControlCenterSection.allCases, selection: $box.section) { sec in
+            Label(sec.title, systemImage: sec.symbol)
+                .tag(sec)
+        }
+        .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 230)
+        .listStyle(.sidebar)
+    }
+}
+
+/// Persistent lazy-mounted AppKit container for the 5 Control Center tabs.
+/// Keeps each tab's NSHostingView alive after first visit and switches visibility
+/// via `NSView.isHidden`, eliminating per-click Form(.grouped)/SwiftUI teardown,
+/// DisplayList recreation, and AppKit NSKeyValueDependency accumulation.
+@available(macOS 26.0, *)
+@MainActor
+private final class OPDPersistentTabContainerView: NSView {
+    private let store: TouchControlStore
+    private let kbd: OPDKeyboardController
+    private let telemetry: OPDTelemetryStore
+    private var pages: [OPDControlCenterSection: NSView] = [:]
+    private var activeSection: OPDControlCenterSection?
+
+    init(store: TouchControlStore, kbd: OPDKeyboardController, telemetry: OPDTelemetryStore) {
+        self.store = store
+        self.kbd = kbd
+        self.telemetry = telemetry
+        super.init(frame: .zero)
+        autoresizingMask = [.width, .height]
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        if let active = activeSection, let v = pages[active], v.frame != bounds {
+            v.frame = bounds
+        }
+    }
+
+    func select(_ section: OPDControlCenterSection) {
+        let changed = (activeSection != section)
+        activeSection = section
+        telemetry.setMainWindowOverviewActive(section == .overview)
+
+        let targetView: NSView
+        if let existing = pages[section] {
+            targetView = existing
+        } else {
+            let hosting = makeHostingView(for: section)
+            hosting.sizingOptions = []
+            hosting.translatesAutoresizingMaskIntoConstraints = true
+            hosting.autoresizingMask = [.width, .height]
+            hosting.frame = bounds
+            addSubview(hosting)
+            pages[section] = hosting
+            targetView = hosting
+        }
+
+        if targetView.frame != bounds {
+            targetView.frame = bounds
+        }
+        for (sec, view) in pages {
+            let wantHidden = (sec != section)
+            if view.isHidden != wantHidden {
+                view.isHidden = wantHidden
+            }
+        }
+        if changed {
+            if let win = self.window, win.title != section.title {
+                win.title = section.title
+            }
+            if section == .power {
+                telemetry.refreshRecorderStatus()
+                store.unlockStore.refresh()
+            }
+        }
+    }
+
+    private func makeHostingView(for section: OPDControlCenterSection) -> NSHostingView<AnyView> {
+        switch section {
+        case .overview:
+            return NSHostingView(rootView: AnyView(OPDHardwareMonitorView(telemetry: telemetry)))
+        case .touch:
+            return NSHostingView(rootView: AnyView(OPDTouchSettingsView(store: store, kbd: kbd)))
+        case .keyboard:
+            return NSHostingView(rootView: AnyView(OPDKeyboardSettingsView(store: store, kbd: kbd)))
+        case .display:
+            return NSHostingView(rootView: AnyView(OPDDisplaySensorsSettingsView(store: store, telemetry: telemetry)))
+        case .power:
+            return NSHostingView(rootView: AnyView(OPDPowerSystemSettingsView(store: store, telemetry: telemetry)))
+        }
+    }
+}
+
+@available(macOS 26.0, *)
+private struct OPDPersistentTabDetailView: NSViewRepresentable {
+    let store: TouchControlStore
+    let kbd: OPDKeyboardController
+    let telemetry: OPDTelemetryStore
+    @ObservedObject var box: OPDMainWindowController.SelectionBox
+
+    func makeNSView(context: Context) -> OPDPersistentTabContainerView {
+        let container = OPDPersistentTabContainerView(store: store, kbd: kbd, telemetry: telemetry)
+        container.select(box.section)
+        return container
+    }
+
+    func updateNSView(_ nsView: OPDPersistentTabContainerView, context: Context) {
+        nsView.select(box.section)
+    }
+}
+
+@available(macOS 26.0, *)
 struct OPDMainWindowView: View {
-    @ObservedObject var store: TouchControlStore
-    @ObservedObject var kbd: OPDKeyboardController
-    @ObservedObject var telemetry: OPDTelemetryStore
-    @Binding var selection: OPDControlCenterSection
+    let store: TouchControlStore
+    let kbd: OPDKeyboardController
+    let telemetry: OPDTelemetryStore
+    let box: OPDMainWindowController.SelectionBox
 
     @State private var exportAlertTitle = ""
     @State private var exportAlertMsg = ""
@@ -48,41 +166,13 @@ struct OPDMainWindowView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(OPDControlCenterSection.allCases, selection: $selection) { sec in
-                Label(sec.title, systemImage: sec.symbol)
-                    .tag(sec)
-            }
-            .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 230)
-            .listStyle(.sidebar)
+            OPDSidebarListView(box: box)
         } detail: {
-            Group {
-                switch selection {
-                case .overview:
-                    OPDHardwareMonitorView(telemetry: telemetry)
-                case .touch:
-                    OPDTouchSettingsView(store: store, kbd: kbd)
-                case .keyboard:
-                    OPDKeyboardSettingsView(store: store, kbd: kbd)
-                case .display:
-                    OPDDisplaySensorsSettingsView(store: store, telemetry: telemetry)
-                case .power:
-                    OPDPowerSystemSettingsView(store: store, telemetry: telemetry)
-                }
-            }
-            .navigationTitle(selection.title)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            OPDPersistentTabDetailView(store: store, kbd: kbd, telemetry: telemetry, box: box)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .toolbar {
-            ToolbarItemGroup(placement: .automatic) {
-                if selection == .overview {
-                    Picker("时间窗", selection: $telemetry.historyWindow) {
-                        ForEach(OPDHistoryWindow.allCases) { w in
-                            Text(w.label).tag(w)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 148)
-                }
+            ToolbarItem(id: "opd.export", placement: .automatic) {
                 Menu {
                     Button {
                         showDiagSheet = true
@@ -122,7 +212,7 @@ struct OPDMainWindowView: View {
                 showDiagSheet = true
             }
         }
-        .onChange(of: telemetry.requestExportSheet) { _, want in
+        .onReceive(telemetry.$requestExportSheet) { want in
             if want {
                 telemetry.requestExportSheet = false
                 showDiagSheet = true
@@ -171,6 +261,7 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate {
 
     func show(section: OPDControlCenterSection) {
         selectionBox.section = section
+        telemetry.setMainWindowOverviewActive(section == .overview)
         if section == .power {
             store.unlockStore.refresh()
         }
@@ -178,6 +269,7 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate {
             createWindow()
         }
         guard let win = window else { return }
+        win.title = section.title
         if win.isMiniaturized { win.deminiaturize(nil) }
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -202,15 +294,15 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "OPPO Pad 控制中心"
+        win.title = selectionBox.section.title
         win.titlebarAppearsTransparent = true
         win.toolbarStyle = .unified
         win.isReleasedWhenClosed = false
         win.minSize = NSSize(width: 600, height: 480)
         win.delegate = self
 
-        let wrapper = WrapperView(store: store, kbd: kbd, telemetry: telemetry, box: selectionBox)
-        let host = NSHostingController(rootView: wrapper)
+        let root = OPDMainWindowView(store: store, kbd: kbd, telemetry: telemetry, box: selectionBox)
+        let host = NSHostingController(rootView: root)
         win.contentViewController = host
         win.setFrame(rect, display: false)
         window = win
@@ -226,16 +318,6 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate {
 
     func windowDidDeminiaturize(_ notification: Notification) {
         onVisibilityChanged(true)
-    }
-
-    private struct WrapperView: View {
-        @ObservedObject var store: TouchControlStore
-        @ObservedObject var kbd: OPDKeyboardController
-        @ObservedObject var telemetry: OPDTelemetryStore
-        @ObservedObject var box: SelectionBox
-        var body: some View {
-            OPDMainWindowView(store: store, kbd: kbd, telemetry: telemetry, selection: $box.section)
-        }
     }
 }
 

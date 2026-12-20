@@ -68,7 +68,8 @@ final class OPDTelemetryStore: ObservableObject {
 
     private var popoverVisible = false
     private var mainWindowVisible = false
-    private var currentMode: Int = 0 // 0=off, 1=blackbox(10s), 2=menubar(3s), 3=popover(1s), 4=window(1s+subsys)
+    private var mainWindowOverviewActive = true
+    private var currentMode: Int = 0 // 0=off, 1=blackbox(10s), 2=menubar(3s), 3=popover(1s), 4=window-overview(1s+subsys)
     private var fbPerfOwned = false
     private var fbPerfAppliedMode: Int32 = -1
 
@@ -87,16 +88,23 @@ final class OPDTelemetryStore: ObservableObject {
                 self.reloadHistory()
                 OPDLogRecorder.shared.recordTick(sample: s, bridge: self.bridge, enabled: self.blackBoxEnabled)
                 if s.kernelAvailable {
-                    let changed = (self.alsEnable != s.alsAutoOn) ||
-                                  (self.chargeLimitOn != s.chgLimitOn) ||
-                                  (s.chgLimitPct > 0 && self.chargeLimitPct != Int(s.chgLimitPct)) ||
-                                  (self.hallEnable != s.hallEnable)
-                    self.alsEnable = s.alsAutoOn
-                    self.chargeLimitOn = s.chgLimitOn
-                    if s.chgLimitPct >= 60 && s.chgLimitPct <= 95 {
-                        self.chargeLimitPct = Int(s.chgLimitPct)
+                    var changed = false
+                    if self.alsEnable != s.alsAutoOn {
+                        self.alsEnable = s.alsAutoOn
+                        changed = true
                     }
-                    self.hallEnable = s.hallEnable
+                    if self.chargeLimitOn != s.chgLimitOn {
+                        self.chargeLimitOn = s.chgLimitOn
+                        changed = true
+                    }
+                    if s.chgLimitPct >= 60 && s.chgLimitPct <= 95 && self.chargeLimitPct != Int(s.chgLimitPct) {
+                        self.chargeLimitPct = Int(s.chgLimitPct)
+                        changed = true
+                    }
+                    if self.hallEnable != s.hallEnable {
+                        self.hallEnable = s.hallEnable
+                        changed = true
+                    }
                     if changed {
                         self.onControlSwitchesChanged?()
                     }
@@ -158,13 +166,14 @@ final class OPDTelemetryStore: ObservableObject {
     func setFbPerfDeep(_ deep: Bool) {
         fbPerfDeep = deep
         reconcileFbPerf()
-        if mainWindowVisible || popoverVisible {
-            bridge.sampleNowIncludeSubsystems(mainWindowVisible)
+        let overviewLive = mainWindowVisible && mainWindowOverviewActive
+        if overviewLive || popoverVisible {
+            bridge.sampleNowIncludeSubsystems(overviewLive)
         }
     }
 
     private func reconcileFbPerf() {
-        let shouldRun = mainWindowVisible || popoverVisible
+        let shouldRun = (mainWindowVisible && mainWindowOverviewActive) || popoverVisible
         if shouldRun {
             let desired: Int32 = fbPerfDeep ? 2 : 1
             if !fbPerfOwned {
@@ -198,9 +207,15 @@ final class OPDTelemetryStore: ObservableObject {
         reconcilePolling()
     }
 
+    func setMainWindowOverviewActive(_ active: Bool) {
+        guard mainWindowOverviewActive != active else { return }
+        mainWindowOverviewActive = active
+        reconcilePolling()
+    }
+
     func reconcilePolling() {
         let desired: Int
-        if mainWindowVisible { desired = 4 }
+        if mainWindowVisible && mainWindowOverviewActive { desired = 4 }
         else if popoverVisible { desired = 3 }
         else if showMenuBarMetrics { desired = 2 }
         else if blackBoxEnabled { desired = 1 }

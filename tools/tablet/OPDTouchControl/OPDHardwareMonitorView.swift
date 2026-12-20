@@ -19,6 +19,20 @@ struct OPDHardwareMonitorView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
+                HStack(spacing: 10) {
+                    Text("实时遥测 · \(s.dpuRefreshHz) Hz")
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("时间窗", selection: $telemetry.historyWindow) {
+                        ForEach(OPDHistoryWindow.allCases) { w in
+                            Text(w.label).tag(w)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 148)
+                }
                 if !s.kernelAvailable {
                     kernelUnavailableBanner
                 }

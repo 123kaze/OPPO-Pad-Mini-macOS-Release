@@ -53,6 +53,7 @@ static const char *const kTsensNames[49] = {
     BOOL _hasPrevNet;
 
     double _lastIpsCheckTs;
+    BOOL _ipsScanInFlight;
     NSInteger _cachedNewIps;
     NSInteger _cachedTotalIps;
     NSArray<NSString *> *_cachedNewIpsNames;
@@ -215,10 +216,10 @@ static const char *const kTsensNames[49] = {
     if (outTx) *outTx = txBps;
 }
 
-- (void)refreshIpsCacheIfNeededWithUptimeMs:(uint64_t)uptimeMs force:(BOOL)force {
-    double now = CACurrentMediaTime();
-    if (!force && (now - _lastIpsCheckTs) < 10.0) return;
-    _lastIpsCheckTs = now;
+- (void)scanIpsWithUptimeMs:(uint64_t)uptimeMs
+                   outTotal:(NSInteger *)outTotal
+                     outNew:(NSInteger *)outNew
+                   outNames:(NSArray<NSString *> * _Nonnull * _Nonnull)outNames {
     NSString *userDir = [@"~/Library/Logs/DiagnosticReports" stringByExpandingTildeInPath];
     NSArray<NSString *> *dirs = @[
         @"/Library/Logs/DiagnosticReports",
@@ -228,15 +229,16 @@ static const char *const kTsensNames[49] = {
     NSInteger total = 0, recent = 0;
     NSMutableArray<NSString *> *names = [NSMutableArray array];
     NSMutableSet<NSString *> *seenDirs = [NSMutableSet set];
+    NSFileManager *fm = [NSFileManager defaultManager];
     for (NSString *dir in dirs) {
         if (dir.length == 0 || [seenDirs containsObject:dir]) continue;
         [seenDirs addObject:dir];
-        NSArray<NSString *> *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil];
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dir error:nil];
         for (NSString *fn in items) {
             if (![fn hasSuffix:@".ips"]) continue;
             total++;
             NSString *full = [dir stringByAppendingPathComponent:fn];
-            NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:full error:nil];
+            NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
             NSDate *mtime = attrs[NSFileModificationDate];
             if (mtime && [mtime compare:bootEst] != NSOrderedAscending) {
                 recent++;
@@ -244,9 +246,42 @@ static const char *const kTsensNames[49] = {
             }
         }
     }
-    _cachedTotalIps = total;
-    _cachedNewIps = recent;
-    _cachedNewIpsNames = [names copy];
+    if (outTotal) *outTotal = total;
+    if (outNew) *outNew = recent;
+    *outNames = [names copy];
+}
+
+- (void)refreshIpsCacheIfNeededWithUptimeMs:(uint64_t)uptimeMs force:(BOOL)force {
+    double now = CACurrentMediaTime();
+    if (force) {
+        _lastIpsCheckTs = now;
+        NSInteger total = 0, recent = 0;
+        NSArray<NSString *> *names = @[];
+        [self scanIpsWithUptimeMs:uptimeMs outTotal:&total outNew:&recent outNames:&names];
+        _cachedTotalIps = total;
+        _cachedNewIps = recent;
+        _cachedNewIpsNames = names;
+        return;
+    }
+    if (_ipsScanInFlight || (now - _lastIpsCheckTs) < 10.0) return;
+    _lastIpsCheckTs = now;
+    _ipsScanInFlight = YES;
+    __weak __typeof__(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        __strong __typeof__(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        NSInteger total = 0, recent = 0;
+        NSArray<NSString *> *names = @[];
+        [strongSelf scanIpsWithUptimeMs:uptimeMs outTotal:&total outNew:&recent outNames:&names];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong __typeof__(self) s = weakSelf;
+            if (!s) return;
+            s->_cachedTotalIps = total;
+            s->_cachedNewIps = recent;
+            s->_cachedNewIpsNames = names;
+            s->_ipsScanInFlight = NO;
+        });
+    });
 }
 
 - (void)sampleNowIncludeSubsystems:(BOOL)includeSubsystems {

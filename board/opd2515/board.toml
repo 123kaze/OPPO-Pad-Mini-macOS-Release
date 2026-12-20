@@ -104,6 +104,62 @@ timeout = 3
 text_fixups = [
   "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
   "appstoreagent,6d3388,412a009021801f91,c12a009021803391",
+  # CoreUI CUICreateDisplayShapeAndComputeCornerRadius (26C5035r):
+  # Suppress part=9 (Dynamic Island) on Eraserhead_1986 so only the 4 continuous rounded corners
+  # are published, avoiding SLCADisplay safe_aperture_rect letterboxing and touch scaling.
+  "dyld_shared_cache_arm64e.03,6fcd28c,3f270071,3f230071",
+  "dyld_shared_cache_arm64e.03,6fcd7b4,400900b4,4a000014",
+  # SkyLight WS::Displays::Display::evaluate_display_parts (26C5035r):
+  # 1. Replace `r_mm * (affine.a + affine.c)` with rotation-invariant `r_mm * 2.25 * sqrt(affine.a * affine.d)`
+  #    across TR/TL/BL/BR so all 4 corners report OPD2515's physical 117 px radius (58.7 pt @ 2x) identically
+  #    in 0/90/180/270 deg and across HiDPI scales, while keeping external rectangular displays (r_mm=0) at 0.
+  # 2. Compute orientation-aware, HiDPI-proportional Menu Bar height on rounded-corner displays
+  #    (+0x246c614..+0x246c637) from Display.tl_corner_radius (58.71 pt @ 2x, 0.0 on flat/external
+  #    monitors -> falls through to macOS default 30 pt):
+  #    - Portrait  (w <= h, top camera punch-hole): `floor(r * 17/16)` = 62 pt (124 px @ 2x, 124 pt @ 1x),
+  #      horizontally centering menu bar glyphs directly on the camera hole.
+  #    - Landscape (w >  h, no top camera hole): `floor(r * 11/16)` = 40 pt (80 px @ 2x), sleek height
+  #      just above macOS default 30 pt.
+  "dyld_shared_cache_arm64e.01,246c398,01e4006f0820601ea0000054614e40fd,614e40fd625a40fd2108621e21c0611e",
+  "dyld_shared_cache_arm64e.01,246c3a8,625640fd0208621e2108401f,0250601e0008621e2108601e",
+  "dyld_shared_cache_arm64e.01,246c40c,01e4006f0820601ea0000054614e40fd,614e40fd625a40fd2108621e21c0611e",
+  "dyld_shared_cache_arm64e.01,246c41c,625640fd0208621e2108401f,0250601e0008621e2108601e",
+  "dyld_shared_cache_arm64e.01,246c480,01e4006f0820601ea0000054614e40fd,614e40fd625a40fd2108621e21c0611e",
+  "dyld_shared_cache_arm64e.01,246c490,625640fd0208621e2108401f,0250601e0008621e2108601e",
+  "dyld_shared_cache_arm64e.01,246c4f4,01e4006f0820601ea0000054614e40fd,614e40fd625a40fd2108621e21c0611e",
+  "dyld_shared_cache_arm64e.01,246c504,625640fd0208621e2108401f,0250601e0008621e2108601e",
+  "dyld_shared_cache_arm64e.01,246c614,e00313aa2efeff9720010034603640fd,60ca40fd0820601e2d010054610a546d",
+  "dyld_shared_cache_arm64e.01,246c624,613e40fd481f00b002c145fd2108621e,2020621e01d06c1e02306e1e21cc621e",
+  "dyld_shared_cache_arm64e.01,246c634,0004421f,0008611e",
+  # SkyLight ATLM cursor corner restriction (26C5035r):
+  # 1. get_simplified_corner_path (+0x24c06e4..+0x24c0773, 9 chunks): build each of the 4 corner
+  #    exclusion polygons from its exact CoreUI corner endpoints (pts[0], pts[1], pts[9]) scaled to
+  #    rotation-invariant L = sqrt(2 * len1 * len2) (68.24 pt = 136.5 px @ 2x; quadratic Bezier midpoint
+  #    depth = 34.12 px vs R=117 px physical glass depth 34.27 px, error 0.15 px across all 4 rotations).
+  # 2. WSCursorRestriction (+0x24c0af8): commit the projected corner point back into *cursor_pt
+  #    (`tbnz w0, #0, #44` -> `tbnz w0, #0, #36`) so the cursor physically slides along all 4 rounded
+  #    corners instead of traveling into the invisible corner glass outside the OLED active area.
+  "dyld_shared_cache_arm64e.01,24c06e4,9f060071ac02005434050035e81b40f9,e81b40f9081540f90001c03d0088614e",
+  "dyld_shared_cache_arm64e.01,24c06f4,081540f90005406de00313aa010080d2,0105c03d0225c03d21d4e04e42d4e04e",
+  "dyld_shared_cache_arm64e.01,24c0704,83f95e95e81b40f9081540f90911168b,23f8e04e44f8e04e63d8707e84d8707e",
+  "dyld_shared_cache_arm64e.01,24c0714,2005406de802639e2138681ee00313aa,6508641ea528651ea5c0611ea318631e",
+  "dyld_shared_cache_arm64e.01,24c0724,010080d22af95e95e81b40f9081540f9,a418641e051ca04e061ca04e2510c34f",
+  "dyld_shared_cache_arm64e.01,24c0734,0005406d4b0000149f0a007141060054,4610c44fe51b00ad0840601e0104185e",
+  "dyld_shared_cache_arm64e.01,24c0744,e81b40f9081540f90005406de00313aa,2940601ee00313aa010080d270f95e95",
+  "dyld_shared_cache_arm64e.01,24c0754,010080d26ef95e95e81b40f9081540f9,e007406de00313aa010080d21cf95e95",
+  "dyld_shared_cache_arm64e.01,24c0764,0911168b2005406de00313aa010080d2,0041601e2141601ee20f416d40000014",
+  "dyld_shared_cache_arm64e.01,24c0af8,60010037,20010037",
+  # MenuBarAgent (arm64e fat slice 0) & AppKit NSMenuBarRepresentation (26C5035r):
+  # Raise outer leading/trailing Menu Bar margins and fit bounds from +/-20.0 pt to +/-31.0 pt
+  # (62 px @ 2x), giving generous symmetrical corner clearance (~24 px from the 117 px bezel arc)
+  # at sleek 40 pt landscape height while keeping hit-testing aligned.
+  "MenuBarAgent,436410,0290761e,02f0771e",
+  "MenuBarAgent,447874,0090661e,00f0671e",
+  "MenuBarAgent,44802c,0090661e,00f0671e",
+  "MenuBarAgent,448604,0090761e,00f0771e",
+  "MenuBarAgent,448e74,0190661e,01f0671e",
+  "MenuBarAgent,448e9c,0290761e,02f0771e",
+  "dyld_shared_cache_arm64e.03,263f27c,0090661e,00f0671e",
 ]
 # Stage 3: ~10.32 GiB RAM, 8-core SMP, GopFramebuffer (CPU scanout), AppleKeyStoreState, SoftwareAES,
 # owner-verified RO UFS root windows (wr=0), 2 GiB volatile sparse Data RAM disk, apfs_boot_util shim,
@@ -239,13 +295,16 @@ opd2515-efi-map = "0000000000000000000000000000000000000000000000000000000000000
 "artwork-display-gamut" = "sRGB"
 
 [adt.product.u32]
-# OPD2515's BOE XN254 panel has no camera notch/housing cutout or MacBook Pro rounded bezel.
-# CoreUI CUICreateDisplayShapeAndComputeCornerRadius reads ArtworkDeviceSubType -> "Eraserhead_<subtype>";
-# 0 leaves SLCADisplay safe_aperture_rect empty so rot=90/180/270 stay full-frame 1680x2520 without
-# implicit safe-aperture letterboxing (r1=(38,101,1604,2406)) or 1.047x touch scaling.
-"artwork-device-subtype" = 0
+# OPD2515's BOE XN254 panel has 4 symmetric physical rounded corners (117 px / 8.64 mm radius)
+# and no camera notch/island avoidance requirement.
+# CoreUI CUICreateDisplayShapeAndComputeCornerRadius reads ArtworkDeviceSubType -> "Eraserhead_1986"
+# (4 symmetric rounded corners); paired with the CoreUI part=9 suppression and SkyLight 2.25x
+# geometric-mean radius fixups above, SLCADisplay keeps full-frame 1680x2520 / 2520x1680 direct
+# scanout (zero safe_aperture_rect letterboxing or 1.047x touch scaling) while reporting OPD2515's
+# true 117 px corner radius identically across all 4 rotations and HiDPI scales.
+"artwork-device-subtype" = 1986
 "partially-occluded-display" = 0
-"has-round-cornered-mac-display" = 0
+"has-round-cornered-mac-display" = 1
 "builtin-battery" = 1
 
 [adt.root.string]

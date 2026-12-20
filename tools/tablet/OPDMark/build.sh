@@ -88,6 +88,7 @@ if [ "$RUN_BUILD" -eq 1 ]; then
     rm -f "$AIR_FILE" "$METALLIB"
   fi
   cp "$SCRIPT_DIR/Resources/web_bench.html" "$APP/Contents/Resources/web_bench.html"
+  cp "$SCRIPT_DIR/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
   cp "$SCRIPT_DIR/Info.plist" "$APP/Contents/Info.plist"
 
   echo "==> [2/4] Compiling OPDMark SwiftUI + CLI binary..."

@@ -8,6 +8,8 @@
     <string>OPDMark</string>
     <key>CFBundleExecutable</key>
     <string>OPDMark</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>org.unixnu.OPDMark</string>
     <key>CFBundleInfoDictionaryVersion</key>

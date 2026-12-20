@@ -125,6 +125,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <string>zh_CN</string>
     <key>CFBundleExecutable</key>
     <string>OPDInputMethod</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>org.unixnu.inputmethod.OPDRime</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -203,6 +205,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+cp "$SCRIPT_DIR/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
 echo "    Generating monochrome template menu bar icon (OPDPinyin.tiff + OPDPinyin@2x.pdf)..."
 swift - "$APP/Contents/Resources/OPDPinyin.tiff" "$APP/Contents/Resources/OPDPinyin@2x.pdf" <<'SWIFT'

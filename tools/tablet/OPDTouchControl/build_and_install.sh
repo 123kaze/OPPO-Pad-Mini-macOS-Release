@@ -78,6 +78,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <string>zh_CN</string>
     <key>CFBundleExecutable</key>
     <string>OPDTouchControl</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>org.unixnu.OPDTouchControl</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -103,6 +105,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+cp "$SCRIPT_DIR/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
 echo "==> [3/5] Compiling Control Center ControlWidget extension (.appex) + swiftconstvalues..."
 cat > "$OUT_DIR/protocols.json" <<'JSON'

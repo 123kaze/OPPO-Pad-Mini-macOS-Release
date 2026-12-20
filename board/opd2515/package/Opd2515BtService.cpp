@@ -14,6 +14,7 @@
 extern "C" {
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void opd2515_bt_publish_service(const uint8_t mac[6], uint32_t speed);
+void opd2515_bt_default_mac(uint8_t out[6]);
 }
 
 namespace {
@@ -28,6 +29,33 @@ void putBytes(OSDictionary *d, const char *key, const void *bytes, unsigned int 
 }
 
 } // namespace
+
+extern "C" void opd2515_bt_default_mac(uint8_t out[6]) {
+    if (!out) return;
+    static const uint8_t kFallback[6] = { 0x02u, 0x25u, 0x15u, 0x07u, 0x75u, 0x01u };
+    memcpy(out, kFallback, 6u);
+    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+    OSData *id = chosen ? OSDynamicCast(OSData, chosen->getProperty("unique-chip-id")) : nullptr;
+    if (id && id->getLength() >= 8u) {
+        const uint8_t *b = static_cast<const uint8_t *>(id->getBytesNoCopy());
+        uint64_t ecid = 0;
+        memcpy(&ecid, b, 8u);
+        if (ecid != 0ULL) {
+            // SplitMix64 domain-separated mix of per-tablet ECID -> unique locally-administered unicast BD_ADDR.
+            uint64_t h = ecid ^ 0x42544D4143303031ULL;
+            h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
+            h = h ^ (h >> 31);
+            out[0] = (uint8_t)((h & 0xFEu) | 0x02u);
+            out[1] = (uint8_t)((h >> 8) & 0xFFu);
+            out[2] = (uint8_t)((h >> 16) & 0xFFu);
+            out[3] = (uint8_t)((h >> 24) & 0xFFu);
+            out[4] = (uint8_t)((h >> 32) & 0xFFu);
+            out[5] = (uint8_t)((h >> 40) & 0xFFu);
+        }
+    }
+    if (chosen) chosen->release();
+}
 
 extern "C" void opd2515_bt_publish_service(const uint8_t mac[6], uint32_t speed) {
     if (gBtService || !mac) return;

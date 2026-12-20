@@ -1,0 +1,40 @@
+Fall back to PE_builtin_boot_args in PE_parse_boot_argn/PE_parse_boot_arg_str.
+
+Matches UniXNU's kperf-static-if-builtin-args.patch (which defines weak empty
+PE_builtin_boot_args in osfmk/kern/static_if_common.c) and UniXNU-sheng's
+built-in macOS boot-args policy: explicit arguments on the loader command line
+always win; absent arguments fall back to the board's PE_builtin_boot_args so
+the loader command line stays well within the 1023-byte BOOT_LINE_LENGTH limit.
+
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index 1111111..2222222 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -188,13 +188,16 @@ gotit:
+ 	return arg_found;
+ }
+ 
++extern char PE_builtin_boot_args[];
++
+ boolean_t
+ PE_parse_boot_argn(
+ 	const char      *arg_string,
+ 	void            *arg_ptr,
+ 	int                     max_len)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE);
++	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE) ||
++	       PE_parse_boot_argn_internal(PE_builtin_boot_args, arg_string, arg_ptr, max_len, FALSE);
+ }
+ 
+ boolean_t
+@@ -214,7 +217,8 @@ PE_parse_boot_arg_str(
+ 	char            *arg_ptr,
+ 	int                     strlen)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE);
++	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE) ||
++	       PE_parse_boot_argn_internal(PE_builtin_boot_args, arg_string, arg_ptr, strlen, TRUE);
+ }
+ 
+ #if defined(CONFIG_XNUPOST)

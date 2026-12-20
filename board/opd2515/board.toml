@@ -96,9 +96,15 @@ dram_size = "0x80000000"
 panic_screen = false
 tools = true
 timeout = 3
-# WindowServer presents 8-bit BGRA so GopFramebuffer CPU presenter can scan out directly
-# (26C5035r dyld_shared_cache_arm64e.03 offset 0x5de1134: tbnz w8, #0 -> nop).
-text_fixups = ["dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5"]
+# Signed-text fixups applied when each page passes code-signing validation:
+# 1. WindowServer presents 8-bit BGRA so GopFramebuffer CPU presenter can scan out directly
+#    (26C5035r dyld_shared_cache_arm64e.03 offset 0x5de1134: tbnz w8, #0 -> nop).
+# 2. appstoreagent MacLaunchServicesCatalog (26C5035r +0x6d3388): scan @"/System/Volumes/Data"
+#    so Mac App Store recognizes installed apps across separate System/Data APFS containers.
+text_fixups = [
+  "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
+  "appstoreagent,6d3388,412a009021801f91,c12a009021803391",
+]
 # Stage 3: ~10.32 GiB RAM, 8-core SMP, GopFramebuffer (CPU scanout), AppleKeyStoreState, SoftwareAES,
 # owner-verified RO UFS root windows (wr=0), 2 GiB volatile sparse Data RAM disk, apfs_boot_util shim,
 # and live USB-C CDC-ACM console.
@@ -156,7 +162,9 @@ kernel_args = [
   "buttons=1",
   "tu-cb=0",
   "rproc=3",
-  "vmm-hide=bluetoothd,BlueTool,sharingd,rapportd,wifip2pd",
+  # Note: vmm-hide (including Apple ID / FairPlay / APNs / IDS / BT / AirDrop / AirPlay daemons)
+  # lives in PE_builtin_boot_args (KeyStoreProbe.cpp) so kernel_args stays well under 1023 B;
+  # passing an explicit vmm-hide=... on the command line overrides it.
   "awdl=1",
   "bt=1",
   "opd-stage7=2",

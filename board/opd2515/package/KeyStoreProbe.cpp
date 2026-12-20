@@ -15,6 +15,17 @@ extern "C" void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_Nati
 extern "C" IOService *native_keyevents_allocate(void);
 
 extern "C" {
+// Board built-in kernel boot arguments (fallback behind explicit loader CommandLine via
+// 0035-opd2515-builtin-boot-args.patch and kperf-static-if-builtin-args.patch).
+// Keeps the loader command line well under 1023 bytes while letting Apple ID, FairPlay/Anisette,
+// APNs, IDS/iMessage, Bluetooth, AirDrop, Continuity, and AirPlay daemons read kern.hv_vmm_present
+// as 0 (AMFI/WindowServer keep /defaults/vmm-present = 1). Explicit `vmm-hide=...` on the command
+// line overrides this list.
+char PE_builtin_boot_args[] =
+    "vmm-hide=bluetoothd,BlueTool,sharingd,rapportd,wifip2pd,"
+    "adid,fairplayd,fairplaydeviceidentityd,akd,apsd,identityservicesd,imagent,"
+    "corebrightnessd,AirPlayXPCHelper,AirPlayUIAgent,ControlCenter";
+
 volatile uint32_t native_keyevents_stage;
 volatile uint32_t native_keyevents_refused_opens;
 volatile int native_keyevents_status = -1;

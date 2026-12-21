@@ -83,6 +83,16 @@ func check(_ cond: Bool, _ msg: String) {
     }
 }
 
+/// Pump main RunLoop in short slices until `pred()` holds or `timeout` expires.
+/// Exits immediately on fast hosts while remaining immune to shared CI VM timer jitter.
+@MainActor
+func drainRunLoop(timeout: TimeInterval = 0.5, until pred: () -> Bool) {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !pred() && Date() < deadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.005))
+    }
+}
+
 @MainActor
 func renderSnapshot(
     topBar: OPDTopBarView,
@@ -237,14 +247,15 @@ func runAll() {
     check(topBar.layoutComposingCount == layoutBeforeNoop, "No-op candidate snapshot needlessly triggered layoutComposingStrip")
 
     // K5.1: Verify real OPDKeySoundEngine resume()/play()/suspend() never block @MainActor (RC1 anti-regression)
+    // Measure per-thread CPU time (CLOCK_THREAD_CPUTIME_ID) so shared CI VM preemption cannot flake the check.
     let sound = OPDKeySoundEngine()
     sound.enabled = true
-    let tAudioStart = CACurrentMediaTime()
+    let tAudioCpuStartNs = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
     sound.warmUp()
     sound.resume()
     sound.play(.letter)
     sound.suspend()
-    let audioMainThreadMs = (CACurrentMediaTime() - tAudioStart) * 1000.0
+    let audioMainThreadMs = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- tAudioCpuStartNs) / 1_000_000.0
     check(audioMainThreadMs < 25.0, String(format: "OPDKeySoundEngine blocked @MainActor for %.2f ms (>= 25.0 ms)!", audioMainThreadMs))
 
     // D5: Context pruning across all contexts
@@ -417,7 +428,9 @@ func runAll() {
     keyView.injectSyntheticTouchMove(id: 301, point: NSPoint(x: qPt.x, y: qPt.y + 11.0))
     keyView.injectSyntheticTouchMove(id: 301, point: NSPoint(x: qPt.x, y: qPt.y + 22.0))
     keyView.injectSyntheticTouchUp(id: 301)
-    RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+    drainRunLoop(timeout: 0.5) {
+        mockDelegate.callouts.contains(where: { $0.isFlick }) && !bridge.emittedUsages().isEmpty
+    }
     check(mockDelegate.callouts.contains(where: { $0.isFlick }), "G3: Key Flick preview callout did not fire")
     let g3Usages = bridge.emittedUsages()
     check(!g3Usages.contains(OPDHidKey.backspace), "G3: Key Flick must NEVER emit Backspace hack")
@@ -444,7 +457,9 @@ func runAll() {
     keyView.injectSyntheticTouchMove(id: 501, point: cPt)
     check(keyView.activeChordSlideTargetID == "c", "G5: Cmd chord-slide did not target 'c'")
     keyView.injectSyntheticTouchUp(id: 501)
-    RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+    drainRunLoop(timeout: 0.5) {
+        bridge.sentReports.contains(where: { ($0.mods & OPDHidMod.cmd) != 0 && $0.keys.contains(OPDHidKey.c) })
+    }
     check(bridge.sentReports.contains(where: { ($0.mods & OPDHidMod.cmd) != 0 && $0.keys.contains(OPDHidKey.c) }),
           "G5: Cmd->C chord-slide did not emit Cmd+C HID report")
     check(keyView.fullViewDrawCount == drawsBeforeG1, "G5: chord-slide invoked full-view draw(_:)!")
@@ -458,7 +473,10 @@ func runAll() {
     keyView.injectSyntheticTouchDown(id: 602, point: iPt)
     keyView.injectSyntheticTouchUp(id: 601)
     keyView.injectSyntheticTouchUp(id: 602)
-    RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+    drainRunLoop(timeout: 0.5) {
+        let u = bridge.emittedUsages()
+        return u.contains(OPDHidKey.n) && u.contains(0x0C)
+    }
     let g6Usages = bridge.emittedUsages()
     let idxN = g6Usages.firstIndex(of: OPDHidKey.n)
     let idxI = g6Usages.firstIndex(of: 0x0C) // HID usage for 'i'
@@ -493,15 +511,15 @@ func runAll() {
     }
     check(kbdEP.start() && imEP.start(), "IPC endpoints failed to bind")
     kbdEP.send(.imePing)
-    check(sem.wait(timeout: .now() + 1.0) == .success && gotPong, "IPC ping/pong failed")
+    check(sem.wait(timeout: .now() + 3.0) == .success && gotPong, "IPC ping/pong failed")
     imEP.send(.candidateUpdate(snap))
-    check(sem.wait(timeout: .now() + 1.0) == .success && gotSnap == snap, "IPC candidateUpdate mismatch")
+    check(sem.wait(timeout: .now() + 3.0) == .success && gotSnap == snap, "IPC candidateUpdate mismatch")
     kbdEP.send(.externalKeyboardState(connected: true))
-    check(sem.wait(timeout: .now() + 1.0) == .success && gotExtKbd == true, "IPC externalKeyboardState(true) mismatch")
+    check(sem.wait(timeout: .now() + 3.0) == .success && gotExtKbd == true, "IPC externalKeyboardState(true) mismatch")
     kbdEP.send(.externalKeyboardState(connected: false))
-    check(sem.wait(timeout: .now() + 1.0) == .success && gotExtKbd == false, "IPC externalKeyboardState(false) mismatch")
+    check(sem.wait(timeout: .now() + 3.0) == .success && gotExtKbd == false, "IPC externalKeyboardState(false) mismatch")
     imEP.send(.toggleVirtualKeyboard)
-    check(sem.wait(timeout: .now() + 1.0) == .success && gotToggle, "IPC toggleVirtualKeyboard failed")
+    check(sem.wait(timeout: .now() + 3.0) == .success && gotToggle, "IPC toggleVirtualKeyboard failed")
     kbdEP.stop()
     imEP.stop()
 

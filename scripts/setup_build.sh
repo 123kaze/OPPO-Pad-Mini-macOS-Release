@@ -119,8 +119,8 @@ cat <<'EOF'
 Setup complete! Next steps (see docs/BUILD_FROM_SOURCE.md for full details):
   1. Extract build-time proprietary firmware from YOUR OWN rooted OPD2515:
        bash scripts/extract_vendor_fw.sh --for-build
-  2. Fetch pinned upstream sources (XNU, EDK2, corecrypto, etc.) and configure:
-       (cd work/UniXNU && ./unixnu fetch && ./unixnu defconfig)
+  2. Configure defconfig and fetch pinned upstream sources (XNU, EDK2, corecrypto, etc.):
+       (cd work/UniXNU && ./unixnu defconfig opd2515_macos_defconfig && ./unixnu fetch)
   3. Stage runtime payloads (gpu-addon, owner-trust-gpu, data-306g.dbr) into:
        work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime/
   4. Build, pack, and audit the memory-only boot image:

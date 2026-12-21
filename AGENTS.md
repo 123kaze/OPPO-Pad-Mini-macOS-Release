@@ -37,7 +37,7 @@
    - **构建并校验 `16.395 GiB` 根盘（纯宿主机操作，0 写盘）**：运行 `python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img`（自动缓存解密后的 `OS` DMG 至 `.shngroot-cache/26C5035r/`），必须看到 6 项 `kernel.macho.vroot` SHA-256 全部通过；
    - **缩小 `userdata` / 建 `p16` / 写入 `SHNGROOT`**：任何涉及改写 GPT 或写入 `unixnu` 分区的操作，必须先完成 `backup-gpt-orig/` 主备 GPT 备份并向用户展示精确 LBA 与命令，**征得用户明确书面同意后**再执行；
    - **提取本机固件（纯只读）**：在原厂 Android Root ADB 下运行 `bash scripts/extract_vendor_fw.sh --for-build` 生成 `inputs/`（5 个构建期固件）与 `vendor-fw-out/{vpu40_1v.mbn,sensors_registry.bin}`（2 个运行期固件）；
-   - **本地构建启动镜像**：依次运行 `bash scripts/setup_build.sh` → `(cd work/UniXNU && ./unixnu fetch && ./unixnu defconfig)` → `python3 scripts/prepare_runtime_inputs.py build-data-seed --gib <306|128|96>` → `python3 scripts/prepare_runtime_inputs.py build-gpu-and-trust --build-plugin` → `python3 scripts/prepare_runtime_inputs.py check` → `bash scripts/build_and_audit.sh` 生成 `out/opd2515-stage6b.img`；
+   - **本地构建启动镜像**：依次运行 `bash scripts/setup_build.sh` → `(cd work/UniXNU && ./unixnu defconfig opd2515_macos_defconfig && ./unixnu fetch)` → `python3 scripts/prepare_runtime_inputs.py build-data-seed --gib <306|128|96>` → `python3 scripts/prepare_runtime_inputs.py build-gpu-and-trust --build-plugin` → `python3 scripts/prepare_runtime_inputs.py check` → `bash scripts/build_and_audit.sh` 生成 `out/opd2515-stage6b.img`；
    - **首次初始化持久化 `SHNGDATA`**：设备进入 GBL Fastboot 后，确认用户知晓将初始化 `p16` 中段 Data 卷，再执行**仅此一次** `bash scripts/boot_macos.sh --init-data`；进入桌面后部署外置固件到 `/Users/macos/Library/Firmware/` 以及开源随行套件（`OPDTouchControl.app`、`OPDCamera-kit`、`OPDUnlock`、`opd-colorspace`）。
 
 ### 模式 A：已完成装机后的日常零写盘纯内存启动（零风险）

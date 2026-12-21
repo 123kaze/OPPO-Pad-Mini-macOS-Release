@@ -88,14 +88,14 @@ bash scripts/extract_vendor_fw.sh --for-build
 - `inputs/wifi-bdf/{bdwlan.elf,regdb.bin}`
 - `vendor-fw-out/{vpu40_1v.mbn,sensors_registry.bin}`
 
-### 第 3 步：拉取锁定上游源码并生成内核配置
+### 第 3 步：生成内核配置并拉取锁定上游源码
 
 ```bash
 # 确保 python3 >= 3.11 且 llvm 在 PATH 中
-(cd work/UniXNU && ./unixnu fetch && ./unixnu defconfig)
+(cd work/UniXNU && ./unixnu defconfig opd2515_macos_defconfig && ./unixnu fetch)
 ```
 
-> 每次更新 `board/opd2515/configs/opd2515_macos_defconfig` 或 `board/opd2515/board.toml` 后，都需要重跑一次 `./unixnu defconfig`。
+> 每次更新 `board/opd2515/configs/opd2515_macos_defconfig` 或 `board/opd2515/board.toml` 后，都需要重跑一次 `./unixnu defconfig opd2515_macos_defconfig`。
 
 ### 第 4 步：准备 `runtime/` 3 个负载文件（按用户类型二选一）
 
@@ -254,6 +254,6 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
 ## 六、常见问题与许可证说明
 
 - **`./unixnu` 报 `ModuleNotFoundError: No module named 'tomllib'`**：当前 `python3` 是 macOS 自带的 3.9，请安装并前置 Homebrew Python 3.12（`export PATH="/opt/homebrew/opt/python@3.12/bin:$PATH"`）。
-- **Xcode 更新后 XNU 增量编译报 SDK 路径错误**：删除 `work/UniXNU/out/opd2515/.../tree/build/xnu/ios-obj` 缓存或重新运行 `(cd work/UniXNU && ./unixnu defconfig)`。
+- **Xcode 更新后 XNU 增量编译报 SDK 路径错误**：删除 `work/UniXNU/out/opd2515/.../tree/build/xnu/ios-obj` 缓存或重新运行 `(cd work/UniXNU && ./unixnu defconfig opd2515_macos_defconfig)`。
 - **GBL 0 按键重启 Fork（可选）**：[GuangYiDing/gbl_root_canoe](https://github.com/GuangYiDing/gbl_root_canoe)（`opd2515` 分支，可通过 `bash scripts/setup_build.sh --with-gbl` 检出），基于 `SuperTurtleDev/gbl_root_canoe@74ed59f` 集成 `0x3d` 一键进 GBL Fastboot、`0x3e` 一次性切回原厂 Android 与链式启动 USB 恢复。
 - **许可证与禁止再分发组合内核说明**：本仓库默认采用 `BSD-2-Clause-Patent`；`board/opd2515/package/qcom_iris/` 下源自 `UniXNU/QcomIris` / Linux kernel Iris 驱动的 25 个文件采用 `GPL-2.0-only`。由于本地构建生成的 `kernel.macho` / `boot.img` 同时包含用户本地提取的私有固件、Apple `26C5035r` 闭源 kext 与 `GPL-2.0-only` 组件，**本地构建产物仅供个人在自有设备上使用，严禁公开再分发**。详见根目录 [`LICENSE`](../LICENSE)、[`NOTICE`](../NOTICE)、[`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) 与 [`LICENSES/`](../LICENSES/)。

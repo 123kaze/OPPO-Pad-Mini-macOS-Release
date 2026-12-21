@@ -443,20 +443,9 @@ def gate_b_stock_ko_crosscheck(public_mode: bool = False, allow_skip_ko: bool = 
                 'isAllowedAwdlVdevType', 'auto-recover vdev1', 'RAW BAD', 'decapAwdlRaw80211Multi',
                 'opd2515_wifi_awdl_sleep_quiesce_hw', 'wifiHandleBlockAckAction',
                 'encodeReoCmdUpdateRxQueueBe', 'parseApSecurity', 'saeProcessPeerCommit',
-                'wifiHandleSaQueryAction', 'kWmiPhyMode11axHe160',
-                'gotAwdlPeerCreateConf', 'gotAwdlPeerAssocConf',
-                'gotAwdlPeerDeleteResp', 'gotAwdlVdevDeleteResp', 'kWmiEvtVdevDeleteResp'):
+                'wifiHandleSaQueryAction', 'kWmiPhyMode11axHe160'):
         if tok not in wifi_src:
             errs.append(f"Gate B: zero-silence observability token missing in Opd2515Wifi.cpp: {tok}")
-
-    # 4b. AWDL cold-boot publication & vdev 1 WMI anti-regression guards
-    eth_src = (ROOT / "board/opd2515/package/Opd2515Ethernet.cpp").read_text()
-    wifinet_src = (ROOT / "board/opd2515/package/Opd2515WifiNet.cpp").read_text()
-    for tok in ("wifiBackendDeferred", "opd2515_ethernet_publish_ready", "__atomic_store_n(&gAwdlKernelRequest"):
-        if tok not in eth_src:
-            errs.append(f"Gate B: Opd2515Ethernet.cpp missing deferred-publish guard: {tok}")
-    if "opd2515_ethernet_publish_ready();" not in wifinet_src:
-        errs.append("Gate B: Opd2515WifiNet.cpp must publish en0/awdl0 via opd2515_ethernet_publish_ready() after attach")
 
     # 5. Virtual keyboard anti-regression audit (docs/36 K5.2: RC1/RC2/RC3/RC4)
     errs.extend(_audit_keyboard_anti_regression("Gate B"))

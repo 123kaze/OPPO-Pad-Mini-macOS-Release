@@ -70,7 +70,7 @@ git -C work/UniXNU submodule sync --recursive && git -C work/UniXNU submodule up
 
 # 4. 确保 python3 >= 3.11 且 llvm 在 PATH 中，拉取/刷新配置
 export PATH="/opt/homebrew/opt/python@3.12/bin:/opt/homebrew/opt/llvm/bin:$PATH"
-(cd work/UniXNU && ./unixnu fetch && ./unixnu defconfig)
+(cd work/UniXNU && ./unixnu defconfig opd2515_macos_defconfig && ./unixnu fetch)
 ```
 
 ### 1.2 一次性提取构建期本机固件（如以前未提取过）

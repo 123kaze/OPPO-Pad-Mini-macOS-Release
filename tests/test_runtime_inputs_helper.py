@@ -175,6 +175,7 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             self.assertTrue((rt_dir / "opd2515-gpu-addon.bin").is_file())
             self.assertTrue((rt_dir / "opd2515-owner-trust-gpu.bundle").is_file())
             self.assertTrue((rt_dir / "data-128g.dbr").is_file())
+            self.assertTrue((fake_unixnu / self.mod.ROOT_POLICY_REL / "OS/manifest.header.bin").is_file())
             updated = local_toml.read_text(encoding="utf-8")
             self.assertIn("data-128g.dbr", updated)
             self.assertNotIn("data-306g.dbr", updated)
@@ -263,6 +264,34 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
                 "OPDCamera.systemextension/Contents/MacOS/OPDCamera",
             )
             self.assertIn(found.read_bytes()[:4], (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"))
+
+    def test_ensure_root_policies_generates_valid_vroot01_headers_and_rejects_tamper(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_unixnu = Path(td) / "UniXNU"
+            fake_unixnu.mkdir()
+            meta = self.mod.ensure_root_policies(fake_unixnu)
+            self.assertEqual(set(meta["windows"].keys()), {"OS", "SystemOS", "App"})
+            policy_dir = fake_unixnu / self.mod.ROOT_POLICY_REL
+            meta2 = self.mod.ensure_root_policies(fake_unixnu)
+            self.assertEqual(meta["trusted_key_sha256"], meta2["trusted_key_sha256"])
+
+            # Cross-check against UniXNU's own root_policies.validate() when available
+            rp_py = REPO_ROOT / "work/UniXNU/scripts/unixnu/root_policies.py"
+            if rp_py.is_file():
+                sys.path.insert(0, str(REPO_ROOT / "work/UniXNU/scripts"))
+                from unixnu import root_policies as upstream_rp
+                for w in self.mod.PINNED_ROOT_WINDOWS:
+                    out = upstream_rp.validate(policy_dir / w["name"], w["image_sha256"], w["volume_uuid"], full=False)
+                    self.assertEqual(len(out["manifest.header.bin"]), 544)
+                    self.assertEqual(len(out["trusted-key.bin"]), 395)
+
+            # Corrupt 1 byte in OS/manifest.header.bin and verify rejection
+            hdr_p = policy_dir / "OS/manifest.header.bin"
+            bad = bytearray(hdr_p.read_bytes())
+            bad[60] ^= 0xFF
+            hdr_p.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                self.mod.validate_root_policies(policy_dir)
 
 
 if __name__ == "__main__":

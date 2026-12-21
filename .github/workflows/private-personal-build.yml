@@ -258,13 +258,13 @@ jobs:
           fi
           exit "${missing}"
 
-      - name: Setup UniXNU fork, fetch upstream sources, and run defconfig
+      - name: Setup UniXNU fork, configure defconfig, and fetch upstream sources
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           bash scripts/setup_build.sh
-          (cd work/UniXNU && ./unixnu fetch && ./unixnu defconfig)
+          (cd work/UniXNU && ./unixnu defconfig opd2515_macos_defconfig && ./unixnu fetch && ./unixnu status)
 
       - name: Build APFS Data seed (then immediately reclaim 13.5 GiB OS DMG)
         env:

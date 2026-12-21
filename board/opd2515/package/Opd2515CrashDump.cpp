@@ -122,6 +122,12 @@ bool matchesFilter(const char *name, const char *prefix) {
 }
 
 void collectIpsFromDir(const char *dirPath, const char *prefix, IpsEntry *arr, unsigned &count) {
+    struct CollectScratch {
+        char dbuf[8192];
+        char name[128];
+        char full[224];
+        struct vnode_attr va;
+    };
     vfs_context_t ctx = vfs_context_kernel();
     vnode_t dir = NULLVP;
     if (vnode_lookup(dirPath, 0, &dir, ctx) != 0 || !dir) return;
@@ -129,20 +135,21 @@ void collectIpsFromDir(const char *dirPath, const char *prefix, IpsEntry *arr, u
         vnode_put(dir);
         return;
     }
-    char *dbuf = static_cast<char *>(IOMallocData(8192));
-    if (!dbuf) {
+    CollectScratch *sc = static_cast<CollectScratch *>(IOMallocData(sizeof(CollectScratch)));
+    if (!sc) {
         vnode_put(dir);
         return;
     }
+    char *dbuf = sc->dbuf;
 
     off_t offset = 0;
     for (int eof = 0; !eof;) {
         uio_t uio = uio_create(1, offset, UIO_SYSSPACE, UIO_READ);
         if (!uio) break;
-        uio_addiov(uio, CAST_USER_ADDR_T(dbuf), 8192);
+        uio_addiov(uio, CAST_USER_ADDR_T(dbuf), sizeof(sc->dbuf));
         int dcount = 0;
         int err = VNOP_READDIR(dir, uio, 0, &eof, &dcount, ctx);
-        const size_t got = 8192 - static_cast<size_t>(uio_resid(uio));
+        const size_t got = sizeof(sc->dbuf) - static_cast<size_t>(uio_resid(uio));
         offset = uio_offset(uio);
         uio_free(uio);
         if (err || !got) break;
@@ -151,24 +158,23 @@ void collectIpsFromDir(const char *dirPath, const char *prefix, IpsEntry *arr, u
             if (!d->d_reclen) { eof = 1; break; }
             at += d->d_reclen;
             if (!d->d_ino || d->d_namlen == 0 || d->d_namlen >= 120) continue;
-            char name[128];
+            char *name = sc->name;
             memcpy(name, d->d_name, d->d_namlen);
             name[d->d_namlen] = '\0';
             if (!matchesFilter(name, prefix)) continue;
 
-            char full[224];
-            snprintf(full, sizeof(full), "%s/%s", dirPath, name);
+            char *full = sc->full;
+            snprintf(full, sizeof(sc->full), "%s/%s", dirPath, name);
             int64_t mt = 0;
             uint64_t sz = 0;
             vnode_t vp = NULLVP;
             if (vnode_lookup(full, 0, &vp, ctx) == 0 && vp) {
-                struct vnode_attr va;
-                VATTR_INIT(&va);
-                VATTR_WANTED(&va, va_modify_time);
-                VATTR_WANTED(&va, va_data_size);
-                if (vnode_getattr(vp, &va, ctx) == 0) {
-                    if (VATTR_IS_SUPPORTED(&va, va_modify_time)) mt = va.va_modify_time.tv_sec;
-                    if (VATTR_IS_SUPPORTED(&va, va_data_size))   sz = va.va_data_size;
+                VATTR_INIT(&sc->va);
+                VATTR_WANTED(&sc->va, va_modify_time);
+                VATTR_WANTED(&sc->va, va_data_size);
+                if (vnode_getattr(vp, &sc->va, ctx) == 0) {
+                    if (VATTR_IS_SUPPORTED(&sc->va, va_modify_time)) mt = sc->va.va_modify_time.tv_sec;
+                    if (VATTR_IS_SUPPORTED(&sc->va, va_data_size))   sz = sc->va.va_data_size;
                 }
                 vnode_put(vp);
             }
@@ -194,7 +200,7 @@ void collectIpsFromDir(const char *dirPath, const char *prefix, IpsEntry *arr, u
             }
         }
     }
-    IOFreeData(dbuf, 8192);
+    IOFreeData(sc, sizeof(CollectScratch));
     vnode_put(dir);
 }
 

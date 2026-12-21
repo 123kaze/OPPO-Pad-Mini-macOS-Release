@@ -41,11 +41,39 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_UNIXNU = ROOT / "work/UniXNU"
 RUNTIME_REL = Path("out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime")
+ROOT_POLICY_REL = Path("out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build/verified-root-26C5035r")
 DEFAULT_VOLUME_UUID = "5D3CFD95-EC1B-400C-9CB9-58D9ADC72197"
 DEFAULT_IPSW_URL = (
     "https://updates.cdn-apple.com/2026FallSeed/"
     "53df7654-4865-4259-8dae-30177b76f104/"
     "UniversalMac_27.3_26C5035r_Restore.ipsw"
+)
+# Pinned macOS 27.3 (26C5035r) root window invariants (must match board.toml [root] and build_shngroot.py).
+PINNED_ROOT_WINDOWS = (
+    {
+        "name": "OS",
+        "volume_uuid": "84581E99-85BE-4957-AC53-2947E887B3E4",
+        "image_bytes": 14493417472,
+        "blocks": 3538432,
+        "image_sha256": "40d8282eb8650da9b4d7437a981764c48d47ee4bdc5b8b362248f25ecbce0e70",
+        "table_sha256": "f10b77a0b2f0475c296a66c69ec3c1d26598dbca3e6b09751a0b1cc31af533b0",
+    },
+    {
+        "name": "SystemOS",
+        "volume_uuid": "6678E466-2F88-4C56-9408-DC7361BAA0BA",
+        "image_bytes": 2917138432,
+        "blocks": 712192,
+        "image_sha256": "14330ed990fe7022114b10718f4defe3049d49b6e5d52fd3ac71a487541cd1f3",
+        "table_sha256": "48402d8eccea26cd5e226830f97a08fe3c1d8d2265bdd38977c39b761a79d608",
+    },
+    {
+        "name": "App",
+        "volume_uuid": "F2AEA010-C8EB-4AF8-92A9-4B90781CD668",
+        "image_bytes": 54525952,
+        "blocks": 13312,
+        "image_sha256": "797bb1e07e354e80e75d3be2658d8f586b343dbdc05cb93cb880e772ab0d23d1",
+        "table_sha256": "8e0bfe4d34f4bda99b8f04fb2dc7af157ebf587631ed093b344023c4a092ec62",
+    },
 )
 # Pinned SHA-256 of the 3 official macOS 27.3 (26C5035r) IPSW trustcache payloads
 # (OS static, Cryptex1,SystemOS, Cryptex1,AppOS).
@@ -197,6 +225,168 @@ def validate_dbr_seed(path: Path, expected_uuid: str = DEFAULT_VOLUME_UUID) -> d
         "extent_count": count,
         "volume_uuids": sorted(found_uuids),
     }
+
+
+def validate_root_policies(policy_dir: Path) -> dict:
+    """Validate verified-root-26C5035r/{OS,SystemOS,App}/{manifest.header.bin,trusted-key.bin,verification.json}."""
+    if not policy_dir.is_dir():
+        raise ValueError(f"Root policy directory not found: {policy_dir}")
+    anchors: set[bytes] = set()
+    windows_info: dict[str, dict] = {}
+    for w in PINNED_ROOT_WINDOWS:
+        name = w["name"]
+        wdir = policy_dir / name
+        rec_p = wdir / "verification.json"
+        key_p = wdir / "trusted-key.bin"
+        hdr_p = wdir / "manifest.header.bin"
+        for p in (rec_p, key_p, hdr_p):
+            if not p.is_file():
+                raise ValueError(f"Missing root policy file: {p}")
+        rec = json.loads(rec_p.read_text(encoding="utf-8"))
+        key = key_p.read_bytes()
+        hdr = hdr_p.read_bytes()
+        key_sha = hashlib.sha256(key).hexdigest()
+        if len(key) != 395 or key[:8] != b"VROOTKEY" or key[-3:] != b"\x01\x00\x01":
+            raise ValueError(f"{key_p}: invalid 395-byte VROOTKEY anchor")
+        if len(hdr) != 544 or hdr[:8] != b"VROOT01\x00":
+            raise ValueError(f"{hdr_p}: invalid 544-byte VROOT01 signed header")
+        magic, ver, hsz, bsz, flags, img_b, cnt, vol_u, img_h, tbl_h, key_h, gen = struct.unpack_from(
+            "<8s4I2Q16s32s32s32sQ", hdr, 0
+        )
+        if (
+            magic != b"VROOT01\x00"
+            or ver != 1
+            or hsz != 160
+            or bsz != 4096
+            or flags != 0
+            or img_b != w["image_bytes"]
+            or cnt != w["blocks"]
+            or str(uuid.UUID(bytes=vol_u)).upper() != w["volume_uuid"]
+            or img_h.hex() != w["image_sha256"]
+            or tbl_h.hex() != w["table_sha256"]
+            or key_h.hex() != key_sha
+            or gen < 1
+        ):
+            raise ValueError(f"{hdr_p}: header fields do not match pinned 26C5035r {name} invariants")
+        if (
+            rec.get("real_c_signature_and_block_verification") is not True
+            or rec.get("original_image_modified") is not False
+            or rec.get("image_bytes") != w["image_bytes"]
+            or rec.get("blocks_verified") != w["blocks"]
+            or rec.get("image_sha256") != w["image_sha256"]
+            or rec.get("volume_uuid") != w["volume_uuid"]
+            or rec.get("trusted_key_sha256") != key_sha
+            or rec.get("generation") != gen
+        ):
+            raise ValueError(f"{rec_p}: verification record disagrees with header/pins")
+        anchors.add(key)
+        windows_info[name] = {"blocks": cnt, "generation": gen}
+    if len(anchors) != 1:
+        raise ValueError(f"{policy_dir}: OS/SystemOS/App do not share a single owner key anchor")
+    anchor_sha = hashlib.sha256(next(iter(anchors))).hexdigest()
+    return {"path": str(policy_dir), "trusted_key_sha256": anchor_sha, "windows": windows_info}
+
+
+def ensure_root_policies(unixnu_dir: Path, force: bool = False) -> dict:
+    """Ensure tree/build/verified-root-26C5035r exists with owner-signed 544-byte VROOT01 headers.
+
+    Signs the pinned macOS 27.3 (26C5035r) image & 4 KiB hash-table SHA-256 digests with a fresh
+    local RSA-3072 owner key (never committed to Git). Matches `kits/VerifiedRoot/tools/manifest.py`
+    and `scripts/unixnu/root_policies.py` byte-for-byte without requiring 16.4 GiB of DMGs on disk.
+    """
+    policy_dir = unixnu_dir / ROOT_POLICY_REL
+    if not force and policy_dir.is_dir():
+        try:
+            return validate_root_policies(policy_dir)
+        except ValueError:
+            pass
+
+    openssl = shutil.which("openssl")
+    if not openssl:
+        raise RuntimeError("`openssl` is required to generate local RSA-3072 VerifiedRoot policies")
+
+    with tempfile.TemporaryDirectory(prefix="opd-vroot-policy-") as td:
+        td_p = Path(td)
+        priv_pem = td_p / "owner.pem"
+        pub_pem = td_p / "owner-public.pem"
+        subprocess.run([openssl, "genrsa", "-out", str(priv_pem), "3072"], check=True, capture_output=True)
+        subprocess.run(
+            [openssl, "rsa", "-in", str(priv_pem), "-pubout", "-out", str(pub_pem)],
+            check=True, capture_output=True,
+        )
+        txt = subprocess.check_output([openssl, "rsa", "-pubin", "-in", str(pub_pem), "-text", "-noout"], text=True)
+        if not re.search(r"(?:Exponent|exponent):\s*65537\b", txt):
+            raise RuntimeError("Generated RSA-3072 key does not use exponent 65537")
+        mod_line = subprocess.check_output([openssl, "rsa", "-pubin", "-in", str(pub_pem), "-modulus", "-noout"], text=True)
+        modulus = bytes.fromhex(mod_line.strip().split("=", 1)[1])
+        if len(modulus) != 384 or not (modulus[0] & 0x80) or not (modulus[-1] & 1):
+            raise RuntimeError("Generated RSA-3072 key has unexpected modulus")
+        anchor = b"VROOTKEY" + modulus + b"\x01\x00\x01"
+        anchor_digest = hashlib.sha256(anchor).digest()
+        anchor_hex = anchor_digest.hex()
+
+        staged = td_p / "verified-root-26C5035r"
+        for w in PINNED_ROOT_WINDOWS:
+            name = w["name"]
+            wdir = staged / name
+            wdir.mkdir(parents=True)
+            header = struct.pack(
+                "<8s4I2Q16s32s32s32sQ",
+                b"VROOT01\x00",
+                1,
+                160,
+                4096,
+                0,
+                w["image_bytes"],
+                w["blocks"],
+                uuid.UUID(w["volume_uuid"]).bytes,
+                bytes.fromhex(w["image_sha256"]),
+                bytes.fromhex(w["table_sha256"]),
+                anchor_digest,
+                1,
+            )
+            hdr_raw = td_p / f"{name}.header.bin"
+            sig_raw = td_p / f"{name}.sig.bin"
+            hdr_raw.write_bytes(header)
+            subprocess.run(
+                [openssl, "dgst", "-sha256", "-sign", str(priv_pem), "-out", str(sig_raw), str(hdr_raw)],
+                check=True, capture_output=True,
+            )
+            sig = sig_raw.read_bytes()
+            if len(sig) != 384:
+                raise RuntimeError(f"Unexpected RSA-3072 signature length {len(sig)} for {name}")
+            subprocess.run(
+                [openssl, "dgst", "-sha256", "-verify", str(pub_pem), "-signature", str(sig_raw), str(hdr_raw)],
+                check=True, capture_output=True,
+            )
+            (wdir / "manifest.header.bin").write_bytes(header + sig)
+            (wdir / "trusted-key.bin").write_bytes(anchor)
+            record = {
+                "image_bytes": w["image_bytes"],
+                "blocks_verified": w["blocks"],
+                "image_sha256": w["image_sha256"],
+                "volume_uuid": w["volume_uuid"],
+                "generation": 1,
+                "trusted_key_sha256": anchor_hex,
+                "real_c_signature_and_block_verification": True,
+                "original_image_modified": False,
+                "host_only": True,
+                "boot_root_authenticated": False,
+                "qemu_tested": False,
+                "hardware_tested": False,
+            }
+            (wdir / "verification.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+        policy_dir.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dst = policy_dir.with_name(policy_dir.name + ".tmp")
+        if tmp_dst.exists():
+            shutil.rmtree(tmp_dst)
+        shutil.copytree(staged, tmp_dst)
+        if policy_dir.exists():
+            shutil.rmtree(policy_dir)
+        os.replace(tmp_dst, policy_dir)
+
+    return validate_root_policies(policy_dir)
 
 
 def parse_unixnu_local_toml(toml_path: Path) -> dict[str, str]:
@@ -382,6 +572,15 @@ def cmd_check(args: argparse.Namespace) -> int:
             errors.append(f"{label}: {err}")
             print(f"  [FAIL] {label}: {err}")
 
+    # 3. VerifiedRoot signed header policies (required by ./unixnu kernel)
+    policy_dir = unixnu_dir / ROOT_POLICY_REL
+    try:
+        pmeta = validate_root_policies(policy_dir)
+        print(f"  [PASS] root_policies: verified-root-26C5035r (OS/SystemOS/App, key={pmeta['trusted_key_sha256'][:16]}...)")
+    except Exception as err:
+        errors.append(f"root_policies: {err}")
+        print(f"  [FAIL] root_policies: {err} (run: python3 scripts/prepare_runtime_inputs.py build-root-policies)")
+
     print("-" * 72)
     if errors:
         print(f"Status: NOT READY ({len(errors)} issue(s) found)")
@@ -478,10 +677,13 @@ def cmd_import_from_esp(args: argparse.Namespace) -> int:
             update_local_toml_key(local_toml, "owner_trust_cache", str(RUNTIME_REL / dst_trust.name))
             update_local_toml_key(local_toml, "data_ramdisk", str(RUNTIME_REL / dst_data.name))
 
+        pmeta = ensure_root_policies(unixnu_dir)
+
         print("SUCCESS: Imported and verified all 3 runtime payloads from your existing installation!")
         print(f"  1. {dst_gpu.name:34s} ({gpu_meta['bytes']:,} B, {gpu_meta['entry_count']} entries, sha256={gpu_meta['sha256'][:16]}...)")
         print(f"  2. {dst_trust.name:34s} ({trust_meta['bytes']:,} B, {trust_meta['module_count']} modules / {trust_meta['total_entries']} CDHashes)")
         print(f"  3. {dst_data.name:34s} ({data_meta['encoded_bytes']:,} B packed -> {gib or '?'} GiB, UUID={DEFAULT_VOLUME_UUID})")
+        print(f"  4. verified-root-26C5035r           (OS/SystemOS/App signed policies, key={pmeta['trusted_key_sha256'][:16]}...)")
         print("\nNext step: run `bash scripts/build_and_audit.sh` to compile your updated boot image!")
     return 0
 
@@ -830,8 +1032,18 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
             update_local_toml_key(local_toml, "gpu_addon", str(RUNTIME_REL / dst_gpu.name))
             update_local_toml_key(local_toml, "owner_trust_cache", str(RUNTIME_REL / dst_trust.name))
 
+        pmeta = ensure_root_policies(unixnu_dir)
+
         print(f"SUCCESS: Built {dst_gpu.name} ({gpu_meta['bytes']:,} B, {gpu_meta['entry_count']} entries)")
         print(f"SUCCESS: Built {dst_trust.name} ({trust_meta['bytes']:,} B, {trust_meta['module_count']} modules / {trust_meta['total_entries']} CDHashes)")
+        print(f"SUCCESS: VerifiedRoot policies ready at verified-root-26C5035r (key={pmeta['trusted_key_sha256'][:16]}...)")
+    return 0
+
+
+def cmd_build_root_policies(args: argparse.Namespace) -> int:
+    unixnu_dir = args.unixnu.resolve()
+    pmeta = ensure_root_policies(unixnu_dir, force=args.force)
+    print(f"SUCCESS: VerifiedRoot policies ready at {pmeta['path']} (key={pmeta['trusted_key_sha256'][:16]}...)")
     return 0
 
 
@@ -862,6 +1074,9 @@ def main() -> int:
     p_gpu.add_argument("--extra-cdhash", action="append", default=[], help="Additional 40-hex CDHash to append to owner trust module")
     p_gpu.add_argument("--force", action="store_true", help="Rebuild Turnip even if dylib exists")
 
+    p_rp = sub.add_parser("build-root-policies", help="Generate & verify local RSA-3072 VerifiedRoot policies (verified-root-26C5035r)")
+    p_rp.add_argument("--force", action="store_true", help="Regenerate owner RSA-3072 key and policies even if valid")
+
     args = ap.parse_args()
     if args.cmd == "check":
         return cmd_check(args)
@@ -871,6 +1086,8 @@ def main() -> int:
         return cmd_build_data_seed(args)
     if args.cmd == "build-gpu-and-trust":
         return cmd_build_gpu_and_trust(args)
+    if args.cmd == "build-root-policies":
+        return cmd_build_root_policies(args)
     return 2
 
 

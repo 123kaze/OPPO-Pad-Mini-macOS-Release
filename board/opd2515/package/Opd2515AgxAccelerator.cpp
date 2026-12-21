@@ -4157,20 +4157,25 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 	volatile uint32_t * w[3] = { NULL, NULL, NULL };
 	uint32_t * host = NULL, refused = 0, i, live, ok = 0;
 	uint64_t at[3], t[2] = { 0, 0 }, st[2] = { 0, 0 }, ns = 0, began;
+	struct SelftestBuf {
+		AGXAbiMetadata meta;
+		AGXAbiDeviceInfo info;
+		uint32_t words[24];
+	};
 	AGXAbiParams q;
-	AGXAbiDeviceInfo info;
 	AGXAbiHandle h[3] = {}, imp = {}, h2 = {}, bh = {};
 	AGXAbiCpuMapReply cr[3];
 	AGXAbiU64 u = {}, f1 = {}, f2 = {}, queue = {};
 	AGXAbiSubmit * s = NULL;
+	SelftestBuf * sb = NULL;
 	uint8_t * m19 = NULL;           /* KFP: method 19's record */
-	AGXAbiMetadata meta;
 	IOReturn r = kIOReturnSuccess;
 
 	agx_wire = IONewData(uint8_t, 8 + kAGXManifestBytes);
 	s = IONewZero(AGXAbiSubmit, 1);
+	sb = IONewZero(SelftestBuf, 1);
 	m19 = IONewZeroData(uint8_t, kAGXManifestBytes);
-	if (agx_wire == NULL || s == NULL || m19 == NULL) {
+	if (agx_wire == NULL || s == NULL || sb == NULL || m19 == NULL) {
 		r = kIOReturnNoMemory;
 		goto fail;
 	}
@@ -4200,8 +4205,8 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 		}
 		for (i = 2; i <= kAGXMethods; i++) {
 			bzero(s, sizeof(*s));
-			bzero(&meta, sizeof(meta));
-			AGX_EXPECT("refused method", agx_call(uc, i, s, agx_in[i], &meta, agx_out[i]), kIOReturnUnsupported);
+			bzero(&sb->meta, sizeof(sb->meta));
+			AGX_EXPECT("refused method", agx_call(uc, i, s, agx_in[i], &sb->meta, agx_out[i]), kIOReturnUnsupported);
 		}
 		AGX_EXPECT("size check", agx_call(uc, mBoAlloc, s, 8, h, 8), kIOReturnBadArgument);
 		AGX_EXPECT("unknown method", agx_call(uc, kAGXMethods + 1, NULL, 0, NULL, 0), kIOReturnBadArgument);
@@ -4224,15 +4229,15 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 		goto fail;
 	}
 	AGX_EXPECT("Query (direct selector)", agx_selftest_call(uc, mQuery, NULL, 0, &q, &(i = sizeof(q))), kIOReturnSuccess);
-	bzero(&info, sizeof(info));
-	AGX_EXPECT("GetDeviceInfo", agx_call(uc, mGetDeviceInfo, NULL, 0, &info, sizeof(info)), kIOReturnSuccess);
+	bzero(&sb->info, sizeof(sb->info));
+	AGX_EXPECT("GetDeviceInfo", agx_call(uc, mGetDeviceInfo, NULL, 0, &sb->info, sizeof(sb->info)), kIOReturnSuccess);
 	step = "GetDeviceInfo's answer";
-	if (info.chip_id == 0 || info.va_size == 0 || !(info.flags & kAGXDeviceClientIova) || info.gmem_bytes != 18u << 20) {
+	if (sb->info.chip_id == 0 || sb->info.va_size == 0 || !(sb->info.flags & kAGXDeviceClientIova) || sb->info.gmem_bytes != 18u << 20) {
 		goto fail;
 	}
-	at[0] = info.va_start;                  /* the IB */
-	at[1] = info.va_start + 0x10000;        /* the target */
-	at[2] = info.va_start + 0x100000;       /* 64 KiB, several pages */
+	at[0] = sb->info.va_start;                  /* the IB */
+	at[1] = sb->info.va_start + 0x10000;        /* the target */
+	at[2] = sb->info.va_start + 0x100000;       /* 64 KiB, several pages */
 	for (i = 0; i < 3; i++) {
 		AGXAbiBoAlloc a = { i == 2 ? 0x10000ull : 4096ull, 12, 0 };
 		AGXAbiBoMap m = { 0, at[i], i == 0 ? 1u : 3u, 0, 2, 0 };
@@ -4279,17 +4284,17 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 	agx_push(host, 4096);
 	{
 		AGXAbiBoImport im = { (uint64_t)(uintptr_t)host, 4096 };
-		AGXAbiBoMap m = { 0, info.va_start + 0x200000, 3, 0, 2, 0 };
+		AGXAbiBoMap m = { 0, sb->info.va_start + 0x200000, 3, 0, 2, 0 };
 
 		AGX_EXPECT("BoImport", agx_call(uc, mBoImport, &im, sizeof(im), &imp, sizeof(imp)), kIOReturnSuccess);
 		m.handle = imp.handle;
 		AGX_EXPECT("BoMap (import)", agx_call(uc, mBoMap, &m, sizeof(m), &u, sizeof(u)), kIOReturnSuccess);
-		AGX_EXPECT("BoCpuMap (import)", agx_call(uc, mBoCpuMap, &imp, sizeof(imp), &meta, sizeof(cr[0])),
+		AGX_EXPECT("BoCpuMap (import)", agx_call(uc, mBoCpuMap, &imp, sizeof(imp), &sb->meta, sizeof(cr[0])),
 		    kIOReturnUnsupported);
 	}
 	/* the IB, written through its write-combined view (NativeAdrenoUserTest.h:145-157) */
 	{
-		uint32_t words[24], * p = words;
+		uint32_t * words = sb->words, * p = words;
 
 		for (i = 0; i < 1024; i++) {
 			w[1][i] = 0xdeadbeef;
@@ -4298,7 +4303,7 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 		p = agx_mem_write(p, at[1] + 4, V[1]);
 		p = agx_mem_write(p, at[1] + 8, V[2]);
 		p = agx_mem_write(p, at[2] + 0x4010, V[3]);             /* (the 64 KiB BO's second 16 KiB page) */
-		p = agx_mem_write(p, info.va_start + 0x200000 + 4, V[4]);       /* (into the import) */
+		p = agx_mem_write(p, sb->info.va_start + 0x200000 + 4, V[4]);       /* (into the import) */
 		for (i = 0; i < 20; i++) {
 			w[0][i] = words[i];
 		}
@@ -4362,16 +4367,16 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 	if (agx_getstatus() && mode == 3 && (st[0] | st[1]) != 0) {
 		goto fail;
 	}
-	bzero(&meta, sizeof(meta));
-	meta.handle = h[1].handle;
-	meta.bytes = 5;
-	memcpy(meta.text, "g6b-1", 5);
-	AGX_EXPECT("SetMetadata", agx_call(uc, mSetMetadata, &meta, sizeof(meta), NULL, 0), kIOReturnSuccess);
-	meta.bytes = 64;
-	bzero(meta.text, sizeof(meta.text));
-	AGX_EXPECT("GetMetadata", agx_call(uc, mGetMetadata, &meta, sizeof(meta), &meta, sizeof(meta)), kIOReturnSuccess);
+	bzero(&sb->meta, sizeof(sb->meta));
+	sb->meta.handle = h[1].handle;
+	sb->meta.bytes = 5;
+	memcpy(sb->meta.text, "g6b-1", 5);
+	AGX_EXPECT("SetMetadata", agx_call(uc, mSetMetadata, &sb->meta, sizeof(sb->meta), NULL, 0), kIOReturnSuccess);
+	sb->meta.bytes = 64;
+	bzero(sb->meta.text, sizeof(sb->meta.text));
+	AGX_EXPECT("GetMetadata", agx_call(uc, mGetMetadata, &sb->meta, sizeof(sb->meta), &sb->meta, sizeof(sb->meta)), kIOReturnSuccess);
 	step = "the metadata";
-	if (meta.bytes != 5 || memcmp(meta.text, "g6b-1", 5) != 0) {
+	if (sb->meta.bytes != 5 || memcmp(sb->meta.text, "g6b-1", 5) != 0) {
 		goto fail;
 	}
 	{
@@ -4387,7 +4392,7 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 	/* refusals: wrong sizes, bad handles, out of range, busy (NativeAdrenoUserClient.cpp's own checks) */
 	{
 		AGXAbiBoAlloc a = { 4097, 12, 0 }, z = { 0, 12, 0 };
-		AGXAbiBoMap m = { 0xdead, info.va_start + 0x300000, 3, 0, 2, 0 };
+		AGXAbiBoMap m = { 0xdead, sb->info.va_start + 0x300000, 3, 0, 2, 0 };
 		AGXAbiWaitFence wf = { 0, 0 };
 		AGXAbiCpuUnmap cu = { h[1].handle, cr[1].token + 1, 0 };
 
@@ -4403,7 +4408,7 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 		m.handle = h2.handle;
 		m.iova = 0x1000;
 		AGX_EXPECT("BoMap below the window", agx_call(uc, mBoMap, &m, sizeof(m), &u, sizeof(u)), kIOReturnBadArgument);
-		m.iova = info.va_start + info.va_size;
+		m.iova = sb->info.va_start + sb->info.va_size;
 		AGX_EXPECT("BoMap past the window", agx_call(uc, mBoMap, &m, sizeof(m), &u, sizeof(u)), kIOReturnBadArgument);
 		m.iova = at[2] + 0x8000;
 		AGX_EXPECT("BoMap overlapping", agx_call(uc, mBoMap, &m, sizeof(m), &u, sizeof(u)), kIOReturnBadArgument);
@@ -4530,7 +4535,7 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 	AGX_EXPECT("open c", agx_open(agx, &c), kIOReturnSuccess);
 	{
 		AGXAbiBoAlloc a = { 8192, 12, 0 };
-		AGXAbiBoMap m = { 0, info.va_start, 3, 0, 2, 0 };
+		AGXAbiBoMap m = { 0, sb->info.va_start, 3, 0, 2, 0 };
 
 		AGX_EXPECT("b BoAlloc", agx_call(b, mBoAlloc, &a, sizeof(a), &bh, sizeof(bh)), kIOReturnSuccess);
 		m.handle = bh.handle;
@@ -4567,8 +4572,8 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 	    "once freed), IB of 5 CP_MEM_WRITEs: fence %llu in %llu us, 8/8 words; queue %llu fence %llu, timestamps "
 	    "%llu..%llu, metadata, priority, note; %u refusals; close, double close; 2 connections%s\n", mode,
 	    mode == 3 ? "software stand-in" : "GPU", agx == NULL ? ", unpublished" : "", (unsigned)kAGXOpenType,
-	    q.abi_version, q.input_bits, q.output_bits, q.max_bo_bytes >> 20, info.chip_id, info.gmem_bytes >> 20,
-	    info.gmem_base, info.va_start, info.va_size, agx_imports[0] != 0 ? "persistent" : "plain", f1.value, ns / 1000,
+	    q.abi_version, q.input_bits, q.output_bits, q.max_bo_bytes >> 20, sb->info.chip_id, sb->info.gmem_bytes >> 20,
+	    sb->info.gmem_base, sb->info.va_start, sb->info.va_size, agx_imports[0] != 0 ? "persistent" : "plain", f1.value, ns / 1000,
 	    queue.value, f2.value, t[0], t[1], refused, agx != NULL ? "; 6 progress markers" : "");
 	goto out;
 fail:
@@ -4585,6 +4590,9 @@ out:
 	}
 	if (s != NULL) {
 		IODelete(s, AGXAbiSubmit, 1);
+	}
+	if (sb != NULL) {
+		IODelete(sb, SelftestBuf, 1);
 	}
 	if (agx_wire != NULL) {
 		IODeleteData(agx_wire, uint8_t, 8 + kAGXManifestBytes);

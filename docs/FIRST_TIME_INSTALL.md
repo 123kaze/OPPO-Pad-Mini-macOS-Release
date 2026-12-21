@@ -317,8 +317,8 @@ bash scripts/extract_vendor_fw.sh --for-build
 # 1. 拉取 OPD2515 UniXNU Fork (ec9c337) 并初始化子模块与 unixnu.local.toml
 bash scripts/setup_build.sh
 
-# 2. 拉取锁定上游源码并生成内核配置（确保 python3 >= 3.11）
-(cd work/UniXNU && ./unixnu fetch && ./unixnu defconfig)
+# 2. 生成内核配置并拉取锁定上游源码（确保 python3 >= 3.11）
+(cd work/UniXNU && ./unixnu defconfig opd2515_macos_defconfig && ./unixnu fetch)
 
 # 3. 基于第 3 步已缓存的 OS DMG 生成持久化 Data 种子（512 GB 用 306；256 GB 改为 128 或 96）
 python3 scripts/prepare_runtime_inputs.py build-data-seed --gib 306
@@ -465,7 +465,7 @@ scp -r /tmp/opd-unlock "$TABLET:/tmp/opd-unlock"
      - 将 `opd2515-my-fw.tar.gz` 传到云 Mac 解压回 `inputs/`，执行：
        ```bash
        bash scripts/setup_build.sh
-       (cd work/UniXNU && ./unixnu fetch && ./unixnu defconfig)
+       (cd work/UniXNU && ./unixnu defconfig opd2515_macos_defconfig && ./unixnu fetch)
        python3 scripts/build_shngroot.py --extract-os-dmg-only --delete-aea
        python3 scripts/prepare_runtime_inputs.py build-data-seed --gib 306
        rm -rf .shngroot-cache/26C5035r/*.dmg*

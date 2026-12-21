@@ -77,6 +77,7 @@ struct UsbState {
     volatile uint32_t pendingCmd;
     volatile uint32_t glinkUp;
     volatile uint32_t hostActive;
+    volatile uint32_t hostBusy;
 
     // Requested host-enter parameters
     volatile uint32_t reqReturnSec;
@@ -486,7 +487,11 @@ void leaveHostInternal(const char *reason);
 
 __attribute__((noinline))
 int enterHostInternal(uint32_t returnSec, bool enableSs, bool byOtg) {
-    if (__atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE)) return 0;
+    if (__atomic_exchange_n(&gUsb.hostBusy, 1u, __ATOMIC_ACQ_REL) != 0u) return -16;
+    if (__atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
+        return 0;
+    }
     if (returnSec != 0u) {
         if (returnSec < 5u) returnSec = 5u;
         if (returnSec > 300u) returnSec = 300u;
@@ -503,6 +508,7 @@ int enterHostInternal(uint32_t returnSec, bool enableSs, bool byOtg) {
     IOLockUnlock(gUsb.lock);
     if (!mmioOk) {
         sm8845_usbcon_printf("[usb] host: MMIO map failed\r\n");
+        __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
         return -12;
     }
 
@@ -513,6 +519,7 @@ int enterHostInternal(uint32_t returnSec, bool enableSs, bool byOtg) {
     const int src = sm8845_usbcon_suspend_for_host();
     if (src != 0) {
         sm8845_usbcon_printf("[usb] host: usbcon suspend failed rc=%d\r\n", src);
+        __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
         return src;
     }
 
@@ -525,6 +532,7 @@ int enterHostInternal(uint32_t returnSec, bool enableSs, bool byOtg) {
         IOLockUnlock(gUsb.lock);
         (void)opd2515_psci_idle_set_mode(gUsb.savedIdleMode);
         (void)sm8845_usbcon_resume_from_host();
+        __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
         return mrc;
     }
 
@@ -572,10 +580,12 @@ int enterHostInternal(uint32_t returnSec, bool enableSs, bool byOtg) {
         IOLockLock(gUsb.lock);
         hostGateMarkFailed(&gUsb.gate, gUsb.ucsi.generation);
         IOLockUnlock(gUsb.lock);
+        __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
         leaveHostInternal("xhci-start-failed");
         return xrc;
     }
 
+    __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
     if (returnSec > 0u) armCallMs(gUsb.returnCall, returnSec * 1000u);
     armCallMs(gUsb.devonCall, 150u);
     return 0;
@@ -583,9 +593,13 @@ int enterHostInternal(uint32_t returnSec, bool enableSs, bool byOtg) {
 
 __attribute__((noinline))
 void leaveHostInternal(const char *reason) {
-    if (!__atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_exchange_n(&gUsb.hostBusy, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    if (!__atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
+        return;
+    }
     if (gUsb.returnCall) thread_call_cancel(gUsb.returnCall);
-    if (gUsb.devonCall)  thread_call_cancel(gUsb.devonCall);
+    if (gUsb.devonCall)  thread_call_cancel_wait(gUsb.devonCall);
 
     uint32_t ps1 = 0u, ps2 = 0u;
     if (gUsb.dwcVa) {
@@ -613,6 +627,7 @@ void leaveHostInternal(const char *reason) {
 
     (void)opd2515_psci_idle_set_mode(gUsb.savedIdleMode);
     const int rrc = sm8845_usbcon_resume_from_host();
+    __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
     sm8845_usbcon_printf("[usb] host: left (%s) dur=%ums PORTSC=[0x%08x 0x%08x] CB%u_FSR=0x%x resume_rc=%d\r\n",
                          reason ? reason : "-", durMs, ps1, ps2, gUsb.smmuBank, fsr, rrc);
 }
@@ -931,7 +946,8 @@ void onReturn(thread_call_param_t, thread_call_param_t) {
 }
 
 void onDevon(thread_call_param_t, thread_call_param_t) {
-    if (!__atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE)) return;
+    if (!__atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gUsb.hostBusy, __ATOMIC_ACQUIRE)) return;
     opd2515_xhci_devon();
     const uint64_t age = nowMs() - gUsb.hostEnterMs;
     armCallMs(gUsb.devonCall, (age < 10000ULL) ? 200u : 2000u);
@@ -959,6 +975,10 @@ int setOtgModeInternal(int mode, const char *reason);
 
 void onOtg(thread_call_param_t, thread_call_param_t) {
     if (!gUsb.lock) return;
+    if (__atomic_load_n(&gUsb.hostBusy, __ATOMIC_ACQUIRE) != 0u) {
+        armCallMs(gUsb.otgCall, 250u);
+        return;
+    }
     Opd2515BatteryTelemetry tel = {};
     opd2515_battery_get_telemetry(&tel);
     const bool cableLive = isUsbconCableLive(tel);

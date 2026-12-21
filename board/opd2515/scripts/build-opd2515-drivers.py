@@ -458,7 +458,7 @@ nld_patches = [
         dpoDirectReady=true;
         return true;
     }
-    __attribute__((noinline)) void revokeDpOutDirect() {
+    __attribute__((noinline)) void revokeDpOutDirect(bool releaseSlots) {
         if(!dpout)return;
         directOn=false;directBoot=true;
         if(latchTimer)latchTimer->cancelTimeout();
@@ -468,11 +468,12 @@ nld_patches = [
         clearStaged();
         fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
         transferred=false;timedKickDeferred=false;
-        for(unsigned k=0;k<kDirectSlots;++k) {
-            DirectSlot &s=directSlots[k];
-            if(s.surface){s.memory->complete();OSSafeReleaseNULL(s.memory);OSSafeReleaseNULL(s.surface);}
-            s={};
-            (void)opd2515_dpout_map_slot(k,nullptr,0);
+        if(releaseSlots) {
+            for(unsigned k=0;k<kDirectSlots;++k) {
+                DirectSlot &s=directSlots[k];
+                if(s.surface){s.memory->complete();OSSafeReleaseNULL(s.memory);OSSafeReleaseNULL(s.surface);}
+                s={};
+            }
         }
     }
     __attribute__((noinline)) bool dpoCopySubrect(const void *src,uint64_t srcBytes,uint64_t srcStride,
@@ -1696,9 +1697,11 @@ nld_patches = [
         '        NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(ctx);\n'
         '        IOWorkLoop *loop=self->getWorkLoop();\n'
         '        if(!loop)return;\n'
-        '        loop->runAction([](OSObject *owner,void *connect,void *,void *,void *)->IOReturn {\n'
+        '        int mode=on;\n'
+        '        loop->runAction([](OSObject *owner,void *arg,void *,void *,void *)->IOReturn {\n'
         '            auto *d=static_cast<NativeLegacyDisplay *>(owner);\n'
-        '            if(connect) {\n'
+        '            const int m=*static_cast<int *>(arg);\n'
+        '            if(m>0) {\n'
         '                (void)d->ensureDpOutDirect();\n'
         '                d->dpoutPlugged=true;\n'
         '                d->directBoot=true;d->shownSlot=-1;d->pendingSlot=-1;d->latchRequest=nullptr;\n'
@@ -1706,13 +1709,17 @@ nld_patches = [
         '                d->directOn=d->dpoDirectReady && (opd2515_dpout_is_hw_on()!=0);\n'
         '                native_legacy_hotplug_notify(d,1);\n'
         '                d->armVsync();\n'
-        '            } else {\n'
+        '            } else if(m==0) {\n'
+        '                // Phase 1 (before INTF_0 stops): halt new flips and notify unplug, keeping CB3 PTEs & pages pinned.\n'
         '                d->dpoutPlugged=false;\n'
-        '                d->revokeDpOutDirect();\n'
+        '                d->revokeDpOutDirect(false);\n'
         '                native_legacy_hotplug_notify(d,0);\n'
+        '            } else {\n'
+        '                // Phase 2 (after INTF_0 stopped & CB3 PTEs cleared): safely complete & release pinned IOSurface slots.\n'
+        '                d->revokeDpOutDirect(true);\n'
         '            }\n'
         '            return kIOReturnSuccess;\n'
-        '        },self,on?self:nullptr);\n'
+        '        },self,&mode);\n'
         '    }\n'
         '    __attribute__((noinline)) int dpoPrep(const Opd2515DpLink *l,uint64_t *pages,uint32_t max,uint32_t *count) {\n'
         '        *count=0;\n'

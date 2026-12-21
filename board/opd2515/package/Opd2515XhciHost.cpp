@@ -27,6 +27,8 @@
 
 extern "C" {
 boolean_t ml_set_interrupts_enabled(boolean_t enable);
+int ml_io_increase_timeouts_phys(vm_offset_t ioaddr_base, unsigned int size,
+                                 uint32_t read_timeout_us, uint32_t write_timeout_us);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router);
 IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
@@ -44,6 +46,8 @@ constexpr uint32_t kUsbCoreIntid = 165u; // GIC SPI 133 + 32, level-high
 
 volatile uint32_t gIrqs = 0u, gSecCalls = 0u, gPolls = 0u, gServing = 0u;
 volatile uint32_t gToldSelf = 0u, gToldState = 0u, gCreateCalls = 0u, gCreateRc = 0u;
+volatile uint32_t gHostStopped = 0u, gHostFreed = 0u, gLeaving = 0u;
+bool gIoTimeoutRaised = false;
 uint32_t gDevIds[8] = {};
 uint32_t gDevN = 0u, gSeenIrqs = 0u;
 uint64_t gEnterAt = 0u, gBusyUntil = 0u, gHoldAbs = 0u;
@@ -249,6 +253,16 @@ public:
         return AppleUSBXHCI::powerStateDidChangeTo(caps, state, who);
     }
 
+    void stop(IOService *provider) override {
+        AppleUSBXHCI::stop(provider);
+        __atomic_store_n(&gHostStopped, 1u, __ATOMIC_RELEASE);
+    }
+
+    void free() override {
+        __atomic_store_n(&gHostFreed, 1u, __ATOMIC_RELEASE);
+        AppleUSBXHCI::free();
+    }
+
     IOReturn XHCI_CREATE_PORTS() override {
         const IOReturn r = AppleUSBXHCI::XHCI_CREATE_PORTS();
         uint32_t made = 0u, count = 0u;
@@ -305,7 +319,16 @@ extern "C" int opd2515_xhci_enter(void) {
     if (ensureClasses() < 0) return -1;
     if (gNub) return -2;
 
+    if (!gIoTimeoutRaised) {
+        // Under Gunyah EL2, 32-bit MMIO reads from AppleUSBXHCI via ml_io_read32() can
+        // occasionally exceed DEVELOPMENT XNU's 500 us report-phy-read-delay threshold.
+        (void)ml_io_increase_timeouts_phys(kXhciBasePhys, kXhciWinSize, 50000u, 50000u);
+        gIoTimeoutRaised = true;
+    }
+
     opd2515_pm_set_usb_host_active(1);
+    __atomic_store_n(&gHostStopped, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gHostFreed, 0u, __ATOMIC_RELEASE);
     gDevN = 0u;
     gSeenIrqs = gIrqs;
     gEnterAt = mach_absolute_time();
@@ -382,19 +405,52 @@ extern "C" int opd2515_xhci_enter(void) {
 }
 
 extern "C" void opd2515_xhci_leave(void) {
-    if (!gNub) {
+    if (__atomic_exchange_n(&gLeaving, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    Opd2515UsbHostNub *nub = gNub;
+    Opd2515XhciHost *host  = gHost;
+    if (!nub) {
         opd2515_pm_set_usb_host_active(0);
+        __atomic_store_n(&gLeaving, 0u, __ATOMIC_RELEASE);
         return;
     }
-    gNub->terminate(kIOServiceSynchronous);
+    gNub  = nullptr;
+    gHost = nullptr;
+    __asm__ volatile("dmb ish" ::: "memory");
+
+    // AppleUSBHostController::didTerminate() defers setPowerState(0) -> lowerOnePowerStateTo
+    // -> AppleUSBXHCI::saveState() to an async thread_call (`didTerminateThreadCall`).
+    // Keep IRQ/poll active and wait until Opd2515XhciHost::stop() (and free()) finish BEFORE
+    // returning to leaveHostInternal() to reset DWC3 / re-mux QSCRATCH clocks back to Device.
+    nub->terminate(kIOServiceSynchronous);
+
+    uint32_t waitMs = 0u;
+    if (host) {
+        while (waitMs < 4000u && __atomic_load_n(&gHostStopped, __ATOMIC_ACQUIRE) == 0u) {
+            IOSleep(10);
+            waitMs += 10u;
+        }
+        host->release();
+        host = nullptr;
+        uint32_t freeMs = 0u;
+        while (freeMs < 500u && __atomic_load_n(&gHostFreed, __ATOMIC_ACQUIRE) == 0u) {
+            IOSleep(10);
+            freeMs += 10u;
+        }
+        waitMs += freeMs;
+    }
+
+    const uint32_t stopped = __atomic_load_n(&gHostStopped, __ATOMIC_ACQUIRE);
+    const uint32_t freed   = __atomic_load_n(&gHostFreed, __ATOMIC_ACQUIRE);
+    sm8845_usbcon_printf("[usb] xhci: leave teardown stop=%u free=%u wait=%ums\r\n",
+                         stopped, freed, waitMs);
+
     gActiveNub = nullptr;
     __asm__ volatile("dmb ish" ::: "memory");
     (void)armcpu_spi_mask(kUsbCoreIntid, true);
     if (gPollCall) thread_call_cancel_wait(gPollCall);
-    OSSafeReleaseNULL(gHost);
-    gNub->release();
-    gNub = nullptr;
+    nub->release();
     opd2515_pm_set_usb_host_active(0);
+    __atomic_store_n(&gLeaving, 0u, __ATOMIC_RELEASE);
 }
 
 extern "C" __attribute__((noinline)) void opd2515_xhci_devon(void) {

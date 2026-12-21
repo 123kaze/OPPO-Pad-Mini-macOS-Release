@@ -1647,6 +1647,7 @@ void dpoOffLocked(bool quiet) {
         IODelay(1000);
     }
     dpoUndoJournal(quiet);
+    IODelay(2000); // let any final DMA_0 AXI bursts drain before clearing CB3 PTEs
     if (gDir.live) {
         for (uint32_t s = 0u; s < kDpoDirSlots; ++s) {
             (void)opd2515_dpout_map_slot(s, nullptr, 0u);
@@ -1683,8 +1684,10 @@ void dpoWatchThread(void *, wait_result_t) {
 
         IOLockLock(gDpo.lock);
         if (__atomic_load_n(&gDpo.killed, __ATOMIC_ACQUIRE) != 0u) {
-            if (gDpo.plugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, 0); gDpo.plugged = false; }
+            const bool wasPlugged = gDpo.plugged;
+            if (wasPlugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, 0); gDpo.plugged = false; }
             dpoOffLocked(false);
+            if (wasPlugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, -1); }
             dpoFreeTestBuf();
             IOLockUnlock(gDpo.lock);
             thread_terminate(current_thread());
@@ -1693,8 +1696,10 @@ void dpoWatchThread(void *, wait_result_t) {
 
         const bool hw = (__atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) != 0u);
         if (hw && (want == 0u || !linkValid || gDpo.newLink.seq != gDpo.seq || !gDir.live)) {
-            if (gDpo.plugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, 0); gDpo.plugged = false; }
+            const bool wasPlugged = gDpo.plugged;
+            if (wasPlugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, 0); gDpo.plugged = false; }
             dpoOffLocked(false);
+            if (wasPlugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, -1); }
             dpoFreeTestBuf();
         }
 
@@ -1726,10 +1731,17 @@ void dpoWatchThread(void *, wait_result_t) {
                 }
             } else if (hwAfter && want == 2u && gDpo.activeHalf == 1u) {
                 // Downgrade from S3 macOS dual display -> S2b RAM color bars
-                if (gDpo.plugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, 0); gDpo.plugged = false; }
+                const bool wasPlugged = gDpo.plugged;
+                if (wasPlugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, 0); gDpo.plugged = false; }
                 const Opd2515DpMode &m = gDpo.curLink.modes[gDpo.curLink.chosen];
                 const uint32_t n = dpoBuildColorBars(m.hdisplay, m.vdisplay);
                 if (n > 0u) (void)dpoFlipHalfLocked(0u, n);
+                if (gDir.live) {
+                    for (uint32_t s = 0u; s < kDpoDirSlots; ++s) {
+                        (void)opd2515_dpout_map_slot(s, nullptr, 0u);
+                    }
+                }
+                if (wasPlugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, -1); }
             }
         }
 

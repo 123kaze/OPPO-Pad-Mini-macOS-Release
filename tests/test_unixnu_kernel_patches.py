@@ -24,6 +24,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -361,6 +362,53 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         bg_patched2, bg_changed2 = peu.ensure_boot_guard(bg_patched)
         self.assertFalse(bg_changed2)
         self.assertEqual(bg_patched2, bg_patched)
+
+    def test_esp_ui_scale_with_inline_comment(self) -> None:
+        sys.path.insert(0, str(RELEASE_ROOT / "scripts"))
+        import prepare_esp_upgrade as peu
+
+        original = 'version = 1\r\n[ui] # menu\r\nscale = 7 # portrait\r\n[kits]\r\nautoload = false\r\n'
+        updated, changed = peu.ensure_ui_scale(original, 4)
+        self.assertTrue(changed)
+        self.assertEqual(tomllib.loads(updated), {
+            "version": 1, "ui": {"scale": 4}, "kits": {"autoload": False},
+        })
+        self.assertIn("# portrait", updated)
+        self.assertIn("[kits]\r\nautoload = false\r\n", updated)
+        self.assertEqual(peu.ensure_ui_scale(updated, 4), (updated, False))
+
+    def test_esp_option_insertion_after_unterminated_line(self) -> None:
+        sys.path.insert(0, str(RELEASE_ROOT / "scripts"))
+        import prepare_esp_upgrade as peu
+
+        for source in ('version = 1\n[ui]', 'version = 1\n[ui]\n# menu'):
+            with self.subTest(source=source):
+                updated, _ = peu.ensure_ui_scale(source, 4)
+                self.assertEqual(tomllib.loads(updated)["ui"]["scale"], 4)
+        for source in ('version = 1\n[boot]', 'version = 1\n[boot]\ntimeout = 3',
+                       'version = 1\n[boot] # menu\ntimeout = 3'):
+            with self.subTest(source=source):
+                updated, _ = peu.ensure_boot_guard(source)
+                self.assertEqual(tomllib.loads(updated)["boot"]["fallback"], "macos-stable")
+                self.assertEqual(tomllib.loads(updated)["boot"]["max_failures"], 2)
+                self.assertEqual(peu.ensure_boot_guard(updated), (updated, False))
+
+    def test_esp_boot_guard_preserves_root_keys_and_slots(self) -> None:
+        sys.path.insert(0, str(RELEASE_ROOT / "scripts"))
+        import prepare_esp_upgrade as peu
+
+        for source in ('version = 1', 'version = 1\n\n[[entry]]\nid = "macos-stable"\nargs = "old"\n'):
+            with self.subTest(source=source):
+                before = tomllib.loads(source)
+                updated, changed = peu.ensure_boot_guard(source)
+                after = tomllib.loads(updated)
+                self.assertTrue(changed)
+                self.assertEqual(after.pop("boot"), {
+                    "fallback": "macos-stable", "max_failures": 2,
+                    "boot_guard_platform": "qcom-sm8845",
+                })
+                self.assertEqual(after, before)
+                self.assertEqual(peu.ensure_boot_guard(updated), (updated, False))
 
     def test_display_rounded_corners_text_fixups_and_adt(self) -> None:
         board_toml = (BOARD_DIR / "board.toml").read_text(encoding="utf-8")

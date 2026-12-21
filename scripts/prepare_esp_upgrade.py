@@ -222,7 +222,7 @@ def ensure_ui_scale(toml_text: str, scale: int) -> tuple[str, bool]:
 
     for line in lines:
         s = line.strip()
-        if s == "[ui]":
+        if re.fullmatch(r"\[ui\](?:\s*#.*)?", s):
             in_ui = True
             found_ui = True
             out.append(line)
@@ -234,13 +234,17 @@ def ensure_ui_scale(toml_text: str, scale: int) -> tuple[str, bool]:
             in_ui = False
             out.append(line)
             continue
-        if in_ui and not replaced and re.match(r"^scale\s*=\s*\d+\s*$", s):
-            out.append(f"scale = {scale}{eol}")
+        if in_ui and not replaced and re.match(r"^scale\s*=", s):
+            comment = re.search(r"[ \t]*#.*$", line.rstrip("\r\n"))
+            suffix = comment.group(0) if comment else ""
+            out.append(f"scale = {scale}{suffix}{eol}")
             replaced = True
             continue
         out.append(line)
 
     if in_ui and not replaced:
+        if out and not out[-1].endswith(("\n", "\r")):
+            out.append(eol)
         out.append(f"scale = {scale}{eol}")
         replaced = True
 
@@ -282,6 +286,9 @@ def ensure_boot_guard(
 
     def flush_missing() -> None:
         nonlocal seen_fb, seen_mf, seen_plat
+        missing_keys = not seen_fb or not seen_mf or (platform and not seen_plat)
+        if missing_keys and out and not out[-1].endswith(("\n", "\r")):
+            out.append(eol)
         if not seen_fb:
             out.append(f'fallback = "{fallback}"{eol}')
             seen_fb = True
@@ -294,7 +301,7 @@ def ensure_boot_guard(
 
     for line in lines:
         s = line.strip()
-        if s == "[boot]":
+        if re.fullmatch(r"\[boot\](?:\s*#.*)?", s):
             in_boot = True
             found_boot = True
             out.append(line)
@@ -325,7 +332,11 @@ def ensure_boot_guard(
     if not found_boot:
         plat_line = f'boot_guard_platform = "{platform}"{eol}' if platform else ""
         block = f'[boot]{eol}fallback = "{fallback}"{eol}max_failures = {max_failures}{eol}{plat_line}{eol}'
-        out.insert(0, block)
+        # A table starts a new scope. Keep top-level keys (e.g. version) above it.
+        insert_at = next((i for i, line in enumerate(out) if line.lstrip().startswith("[")), len(out))
+        if insert_at > 0 and not out[insert_at - 1].endswith(("\n", "\r")):
+            block = eol + block
+        out.insert(insert_at, block)
 
     res = "".join(out)
     return res, res != toml_text
@@ -434,7 +445,7 @@ def main() -> int:
         if not args.existing_toml.is_file():
             print(f"ERROR: --existing-toml not found: {args.existing_toml}", file=sys.stderr)
             return 1
-        existing_text = args.existing_toml.read_text(encoding="utf-8")
+        existing_text = args.existing_toml.read_bytes().decode("utf-8")
         entry_id = f"macos-{args.slot}"
         patched_text, old_args = patch_slot_toml(existing_text, entry_id, new_args)
         if args.set_ui_scale is not None:
@@ -449,7 +460,7 @@ def main() -> int:
             patched_text, bg_changed = ensure_boot_guard(patched_text)
             print(f"  Applied `[boot]` Boot Guard (`fallback = \"macos-stable\"`, `max_failures = 2`, {'updated' if bg_changed else 'already set'})")
         out_toml = args.out / "unixnu.toml"
-        out_toml.write_text(patched_text, encoding="utf-8")
+        out_toml.write_bytes(patched_text.encode("utf-8"))
         print(f"  Updated ONLY `id = \"{entry_id}\"` -> {out_toml}")
         if old_args is not None:
             print(f"  Boot-args diff for `{entry_id}`:")

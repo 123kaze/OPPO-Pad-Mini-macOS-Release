@@ -77,6 +77,7 @@
 2. 在平板开启 USB 调试并连接电脑，打开 ColorOS 助手 → **更新版本 → 降级设备**。
 3. 核对助手识别出的降级包大小（`16.0.8.310` 约 **`8.65 GB`** / `9,288,049,464` 字节），点击「开始」→ 选择「直接降级」（前提是已完整备份数据）→ 按屏幕提示在平板完成降级。
 4. **避坑提醒**：ColorOS 助手内置旧版 `adb (29.0.6)`，会与新版 Platform-Tools 争抢 `5037` 端口。**使用助手期间不要运行自己的 `adb` 命令**；降级完成后彻底退出 ColorOS 助手，再运行 `adb kill-server` 重新连接。
+   - 如遇到 **ColorOS 助手提示无可用降级包、不支持降级，或需要提取官方降级包 CDN 直链 / 日志排查**，请先查阅文末 **[九、常见问答（Q&A）](#九常见问答qa)**。
 
 ### 降级后必做验收
 
@@ -256,4 +257,46 @@ mkdir -p ksu-output
 
 ## 八、下一步：进入原生 macOS 27.3 安装流程
 
-至此你的 OPPO Pad Mini 已同时具备 **Unlocked Bootloader + GBL/SuperFb (`product=canoe`) + KernelSU 永久 Root + `OPD2515_16.0.8.310(CN01)` 实机基线**！请回到 **[docs/FIRST_TIME_INSTALL.md](FIRST_TIME_INSTALL.md)** 从 **第 3 步（备份 GPT、划出 `328 GiB p16 unixnu` 与构建 `16.395 GiB SHNGROOT v2`）** 继续。
+至此你的 OPPO Pad Mini 已同时具备 **Unlocked Bootloader + GBL/SuperFb (`product=canoe`) + KernelSU 永久 Root + `OPD2515_16.0.8.310(CN01)` 实机基线**！请回到 **[docs/FIRST_TIME_INSTALL.md](FIRST_TIME_INSTALL.md)** 从 **第 2 步（备份 GPT、划出 `p16 unixnu` 与构建 `16.395 GiB SHNGROOT v2`）** 继续。
+
+---
+
+## 九、常见问答（Q&A）
+
+### Q1：为什么 ColorOS 官方助手提示「不支持降级」或「未检测到可用降级包」？
+
+根据对官方 `ColorOS 助手`（`ColorOSAssistSetupV1.4.42.exe`）客户端逻辑的实证排查，常见拦截原因有 4 类：
+
+1. **客户端硬限制：仅允许降级到「相邻 Android 大版本」**
+   - ColorOS 助手内置了硬性过滤规则：`only allow downgrade to adjacent Android version`（仅当 `降级包 Android 版本 == 当前 Android 版本 - 1` 时才展示降级包）。
+   - 因此，**从 ColorOS 17（Android 17）可以退回 ColorOS 16（`16.0.8.310`，Android 16）**；但如果你的平板当前**已经是 ColorOS 16 的更高小版本**（同属 Android 16），助手客户端会直接过滤掉 `16.0.8.310` 并提示无可用降级包。
+   - **安全警告**：切勿为了降级而盲目升级到未经社区确认 ARB（防回滚）状态的新版 ColorOS 17！已知 `17.0.1.201` 实机验证 ARB=0 且可顺利退回 `16.0.8.310`；更高安全补丁版本请先确认社区 ARB 实测结果再操作。
+2. **ADB `5037` 端口冲突导致未读到设备信息 / SN**
+   - ColorOS 助手自带旧版 `adb.exe`，如果电脑后台还开着其他 `adb`、Android Studio 或手机助手，会导致 `deviceId` / `SN` 获取为空并报不支持降级。
+   - **处理**：彻底关闭其他工具，先在终端运行 `adb kill-server`，重新打开 ColorOS 助手并确认平板已开启「USB 调试」且同意授权。
+3. **机型 / 区域不匹配**
+   - 官方中国区降级接口（`https://downgrade.coloros.com/downgrade/query-v3`）按机型（`OPD2515` 标配版 vs `OPD2516` 柔光版）与区域（`CN` / `ro.build.oplus_nv_id=10010111`）动态匹配；非国行区域或不同硬件型号的下发策略可能不同。
+4. **平台限制或官方服务端动态调整**
+   - ColorOS 助手目前仅提供 Windows 64 位客户端（无 macOS 版）。若在 Windows 上排除上述 1–3 点后依然无包，可能是服务端针对你当前的具体小版本未开放回退列表。
+
+### Q2：如何排查 ColorOS 助手降级失败原因，或获取官方降级包 CDN 直链？
+
+ColorOS 助手默认开启明文运行日志，**无需抓包或绕过 HTTPS 证书校验**即可直接查看服务端真实返回与官方 CDN 直链：
+
+1. **定位本地日志目录（Windows）**：
+   ```text
+   %APPDATA%\coloros-assist\logs\<YYYY-MM-DD>\
+   ```
+2. **快速自查与反馈所需的关键字段**（提交 Issue 排查时请先对 `deviceId`/`sn` 脱敏）：
+   - 在日志中搜索 **`QueryDowngradePackage`** 与 **`OnGetDowngradePackageInfo`**：
+     - 看到 `no candidate packages found (only allow downgrade to adjacent Android version)` → 命中 Q1 第 1 条（当前与目标同属 Android 16，被客户端过滤）；
+     - 看到 `device id empty` / `no support downgrade FirstApiLevel` → 命中 Q1 第 2 条（ADB 连接或设备信息未正确读出）；
+     - 看到 `[PackageManager::QueryDowngradePackage] resp =` 中 `downgradeVoList` 为空 → 服务端未对当前 `otaVersion` 下发回退包。
+   - 在平板端同时记录当前只读版本信息：
+     ```bash
+     adb shell "getprop ro.product.model; getprop ro.build.display.id; getprop ro.build.version.ota; getprop ro.build.version.release; getprop ro.build.oplus_nv_id"
+     ```
+3. **提取官方降级包 CDN 直链与本地缓存包**：
+   - 当助手成功查到降级包时，上述日志的 `resp` JSON（`downgradeVoList`）及 `[secure-download][register]` 记录中会直接打印官方 `*.allawnfs.com` 域名下的 **`downloadUrl`** 与 **`fileMd5`**（`OPD2515_16.0.8.310(CN01)` 对应 `OPD2515_11.A.32_0320_202606152300`，官方包体大小 **`9,288,049,464` 字节**）。
+   - **注意**：部分 `allawnfs.com` 签发链接带有 30 分钟时效或需请求头鉴权，直接浏览器打开可能返回 `403`；若需保留离线包备份，可在 ColorOS 助手下载完成、尚未清理时直接从其配置目录（`WebDataDir`）拷贝已校验的 `.ozip`/`.zip` 包，并务必核对字节数与 MD5/SHA-256。
+   - 若只想查询当前线上最新官方全量 OTA 包（非历史降级包），可使用开源工具（如 `R0rt1z2/realme-ota`、`nirupha/oplus-ota` 或 `OTA-Pulse`），配合 `OPD2515` + `ro.build.oplus_nv_id=10010111` + `CN` 查询官方 `component-ota` 接口。

@@ -133,6 +133,48 @@ if [[ "$AUDIT_ONLY" -eq 0 && "$BUILD_ONLY" -eq 0 ]]; then
     --payload "$PAYLOAD_IMG" \
     --darwinboot-efi "$DARWINBOOT_EFI" \
     --output "$OUTPUT_IMG"
+  python3 - "$OUTPUT_IMG" "$OUT_BASE/tree/build/opd2515-drivers/build-identity.json" "$OUT_BASE/kernel/kernel.macho" <<'PYMETA'
+import datetime, hashlib, json, sys
+from pathlib import Path
+
+img_path = Path(sys.argv[1])
+id_path = Path(sys.argv[2])
+km_path = Path(sys.argv[3])
+meta_path = Path(str(img_path) + ".meta.json")
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        while True:
+            b = f.read(4 << 20)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+ident = {}
+if id_path.is_file():
+    try:
+        ident = json.loads(id_path.read_text(encoding="utf-8"))
+    except Exception:
+        ident = {}
+
+meta = {
+    "schema_version": 1,
+    "build_id": ident.get("build_id", "unknown"),
+    "release": ident.get("release", "unknown"),
+    "git_sha": ident.get("git_sha", "unknown"),
+    "dirty": bool(ident.get("dirty", False)),
+    "built_utc": ident.get("built_utc") or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "expected_boot": "ramdisk",
+    "bootimg_path": str(img_path),
+    "bootimg_size": img_path.stat().st_size,
+    "bootimg_sha256": sha256_file(img_path),
+    "kernel_macho_sha256": sha256_file(km_path) if km_path.is_file() else "",
+}
+meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+print(f"  build_id            : {meta['build_id']} (meta -> {meta_path})")
+PYMETA
   echo "    done in $((SECONDS - T2))s"
 fi
 

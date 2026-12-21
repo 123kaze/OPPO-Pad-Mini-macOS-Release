@@ -361,6 +361,11 @@ extern "C" void opd2515_boot_guard_format_status(char *buf, size_t cap) {
     formatStatus(buf, cap);
 }
 
+extern "C" const char *opd2515_boot_guard_slot_name(void) {
+    BgRecord rec = {};
+    return bgUnpack(gBg.lastRaw, &rec) ? slotName(rec.slot) : "unknown";
+}
+
 extern "C" int opd2515_boot_guard_is_confirmed(void) {
     return gBg.wdog.confirmed ? 1 : 0;
 }

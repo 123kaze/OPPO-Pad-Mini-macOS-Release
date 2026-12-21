@@ -111,6 +111,7 @@ void     opd2515_fastchg_get_hwmon(uint32_t *outArmed, uint8_t *outActive,
                                    int32_t *outVbusMv, int32_t *outIbusMa);
 
 void     opd2515_boot_guard_format_status(char *buf, size_t cap);
+const char *opd2515_boot_guard_slot_name(void);
 int      opd2515_boot_guard_is_confirmed(void);
 int      opd2515_boot_guard_ctl(int op);
 }
@@ -131,7 +132,7 @@ static Opd2515CoreTelemetryV1  gHealthCore = {};
 static char                    gWifiDiagBuf[1024] = {};
 static char                    gUsbStatusBuf[512] = {};
 static char                    gKlogChunk[OPD_KLOG_SLICE_BYTES] = {};
-static char                    gBuildInfoBuf[384] = {};
+static char                    gBuildInfoBuf[512] = {};
 static char                    gBootGuardBuf[256] = {};
 static char                    gFlashStatusBuf[256] = {};
 static char                    gDpStatusBuf[384] = {};
@@ -790,6 +791,9 @@ static int sysctlKlog(struct sysctl_oid *, void *, int, struct sysctl_req *req) 
 #ifndef OPD2515_BUILD_SHA
 #define OPD2515_BUILD_SHA "unknown"
 #endif
+#ifndef OPD2515_BUILD_ID
+#define OPD2515_BUILD_ID OPD2515_BUILD_SHA
+#endif
 
 __attribute__((noinline))
 static const char *detectBootSource() {
@@ -824,6 +828,13 @@ static const char *detectBootSource() {
     return gBootSourceCached;
 }
 
+static const char *detectBootSlot(const char *bootSrc) {
+    if (bootSrc && strcmp(bootSrc, "ramdisk") == 0) {
+        return "ramdisk";
+    }
+    return opd2515_boot_guard_slot_name();
+}
+
 static int sysctlBuildInfo(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     if (!gHwMonLock) return ENXIO;
     IOLockLock(gHwMonLock);
@@ -834,11 +845,12 @@ static int sysctlBuildInfo(struct sysctl_oid *, void *, int, struct sysctl_req *
     const char *vrootSha = opd2515_root_policies_get_sha256();
     if (!vrootSha || vrootSha[0] == '\0') vrootSha = "none";
     const char *bootSrc = detectBootSource();
+    const char *bootSlot = detectBootSlot(bootSrc);
     snprintf(gBuildInfoBuf, sizeof(gBuildInfoBuf),
-             "release=%s git=%s sha=%s abi=v%u boot=%s vroot=%s esp_found=%d esp_rw=%d built=%s_%s model=OPD2515 klog_ring=%u",
+             "release=%s git=%s sha=%s abi=v%u boot=%s vroot=%s esp_found=%d esp_rw=%d built=%s_%s model=OPD2515 klog_ring=%u build_id=%s slot=%s",
              OPD2515_BUILD_RELEASE, OPD2515_BUILD_SHA, OPD2515_BUILD_SHA,
              OPD_TELEMETRY_ABI_VERSION, bootSrc, vrootSha, espFound, espRw ? 1 : 0,
-             __DATE__, __TIME__, cap);
+             __DATE__, __TIME__, cap, OPD2515_BUILD_ID, bootSlot);
     int err = SYSCTL_OUT(req, gBuildInfoBuf, strlen(gBuildInfoBuf) + 1u);
     IOLockUnlock(gHwMonLock);
     return err;
@@ -1031,6 +1043,7 @@ extern "C" void opd2515_hwmon_init(void) {
                          static_cast<unsigned>(sizeof(Opd2515CoreTelemetryV1)),
                          static_cast<unsigned>(sizeof(Opd2515SubsysSnapshotV1)),
                          gRegistry.count);
+    opd2515_hwmon_dump_build_id();
 }
 
 extern "C" int opd2515_hwmon_register(const Opd2515HwMonProvider *prov) {
@@ -1048,8 +1061,19 @@ extern "C" void opd2515_hwmon_sample_core(Opd2515CoreTelemetryV1 *out, int force
 }
 
 extern "C" __attribute__((noinline))
+void opd2515_hwmon_dump_build_id(void) {
+    const char *bootSrc = detectBootSource();
+    const char *bootSlot = detectBootSlot(bootSrc);
+    sm8845_usbcon_printf(
+        "[opd-id] build_id=%s release=%s git=%s boot=%s slot=%s built=%s_%s\r\n",
+        OPD2515_BUILD_ID, OPD2515_BUILD_RELEASE, OPD2515_BUILD_SHA,
+        bootSrc, bootSlot, __DATE__, __TIME__);
+}
+
+extern "C" __attribute__((noinline))
 void opd2515_hwmon_dump_health(void) {
     if (!gHwMonLock) return;
+    opd2515_hwmon_dump_build_id();
     IOLockLock(gHwMonLock);
     opd_hwmon_reg_snapshot(&gRegistry, hwmonNowMs(), &gSnapBuf);
     fillCoreLocked(&gHealthCore, 1);

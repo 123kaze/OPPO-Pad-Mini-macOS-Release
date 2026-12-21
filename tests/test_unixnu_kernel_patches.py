@@ -497,6 +497,68 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             (bytes.fromhex("60010036"), bytes.fromhex("1f2003d5")),
         )
 
+    def test_build_identity_wiring_and_parser(self) -> None:
+        # 1. Static invariants across build-opd2515-drivers.py, Opd2515HwMon.cpp, and build_and_audit.sh
+        drv_py = BUILD_DRIVERS_PY.read_text(encoding="utf-8")
+        self.assertIn("OPD2515_BUILD_ID", drv_py)
+        self.assertIn("build-identity.json", drv_py)
+        self.assertIn("dirty_tag", drv_py)
+
+        hwmon_cpp = (BOARD_DIR / "package" / "Opd2515HwMon.cpp").read_text(encoding="utf-8")
+        self.assertIn("build_id=%s slot=%s", hwmon_cpp)
+        self.assertIn("[opd-id] build_id=%s", hwmon_cpp)
+        self.assertIn("opd2515_boot_guard_slot_name", hwmon_cpp)
+
+        build_sh = (RELEASE_ROOT / "scripts" / "build_and_audit.sh").read_text(encoding="utf-8")
+        self.assertIn(".meta.json", build_sh)
+        self.assertIn("build-identity.json", build_sh)
+
+        # 2. Functional parser & mismatch tests against workspace scripts/pad_connect.py (if present)
+        pad_connect_py = RELEASE_ROOT.parent / "scripts" / "pad_connect.py"
+        if pad_connect_py.is_file():
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("_opd_pad_connect_test", pad_connect_py)
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+
+            # New format with build_id + slot + spaces in __DATE__
+            p_new = mod.parse_build_info(
+                "release=v0.5.0 git=19719f5a sha=19719f5a abi=v1 boot=ramdisk vroot=abc123 "
+                "esp_found=1 esp_rw=0 built=Dec 21 2026_09:20:01 model=OPD2515 klog_ring=524288 "
+                "build_id=19719f5a-7c3e91b2 slot=ramdisk",
+                boottime_raw="{ sec = 1797873600, usec = 0 } Mon Dec 21 09:20:00 2026",
+            )
+            self.assertEqual(p_new["build_id"], "19719f5a-7c3e91b2")
+            self.assertEqual(p_new["boot"], "ramdisk")
+            self.assertEqual(p_new["slot"], "ramdisk")
+            self.assertEqual(p_new["built"], "Dec 21 2026_09:20:01")
+            self.assertEqual(p_new["boottime_sec"], 1797873600)
+
+            # Legacy v0.5.0 ESP format without build_id= or slot=
+            p_old = mod.parse_build_info(
+                "release=v0.5.0 git=a1c5002f sha=a1c5002f abi=v1 boot=esp vroot=51a95d "
+                "esp_found=1 esp_rw=0 built=Dec 21 2026_02:12:33 model=OPD2515 klog_ring=524288",
+                boot_guard_raw="sdam=1 sz=0x04 wr=1 state=valid slot=stable pending=0 confirmed=1",
+            )
+            self.assertEqual(p_old["build_id"], "a1c5002f")
+            self.assertEqual(p_old["boot"], "esp")
+            self.assertEqual(p_old["slot"], "stable")
+
+            # Serial [opd-id] line
+            p_ser = mod.parse_build_info(
+                "build_id=19719f5a-clean release=v0.5.0 git=19719f5a boot=ramdisk slot=ramdisk built=Dec 21 2026_09:25:00"
+            )
+            self.assertEqual(p_ser["build_id"], "19719f5a-clean")
+            self.assertEqual(p_ser["slot"], "ramdisk")
+
+            # Comparison logic: match vs build_id mismatch vs boot mismatch
+            meta = {"build_id": "19719f5a-7c3e91b2"}
+            self.assertEqual(mod.compare_build_identity(p_new, meta, expect_boot="ramdisk")["status"], "match")
+            self.assertEqual(mod.compare_build_identity(p_old, meta)["status"], "mismatch")
+            self.assertEqual(mod.compare_build_identity(p_new, meta, expect_boot="esp")["status"], "mismatch")
+            self.assertEqual(mod.compare_build_identity({}, meta)["status"], "offline")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

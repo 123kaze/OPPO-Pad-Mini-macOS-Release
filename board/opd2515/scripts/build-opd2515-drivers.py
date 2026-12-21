@@ -2249,6 +2249,7 @@ hwmon_src = KITS / 'Opd2515HwMon.cpp'
 def _detect_opd_build_identity():
     env_sha = os.environ.get('OPD_BUILD_SHA', '').strip()
     env_rel = os.environ.get('OPD_BUILD_RELEASE', '').strip()
+    env_bid = os.environ.get('OPD_BUILD_ID', '').strip()
     # KITS (tree/kits/opd2515) is a symlink into <release-repo>/board/opd2515/package,
     # whereas __file__ is copied into work/UniXNU/out/.../tree/scripts/ (which belongs
     # to work/UniXNU, lacking release tags and reporting UniXNU's SHA instead).
@@ -2266,9 +2267,11 @@ def _detect_opd_build_identity():
 
     sha_val = env_sha
     rel_val = env_rel
+    repo_used = None
     for repo_dir in candidates:
         if not (repo_dir / '.git').exists():
             continue
+        repo_used = repo_dir
         if not sha_val:
             try:
                 sha_val = subprocess.check_output(
@@ -2287,10 +2290,67 @@ def _detect_opd_build_identity():
                 pass
         if sha_val and rel_val:
             break
-    return sha_val or 'unknown', rel_val or 'v0.5.0'
+    sha_val = sha_val or 'unknown'
+    rel_val = rel_val or 'v0.5.0'
+
+    dirty = False
+    dirty_tag = 'clean'
+    if not env_bid and repo_used is not None:
+        # Hash all build-affecting dirty/untracked paths so uncommitted driver or XNU
+        # patch edits always invalidate Opd2515HwMon.o cache and mint a unique build_id.
+        watch_paths = [
+            'board/opd2515/package',
+            'board/opd2515/patches',
+            'board/opd2515/board.toml',
+            'board/opd2515/dts',
+            'board/opd2515/configs',
+            'board/opd2515/scripts/build-opd2515-drivers.py',
+        ]
+        try:
+            st_out = subprocess.check_output(
+                ['git', '-C', str(repo_used), 'status', '--porcelain', '-uall', '--', *watch_paths],
+                stderr=subprocess.DEVNULL, text=True, timeout=5
+            )
+            st_lines = sorted(ln for ln in st_out.splitlines() if ln.strip())
+            if st_lines:
+                dirty = True
+                h = hashlib.sha256()
+                for ln in st_lines:
+                    h.update(ln.encode('utf-8', 'replace') + b'\n')
+                    rel_p = ln[3:].strip()
+                    if ' -> ' in rel_p:
+                        rel_p = rel_p.split(' -> ', 1)[1].strip()
+                    rel_p = rel_p.strip('"')
+                    fp = repo_used / rel_p
+                    if fp.is_file():
+                        h.update(fp.read_bytes())
+                    else:
+                        h.update(b'<missing>')
+                    h.update(b'\0')
+                dirty_tag = h.hexdigest()[:8]
+        except Exception:
+            dirty_tag = 'dirty'
+            dirty = True
+
+    build_id = env_bid or f'{sha_val}-{dirty_tag}'
+    return sha_val, rel_val, build_id, dirty
 
 
-OPD_BUILD_SHA, OPD_BUILD_RELEASE = _detect_opd_build_identity()
+OPD_BUILD_SHA, OPD_BUILD_RELEASE, OPD_BUILD_ID, OPD_BUILD_DIRTY = _detect_opd_build_identity()
+try:
+    import datetime as _dt
+    (BOARD_OUT / 'build-identity.json').write_text(
+        json.dumps({
+            'release': OPD_BUILD_RELEASE,
+            'git_sha': OPD_BUILD_SHA,
+            'build_id': OPD_BUILD_ID,
+            'dirty': OPD_BUILD_DIRTY,
+            'built_utc': _dt.datetime.now(_dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        }, indent=2) + '\n',
+        encoding='utf-8',
+    )
+except Exception:
+    pass
 vfs_fw_src = KITS / 'Opd2515VfsFw.c'
 video_probe_src = KITS / 'Opd2515VideoProbe.cpp'
 sensors_src = KITS / 'Opd2515Sensors.cpp'
@@ -2367,7 +2427,8 @@ board_tasks += [
     (compile_cpp, hwmon_src, BOARD_OUT / 'Opd2515HwMon.o',
      ('-I', str(KITS), '-mgeneral-regs-only',
       f'-DOPD2515_BUILD_SHA="{OPD_BUILD_SHA}"',
-      f'-DOPD2515_BUILD_RELEASE="{OPD_BUILD_RELEASE}"'), True),
+      f'-DOPD2515_BUILD_RELEASE="{OPD_BUILD_RELEASE}"',
+      f'-DOPD2515_BUILD_ID="{OPD_BUILD_ID}"'), True),
     (compile_bsd_c, vfs_fw_src, BOARD_OUT / 'Opd2515VfsFw.o',
      ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, video_probe_src, BOARD_OUT / 'Opd2515VideoProbe.o', iris_cpp_incs, True),

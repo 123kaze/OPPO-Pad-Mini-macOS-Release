@@ -23,6 +23,9 @@ void opd2515_hwmon_sample_core(Opd2515CoreTelemetryV1 *out, int forceTsens);
 // Dump concise `[sys] health:` summary + per-subsystem table to USB-C serial console.
 void opd2515_hwmon_dump_health(void);
 
+// Dump single-line `[opd-id]` build/boot identity fingerprint to USB-C serial console.
+void opd2515_hwmon_dump_build_id(void);
+
 #ifdef __cplusplus
 }
 #endif

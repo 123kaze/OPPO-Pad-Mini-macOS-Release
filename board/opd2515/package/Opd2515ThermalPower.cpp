@@ -1604,6 +1604,7 @@ enum Stage7Cmd : uint32_t {
     kCmdDdrFpVote      = 34,
     kCmdThermalNtc     = 35,
     kCmdThermalNtcLive = 36,
+    kCmdSysId          = 37,
 };
 
 static volatile uint32_t gPendingCmd = kCmdNone;
@@ -1691,6 +1692,9 @@ static void stage7Worker(void *, wait_result_t) {
     case kCmdSysSnap:        dumpSysSnap(true); break;
     case kCmdSysHealth:
         opd2515_hwmon_dump_health();
+        break;
+    case kCmdSysId:
+        opd2515_hwmon_dump_build_id();
         break;
     case kCmdBatt:
         opd2515_battery_refresh_now();
@@ -1995,6 +1999,9 @@ static int parseStage7Cmd(const char *line) {
     }
     if (strcmp(line, "sys health") == 0) {
         dispatchStage7(kCmdSysHealth); return 1;
+    }
+    if (strcmp(line, "sys id") == 0) {
+        dispatchStage7(kCmdSysId); return 1;
     }
     if (strcmp(line, "sys trace start") == 0) { dispatchStage7(kCmdSysTraceStart, 200u); return 1; }
     if (strncmp(line, "sys trace start ", 16) == 0) {

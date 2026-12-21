@@ -11,6 +11,7 @@
 #import <CoreBluetooth/CoreBluetooth.h>
 #import <Foundation/Foundation.h>
 #import "PenHUD.h"
+#include "PenPressure.h"
 #include <sys/sysctl.h>
 
 static NSString *const kLogPath = @"/tmp/opd-pen-bridge.log";
@@ -105,7 +106,7 @@ static NSData *convertUplinkToBle(NSData *raw) {
 // Forward downlink cmd from 5cbb BLE notify to GT9966 via kern.opd2515_pen_ctrl
 // Exact format from hbp5-service touchPenSetCmdMap @ 0x6f238:
 //   AA <rw> <bt_cmd> <len> <payload[len]> (no trailing checksum)
-static void handleDownlinkBle(NSData *d, uint32_t *pressLogCnt) {
+static void handleDownlinkBle(NSData *d, bool isPro, uint32_t *pressLogCnt) {
     if (d.length < 4) return;
     const uint8_t *b = (const uint8_t *)d.bytes;
     if (b[0] != 0xaa) return;
@@ -116,10 +117,8 @@ static void handleDownlinkBle(NSData *d, uint32_t *pressLogCnt) {
     const uint8_t *payload = b + 4;
 
     if (rw == 0x01 && btCmd == 0x01 && plen >= 2) {
-        // Live pressure: 12-bit u16 LE -> shift <<= 2 for OPPO Pencil 3 (0..16380)
         uint16_t rawP = (uint16_t)(payload[0] | (payload[1] << 8));
-        uint32_t scaled = (uint32_t)rawP << 2;
-        if (scaled > 16383u) scaled = 16383u;
+        uint32_t scaled = opdPenScalePressure(rawP, isPro);
         char s[32];
         snprintf(s, sizeof(s), "press %u", scaled);
         setSysctlStr("kern.opd2515_pen_ctrl", s);
@@ -169,6 +168,7 @@ static void handleDownlinkBle(NSData *d, uint32_t *pressLogCnt) {
 @interface PenBridge : NSObject <NSApplicationDelegate, CBCentralManagerDelegate, CBPeripheralDelegate>
 @property (strong) CBCentralManager *cm;
 @property (strong) CBPeripheral *pen;
+@property (copy) NSString *discoveredPenName;
 @property (strong) CBCharacteristic *pressChar;
 @property (assign) uint32_t lastUplinkSeq;
 @property (assign) uint32_t pressLogCnt;
@@ -355,6 +355,7 @@ static void handleDownlinkBle(NSData *d, uint32_t *pressLogCnt) {
         if (p.name && [p.name containsString:@"Pencil"]) {
             plog(@"already-connected: '%@' (%@)", p.name, p.identifier.UUIDString);
             self.pen = p;
+            self.discoveredPenName = p.name;
             p.delegate = self;
             [self.cm connectPeripheral:p options:nil];
             return;
@@ -370,6 +371,7 @@ static void handleDownlinkBle(NSData *d, uint32_t *pressLogCnt) {
     if (name && [name containsString:@"Pencil"]) {
         plog(@"found '%@' rssi=%@ id=%@", name, rssi, p.identifier.UUIDString);
         self.pen = p;
+        self.discoveredPenName = name;
         p.delegate = self;
         [central stopScan];
         if (!self.penAttached) {
@@ -488,7 +490,9 @@ static void handleDownlinkBle(NSData *d, uint32_t *pressLogCnt) {
         BOOL isPress = (c.value.length >= 6 && b[0] == 0xaa && b[1] == 0x01 && b[2] == 0x01);
         if (!isPress) plog(@"notify 5cbb (%lu B): %@", (unsigned long)c.value.length, hexStr(c.value));
         uint32_t cnt = self.pressLogCnt;
-        handleDownlinkBle(c.value, &cnt);
+        NSString *name = p.name ?: (p == self.pen ? self.discoveredPenName : nil);
+        bool isPro = [name isEqualToString:@"OPPO Pencil 3 Pro"];
+        handleDownlinkBle(c.value, isPro, &cnt);
         self.pressLogCnt = cnt;
     } else if (c.value.length > 0) {
         plog(@"notify %@ (%lu B): %@", [u substringToIndex:MIN(u.length, 8)], (unsigned long)c.value.length, hexStr(c.value));

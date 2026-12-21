@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "Opd2515StylusProto.h"
+#include "../tools/tablet/OPDPenBridge/PenPressure.h"
 
 using namespace opd2515_stylus;
 
@@ -181,7 +182,27 @@ static void testCentroidTiltAndFilter() {
     assert(sizeof(desc) > 60 && desc[0] == 0x05 && desc[1] == 0x0d && desc[3] == 0x02);
 }
 
+static void testBlePressureScaling() {
+    // Issue #20: actual Pro samples above 4095 must retain distinct pressure values.
+    assert(opdPenScalePressure(0, true) == 0);
+    assert(opdPenScalePressure(1696, true) == 1696);
+    assert(opdPenScalePressure(4347, true) < opdPenScalePressure(7063, true));
+    assert(opdPenScalePressure(7063, true) < opdPenScalePressure(9353, true));
+    assert(opdPenScalePressure(9353, true) == 9353);
+    assert(opdPenScalePressure(16383, true) == 16383);
+    assert(opdPenScalePressure(65535, true) == 16383);
+
+    // Preserve the existing Pencil 3 / unknown-model range and clamp.
+    assert(opdPenScalePressure(0, false) == 0);
+    assert(opdPenScalePressure(1, false) == 4);
+    assert(opdPenScalePressure(1696, false) == 6784);
+    assert(opdPenScalePressure(4095, false) == 16380);
+    assert(opdPenScalePressure(4096, false) == 16383);
+    assert(opdPenScalePressure(65535, false) == 16383);
+}
+
 int main() {
+    testBlePressureScaling();
     testIsqrt();
     testFrameLayoutsMatchLiveCaptures();
     testCentroidTiltAndFilter();

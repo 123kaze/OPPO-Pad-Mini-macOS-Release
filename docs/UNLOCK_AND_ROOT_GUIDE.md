@@ -1,9 +1,11 @@
 # OPPO Pad Mini (OPD2515) 降级、部署 GBL、解锁 BL 与永久 KernelSU Root 完整教程
 
 > **为什么需要看这份教程？**  
-> 本项目实机基准固件 **`OPD2515_16.0.8.310(CN01)`** 同时是 **OPPO 官方 ColorOS 助手支持直接降级回退的版本**。我们的实机正是从高版本 ColorOS 17（`17.0.1.201`）通过官方 ColorOS 助手降级到 `16.0.8.310(CN01)`，再依次完成 **临时提权 → 12 分区备份 → 部署 GBL → 真实解锁 Bootloader → 刷入 KernelSU 3.3.0 LKM 永久 Root**，最终为后续部署原生 macOS 27.3 铺平底层环境。
+> 本项目实机基准固件为 **`OPD2515_16.0.8.310(CN01)`**。我们的实机最初从 ColorOS 17（`17.0.1.201`）通过官方 ColorOS 助手降级到 `16.0.8.310(CN01)`，再依次完成 **临时提权 → 12 分区备份 → 部署 GBL → 真实解锁 Bootloader → 刷入 KernelSU 3.3.0 LKM 永久 Root**，最终为后续部署原生 macOS 27.3 铺平底层环境。
 >
-> **上游开源与工具参考**（本教程不直接托管第三方专有二进制文件，请按官方/上游仓库获取并逐项核对下表 SHA-256）：
+> **官方降级通道现状提醒**：ColorOS 助手降级列表由 OPPO 服务端动态控制。社区近期实测反馈，助手 `V1.4.42` 在部分 ColorOS 17 版本（如 `17.0.0.104(CN01)`）查询 `/downgrade/query-v3` 时仅返回 `code:200` 且无 `downgradeVoList`（日志 `PackageInfo state:6`），官方通道可能已收紧或关闭；操作前请先按文末 Q1/Q2 核验本机现状。
+>
+> **上游开源与工具参考**（本教程不托管、不链接第三方专有固件镜像或非官方闭源工具，请仅从官方/上游仓库获取并逐项核对下表 SHA-256）：
 > - 上游研究与材料指南：[ByteJuno/OPPO-Pad-Mini-Root-Research](https://github.com/ByteJuno/OPPO-Pad-Mini-Root-Research)
 > - GBL / SuperFb 源码：[ditvelo/gbl_root_canoe](https://github.com/ditvelo/gbl_root_canoe) / [superturtlee/gbl_root_canoe](https://github.com/superturtlee/gbl_root_canoe)
 > - 提权模块构建器：[koaaN/x9u-preload-builder](https://github.com/koaaN/x9u-preload-builder)（固定提交 `18808341`）
@@ -67,11 +69,17 @@
 
 ---
 
-## 三、阶段 1：使用官方 ColorOS 助手降级到 `16.0.8.310(CN01)`
+## 三、阶段 1：降级到 `16.0.8.310(CN01)`（官方 ColorOS 助手与现状说明）
 
 > 若平板当前已是 `16.0.8.310(CN01)` 或 `16.0.10.500`，请直接跳到「阶段 2」。
 
-实测最稳妥的方式是直接通过 OPPO 官方 **ColorOS 助手** 一键大版本降级（无需手动折腾易报结构校验错的售后本地包）：
+> [!WARNING]
+> **官方降级通道现状与合规边界说明**
+> - **服务端策略变动**：社区近期实测 `ColorOS 助手 V1.4.42` 在部分 ColorOS 17 版本（如 `17.0.0.104(CN01)`，内核 `6.12.69`）请求 `/downgrade/query-v3` 时，服务端仅返回 `code:200` 且无 `downgradeVoList`（日志显示 `PackageInfo state:6`），多次重连或重启仍无法下发 `16.0.8.310`；且未 Root 时平板系统更新页本地安装降级包亦会提示「安装失败」。
+> - **合规与安全边界**：本仓库文档**不提供**第三方网盘/非官方 ROM 镜像链接，也**不提供**第三方闭源 Root 工具箱或绕过官方降级校验的操作步骤。
+> - **社区实测交流（独立 UGC，非官方背书）**：如你的设备已无法通过官方 ColorOS 助手获取降级包，可在仓库 **[GitHub Discussions #38（各 ColorOS 版本降级至 16.0.8.310 实测状态汇总）](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/discussions/38)** 中查看由社区用户自行分享的实测反馈。此类回复完全由社区成员独立发布，**未经本仓库维护者审计或背书，涉及非官方工具、闭源应用授 Root 或未在 OPD2515 验证的内核操作风险请务必自行评估**。
+
+若你所在版本仍可通过 OPPO 官方 **ColorOS 助手** 检测到降级包，推荐优先走官方客户端一键大版本降级：
 
 1. 在电脑访问 ColorOS 官网下载并安装 **[ColorOS 助手](https://www.coloros.com/upgrade/rom/)**。
 2. 在平板开启 USB 调试并连接电脑，打开 ColorOS 助手 → **更新版本 → 降级设备**。
@@ -276,8 +284,10 @@ mkdir -p ksu-output
    - **处理**：彻底关闭其他工具，先在终端运行 `adb kill-server`，重新打开 ColorOS 助手并确认平板已开启「USB 调试」且同意授权。
 3. **机型 / 区域不匹配**
    - 官方中国区降级接口（`https://downgrade.coloros.com/downgrade/query-v3`）按机型（`OPD2515` 标配版 vs `OPD2516` 柔光版）与区域（`CN` / `ro.build.oplus_nv_id=10010111`）动态匹配；非国行区域或不同硬件型号的下发策略可能不同。
-4. **平台限制或官方服务端动态调整**
-   - ColorOS 助手目前仅提供 Windows 64 位客户端（无 macOS 版）。若在 Windows 上排除上述 1–3 点后依然无包，可能是服务端针对你当前的具体小版本未开放回退列表。
+4. **平台限制或官方服务端收紧 / 关闭降级下发**
+   - ColorOS 助手目前仅提供 Windows 64 位客户端（无 macOS 版）。
+   - **社区实测现状**：在 `OPD2515` ColorOS `17.0.0.104(CN01)`（内核 `6.12.69`）上使用 `ColorOS 助手 V1.4.42` 多次查询 `/downgrade/query-v3`，服务端仅返回 `code:200` 且无 `downgradeVoList`（日志 `PackageInfo state:6`），官方可能已针对部分或全部版本关闭 `16.0.8.310` 在线降级下发；同时，未 Root 状态下在平板本地直接安装 `.zip`/`.ozip` 降级包也会报「安装失败」。
+   - 如排除上述 1–3 点后仍确认官方通道无包，本教程不提供第三方网盘镜像或非官方绕过工具的直链与步骤；可前往仓库 **[GitHub Discussions #38](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/discussions/38)** 查看社区用户自行分享的机型状态反馈（由发帖用户独立负责，本仓库不作安全审计与背书）。
 
 ### Q2：如何排查 ColorOS 助手降级失败原因，或获取官方降级包 / 全量包 CDN 直链？
 
@@ -310,7 +320,12 @@ ColorOS 助手默认开启明文运行日志，**无需抓包或绕过 HTTPS 证
   - **机型（Model）**：`OPD2515`
   - **区域 NV ID（`ro.build.oplus_nv_id`）**：`10010111`
   - **地区标识（`ro.vendor.oplus.regionmark`）**：`CN`
-  - **目标基线 OTA 版本（`ro.build.version.ota`）**：`OPD2515_11.A.32_0320_202606152300`（显示版本 `OPD2515_16.0.8.310(CN01)`，官方包大小 **`9,288,049,464` 字节**）
+  - **目标基线包客观校验锚点**（仅供参考核对，本仓库不托管也不链接非官方镜像）：
+    - 显示版本：`OPD2515_16.0.8.310(CN01)`（Android 16，安全补丁 `2026-06-01`，内核 `6.12.58-android16-6-g7704a1ae279b-ab15213644-4k`）
+    - OTA 版本号（`ro.build.version.ota`）：`OPD2515_11.A.32_0320_202606152300`
+    - 原厂包文件名：`17382ffdf41a49d1a24518cc5a27f2ed.zip`
+    - 精确字节数：**`9,288,049,464` 字节**（约 `8.65 GiB`，带 `wipe=1`，安装会清空全部数据）
+    - 官方包 MD5 参考值：`2b47024d72064fad93fd5a2886a3b458`（注：MD5 仅作基础一致性核对；如从非官方渠道自备文件，建议结合社区多源交叉复核 SHA-256 与签名完整性）
 - **局限说明**：
-  - OPlus 通用 `component-ota` 接口通常**只签发当前线上最新 OTA 整包**；**历史旧版 / 跨大版本降级包**一般只通过官方降级专用接口 `https://downgrade.coloros.com/downgrade/query-v3` 下发（即方式 A）。
-  - 如果需要 `16.0.8.310(CN01)` 离线降级包，除非已通过方式 A 拿到有效静态链接或缓存包，否则使用社区转存包时**务必核对包体精确字节数（`9,288,049,464` B）及官方 MD5/SHA-256 校验值**后再进行后续操作。
+  - OPlus 通用 `component-ota` 接口通常**只签发当前线上最新 OTA 整包**；**历史旧版 / 跨大版本降级包**一般只通过官方降级专用接口 `https://downgrade.coloros.com/downgrade/query-v3` 下发（即方式 A），且可能随服务端策略随时下线。
+  - 若需获取用户自备固件包或交流 ColorOS 17 实机降级现状，请仅在核验精确字节数（`9,288,049,464` B）与校验值后自行评估风险，本仓库不提供第三方网盘链接与非官方降级工具支持。

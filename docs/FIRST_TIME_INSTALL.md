@@ -20,7 +20,7 @@
 ## 全流程总览（0→1 只需做一次）
 
 ```text
-[1] 官方降级至 16.0.8.310 → 部署 GBL (product=canoe) → 解锁 BL + KernelSU 永久 Root
+[1] 降级至 16.0.8.310 → 部署 GBL (product=canoe) → 解锁 BL + KernelSU 永久 Root
       ↓
 [2] 备份 LUN0 GPT → 无损缩小 Android userdata (p15) → 划出 p16 unixnu
       （512 GB 划 328 GiB / 256 GB 推荐划 150 或 118 GiB）
@@ -50,7 +50,7 @@
 |---|---|
 | **机型** | **OPPO Pad Mini（`OPD2515` / `OP6548L1`，骁龙 8 Gen 5 `SM8845P`）**，仅限已实机验证机型 |
 | **存储规格** | **12+512 GB**（推荐 `306 GiB` Data 种子，`p16 = 328 GiB`）与 **12+256 GB**（社区已实机验证 `HEALTHY`，推荐 `128 GiB` 种子 + `p16 = 150 GiB` 或 `96 GiB` 种子 + `p16 = 118 GiB`）均原生支持；`8+256 GB` 属实验性支持，详见文末 **[附录](#附录256-gb-存储与-8-gb-运存配置说明)** |
-| **参考基线固件** | `OPD2515_16.0.8.310(CN01)`——**官方 ColorOS 助手支持直接降级回退的版本**（完整降级/解锁/GBL/Root 教程见 **[docs/UNLOCK_AND_ROOT_GUIDE.md](UNLOCK_AND_ROOT_GUIDE.md)**）；另建议保持在 `_a` 槽位以与蓝牙固件分区 `bluetooth_a` 一致 |
+| **参考基线固件** | `OPD2515_16.0.8.310(CN01)`（项目实机基准版本；注：官方 ColorOS 助手在线降级通道受 OPPO 服务端策略影响可能已收紧或关闭，现状排查与完整降级/解锁/GBL/Root 教程见 **[docs/UNLOCK_AND_ROOT_GUIDE.md](UNLOCK_AND_ROOT_GUIDE.md)**）；另建议保持在 `_a` 槽位以与蓝牙固件分区 `bluetooth_a` 一致 |
 | **宿主机环境** | - **有 Apple Silicon Mac（macOS 15+ + Xcode）**：全部 7 步可在本地一次走完（建议预留 **≥ 55 GiB** 临时空间）。<br>- **只有 Windows / Linux（没有物理 Mac）**：第 1、2、3、4、6、7 步（含直接从 Apple CDN 下载 IPSW 并本地生成 **`16.395 GiB SHNGROOT v2`**）均已支持 **Windows / Linux 原生运行**（只需 Python 3.11+ 与 `blacktop/ipsw`）；仅第 5 步生成约 **`184 MiB`** 的 `out/opd2515-stage6b.img` 需要一次性借助个人私有 GitHub Actions `macos-26` Runner（见仓库内置 [`.github/workflows/private-personal-build.yml`](../.github/workflows/private-personal-build.yml)）、按小时云 Mac 或朋友的 Mac——详见下方 **[没有物理 Mac 的 0→1 装机方案](#没有物理-mac-的-01-装机方案windows--linux-用户必读)**！装完双系统后，平板自己就是一台 ARM64e macOS 电脑，后续升级再也不需要 Mac。 |
 
 先在 Mac 宿主机安装基础依赖并克隆仓库：
@@ -68,10 +68,10 @@ cd OPPO-Pad-Mini-macOS-Release
 
 ---
 
-## 第 1 步：官方降级至 `16.0.8.310(CN01)`、部署 GBL、解锁 BL 与获取永久 Root
+## 第 1 步：降级至 `16.0.8.310(CN01)`、部署 GBL、解锁 BL 与获取永久 Root
 
-> **完整实机验证教程**：如果你的 OPPO Pad Mini 还在高版本 ColorOS 17（如 `17.0.1.201`）且未解锁 BL、未 Root，请严格按手册完成：  
-> **[docs/UNLOCK_AND_ROOT_GUIDE.md · 官方降级 16.0.8.310 → GBL 部署 → 解锁 BL → KernelSU 3.3.0 LKM 永久 Root](UNLOCK_AND_ROOT_GUIDE.md)**
+> **完整实机验证教程**：如果你的 OPPO Pad Mini 还在高版本 ColorOS 17（如 `17.0.1.201` / `17.0.0.104`）且未解锁 BL、未 Root，请先查阅现状说明并按手册完成：  
+> **[docs/UNLOCK_AND_ROOT_GUIDE.md · 降级至 16.0.8.310 → GBL 部署 → 解锁 BL → KernelSU 3.3.0 LKM 永久 Root](UNLOCK_AND_ROOT_GUIDE.md)**
 
 进入第 2 步前，必须同时通过以下 3 项验收：
 1. `adb shell getprop ro.product.model` 含 `OPD2515`；

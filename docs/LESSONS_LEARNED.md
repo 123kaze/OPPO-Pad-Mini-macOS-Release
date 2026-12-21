@@ -96,3 +96,25 @@
 - **L-01 / L-02（禁止循环冷启反汇编）**：分析 Apple dyld shared cache 或 `kernelcache.decompressed` 时，严禁反复冷启 `lldb --batch` 或反复冷读整个 kernelcache；必须用**单次批处理脚本**批量导出到 gitignored `capture/.macos_re_cache/` 再本地检索。分析本地提取的高通 `.ko` / 固件 ELF 一律使用 `scripts/ko_decompile_cache.py`、`scripts/ko_disasm_cache.py` 与 `scripts/fw_cache.py`。
 - **L-03（并行推进与止损）**：面对多因子或主机↔固件协议失配问题，按“消费端（固件 ELF）vs 生产端（`.ko`）”并行分治，避免长时间串行试探。
 - **L-05（批量探测与声明式探针）**：多组参数矩阵探测合并为单次 SSH 批处理脚本；常规 0 按键真机回归优先复用 `scripts/dev_cycle.sh` 与 `scripts/probes/*.steps`。
+
+---
+
+## 六、准入标准与防膨胀维护协议（Maintenance & Entry Criteria）
+
+为确保本清单长期保持高信噪比、**不演变为一次性 Bug 流水账**，所有贡献者与 AI 助手遵循以下维护口径：
+
+1. **何时应当追加或更新条目（必须同时满足 E2/E3 实证）**：
+   - 发现**跨子系统可复用**的隐蔽技术雷区（如新的高通硬件/SMMU/PMIC 约束、XNU 内核 ABI/段布局/锁限制、Apple 系统框架行为陷阱、跨版本升级或构建链路边界）；
+   - 该陷阱极易导致其他贡献者或 AI 重复踩坑、触发整机 panic/复位或耗费多轮无效构建。
+2. **何时严禁写入本清单**：
+   - **普通单点代码逻辑 Bug**（如局部空指针、数组越界、单函数条件漏判、局部 UI 排版微调）——这类问题通过 **Gate C `Red → Green` 回归单测 + PR/Commit 描述** 锁死即可，绝不写入本清单；
+   - 未经 E2/E3 实证的猜测（`E0`/`E1`），或包含个人设备信息、局域网 IP、专有二进制细节、个人排障耗时流水的内容。
+3. **查重、门禁化升级与体量纪律**：
+   - **先查重再开新号**：同类问题合并补充到已有 `L-XX`，不重复编号；
+   - **门禁化升级（Graduation）**：一旦某条教训已落地为 `scripts/check_pr_hygiene.py`、`board/opd2515/scripts/driver_obj_audit.py` 或 Gate C 的机械自动拦截，应将其标记为 `[已自动化拦截]` 并精简篇幅；
+   - **标准条目格式**（简明 2 段）：
+     ```markdown
+     ### L-XX：<一句可执行的禁止/强制结论>
+     - **根因**：<1–2 句经实证的本质原因>
+     - **硬规矩**：<1–3 条明确可检动作，并指向对应门禁/单测/脚本>
+     ```

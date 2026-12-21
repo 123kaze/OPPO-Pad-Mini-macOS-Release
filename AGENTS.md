@@ -80,6 +80,9 @@
 - 具备真机验证条件时，优先用 `bash scripts/dev_cycle.sh --probe <name>` / `bash scripts/boot_and_probe.sh` 与 `scripts/probes/*.steps` 输出 `*-summary.md`，或通过 `python3 scripts/collect_logs.py` 导出脱敏 `SUMMARY.md` 附入 PR；
 - 多线程/多 Worktree 共享同一台实机时，必须通过 `scripts/device_lease.py` 串行排队（编译/离线分析期间严禁持锁）。
 
+### 8. `docs/LESSONS_LEARNED.md` 沉淀自检（防重犯 & 防灌水）
+- 在提交修复 PR 前做一次 30 秒自检：仅当本次排查发现了**跨子系统可复用且经 E2/E3 实证**的隐蔽硬件/内核 ABI/Apple 框架雷区时，按 [docs/LESSONS_LEARNED.md](docs/LESSONS_LEARNED.md) 第六节准入标准合并或追加一条 `L-XX`；普通单点逻辑 Bug 一律只靠 Gate C `Red → Green` 单测与 PR 说明锁死，**严禁**向 `LESSONS_LEARNED.md` 灌水。
+
 ---
 
 ## 第三部分：用户装机、引导、双系统与升级标准流程

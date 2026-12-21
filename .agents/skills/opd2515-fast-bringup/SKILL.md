@@ -23,7 +23,7 @@ Before hunting for binaries, addresses, or conventions:
 - Read `docs/LESSONS_LEARNED.md` (cross-subsystem pitfalls `L-01`–`L-20`) and `docs/DEV_WORKFLOW.md` (command cheat sheet).
 - For autonomous macOS GUI operations and E2E UI regression tests (`scripts/pad_ui.py`), follow `.agents/skills/opd2515-pad-gui/SKILL.md`.
 - For performance, thermal, power, jank, Wi-Fi/BT, or stability root-cause analysis, follow `.agents/skills/opd2515-rca/SKILL.md` (E0–E3 gate + Skeptic review).
-- Toolchain is loaded via `source work/toolchain/env.sh` (`llvm-objdump`, `llvm-nm`, `fastboot`, `dtc`; parse ELF64 with Python `struct` when `llvm-readelf` is absent).
+- Toolchain uses Homebrew `llvm`/`lld`/`fastboot`/`dtc` on `PATH` (see `docs/DEV_WORKFLOW.md` §6; if a custom `work/toolchain/env.sh` exists locally, `source` it first; parse ELF64 with Python `struct` when `llvm-readelf` is absent).
 
 ## 1. Multi-Hypothesis & Producer-vs-Consumer Offline Investigation
 

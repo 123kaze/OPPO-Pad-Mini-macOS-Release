@@ -15,8 +15,9 @@
 | 性能/发热/功耗/掉线/卡顿 RCA 证据门禁（E0–E3 + Skeptic） | [.agents/skills/opd2515-rca/SKILL.md](../.agents/skills/opd2515-rca/SKILL.md) |
 | 宿主机自动化操作平板 macOS GUI 与 E2E 测试（`pad_ui.py`） | [.agents/skills/opd2515-pad-gui/SKILL.md](../.agents/skills/opd2515-pad-gui/SKILL.md) |
 | 驱动 Bring-Up、离线缓存逆向与 0 按键真机迭代 Runbook | [.agents/skills/opd2515-fast-bringup/SKILL.md](../.agents/skills/opd2515-fast-bringup/SKILL.md) |
+| 一键脱敏诊断采集与 Issue 自动上报（`report_issue.py`） | [.agents/skills/opd2515-report-issue/SKILL.md](../.agents/skills/opd2515-report-issue/SKILL.md) |
 
-> **工具链环境**：完整构建环境下先 `source work/toolchain/env.sh`（内含 `llvm-objdump`、`llvm-nm`、`fastboot`、`dtc`）。
+> **工具链环境**：标准开发直接使用 Homebrew 安装的 `llvm`、`lld`、`dtc`、`zstd`、`fastboot`（详见 [docs/BUILD_FROM_SOURCE.md](BUILD_FROM_SOURCE.md) 及下文第 6 节）；若你本地工作区配置了自定义 `work/toolchain/env.sh`，可先执行 `[[ -f work/toolchain/env.sh ]] && source work/toolchain/env.sh`。
 
 ---
 
@@ -150,3 +151,47 @@ EOF
 /Applications/Xcode.app/Contents/Developer/usr/bin/lldb -b -s capture/.macos_re_cache/query.lldb \
   > capture/.macos_re_cache/display_rot.txt 2>&1
 ```
+
+---
+
+## 6. 工具链与外部依赖矩阵（按任务按需安装）
+
+大多数自动化脚本（`pad_ui.py`、`pad_connect.py`、`daily_workload.py`、`device_lease.py`、`check_pr_hygiene.py`、`collect_logs.py`、`report_issue.py`）均采用 **Python 3 标准库零第三方依赖**设计。按你的开发场景选择所需工具链即可：
+
+| 开发场景 | 所需工具 / 依赖 | 安装与说明 |
+| :--- | :--- | :--- |
+| **仅跑 PR Hygiene 检查**（Linux / macOS） | `python3 >= 3.11`、`git`、`bash` | 系统自带或 `brew install python` |
+| **跑公开 Gate C 主机单测**（所有代码 PR 必备） | macOS + Xcode Command Line Tools（`clang++`、`swiftc`、`lldb`/`atos`）+ `python3 >= 3.11` | `xcode-select --install`（无需真机、固件或 `work/UniXNU`） |
+| **完整构建启动镜像**（`build_and_audit.sh`） | 上述 + Homebrew `llvm`（含 `llvm-objdump`/`llvm-nm`/`lld`）、`dtc`、`zstd`、`android-platform-tools`（`fastboot`/`adb`） | 详见 [docs/BUILD_FROM_SOURCE.md](BUILD_FROM_SOURCE.md)；如本地有自定义 `work/toolchain/env.sh` 可先 `source` |
+| **从零编译 AdrenoMetal / Mesa / Shader Cache**（可选） | Rust toolchain（`rust-src`）、`shaderc`、`spirv-tools`、`meson`/`ninja` | 存量用户可用 `prepare_runtime_inputs.py import-from-esp` 跳过编译，详见 [BUILD_FROM_SOURCE.md](BUILD_FROM_SOURCE.md) |
+| **编译 `OPDInputMethod` 中文输入法**（可选） | `librime` + `rime-ice` 词库 | `brew install librime`（见 `tools/tablet/OPDInputMethod/`） |
+| **0 按键真机迭代 / GUI / RCA 测试** | `fastboot`、`adb`（切 Android 时）、`ssh`/`scp`、`sips`（macOS 内置） | Python 脚本全部零第三方 pip 依赖 |
+| **本地 `.ko` C 伪代码反编译缓存**（可选进阶） | Ghidra Headless（`GHIDRA_HOME` 或 Homebrew `ghidra`）+ 兼容 JDK | 仅 `scripts/ko_decompile_cache.py` 需要；`ko_disasm_cache.py` 与 `fw_cache.py` 仅需 `llvm-objdump` |
+| **原厂 Android 运行态抓取与 eBPF 动态轨迹**（可选进阶） | Root 权限原厂 Android + `adb`（eBPF 编译另需 `clang`/`llvm`） | 仅 `capture_android_runtime.sh` / `trace_android_live.sh` / `scripts/ebpf/` 需要 |
+
+---
+
+## 7. 公开 `scripts/` 全量目录索引
+
+提交新脚本前请先查此表，优先复用现有工具、避免重复造轮子：
+
+| 分组 | 脚本 / 目录 | 核心用途 |
+| :--- | :--- | :--- |
+| **PR 门禁与诊断上报** | `check_pr_hygiene.py` | PR 卫生、安全红线、`boot-args` 长度、`.steps`/Python/Shell 语法检查（与 CI 同步） |
+| | `preflight_audit.py` | 四重门禁（Gate A 目标文件 / Gate B 真值 / Gate C 同源单测 `--public --gate-c-only` / Gate D 镜像） |
+| | `collect_logs.py`、`report_issue.py` | 一键多通道脱敏诊断包采集、T0→T1 复现抓包与结构化 Issue 上报 |
+| **环境与源码构建** | `setup_build.sh`、`check_prereqs.sh` | 拉取锁定的 `UniXNU` / `gbl_root_canoe` Fork、检查宿主机与设备前置条件 |
+| | `extract_vendor_fw.sh`、`pack_sensors_registry.py` | 从本机 Android 只读提取运行/构建固件到 `inputs/` 并核验 `.pins` |
+| | `build_shngroot.py`、`prepare_runtime_inputs.py`、`grow_data_seed.py` | 构建 `SHNGROOT` 根盘、准备 GPU/TrustCache/Data 种子、导入现有 ESP 负载 |
+| | `build_and_audit.sh`、`pack_bootimg.py`、`patch_bootimg_args.py` | 一键 Fast-Fail Gate C + 增量编译 + APFS 打包 + 4 重审计、调整 bootimg 参数 |
+| **启动、双系统与 OTA** | `boot_macos.sh`、`extract_esp_kit.py`、`prepare_esp_upgrade.py`、`deploy_esp_kernel.sh` | 纯内存 `fastboot boot`、导出双内核 ESP 套件、双槽安全升级 |
+| | `ota_local_build.py`、`build_ota_manifest.py` | 平板本机免电脑双槽 OTA 构建与合规清单生成 |
+| **0 按键闭环与连接** | `dev_cycle.sh`、`boot_and_probe.sh`、`reboot_to_android.sh` | 编译→0 按键重叠 `reboot gbl`→纯内存启动→声明式探针→摘要；0 按键回原厂 Android（`0x3e`） |
+| | `usb_console.py`、`pad_connect.py`、`device_lease.py` | USB-C CDC-ACM 串口探针终端、USB-C ECM IPv6 SSH/SCP/`build_id` 核验、跨 Worktree FIFO 租约锁 |
+| | `scripts/probes/`（24 个 `.steps`） | 各子系统声明式真机回归探针库（覆盖 `check_pr_hygiene.py` 全部 `PROBE_RULES`） |
+| **自动化 GUI 与读屏** | `pad_ui.py`、`ui_harness.py`、`fb_snap_decode.py`、`extract_ipados27_golden.py` | 宿主机自主 GUI 操作/测试 API（`PadUI`）、双通道连接基座、`fb snap` 旋正解码、iPadOS 27 黄金向量校验 |
+| **RCA 归因与专项压测** | `daily_workload.py`、`daily_workload_lib.py`、`daily_workload_report.py`、`scripts/scenarios/`（3 个 JSON） | 日常负载监测、`diff --strict` 前置状态对比、`profile-kernel` E2 内核符号化剖析 |
+| | `bench_low_fps.py`、`bench_stage7.sh`、`run_touch_bench.sh` | 120 Hz 掉帧 A/B 矩阵、Stage 7 功耗/温控基准对比、`<1s` 触控电容场 A/B 仿真 |
+| | `diag_airdrop.py`、`hw_monitor.py` | AirDrop/AWDL/BLE 五层体检、宿主机实时硬件遥测 Web 面板 |
+| **本地逆向与动态 Diff** | `ko_decompile_cache.py`、`ko_disasm_cache.py`、`fw_cache.py` | 针对本地 gitignored `capture/` 的 `.ko` 反编译/反汇编与固件 ELF/`Data.msc` 持久化缓存 |
+| | `capture_android_runtime.sh`、`trace_android_live.sh`、`diff_runtime_trace.py`、`scripts/ebpf/` | 原厂 Android 只读快照、无侵入 eBPF 轨迹采集与 macOS 启动日志自动三表 Diff |

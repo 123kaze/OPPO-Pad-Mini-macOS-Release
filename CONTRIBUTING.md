@@ -30,6 +30,7 @@
    - 仅当你在 OPD2515 真机上复现了原问题、并在修复后证实根因消除时，使用 `Fixes #编号`（自动关闭 Issue）。
    - 若仅为防御性缓解、故障恢复增强或部分修复，请使用 `Refs #编号` 并说明剩余未解决部分。
 5. **AI 辅助代码政策**：允许使用 AI 编程助手协助编写代码与测试，但必须让 AI 先阅读并严格遵守本仓 `AGENTS.md` 与 `.agents/skills/`，并在 PR 中如实说明**所使用的工具与具体模型名称**（例如 `Claude Code (Claude Opus 4.6)`、`Codex (GPT-5.4)` 等）。**提交者本人**对每一行提交的代码负责——请勿提交未经阅读、未经编译或凭空臆测寄存器/协议位域的改动。
+6. **`docs/LESSONS_LEARNED.md` 沉淀口径**：仅当你的 PR 发现了**跨子系统可复用且经 E2/E3 实证**的隐蔽硬件/内核 ABI/Apple 框架雷区时，才按 [docs/LESSONS_LEARNED.md](docs/LESSONS_LEARNED.md) 第六节标准同步更新；普通单点代码 Bug 仅需通过 Gate C `Red → Green` 单测与 PR 说明锁死，请勿向 `LESSONS_LEARNED.md` 写入一次性排障流水账。
 
 ---
 

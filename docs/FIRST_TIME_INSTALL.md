@@ -51,12 +51,14 @@
 | **机型** | **OPPO Pad Mini（`OPD2515` / `OP6548L1`，骁龙 8 Gen 5 `SM8845P`）**，仅限已实机验证机型 |
 | **存储规格** | **12+512 GB**（推荐 `306 GiB` Data 种子，`p16 = 328 GiB`）与 **12+256 GB**（社区已实机验证 `HEALTHY`，推荐 `128 GiB` 种子 + `p16 = 150 GiB` 或 `96 GiB` 种子 + `p16 = 118 GiB`）均原生支持；`8+256 GB` 属实验性支持，详见文末 **[附录](#附录256-gb-存储与-8-gb-运存配置说明)** |
 | **参考基线固件** | `OPD2515_16.0.8.310(CN01)`——**官方 ColorOS 助手支持直接降级回退的版本**（完整降级/解锁/GBL/Root 教程见 **[docs/UNLOCK_AND_ROOT_GUIDE.md](UNLOCK_AND_ROOT_GUIDE.md)**）；另建议保持在 `_a` 槽位以与蓝牙固件分区 `bluetooth_a` 一致 |
-| **宿主机环境** | - **有 Apple Silicon Mac（macOS 15+ + Xcode）**：全部 7 步可在本地一次走完（建议预留 **≥ 55 GiB** 临时空间）。<br>- **只有 Windows / Linux（没有物理 Mac）**：第 1、2、3、4、6、7 步（含直接从 Apple CDN 下载 IPSW 并本地生成 **`16.395 GiB SHNGROOT v2`**）均已支持 **Windows / Linux 原生运行**（只需 Python 3.11+ 与 `blacktop/ipsw`）；仅第 5 步生成约 **`184 MiB`** 的 `out/opd2515-stage6b.img` 需要一次性借助个人私有 GitHub Actions `macos-15` Runner（见仓库内置 [`.github/workflows/private-personal-build.yml`](../.github/workflows/private-personal-build.yml)）、按小时云 Mac 或朋友的 Mac——详见下方 **[没有物理 Mac 的 0→1 装机方案](#没有物理-mac-的-01-装机方案windows--linux-用户必读)**！装完双系统后，平板自己就是一台 ARM64e macOS 电脑，后续升级再也不需要 Mac。 |
+| **宿主机环境** | - **有 Apple Silicon Mac（macOS 15+ + Xcode）**：全部 7 步可在本地一次走完（建议预留 **≥ 55 GiB** 临时空间）。<br>- **只有 Windows / Linux（没有物理 Mac）**：第 1、2、3、4、6、7 步（含直接从 Apple CDN 下载 IPSW 并本地生成 **`16.395 GiB SHNGROOT v2`**）均已支持 **Windows / Linux 原生运行**（只需 Python 3.11+ 与 `blacktop/ipsw`）；仅第 5 步生成约 **`184 MiB`** 的 `out/opd2515-stage6b.img` 需要一次性借助个人私有 GitHub Actions `macos-26` Runner（见仓库内置 [`.github/workflows/private-personal-build.yml`](../.github/workflows/private-personal-build.yml)）、按小时云 Mac 或朋友的 Mac——详见下方 **[没有物理 Mac 的 0→1 装机方案](#没有物理-mac-的-01-装机方案windows--linux-用户必读)**！装完双系统后，平板自己就是一台 ARM64e macOS 电脑，后续升级再也不需要 Mac。 |
 
 先在 Mac 宿主机安装基础依赖并克隆仓库：
 
 ```bash
-brew install python@3.12 llvm lld zstd mtools dtc android-platform-tools blacktop/tap/ipsw bison glslang meson ninja
+brew install python@3.12 llvm lld zstd mtools dtc cmake unifdef android-platform-tools blacktop/tap/ipsw bison glslang shaderc spirv-tools meson ninja
+# 如需从零编译 NativeAdrenoMetal，另需 Rust 1.98.0 + rust-src：
+# rustup toolchain install 1.98.0 --profile minimal --component rust-src
 # 确保终端使用 Python >= 3.11（macOS 自带 /usr/bin/python3 为 3.9）
 export PATH="/opt/homebrew/opt/python@3.12/bin:/opt/homebrew/opt/llvm/bin:$PATH"
 
@@ -446,7 +448,7 @@ scp -r /tmp/opd-unlock "$TABLET:/tmp/opd-unlock"
      tar -czf opd2515-my-fw.tar.gz inputs/gpu-firmware inputs/wifi-bdf
      ```
 2. **一次性获取属于自己的 `out/opd2515-stage6b.img`（二选一）**：
-   - **方式 A（推荐）：在自己的 GitHub 私有仓库跑内置 `macos-15` Actions Workflow**
+   - **方式 A（推荐）：在自己的 GitHub 私有仓库跑内置 `macos-26` Actions Workflow**
      1. 打开 [github.com/new/import](https://github.com/new/import)，填入 `https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release.git`，**可见性务必选择 `Private`（私有）**（注意：GitHub 不允许把公开仓直接 Fork 为私有仓，必须用 Import 或裸克隆推送到新建的 Private 仓库）。
      2. 进入你的**私有仓库** → **Releases → Draft a new release** → Tag 填 `my-device-fw` → 上传刚才打包的 `opd2515-my-fw.tar.gz`（~150 KiB）→ 点击 **Publish release**（私有仓库内仅你自己可见；也可以改用仓库 Secret `OPD2515_FIRMWARE_URL` 提供私有下载链接）。
      3. 打开 **Actions → `Private Personal Build (macOS Boot Image)` → Run workflow**：

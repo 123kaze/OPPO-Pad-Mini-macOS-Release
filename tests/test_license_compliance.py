@@ -118,6 +118,9 @@ class LicenseComplianceTests(unittest.TestCase):
         self.assertIn("gh api", text)
         self.assertIn(".private", text)
         self.assertIn("retention-days: 3", text)
+        # Required GPU shader/bridge toolchain dependencies (prevent regressions)
+        for dep in ("shaderc", "spirv-tools", "1.98.0", "rust-src"):
+            self.assertIn(dep, text, f"Missing required build dependency '{dep}' in private-personal-build.yml")
 
 
 if __name__ == "__main__":

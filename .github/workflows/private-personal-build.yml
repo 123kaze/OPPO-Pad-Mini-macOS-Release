@@ -42,13 +42,13 @@ on:
         default: ""
         type: string
       runner:
-        description: "GitHub Apple Silicon macOS runner image"
+        description: "GitHub Apple Silicon macOS runner image (macos-26 recommended by upstream UniXNU)"
         required: true
-        default: "macos-15"
+        default: "macos-26"
         type: choice
         options:
-          - "macos-15"
           - "macos-26"
+          - "macos-15"
           - "macos-latest"
 
 permissions:
@@ -58,11 +58,16 @@ concurrency:
   group: private-personal-build-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
 jobs:
   build-boot-image:
     name: Personal macOS Boot Image (${{ inputs.data_gib }} GiB)
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 180
+    timeout-minutes: 240
     steps:
       - name: Enforce private repository compliance guard
         env:
@@ -85,6 +90,11 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
 
       - name: Fetch and verify user-extracted build firmware (fail-fast)
         env:
@@ -194,28 +204,65 @@ jobs:
           echo "=== Disk after cleanup ==="
           df -h /
 
-      - name: Install build dependencies (Homebrew + Rust nightly)
+      - name: Install build dependencies (Homebrew + Rust 1.98.0)
         run: |
           set -euo pipefail
-          export HOMEBREW_NO_AUTO_UPDATE=1
-          export HOMEBREW_NO_INSTALL_CLEANUP=1
-          brew install python@3.12 llvm lld zstd mtools dtc cmake unifdef blacktop/tap/ipsw bison glslang meson ninja
-          echo "/opt/homebrew/opt/python@3.12/bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+          # Keep Homebrew LLVM keg-only (off global PATH) so Xcode builds use Apple clang;
+          # setup_build.sh & UniXNU scripts locate /opt/homebrew/opt/llvm/bin explicitly.
+          brew install llvm lld zstd mtools dtc cmake blacktop/tap/ipsw bison glslang shaderc spirv-tools ninja
+          if ! command -v unifdef >/dev/null 2>&1; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
 
           if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly --profile minimal
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.98.0 --profile minimal
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
-          rustup toolchain install nightly --profile minimal
-          rustup component add rust-src --toolchain nightly
+          # build-adreno-metal-bridge.py explicitly invokes `cargo +1.98.0 -Z build-std=std,panic_unwind`
+          # with RUSTC_BOOTSTRAP=1, so Rust 1.98.0 + rust-src is required.
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
 
-      - name: Setup UniXNU fork, fetch upstream sources, and run defconfig
+      - name: Verify full toolchain readiness (fail-fast)
         run: |
           set -euo pipefail
+          sw_vers
+          uname -m
+          xcodebuild -version
           python3 --version
+          LLVM_BIN="$(brew --prefix llvm)/bin"
+          echo "LLVM_BIN=${LLVM_BIN}"
+          missing=0
+          for tool in git make clang cmake ninja unifdef ld.lld mformat mcopy dtc zstd ipsw bison glslangValidator glslc spirv-val cargo; do
+            p="$(command -v "${tool}" || true)"
+            printf '  %-18s %s\n' "${tool}" "${p:-MISSING}"
+            [[ -n "${p}" ]] || missing=1
+          done
+          for ltool in clang llvm-as llvm-objcopy llvm-nm; do
+            lp="${LLVM_BIN}/${ltool}"
+            printf '  %-18s %s\n' "llvm/${ltool}" "$([[ -x "${lp}" ]] && echo "${lp}" || echo MISSING)"
+            [[ -x "${lp}" ]] || missing=1
+          done
+          cargo +1.98.0 --version
+          rustup component list --toolchain 1.98.0 --installed | grep -q '^rust-src' || {
+            echo "ERROR: rust-src missing for toolchain 1.98.0" >&2
+            missing=1
+          }
+          MAC_SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          echo "  macosx SDK        ${MAC_SDK}"
+          if [[ ! -d "${MAC_SDK}/System/Library/PrivateFrameworks/IOGPU.framework" ]]; then
+            echo "ERROR: IOGPU.framework not found in macosx SDK (${MAC_SDK}); use runner=macos-26" >&2
+            missing=1
+          fi
+          exit "${missing}"
+
+      - name: Setup UniXNU fork, fetch upstream sources, and run defconfig
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
           bash scripts/setup_build.sh
           (cd work/UniXNU && ./unixnu fetch && ./unixnu defconfig)
 
@@ -252,6 +299,8 @@ jobs:
           python3 scripts/prepare_runtime_inputs.py check
 
       - name: Compile kernel, pack boot image, and run 4-gate preflight audit
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           bash scripts/build_and_audit.sh

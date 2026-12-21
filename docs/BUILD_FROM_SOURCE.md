@@ -44,8 +44,9 @@
   > **Python 版本提醒**：macOS 自带 `/usr/bin/python3` 通常为 `3.9`（缺少标准库 `tomllib`），而 `./unixnu` 需要 **Python ≥ 3.11**。请确保终端里 `python3 --version` ≥ `3.11`（例如 `export PATH="/opt/homebrew/opt/python@3.12/bin:/opt/homebrew/opt/llvm/bin:$PATH"`）。
 - **全新从零编译 GPU 插件额外依赖**（仅从未装过、需要从源码编译 Mesa Turnip + `NativeAdrenoMetal` 的新用户需要；**已有 `v0.1.0`–`v0.4.0` 的存量用户可直接 3 秒复用自己 `p17` 的 `.gpuaddon`/`.trustcache`，无需安装以下依赖**）：
   ```bash
-  brew install bison glslang meson ninja
-  # 以及 Rust nightly 工具链（rustup toolchain install nightly && rustup component add rust-src --toolchain nightly）
+  brew install bison glslang shaderc spirv-tools meson ninja
+  # 以及 Rust 1.98.0 + rust-src（build-adreno-metal-bridge.py 显式调用 cargo +1.98.0）
+  rustup toolchain install 1.98.0 --profile minimal --component rust-src
   ```
 - **磁盘空间**：建议预留 **≥ 35 GB**（全新用户含 `.shngroot-cache/` 临时解密缓存建议 **≥ 55 GB**，写入根盘后可清理缓存）。
 

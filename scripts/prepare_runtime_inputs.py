@@ -101,6 +101,7 @@ def validate_gpu_addon(path: Path) -> dict:
         raise ValueError(f"{path}: trailing bytes after NGPUADD2 entries ({at} != {len(data)})")
     has_metal = any(e.endswith("NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal") for e in entries)
     has_bluetool = "sbin/BlueTool" in entries
+    has_boot_shim = "bootshim/apfs_boot_util" in entries
     return {
         "path": str(path),
         "bytes": len(data),
@@ -108,6 +109,7 @@ def validate_gpu_addon(path: Path) -> dict:
         "entry_count": len(entries),
         "has_native_adreno_metal": has_metal,
         "has_bluetool": has_bluetool,
+        "has_boot_shim": has_boot_shim,
         "entries": entries,
     }
 
@@ -650,8 +652,8 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
             env=env, check=True,
         )
 
-        # 3. Compile & 4K-sign BlueTool
-        print("==> [3/5] Compiling & 4K-signing BlueTool (board/opd2515/tools/BlueTool.c)...")
+        # 3. Compile & 4K-sign BlueTool (and apfs_boot_util shim when not pre-staged)
+        print("==> [3/5] Compiling & 4K-signing BlueTool (and apfs_boot_util boot shim)...")
         bt_stage = td_p / "bluetool-stage"
         bt_stage.mkdir()
         bt_bin = bt_stage / "BlueTool"
@@ -676,13 +678,49 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
         )
         bluetool_cdhash = _codesign_cdhash(bt_bin)
 
+        boot_shim_cdhash: str | None = None
+        boot_shims = runtime_dir / "opd2515-boot-shims.bin"
+        boot_shim_src = unixnu_dir / "scripts/macos-boot-shims/apfs_boot_util.c"
+        if not boot_shims.is_file() and boot_shim_src.is_file():
+            bs_stage = td_p / "bootshim-stage"
+            bs_stage.mkdir()
+            bs_bin = bs_stage / "apfs_boot_util"
+            subprocess.run(
+                [
+                    "xcrun", "--sdk", "macosx", "clang", "-target", "arm64e-apple-macos27.0",
+                    "-isysroot", sdk, "-O2", "-Wall", "-Werror",
+                    str(boot_shim_src), "-o", str(bs_bin),
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "codesign", "--force", "--sign", "-", "--pagesize", "4096",
+                    "--identifier", "org.unixnu.apfs_boot_util",
+                    str(bs_bin),
+                ],
+                check=True,
+            )
+            boot_shim_cdhash = _codesign_cdhash(bs_bin)
+            empty_addon = td_p / "boot-shims-empty.bin"
+            empty_addon.write_bytes(b"NGPUADD2" + struct.pack("<IIQ", 0, 0, 24))
+            built_shims = td_p / "opd2515-boot-shims.bin"
+            subprocess.run(
+                [
+                    sys.executable, str(unixnu_dir / "scripts/addon-add-dir.py"),
+                    str(empty_addon), str(built_shims),
+                    "bootshim", str(bs_stage),
+                ],
+                check=True,
+            )
+            boot_shims = built_shims
+
         with_bt_addon = td_p / "gpu-with-bt.bin"
         add_args = [
             sys.executable, str(unixnu_dir / "scripts/addon-add-dir.py"),
             str(base_addon), str(with_bt_addon),
             "sbin", str(bt_stage),
         ]
-        boot_shims = runtime_dir / "opd2515-boot-shims.bin"
         if boot_shims.is_file():
             add_args.extend(["--addon", str(boot_shims)])
         subprocess.run(add_args, check=True)
@@ -715,6 +753,8 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
             plugin_trust["turnip_cdhash"],
             bluetool_cdhash,
         ]
+        if boot_shim_cdhash:
+            cdhashes.append(boot_shim_cdhash)
         for sc_name in ("ShaderCache", "ShaderCacheRegister", "ShaderCacheWorker"):
             sc_bin = plugin_dir / "Shader Cache.app/Contents/MacOS" / sc_name
             if sc_bin.is_file():

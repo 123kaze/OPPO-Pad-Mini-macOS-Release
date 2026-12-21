@@ -476,4 +476,159 @@ inline bool imageDescription(const uint8_t *p, uint32_t n, ImageDescription &d) 
     return true;
 }
 
+// Apple kVTProfileLevel_* -> V4L2/HFI Gen2 profile & level enums (level == -1 means AutoLevel).
+struct ProfileLevelSpec {
+    const char *canonical;
+    uint32_t profile;
+    int32_t level;
+};
+
+inline constexpr ProfileLevelSpec kH264ProfileLevels[] = {
+    {"H264_Baseline_1_3", 0, 4},
+    {"H264_Baseline_3_0", 0, 8},
+    {"H264_Baseline_3_1", 0, 9},
+    {"H264_Baseline_3_2", 0, 10},
+    {"H264_Baseline_4_0", 0, 11},
+    {"H264_Baseline_4_1", 0, 12},
+    {"H264_Baseline_4_2", 0, 13},
+    {"H264_Baseline_5_0", 0, 14},
+    {"H264_Baseline_5_1", 0, 15},
+    {"H264_Baseline_5_2", 0, 16},
+    {"H264_Main_3_0", 2, 8},
+    {"H264_Main_3_1", 2, 9},
+    {"H264_Main_3_2", 2, 10},
+    {"H264_Main_4_0", 2, 11},
+    {"H264_Main_4_1", 2, 12},
+    {"H264_Main_4_2", 2, 13},
+    {"H264_Main_5_0", 2, 14},
+    {"H264_Main_5_1", 2, 15},
+    {"H264_Main_5_2", 2, 16},
+    {"H264_High_3_0", 4, 8},
+    {"H264_High_3_1", 4, 9},
+    {"H264_High_3_2", 4, 10},
+    {"H264_High_4_0", 4, 11},
+    {"H264_High_4_1", 4, 12},
+    {"H264_High_4_2", 4, 13},
+    {"H264_High_5_0", 4, 14},
+    {"H264_High_5_1", 4, 15},
+    {"H264_High_5_2", 4, 16},
+    {"H264_Baseline_AutoLevel", 0, -1},
+    {"H264_ConstrainedBaseline_AutoLevel", 1, -1},
+    {"H264_Main_AutoLevel", 2, -1},
+    {"H264_High_AutoLevel", 4, -1},
+    {"H264_ConstrainedHigh_AutoLevel", 17, -1},
+};
+
+inline constexpr ProfileLevelSpec kHevcProfileLevels[] = {
+    {"HEVC_Main_AutoLevel", 0, -1},
+};
+
+inline bool parseProfileLevel(const char *name, bool hevc, ProfileLevelSpec &out) {
+    if (!name || !name[0]) return false;
+    const ProfileLevelSpec *table = hevc ? kHevcProfileLevels : kH264ProfileLevels;
+    const uint32_t count = hevc ? uint32_t(sizeof(kHevcProfileLevels) / sizeof(kHevcProfileLevels[0]))
+                                : uint32_t(sizeof(kH264ProfileLevels) / sizeof(kH264ProfileLevels[0]));
+    for (uint32_t i = 0; i < count; ++i) {
+        if (strcmp(name, table[i].canonical) == 0) {
+            out = table[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+// Minimum H.264 V4L2 level (floor 5.0 = 14 to match IrisSession enc_caps default) for width x height @ fps.
+inline uint32_t autoH264Level(uint32_t width, uint32_t height, uint32_t fps) {
+    const uint64_t mbpf = uint64_t((width + 15u) / 16u) * uint64_t((height + 15u) / 16u);
+    const uint64_t mbps = mbpf * uint64_t(fps ? fps : 30u);
+    if (mbpf <= 22080ull && mbps <= 589824ull) return 14u;   // Level 5.0
+    if (mbpf <= 36864ull && mbps <= 983040ull) return 15u;   // Level 5.1
+    if (mbpf <= 36864ull && mbps <= 2073600ull) return 16u;  // Level 5.2 (covers 2520x1680@60fps)
+    return 17u;                                              // Level 6.0 (enc_caps max)
+}
+
+// Minimum HEVC V4L2 level (floor 5.0 = 7 to match IrisSession enc_caps default) for width x height @ fps.
+inline uint32_t autoHevcLevel(uint32_t width, uint32_t height, uint32_t fps) {
+    const uint64_t samples = uint64_t(width) * uint64_t(height);
+    const uint64_t sps = samples * uint64_t(fps ? fps : 30u);
+    if (samples <= 8912896ull && sps <= 267386880ull) return 7u;     // Level 5.0
+    if (samples <= 8912896ull && sps <= 534773760ull) return 8u;     // Level 5.1
+    if (samples <= 8912896ull && sps <= 1069547520ull) return 9u;    // Level 5.2
+    if (samples <= 35651584ull && sps <= 1069547520ull) return 10u;  // Level 6.0
+    if (samples <= 35651584ull && sps <= 2139095040ull) return 11u;  // Level 6.1
+    return 12u;                                                      // Level 6.2
+}
+
+__attribute__((noinline)) inline int buildProfileLevelArray(Plist &p, bool hevc) {
+    const ProfileLevelSpec *table = hevc ? kHevcProfileLevels : kH264ProfileLevels;
+    const uint32_t count = hevc ? uint32_t(sizeof(kHevcProfileLevels) / sizeof(kHevcProfileLevels[0]))
+                                : uint32_t(sizeof(kH264ProfileLevels) / sizeof(kH264ProfileLevels[0]));
+    int items[34];
+    for (uint32_t i = 0; i < count; ++i) items[i] = p.string(table[i].canonical);
+    return p.array(items, count);
+}
+
+// Builds the VideoToolbox `esup` supported-properties dictionary for H.264 or HEVC hardware encode.
+__attribute__((noinline)) inline int buildEncoderSupportedProperties(Plist &p, bool hevc) {
+    const int kPropType = p.string("PropertyType");
+    const int kRwStatus = p.string("ReadWriteStatus");
+    const int kSupList = p.string("SupportedValueList");
+    const int vBool = p.string("Boolean");
+    const int vNum = p.string("Number");
+    const int vEnum = p.string("Enumeration");
+    const int vReadOnly = p.string("ReadOnly");
+    const int vReadWrite = p.string("ReadWrite");
+    const int twoKeys[2] = {kPropType, kRwStatus};
+    const int roBoolVals[2] = {vBool, vReadOnly};
+    const int rwBoolVals[2] = {vBool, vReadWrite};
+    const int rwNumVals[2] = {vNum, vReadWrite};
+    const int rwEnumVals[2] = {vEnum, vReadWrite};
+    const int roBool = p.dict(twoKeys, roBoolVals, 2);
+    const int rwBool = p.dict(twoKeys, rwBoolVals, 2);
+    const int rwNum = p.dict(twoKeys, rwNumVals, 2);
+    const int rwEnum = p.dict(twoKeys, rwEnumVals, 2);
+    const int rwOnlyKeys[1] = {kRwStatus};
+    const int rwOnlyVals[1] = {vReadWrite};
+    const int rwOnly = p.dict(rwOnlyKeys, rwOnlyVals, 1);
+    const int profList = buildProfileLevelArray(p, hevc);
+    const int profKeys[3] = {kPropType, kRwStatus, kSupList};
+    const int profVals[3] = {vEnum, vReadWrite, profList};
+    const int profDict = p.dict(profKeys, profVals, 3);
+
+    int names[26];
+    int values[26];
+    uint32_t n = 0;
+    auto add = [&](const char *name, int desc) {
+        names[n] = p.string(name);
+        values[n] = desc;
+        ++n;
+    };
+    add("UsingHardwareAcceleratedVideoEncoder", roBool);
+    add("ProfileLevel", profDict);
+    add("AverageBitRate", rwNum);
+    add("ConstantBitRate", rwNum);
+    add("VBVMaxBitRate", rwNum);
+    add("DataRateLimits", rwOnly);
+    add("ExpectedFrameRate", rwNum);
+    add("MaxKeyFrameInterval", rwNum);
+    add("MaxKeyFrameIntervalDuration", rwNum);
+    add("AllowFrameReordering", rwBool);
+    add("AllowOpenGOP", rwBool);
+    add("RealTime", rwBool);
+    add("Quality", rwNum);
+    add("ConstantQualityFactor", rwNum);
+    add("PrioritizeEncodingSpeedOverQuality", rwBool);
+    add("MaxFrameDelayCount", rwNum);
+    add("SpatialAdaptiveQPLevel", rwNum);
+    add("SuggestedLookAheadFrameCount", rwNum);
+    add("HDRMetadataInsertionMode", rwOnly);
+    add("ColorPrimaries", rwEnum);
+    add("TransferFunction", rwEnum);
+    add("YCbCrMatrix", rwEnum);
+    add("CleanAperture", rwOnly);
+    add("PixelAspectRatio", rwOnly);
+    if (!hevc) add("H264EntropyMode", rwEnum);
+    return p.dict(names, values, n);
+}
+
 }  // namespace vtwire

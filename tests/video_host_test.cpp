@@ -251,6 +251,93 @@ static void testVtWireBplistAndEncoderProps() {
         // Truncate valid dict by 1 byte -> trailer offset table becomes invalid
         assert(!bp.init(kBpEmulDict, sizeof(kBpEmulDict) - 1));
     }
+
+    // 6. ProfileLevel parser, AutoLevel calculation, and esup wire round-trip (avc1 & hvc1)
+    {
+        ProfileLevelSpec spec = {};
+        assert(parseProfileLevel("H264_High_AutoLevel", false, spec) && spec.profile == 4 && spec.level == -1);
+        assert(parseProfileLevel("H264_Main_AutoLevel", false, spec) && spec.profile == 2 && spec.level == -1);
+        assert(parseProfileLevel("H264_Baseline_3_1", false, spec) && spec.profile == 0 && spec.level == 9);
+        assert(parseProfileLevel("H264_ConstrainedBaseline_AutoLevel", false, spec) && spec.profile == 1 && spec.level == -1);
+        assert(parseProfileLevel("H264_ConstrainedHigh_AutoLevel", false, spec) && spec.profile == 17 && spec.level == -1);
+        assert(parseProfileLevel("H264_High_5_2", false, spec) && spec.profile == 4 && spec.level == 16);
+        assert(parseProfileLevel("HEVC_Main_AutoLevel", true, spec) && spec.profile == 0 && spec.level == -1);
+        assert(!parseProfileLevel("HEVC_Main_AutoLevel", false, spec));
+        assert(!parseProfileLevel("H264_High_AutoLevel", true, spec));
+        assert(!parseProfileLevel("", false, spec));
+        assert(!parseProfileLevel(nullptr, false, spec));
+        assert(!parseProfileLevel("H264_Bogus_9_9", false, spec));
+
+        // AutoLevel sizing (including OPD2515 native 2520x1680 @ 60fps screen recording)
+        assert(autoH264Level(1920, 1080, 30) == 14u);
+        assert(autoH264Level(2520, 1680, 30) == 14u);
+        assert(autoH264Level(2520, 1680, 60) == 16u);
+        assert(autoH264Level(3840, 2160, 60) == 16u);
+        assert(autoH264Level(7680, 4320, 60) == 17u);
+        assert(autoHevcLevel(2520, 1680, 60) == 7u);
+        assert(autoHevcLevel(3840, 2160, 60) == 8u);
+        assert(autoHevcLevel(7680, 4320, 60) == 11u);
+
+        auto verifyEsup = [](bool hevc) {
+            Plist p;
+            const int sup = buildEncoderSupportedProperties(p, hevc);
+            assert(p.ok() && sup >= 0);
+            uint8_t msg[4096] = {};
+            uint8_t uuid[16] = {1, 2, 3, 4};
+            Writer w(msg, sizeof(msg));
+            w.header(cc("esup"), FlagReply, uuid, 42);
+            w.s32(cc(",err"), 0);
+            w.plist(cc(",sup"), p, sup);
+            assert(w.ok() && w.size() > 64 && w.size() < sizeof(msg));
+
+            Param supParam;
+            assert(param(msg, w.size(), cc(",sup"), supParam) && supParam.type == cc("=pls"));
+            BplistView bp;
+            assert(bp.init(supParam.value, supParam.size));
+
+            bool sawProfile = false, sawVbv = false, sawPrimaries = false, sawEntropy = false, sawHw = false;
+            bool sawTargetProfile = false;
+            const char *wantProfile = hevc ? "HEVC_Main_AutoLevel" : "H264_High_AutoLevel";
+            assert(bp.forEachDict(bp.top, [&](const char *k, uint64_t vi) {
+                if (!strcmp(k, "UsingHardwareAcceleratedVideoEncoder")) sawHw = true;
+                else if (!strcmp(k, "VBVMaxBitRate")) sawVbv = true;
+                else if (!strcmp(k, "ColorPrimaries")) sawPrimaries = true;
+                else if (!strcmp(k, "H264EntropyMode")) sawEntropy = true;
+                else if (!strcmp(k, "ProfileLevel")) {
+                    sawProfile = true;
+                    bool sawEnum = false, sawRw = false, sawList = false;
+                    assert(bp.forEachDict(vi, [&](const char *pk, uint64_t pvi) {
+                        char sval[64] = "";
+                        if (!strcmp(pk, "PropertyType")) {
+                            assert(bp.readString(pvi, sval, sizeof sval) && !strcmp(sval, "Enumeration"));
+                            sawEnum = true;
+                        } else if (!strcmp(pk, "ReadWriteStatus")) {
+                            assert(bp.readString(pvi, sval, sizeof sval) && !strcmp(sval, "ReadWrite"));
+                            sawRw = true;
+                        } else if (!strcmp(pk, "SupportedValueList")) {
+                            sawList = true;
+                            uint64_t off = 0, cnt = 0, at = 0;
+                            assert(bp.objectOffset(pvi, off) && (bp.p[off] & 0xf0u) == 0xa0u);
+                            assert(bp.readCount(off, cnt, at));
+                            assert(cnt == (hevc ? 1u : 33u));
+                            for (uint64_t i = 0; i < cnt; ++i) {
+                                uint64_t ref = 0;
+                                assert(bp.readBe(at + i * bp.refSize, bp.refSize, ref));
+                                char item[64] = "";
+                                assert(bp.readString(ref, item, sizeof item));
+                                if (!strcmp(item, wantProfile)) sawTargetProfile = true;
+                            }
+                        }
+                    }));
+                    assert(sawEnum && sawRw && sawList);
+                }
+            }));
+            assert(sawHw && sawProfile && sawVbv && sawPrimaries && sawTargetProfile);
+            assert(sawEntropy == !hevc);
+        };
+        verifyEsup(false);
+        verifyEsup(true);
+    }
 }
 
 int main() {

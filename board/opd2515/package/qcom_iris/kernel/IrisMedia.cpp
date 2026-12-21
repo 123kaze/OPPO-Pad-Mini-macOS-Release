@@ -33,7 +33,9 @@ enum : uint32_t {
     BufFlagKeyframe = 0x8, BufFlagError = 0x40, BufFlagLast = 0x00100000,
     CidMinBuffersForCapture = 0x00980927,
     CidBFrames = 0x009909ca, CidGopSize = 0x009909cb, CidBitrateMode = 0x009909ce, CidBitrate = 0x009909cf,
-    CidHeaderMode = 0x009909d8, CidForceKeyFrame = 0x009909e5, CidPrependSpsPps = 0x009909e8,
+    CidBitratePeak = 0x009909d0, CidHeaderMode = 0x009909d8, CidForceKeyFrame = 0x009909e5, CidPrependSpsPps = 0x009909e8,
+    CidH264Entropy = 0x00990a61, CidH264Level = 0x00990a67, CidH264Profile = 0x00990a6b,
+    CidHevcProfile = 0x00990b67, CidHevcLevel = 0x00990b68,
     CidDisplayDelay = 0x00990b8d, CidDisplayDelayEnable = 0x00990b8e,
     DecCmdStart = 0, DecCmdStop = 1,
     EncCmdStart = 0, EncCmdStop = 1,
@@ -539,11 +541,17 @@ int setControl(Media *m, uint32_t *control) {   /* struct v4l2_control: id, valu
     if (m->encoder) {
         switch (control[0]) {
         case CidBitrate:       return qcom_iris_session_set_cap(&m->iris, QcomIrisCapBitrate, control[1]) ? Einval : 0;
+        case CidBitratePeak:   return qcom_iris_session_set_cap(&m->iris, QcomIrisCapBitratePeak, control[1]) ? Einval : 0;
         case CidBitrateMode:   return qcom_iris_session_set_cap(&m->iris, QcomIrisCapBitrateMode, control[1]) ? Einval : 0;
         case CidGopSize:       return qcom_iris_session_set_cap(&m->iris, QcomIrisCapGopSize, control[1]) ? Einval : 0;
         case CidBFrames:       return qcom_iris_session_set_cap(&m->iris, QcomIrisCapBFrame, control[1]) ? Einval : 0;
         case CidHeaderMode:    return qcom_iris_session_set_cap(&m->iris, QcomIrisCapHeaderMode, control[1]) ? Einval : 0;
         case CidPrependSpsPps: return qcom_iris_session_set_cap(&m->iris, QcomIrisCapPrependSpsPpsToIdr, control[1]) ? Einval : 0;
+        case CidH264Entropy:   return qcom_iris_session_set_cap(&m->iris, QcomIrisCapEntropyMode, control[1]) ? Einval : 0;
+        case CidH264Profile:   return qcom_iris_session_set_cap(&m->iris, QcomIrisCapProfileH264, control[1]) ? Einval : 0;
+        case CidH264Level:     return qcom_iris_session_set_cap(&m->iris, QcomIrisCapLevelH264, control[1]) ? Einval : 0;
+        case CidHevcProfile:   return qcom_iris_session_set_cap(&m->iris, QcomIrisCapProfileHevc, control[1]) ? Einval : 0;
+        case CidHevcLevel:     return qcom_iris_session_set_cap(&m->iris, QcomIrisCapLevelHevc, control[1]) ? Einval : 0;
         case CidForceKeyFrame: return qcom_iris_encoder_request_sync_frame(&m->iris) ? Einval : 0;
         default:               return Einval;
         }

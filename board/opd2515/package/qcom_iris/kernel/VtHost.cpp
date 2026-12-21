@@ -134,7 +134,9 @@ enum : uint32_t {
     BufFlagLast = 0x00100000, BufFlagError = 0x40,
     CidMinBuffersForCapture = 0x00980927,
     CidBFrames = 0x009909ca, CidGopSize = 0x009909cb, CidBitrateMode = 0x009909ce, CidBitrate = 0x009909cf,
-    CidHeaderMode = 0x009909d8, CidForceKeyFrame = 0x009909e5, CidPrependSpsPps = 0x009909e8,
+    CidBitratePeak = 0x009909d0, CidHeaderMode = 0x009909d8, CidForceKeyFrame = 0x009909e5, CidPrependSpsPps = 0x009909e8,
+    CidH264Entropy = 0x00990a61, CidH264Level = 0x00990a67, CidH264Profile = 0x00990a6b,
+    CidHevcProfile = 0x00990b67, CidHevcLevel = 0x00990b68,
     CidDecDisplayDelay = 0x00990b8d, CidDecDisplayDelayEnable = 0x00990b8e,   // V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY(_ENABLE)
     DecCmdStart = 0, DecCmdStop = 1,
     MediaEvtError = 0, MediaEvtDqbuf = 1, MediaEvtEvent = 2,
@@ -489,13 +491,21 @@ struct Session {
     bool describedToGuest = false;
     // Encoder properties set via eset/emul (kept across startEncoder; applied at start and dynamically).
     uint32_t encBitrate = 0;         // bits/s (AverageBitRate / ConstantBitRate; 0 = Iris default)
+    uint32_t encPeakBitrate = 0;     // bits/s (VBVMaxBitRate; 0 = unset)
     uint32_t encDataRateBps = 0;     // bits/s derived from DataRateLimits
     uint32_t encBitrateMode = 0;     // 0 = VBR, 1 = CBR
     uint32_t encFps = 30;            // ExpectedFrameRate
     uint32_t encGopFrames = 0;       // MaxKeyFrameInterval (frames; 0 = unset)
     uint32_t encGopDurationMs = 0;   // MaxKeyFrameIntervalDuration (ms; 0 = unset)
+    uint32_t encProfile = 0;         // V4L2 H.264/HEVC profile enum (valid when encProfileSet)
+    int32_t encLevel = -1;           // V4L2 H.264/HEVC level enum (-1 = AutoLevel)
+    const char *encProfileLevelName = nullptr;
+    int8_t encEntropyMode = -1;      // -1 = default (CABAC), 0 = CAVLC, 1 = CABAC
+    bool encProfileSet = false;
     bool encRealTime = false;
     bool encAllowReordering = false;
+    bool encAllowOpenGop = false;
+    bool encPrioritizeSpeed = false;
 
     // The host's own requests to the guest (Dbuf, Demt) and the guest's replies to them.
     uint64_t nextHostRequest = 100;
@@ -1994,6 +2004,18 @@ void applyEncoderBitrate(Session *s) {
     if (!s || !s->open) return;
     const uint32_t target = s->encBitrate ? s->encBitrate : s->encDataRateBps;
     if (target) (void)setEncControl(s, CidBitrate, target);
+    if (s->encPeakBitrate) (void)setEncControl(s, CidBitratePeak, s->encPeakBitrate);
+}
+
+void applyEncoderProfileLevel(Session *s) {
+    if (!s || !s->open || s->outputStreaming) return;
+    const bool hevc = hevcSession(s);
+    if (s->encProfileSet) (void)setEncControl(s, hevc ? CidHevcProfile : CidH264Profile, s->encProfile);
+    const uint32_t level = s->encLevel >= 0 ? uint32_t(s->encLevel)
+                                            : (hevc ? autoHevcLevel(s->width, s->height, s->encFps)
+                                                    : autoH264Level(s->width, s->height, s->encFps));
+    (void)setEncControl(s, hevc ? CidHevcLevel : CidH264Level, level);
+    if (!hevc && s->encEntropyMode >= 0) (void)setEncControl(s, CidH264Entropy, uint32_t(s->encEntropyMode));
 }
 
 void applyEncoderGop(Session *s) {
@@ -2063,9 +2085,40 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
             s->encGopDurationMs = uint32_t(ms);
             applyEncoderGop(s);
         }
+    } else if (!strcmp(key, "VBVMaxBitRate")) {
+        int64_t v = 0;
+        if (bp.readInt64(valIdx, v) && v > 0) {
+            if (v < kMinBps) v = kMinBps;
+            if (v > kMaxBps) v = kMaxBps;
+            s->encPeakBitrate = uint32_t(v);
+            if (s->open) (void)setEncControl(s, CidBitratePeak, s->encPeakBitrate);
+        }
+    } else if (!strcmp(key, "ProfileLevel")) {
+        char val[64] = "";
+        ProfileLevelSpec spec = {};
+        if (bp.readString(valIdx, val, sizeof val) && parseProfileLevel(val, hevcSession(s), spec)) {
+            s->encProfile = spec.profile;
+            s->encLevel = spec.level;
+            s->encProfileSet = true;
+            s->encProfileLevelName = spec.canonical;
+            applyEncoderProfileLevel(s);
+        }
+    } else if (!strcmp(key, "H264EntropyMode")) {
+        char val[16] = "";
+        if (!hevcSession(s) && bp.readString(valIdx, val, sizeof val)) {
+            if (!strcmp(val, "CAVLC")) s->encEntropyMode = 0;
+            else if (!strcmp(val, "CABAC")) s->encEntropyMode = 1;
+            applyEncoderProfileLevel(s);
+        }
     } else if (!strcmp(key, "AllowFrameReordering")) {
         bool b = false;
         if (bp.readBool(valIdx, b)) s->encAllowReordering = b;
+    } else if (!strcmp(key, "AllowOpenGOP")) {
+        bool b = false;
+        if (bp.readBool(valIdx, b)) s->encAllowOpenGop = b;
+    } else if (!strcmp(key, "PrioritizeEncodingSpeedOverQuality")) {
+        bool b = false;
+        if (bp.readBool(valIdx, b)) s->encPrioritizeSpeed = b;
     } else if (!strcmp(key, "RealTime")) {
         bool b = false;
         if (bp.readBool(valIdx, b)) s->encRealTime = b;
@@ -2338,7 +2391,8 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
     if (r) { failed(92, r); return -12911; }
     if (f.planes[0].bytesperline >= width) s->encStride = f.planes[0].bytesperline;
-    // Apply rate control / GOP / B-frame controls configured via eset/emul before STREAMON.
+    // Apply profile/level/entropy, rate control, GOP & B-frame controls configured via eset/emul before STREAMON.
+    applyEncoderProfileLevel(s);
     (void)setEncControl(s, CidBFrames, 0);
     (void)setEncControl(s, CidBitrateMode, s->encBitrateMode);
     applyEncoderBitrate(s);
@@ -2369,8 +2423,9 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     if (kernel_thread_start(encoderWorkerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return -12904; }
     thread_deallocate(s->worker);
     encoderPixelBufferAttributes(s);
-    trace("encoder session %u %ux%u %c%c%c%c bps=%u gop=%u", s->v4l2, width, height, s->codec >> 24, s->codec >> 16,
-          s->codec >> 8, s->codec, effectiveEncoderBitrate(s), s->encGopFrames);
+    trace("encoder session %u %ux%u %c%c%c%c bps=%u gop=%u prof=%s", s->v4l2, width, height, s->codec >> 24, s->codec >> 16,
+          s->codec >> 8, s->codec, effectiveEncoderBitrate(s), s->encGopFrames,
+          s->encProfileLevelName ? s->encProfileLevelName : "default");
     return 0;
 }
 
@@ -2500,54 +2555,32 @@ void teardown(Session *s) {
 // dsup/esup: the properties the codec has, by name, each {PropertyType, ReadWriteStatus} (as macOS's host lists its
 // hardware codecs'). VideoToolbox answers a property missing here itself (kVTPropertyNotSupportedErr) and sends no dcop/ecop
 // or dset/eset for it.
-void supportedProperties(Client *c, const Header &h) {
+void supportedProperties(Client *c, const Header &h, const Session *s) {
     Plist *p = new Plist();
-    uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(2048));
+    constexpr uint32_t kSupCap = 4096u;
+    uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(kSupCap));
     if (p && buffer) {
-        const int kPropType = p->string("PropertyType");
-        const int kRwStatus = p->string("ReadWriteStatus");
-        const int vBool = p->string("Boolean");
-        const int vReadOnly = p->string("ReadOnly");
-        const int roKeys[2] = {kPropType, kRwStatus};
-        const int roBoolVals[2] = {vBool, vReadOnly};
-        const int roBool = p->dict(roKeys, roBoolVals, 2);
         int supported = -1;
         if (h.type == cc("dsup")) {
+            const int kPropType = p->string("PropertyType");
+            const int kRwStatus = p->string("ReadWriteStatus");
+            const int roKeys[2] = {kPropType, kRwStatus};
+            const int roBoolVals[2] = {p->string("Boolean"), p->string("ReadOnly")};
+            const int roBool = p->dict(roKeys, roBoolVals, 2);
             const int names[1] = {p->string("UsingHardwareAcceleratedVideoDecoder")};
             const int values[1] = {roBool};
             supported = p->dict(names, values, 1);
         } else {
-            const int vNum = p->string("Number");
-            const int vReadWrite = p->string("ReadWrite");
-            const int rwNumVals[2] = {vNum, vReadWrite};
-            const int rwBoolVals[2] = {vBool, vReadWrite};
-            const int rwNum = p->dict(roKeys, rwNumVals, 2);
-            const int rwBool = p->dict(roKeys, rwBoolVals, 2);
-            const int rwOnlyKeys[1] = {kRwStatus};
-            const int rwOnlyVals[1] = {vReadWrite};
-            const int rwOnly = p->dict(rwOnlyKeys, rwOnlyVals, 1);
-            const int names[9] = {
-                p->string("UsingHardwareAcceleratedVideoEncoder"),
-                p->string("AverageBitRate"),
-                p->string("ConstantBitRate"),
-                p->string("DataRateLimits"),
-                p->string("ExpectedFrameRate"),
-                p->string("MaxKeyFrameInterval"),
-                p->string("MaxKeyFrameIntervalDuration"),
-                p->string("AllowFrameReordering"),
-                p->string("RealTime"),
-            };
-            const int values[9] = {roBool, rwNum, rwNum, rwOnly, rwNum, rwNum, rwNum, rwBool, rwBool};
-            supported = p->dict(names, values, 9);
+            supported = buildEncoderSupportedProperties(*p, s && hevcSession(s));
         }
-        Writer w(buffer, 2048);
+        Writer w(buffer, kSupCap);
         w.header(h.type, FlagReply, h.uuid, h.request);
         w.s32(cc(",err"), 0);
         w.plist(cc(",sup"), *p, supported);
         sendToGuest(c, w, buffer);
     }
     delete p;
-    if (buffer) IOFree(buffer, 2048);
+    if (buffer) IOFree(buffer, kSupCap);
 }
 
 bool hevcOffered() {
@@ -3460,7 +3493,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         break;
     }
     case cc("dsup"): case cc("esup"):
-        supportedProperties(c, h);
+        supportedProperties(c, h, s);
         break;
     case cc("dcop"): case cc("ecop"): {
         // Properties the session asks of the codec. Anything unsupported (e.g. MVHEVCVideoLayerIDs)
@@ -3474,18 +3507,25 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             if (h.type == cc("dcop")) {
                 if (!strcmp(name, "UsingHardwareAcceleratedVideoDecoder")) top = p->boolean(true);
             } else {
+                const bool hevc = s && hevcSession(s);
                 if (!strcmp(name, "UsingHardwareAcceleratedVideoEncoder")) top = p->boolean(true);
+                else if (!strcmp(name, "ProfileLevel")) top = p->string(s && s->encProfileLevelName ? s->encProfileLevelName : (hevc ? "HEVC_Main_AutoLevel" : "H264_High_AutoLevel"));
+                else if (!strcmp(name, "H264EntropyMode") && !hevc) top = p->string(s && s->encEntropyMode == 0 ? "CAVLC" : "CABAC");
                 else if (!strcmp(name, "AverageBitRate")) top = p->integer(effectiveEncoderBitrate(s));
                 else if (!strcmp(name, "ConstantBitRate") && s && s->encBitrateMode == 1) top = p->integer(effectiveEncoderBitrate(s));
+                else if (!strcmp(name, "VBVMaxBitRate") && s && s->encPeakBitrate) top = p->integer(s->encPeakBitrate);
                 else if (!strcmp(name, "ExpectedFrameRate")) top = p->integer(s ? s->encFps : 30u);
                 else if (!strcmp(name, "MaxKeyFrameInterval")) top = p->integer(s ? s->encGopFrames : 0u);
                 else if (!strcmp(name, "MaxKeyFrameIntervalDuration")) top = p->integer(s ? s->encGopDurationMs / 1000u : 0u);
                 else if (!strcmp(name, "AllowFrameReordering")) top = p->boolean(s ? s->encAllowReordering : false);
+                else if (!strcmp(name, "AllowOpenGOP")) top = p->boolean(s ? s->encAllowOpenGop : false);
+                else if (!strcmp(name, "PrioritizeEncodingSpeedOverQuality")) top = p->boolean(s ? s->encPrioritizeSpeed : false);
+                else if (!strcmp(name, "MaxFrameDelayCount")) top = p->integer(0);
                 else if (!strcmp(name, "RealTime")) top = p->boolean(s ? s->encRealTime : false);
             }
         }
         if (p && top >= 0) {
-            uint8_t buffer[192];
+            uint8_t buffer[256];
             Writer w(buffer, sizeof buffer);
             w.header(h.type, FlagReply, h.uuid, h.request);
             w.s32(cc(",err"), 0);

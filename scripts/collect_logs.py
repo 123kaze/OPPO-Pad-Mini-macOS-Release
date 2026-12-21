@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import glob
+import ipaddress
 import json
 import os
 import platform
@@ -30,11 +31,26 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 REPO_DIR = Path(__file__).resolve().parents[1]
 
-_SANITIZE_RULES: list[tuple[re.Pattern[str], str]] = [
+
+def _redact_ipv6(match: re.Match[str]) -> str:
+    token = match.group(0)
+    address = token.rstrip(".")
+    try:
+        parsed = ipaddress.IPv6Address(address)
+    except ValueError:
+        return token
+    replacement = "<IPV6>"
+    if parsed.is_link_local:
+        zone = f"%{parsed.scope_id}" if parsed.scope_id else ""
+        replacement = f"<LINK_LOCAL_V6{zone}>"
+    return replacement + token[len(address):]
+
+
+_SANITIZE_RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     (re.compile(r'(?i)\b(psk|passphrase|password|passwd|secret|token|apikey|api_key)\s*([=:])\s*("[^"]*"|\'[^\']*\'|\S+)'), r"\1\2<REDACTED>"),
     (re.compile(r'(?i)\b(ssid|bssid)\s*([=:])\s*("[^"]*"|\'[^\']*\'|\S+)'), r"\1\2<REDACTED>"),
     (re.compile(r"(#\d+:[A-Z]+/\d+@\d+\([^)]*\))'[^']*'"), r"\1'<SSID>'"),
@@ -42,10 +58,13 @@ _SANITIZE_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(\bLink UP \()([^,\)]+)(,\s*\d+\s*MHz)"), r"\1<SSID>\3"),
     (re.compile(r'(?i)\b(serialno|serial-number|ro\.serialno|ro\.boot\.serialno|uniquechipid|unique-chip-id|ecid|mlbsn|mlb-serial-number)\s*([=:])\s*("[^"]*"|\'[^\']*\'|\S+)'), r"\1\2<REDACTED>"),
     (re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"), "<EMAIL>"),
+    (re.compile(r"(?i)(\b[A-Z]:[\\/]Users[\\/])[^\\/\r\n<>\"']+(?=[\\/\r\n]|$)"), r"\1<user>"),
     (re.compile(r"/Users/(?!Shared(?:/|$))[A-Za-z0-9._\-]+"), "/Users/<user>"),
+    (re.compile(r"/home/[A-Za-z0-9._\-]+"), "/home/<user>"),
     (re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])"), "<MAC>"),
-    (re.compile(r"(?i)\bfe80:(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{0,4}(%[A-Za-z0-9._\-]+)?"), r"<LINK_LOCAL_V6\1>"),
-    (re.compile(r"(?i)\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\b"), "<IPV6>"),
+    # Parse complete IPv6 candidates, including compressed/IPv4-mapped forms.
+    # Validation avoids treating timestamps and other colon-delimited text as IPs.
+    (re.compile(r"(?<![\w:])(?=[0-9A-Fa-f:.]*:)[0-9A-Fa-f:][0-9A-Fa-f:.]*(?:%[A-Za-z0-9._-]+)?(?![\w:])"), _redact_ipv6),
     (re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"), "<LAN_IP>"),
     (re.compile(r"\b(?!127\.0\.0\.1\b)(?!0\.0\.0\.0\b)(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\b"), "<IP>"),
 ]
@@ -247,8 +266,18 @@ def collect_host_info() -> str:
     return "\n".join(lines) + "\n"
 
 
+def _sanitize_ssh_text(text: str, target: str) -> str:
+    # OpenSSH may echo the whole destination or only its host/alias in errors.
+    host = target.rsplit("@", 1)[-1]
+    for endpoint in dict.fromkeys((target, host)):
+        if endpoint:
+            text = re.sub(r"(?<![\w.-])" + re.escape(endpoint) + r"(?![\w.-])",
+                          "<SSH_ENDPOINT>", text)
+    return sanitize_text(text)
+
+
 def collect_ssh(target: str, stage: Path) -> dict[str, str]:
-    info: dict[str, str] = {"ssh_target": target}
+    info: dict[str, str] = {"ssh_target": "<SSH_ENDPOINT>"}
     base_cmd = ["ssh", "-o", "ConnectTimeout=4", "-o", "BatchMode=yes", target]
     remote_script = (
         "export PATH=\"$PATH:/usr/local/bin\"; "
@@ -261,23 +290,23 @@ def collect_ssh(target: str, stage: Path) -> dict[str, str]:
         "echo '=== fastchg_log ==='; sysctl -n kern.opd2515_fastchg_log 2>&1; "
         "echo '=== penchg_status ==='; sysctl -n kern.opd2515_penchg_status 2>&1; "
         "echo '=== qbt ==='; sysctl -n kern.qbt_boot kern.qbt_power_on kern.qbt_firmware 2>&1; "
-        "echo '=== firmware ==='; ls -la ~/Library/Firmware 2>&1; shasum -a 256 ~/Library/Firmware/* 2>&1; "
-        "echo '=== ips ==='; ls -lt /Library/Logs/DiagnosticReports ~/Library/Logs/DiagnosticReports 2>/dev/null | head -n 15"
+        "echo '=== firmware ==='; ls -lan ~/Library/Firmware 2>&1; shasum -a 256 ~/Library/Firmware/* 2>&1; "
+        "echo '=== ips ==='; ls -ltn /Library/Logs/DiagnosticReports ~/Library/Logs/DiagnosticReports 2>/dev/null | head -n 15"
     )
     rc, out, err = run_cmd(base_cmd + [remote_script], timeout=15.0)
     info["ssh_rc"] = str(rc)
-    (stage / "ssh-diag.txt").write_text(sanitize_text(out + "\n" + err), encoding="utf-8")
+    (stage / "ssh-diag.txt").write_text(_sanitize_ssh_text(out + "\n" + err, target), encoding="utf-8")
     if rc == 0:
         _, kout, _ = run_cmd(base_cmd + ["sysctl -n kern.opd2515.klog 2>/dev/null"], timeout=10.0)
         if kout:
-            (stage / "klog-current.log").write_text(sanitize_text(kout), encoding="utf-8")
+            (stage / "klog-current.log").write_text(_sanitize_ssh_text(kout, target), encoding="utf-8")
             info["klog_bytes"] = str(len(kout))
         _, cout, _ = run_cmd(
             base_cmd + ["tail -c 204800 /tmp/opd-touch-ui.log /var/log/opd-unlockd.err /tmp/opd-pen-bridge.log 2>/dev/null"],
             timeout=10.0,
         )
         if cout:
-            (stage / "companion-logs.txt").write_text(sanitize_text(cout), encoding="utf-8")
+            (stage / "companion-logs.txt").write_text(_sanitize_ssh_text(cout, target), encoding="utf-8")
     return info
 
 

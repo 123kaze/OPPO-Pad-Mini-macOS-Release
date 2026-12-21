@@ -824,6 +824,14 @@ def gate_c_host_unit_test(
     if (ROOT / "scripts/extract_ipados27_golden.py").is_file():
         jobs.append(_run_golden)
 
+    collect_logs_test = ROOT / "tests/test_collect_logs.py"
+    if collect_logs_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_collect_logs", collect_logs_test, [ROOT / "scripts/collect_logs.py"],
+            )
+        )
+
     kpatch_test = ROOT / "tests/test_unixnu_kernel_patches.py"
     if kpatch_test.is_file():
         kpatch_watched = [

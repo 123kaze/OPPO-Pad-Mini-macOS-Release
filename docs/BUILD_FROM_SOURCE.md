@@ -34,10 +34,12 @@
 
 ## 二、环境前置要求
 
-- **宿主机**：Apple Silicon Mac，macOS 15+，已安装完整 **Xcode**（含 `macosx` 与 `iphoneos` SDK，并执行过 `xcode-select -s /Applications/Xcode.app`）。
-- **基础构建工具链（所有用户必需）**：
+- **宿主机**：
+  - **推荐**：Apple Silicon Mac（macOS 15+，已安装完整 **Xcode**，含 `macosx` 与 `iphoneos` SDK，并执行过 `xcode-select -s /Applications/Xcode.app`）。
+  - **没有物理 Mac 的用户**：构建 `16.395 GiB SHNGROOT v2`（`scripts/build_shngroot.py`）已支持 **Windows / Linux 原生运行**（只需 Python 3.11+ 与 `blacktop/ipsw`）；构建 ~184 MiB 的 `out/opd2515-stage6b.img` 可在**个人私有 GitHub 仓库**运行内置工作流 [`.github/workflows/private-personal-build.yml`](../.github/workflows/private-personal-build.yml)（内置私有仓库合规硬门禁，拒绝在公开仓运行），详见 **[docs/FIRST_TIME_INSTALL.md · 没有物理 Mac 的 0→1 装机方案](FIRST_TIME_INSTALL.md#没有物理-mac-的-01-装机方案windows--linux-用户必读)**。
+- **基础构建工具链（所有 macOS 构建用户必需）**：
   ```bash
-  brew install python@3.12 llvm lld zstd mtools dtc android-platform-tools blacktop/tap/ipsw
+  brew install python@3.12 llvm lld zstd mtools dtc cmake unifdef android-platform-tools blacktop/tap/ipsw
   ```
   > **Python 版本提醒**：macOS 自带 `/usr/bin/python3` 通常为 `3.9`（缺少标准库 `tomllib`），而 `./unixnu` 需要 **Python ≥ 3.11**。请确保终端里 `python3 --version` ≥ `3.11`（例如 `export PATH="/opt/homebrew/opt/python@3.12/bin:/opt/homebrew/opt/llvm/bin:$PATH"`）。
 - **全新从零编译 GPU 插件额外依赖**（仅从未装过、需要从源码编译 Mesa Turnip + `NativeAdrenoMetal` 的新用户需要；**已有 `v0.1.0`–`v0.4.0` 的存量用户可直接 3 秒复用自己 `p17` 的 `.gpuaddon`/`.trustcache`，无需安装以下依赖**）：
@@ -120,10 +122,15 @@ python3 scripts/prepare_runtime_inputs.py import-from-esp --boot-img /path/to/yo
 
 #### 路线 B：全新用户从零生成（0→1，无需任何历史镜像）
 
-1. **先构建 `SHNGROOT v2` 根系统镜像**（同时会把解密后的 Apple `26C5035r` `OS` DMG 缓存到 `.shngroot-cache/26C5035r/`，不重复下载）：
-   ```bash
-   python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img
-   ```
+1. **准备解密后的 Apple `26C5035r` `OS` DMG**（确切直链：`https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw`）：
+   - 若同时需要本机生成 `16.395 GiB SHNGROOT v2` 根系统镜像（会自动缓存解密后的 `OS` DMG 到 `.shngroot-cache/26C5035r/`，不重复下载）：
+     ```bash
+     python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img --delete-aea
+     ```
+   - 若已在 Windows/Linux 本地写好 `SHNGROOT v2`、仅需在 Mac/云 Mac 上编译 `184 MiB` 启动镜像（大幅节省磁盘）：
+     ```bash
+     python3 scripts/build_shngroot.py --extract-os-dmg-only --delete-aea
+     ```
 2. **基于缓存的 `OS` DMG 生成持久化 APFS Data 种子**（512 GB 用 `--gib 306`；256 GB 推荐 `--gib 128` 或 `--gib 96`）：
    ```bash
    # 内部自动调用 sudo make-opd2515-ram-data-seed.py 生成 2 GiB 基础种子，再无 sudo 扩容至目标容量并校验 UUID

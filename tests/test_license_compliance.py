@@ -106,6 +106,19 @@ class LicenseComplianceTests(unittest.TestCase):
                 self.assertIn("SPDX-License-Identifier:", head, f"Missing SPDX in {p}")
                 self.assertRegex(head, r"(?i)copyright", f"Missing Copyright notice in {p}")
 
+    def test_private_personal_build_workflow_enforces_private_repo_guard(self):
+        wf = ROOT / ".github/workflows/private-personal-build.yml"
+        self.assertTrue(wf.is_file(), "Missing private-personal-build.yml workflow")
+        text = wf.read_text(encoding="utf-8")
+        # Must NEVER trigger on push or pull_request automatically
+        self.assertIn("workflow_dispatch:", text)
+        self.assertNotRegex(text, r"(?m)^\s*(push|pull_request|pull_request_target|schedule)\s*:")
+        # Must enforce BOTH GitHub event payload and live API private-repo checks
+        self.assertIn("github.event.repository.private", text)
+        self.assertIn("gh api", text)
+        self.assertIn(".private", text)
+        self.assertIn("retention-days: 3", text)
+
 
 if __name__ == "__main__":
     unittest.main()

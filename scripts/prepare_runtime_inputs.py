@@ -614,11 +614,19 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
                 "  or if you already have a working v0.1.0-v0.4.0 installation, use the 3-second fast path:\n"
                 "    python3 scripts/prepare_runtime_inputs.py import-from-esp --esp-img <unixnu_esp-backup.img>"
             )
-        print("==> [1/5] Building Turnip (Mesa freedreno Darwin) & NativeAdrenoMetal plugin for macos27...")
-        turnip_lib = unixnu_dir / "build/mesa-tu-macos27/src/freedreno/vulkan/libvulkan_freedreno.dylib"
-        if not turnip_lib.is_file() or args.force:
-            subprocess.run([sys.executable, str(unixnu_dir / "scripts/build-turnip-darwin.py"), "--target", "macos27"], check=True)
-        subprocess.run([sys.executable, str(unixnu_dir / "scripts/build-adreno-metal-plugin.py"), "--target", "macos27"], check=True)
+        print("==> [1/5] Bootstrapping Mesa/Turnip/metal2vulkan & building NativeAdrenoMetal plugin for macos27...")
+        bbr_path = unixnu_dir / "scripts/build-boot-runtime.py"
+        if bbr_path.is_file():
+            bbr_spec = importlib.util.spec_from_file_location("unixnu_build_boot_runtime", bbr_path)
+            assert bbr_spec and bbr_spec.loader
+            bbr_mod = importlib.util.module_from_spec(bbr_spec)
+            bbr_spec.loader.exec_module(bbr_mod)
+            bbr_mod.build_plugin("macos27")
+        else:
+            turnip_lib = unixnu_dir / "build/mesa-tu-macos27/src/freedreno/vulkan/libvulkan_freedreno.dylib"
+            if not turnip_lib.is_file() or args.force:
+                subprocess.run([sys.executable, str(unixnu_dir / "scripts/build-turnip-darwin.py"), "--target", "macos27"], check=True)
+            subprocess.run([sys.executable, str(unixnu_dir / "scripts/build-adreno-metal-plugin.py"), "--target", "macos27", "--no-replay"], check=True)
 
     trust_json = plugin_dir / "trust.json"
     if not trust_json.is_file():

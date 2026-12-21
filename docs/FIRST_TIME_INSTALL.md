@@ -51,7 +51,7 @@
 | **机型** | **OPPO Pad Mini（`OPD2515` / `OP6548L1`，骁龙 8 Gen 5 `SM8845P`）**，仅限已实机验证机型 |
 | **存储规格** | **12+512 GB**（推荐 `306 GiB` Data 种子，`p16 = 328 GiB`）与 **12+256 GB**（社区已实机验证 `HEALTHY`，推荐 `128 GiB` 种子 + `p16 = 150 GiB` 或 `96 GiB` 种子 + `p16 = 118 GiB`）均原生支持；`8+256 GB` 属实验性支持，详见文末 **[附录](#附录256-gb-存储与-8-gb-运存配置说明)** |
 | **参考基线固件** | `OPD2515_16.0.8.310(CN01)`——**官方 ColorOS 助手支持直接降级回退的版本**（完整降级/解锁/GBL/Root 教程见 **[docs/UNLOCK_AND_ROOT_GUIDE.md](UNLOCK_AND_ROOT_GUIDE.md)**）；另建议保持在 `_a` 槽位以与蓝牙固件分区 `bluetooth_a` 一致 |
-| **宿主机环境** | **必须使用 Apple Silicon Mac（macOS 15+ + Xcode）**：① 解密 Apple AEA 镜像需 macOS 原生 `/usr/bin/aea` + `ipsw`；② 生成 APFS Data 种子需 macOS `hdiutil`/`diskutil`；③ 编译 `arm64e` XNU 内核与 `NativeAdrenoMetal` 需 Xcode SDK + LLVM 23。建议预留 **≥ 55 GiB** 临时空间（装机完成后可删 `.shngroot-cache/` 与临时镜像） |
+| **宿主机环境** | - **有 Apple Silicon Mac（macOS 15+ + Xcode）**：全部 7 步可在本地一次走完（建议预留 **≥ 55 GiB** 临时空间）。<br>- **只有 Windows / Linux（没有物理 Mac）**：第 1、2、3、4、6、7 步（含直接从 Apple CDN 下载 IPSW 并本地生成 **`16.395 GiB SHNGROOT v2`**）均已支持 **Windows / Linux 原生运行**（只需 Python 3.11+ 与 `blacktop/ipsw`）；仅第 5 步生成约 **`184 MiB`** 的 `out/opd2515-stage6b.img` 需要一次性借助个人私有 GitHub Actions `macos-15` Runner（见仓库内置 [`.github/workflows/private-personal-build.yml`](../.github/workflows/private-personal-build.yml)）、按小时云 Mac 或朋友的 Mac——详见下方 **[没有物理 Mac 的 0→1 装机方案](#没有物理-mac-的-01-装机方案windows--linux-用户必读)**！装完双系统后，平板自己就是一台 ARM64e macOS 电脑，后续升级再也不需要 Mac。 |
 
 先在 Mac 宿主机安装基础依赖并克隆仓库：
 
@@ -246,19 +246,29 @@ adb shell su -c '
 
 ## 第 3 步：从 Apple 官方 IPSW 构建并写入 `16.395 GiB` `SHNGROOT v2` 根镜像
 
-本仓库内置零第三方依赖的确定性构建校验脚本 `scripts/build_shngroot.py`：
-- 直接通过 HTTP Range 从 Apple 官方 CDN 拉取 `UniversalMac_27.3_26C5035r_Restore.ipsw` 的 3 个核心镜像（`OS` `13.50 GiB`、`Cryptex1,SystemOS` `2.72 GiB`、`Cryptex1,AppOS` `52 MiB`），同时生成 4 KiB 块 SHA-256 校验表；
+> **Apple 官方 IPSW 确切版本与直链（Windows / Linux / macOS 通用，下载无需 Mac！）**：
+> - **文件名**：`UniversalMac_27.3_26C5035r_Restore.ipsw`
+> - **Apple 官方 CDN 直链**：`https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw`
+> - **提示**：本脚本默认通过 HTTP Range **按需拉取**所需成员，无需手动提前下载整包；若网络环境适合用下载器（IDM/`aria2c`）提前下载整包到本地，也可以用 `--ipsw /path/to/UniversalMac_27.3_26C5035r_Restore.ipsw` 直接离线构建。
+
+本仓库内置零第三方 Python 依赖、**支持 macOS / Linux / Windows 跨平台**的确定性构建校验脚本 `scripts/build_shngroot.py`：
+- 直接通过 HTTP Range 从 Apple 官方 CDN 拉取 `UniversalMac_27.3_26C5035r_Restore.ipsw` 的 3 个核心镜像（`OS` `13.50 GiB`、`Cryptex1,SystemOS` `2.72 GiB`、`Cryptex1,AppOS` `52 MiB`），在 macOS 上优先调用 `/usr/bin/aea`、在 **Windows / Linux 上自动调用跨平台 `blacktop/ipsw`（`ipsw fw aea`）** 解密，同时生成 4 KiB 块 SHA-256 校验表；
 - **逐项强制比对 6 项 SHA-256**，与 OPD2515 内核 `kernel.macho.vroot` 策略 100% 匹配才落盘；
-- 同时会自动把解密后的 `OS` DMG 保存在 `.shngroot-cache/26C5035r/`，第 5 步生成 Data 种子时直接复用，**无需重复下载**！
+- 同时会自动把解密后的 `OS` DMG 保存在 `.shngroot-cache/26C5035r/`，第 5 步在 Mac 本地生成 Data 种子时直接复用，**无需重复下载**！（磁盘紧张时可加 `--delete-aea` 在解密后自动删除 `.aea` 压缩包。）
 
 ### 3.1 构建并校验 `shngroot-opd2515-26C5035r.img`
 
 ```bash
+# 安装 ipsw（仅需安装一次）：
+# - macOS  : brew install blacktop/tap/ipsw
+# - Windows: scoop install ipsw  （或从 https://github.com/blacktop/ipsw/releases 下载 Windows zip 放入 PATH）
+# - Linux  : 从 https://github.com/blacktop/ipsw/releases 下载 Linux tar.gz 放入 PATH
+
 # （可选）先 5 秒快速检查宿主机工具与 Apple 官方 IPSW 清单
 python3 scripts/build_shngroot.py --check-only
 
 # 构建 16.395 GiB SHNGROOT v2 镜像（如已有本地 IPSW 可加 --ipsw /path/to/file.ipsw）
-python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img
+python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img --delete-aea
 ```
 
 看到 `ALL 6 ENTRIES MATCH OPD2515 kernel.macho.vroot PINS 100%!` 即构建成功。
@@ -415,6 +425,55 @@ scp -r /tmp/opd-unlock "$TABLET:/tmp/opd-unlock"
 确认上述全部功能运行稳定后：
 1. 按 **[docs/DUALBOOT_GUIDE.md](DUALBOOT_GUIDE.md)**（约 5 分钟）从 `p16` 尾部收缩 `512 MiB` 建 `p17 unixnu_esp`，实现拔掉电脑线随时切换 Android ↔ macOS；
 2. 脱线双系统就绪后，可在平板终端执行一次 `sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware`，未来版本更新即可直接在平板 **「OPPO Pad 控制中心 → 系统更新」** 中完成**免电脑本机增量编译双槽 OTA**！
+
+---
+
+## 没有物理 Mac 的 0→1 装机方案（Windows / Linux 用户必读）
+
+如果你手头只有 **Windows 或 Linux 电脑**，同样可以 100% 合规完成 0→1 装机——核心思路是**「16.4 GiB 根盘在自己本地完成 + 只在云端 macOS 一次性编译 ~184 MiB 的 `out/opd2515-stage6b.img`」**，全程只需借用一次云端 macOS，装完双系统后平板本身就是 ARM64e macOS 电脑，之后再也不需要 Mac！
+
+### 步骤总览（Windows / Linux 宿主机）
+
+1. **在自己本地 Windows / Linux 完成第 1、2、3、4 步**：
+   - 第 1、2 步：降级解锁 Root、部署 GBL、分出 `p16 unixnu`。
+   - 第 3 步：安装跨平台 `blacktop/ipsw` 与 Python 3.11+，直接运行：
+     ```bash
+     python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img --delete-aea
+     ```
+     校验通过后直接用 `adb` 写入平板 `/dev/block/by-name/unixnu`（**16.4 GiB 大文件全程不走云端！**）。
+   - 第 4 步：执行 `bash scripts/extract_vendor_fw.sh --for-build`（Windows 可用 Git Bash / WSL），把本机提取的 5 个构建期固件打包（仅 ~150 KiB）：
+     ```bash
+     tar -czf opd2515-my-fw.tar.gz inputs/gpu-firmware inputs/wifi-bdf
+     ```
+2. **一次性获取属于自己的 `out/opd2515-stage6b.img`（二选一）**：
+   - **方式 A（推荐）：在自己的 GitHub 私有仓库跑内置 `macos-15` Actions Workflow**
+     1. 打开 [github.com/new/import](https://github.com/new/import)，填入 `https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release.git`，**可见性务必选择 `Private`（私有）**（注意：GitHub 不允许把公开仓直接 Fork 为私有仓，必须用 Import 或裸克隆推送到新建的 Private 仓库）。
+     2. 进入你的**私有仓库** → **Releases → Draft a new release** → Tag 填 `my-device-fw` → 上传刚才打包的 `opd2515-my-fw.tar.gz`（~150 KiB）→ 点击 **Publish release**（私有仓库内仅你自己可见；也可以改用仓库 Secret `OPD2515_FIRMWARE_URL` 提供私有下载链接）。
+     3. 打开 **Actions → `Private Personal Build (macOS Boot Image)` → Run workflow**：
+        - `data_gib`：512 GB 选 `306`，256 GB 选 `128` 或 `96`；
+        - `firmware_release_tag`：填 `my-device-fw`；
+        - `user_account`：默认 `macos:macos`（可自定义）。
+     4. 等待约 25–40 分钟编译完成（工作流会自动只拉 OS DMG 建 Data 种子并立刻释放 13.5 GiB 空间，绝不构建 16.4 GiB `SHNGROOT`），在运行结果页下载私有 Artifact **`opd2515-personal-boot-img-<N>g`**（仅 ~90–110 MiB，保留 3 天；**仅供个人自有设备使用，严禁公开分发**）。
+     5. 解压并核对校验和后放回本地 `out/`：
+        ```bash
+        zstd -d opd2515-stage6b.img.zst -o out/opd2515-stage6b.img
+        sha256sum -c SHA256SUMS.txt
+        ```
+   - **方式 B：按小时租用云端 Apple Silicon Mac（或借朋友的 Mac 一次性构建）**
+     - 将 `opd2515-my-fw.tar.gz` 传到云 Mac 解压回 `inputs/`，执行：
+       ```bash
+       bash scripts/setup_build.sh
+       (cd work/UniXNU && ./unixnu fetch && ./unixnu defconfig)
+       python3 scripts/build_shngroot.py --extract-os-dmg-only --delete-aea
+       python3 scripts/prepare_runtime_inputs.py build-data-seed --gib 306
+       rm -rf .shngroot-cache/26C5035r/*.dmg*
+       python3 scripts/prepare_runtime_inputs.py build-gpu-and-trust --build-plugin
+       bash scripts/build_and_audit.sh
+       ```
+     - 只把生成的 `out/opd2515-stage6b.img`（压缩后 ~100 MiB）传回本地 Windows/Linux 即可。
+3. **回到本地 Windows / Linux 完成第 6、7 步**：
+   - 进 GBL Fastboot 执行首次 `bash scripts/boot_macos.sh --init-data`（Windows 可直接执行 `fastboot boot` 配合 `scripts/patch_bootimg_args.py` 生成的临时初始化镜像），进入 macOS 27.3 桌面。
+   - 按 **[docs/DUALBOOT_GUIDE.md](DUALBOOT_GUIDE.md)** 部署脱线双系统，并在平板终端运行一次 `sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware`——**此后所有升级都在平板本机完成，彻底无需 Mac！**
 
 ---
 

@@ -30,9 +30,18 @@
 ## 三、常见问答（FAQ）
 
 ### Q0：为什么仓库不直接提供 `opd2515-macos-27.3-boot.img` 下载？单靠本地编出来的 `184 MiB` `boot.img` 就能启动 macOS 吗？
-- **不分发预编译 `boot.img`**：为遵守开源许可证（`BSD-2-Clause-Patent`、`GPL-2.0-only`）与第三方版权合规规范，本仓库与 GitHub Releases 仅分发纯开源源码、EFI 与随行套件，请按 **[docs/BUILD_FROM_SOURCE.md](BUILD_FROM_SOURCE.md)** 在 Apple Silicon Mac 上本地构建 `out/opd2515-stage6b.img`。
+- **不分发预编译 `boot.img`**：为遵守开源许可证（`BSD-2-Clause-Patent`、`GPL-2.0-only`）与第三方版权合规规范，本仓库与 GitHub Releases 仅分发纯开源源码、EFI 与随行套件，请按 **[docs/BUILD_FROM_SOURCE.md](BUILD_FROM_SOURCE.md)** 在 Apple Silicon Mac（或个人私有 GitHub Actions `macos-15` Runner）本地构建 `out/opd2515-stage6b.img`。
 - **单靠 `184 MiB` `boot.img` 也不能直接启动全新平板！** 它只包含 `UniXNU.efi`、`DarwinBoot.efi`、XNU 内核、OPD2515 硬件驱动、GPU 插件与 `19 MiB` 空白 Data 稀疏种子，**不含** Apple 版权所有的 `16.395 GiB` macOS 27.3 操作系统本体。
 - 新机器必须按 **[docs/FIRST_TIME_INSTALL.md](FIRST_TIME_INSTALL.md)** 用 `scripts/build_shngroot.py` 从 Apple 官方 `26C5035r` IPSW 构建并校验 `16.395 GiB SHNGROOT v2` 写入 `p16 unixnu`，用 `scripts/extract_vendor_fw.sh --for-build` 提取本机固件，用 `scripts/prepare_runtime_inputs.py build-data-seed --gib <306|128|96>` 与 `build-gpu-and-trust` 准备好本地 `runtime/` 并编译 `out/opd2515-stage6b.img`，再执行首次 `bash scripts/boot_macos.sh --init-data` 初始化 `SHNGDATA` 持久层；已有旧版的存量用户则按 **[docs/UPGRADE_GUIDE.md](UPGRADE_GUIDE.md)** 3 秒导入旧 `p17` `runtime/` 或启用平板本机免电脑双槽 OTA（严禁 `--init-data`）。
+
+### Q0.5：我没有物理 Mac（只有 Windows / Linux），怎么下载苹果 IPSW 并完成首次安装？
+- **下载苹果 IPSW 与生成 `16.395 GiB SHNGROOT v2` 完全不需要 Mac**：
+  - 确切文件名：`UniversalMac_27.3_26C5035r_Restore.ipsw`
+  - Apple 官方公开直链：`https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw`
+  - 在 Windows / Linux 安装 Python 3.11+ 与跨平台 `blacktop/ipsw` 后，直接运行 `python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img --delete-aea` 即可本地下载、解密、校验并写入平板 `unixnu` 分区（无需云端中转 16.4 GiB 大文件）。
+- **只有约 `184 MiB` 的 `out/opd2515-stage6b.img` 构建需要 macOS（一次性）**：
+  - 将本仓库导入你自己的 **GitHub Private（私有）仓库**，上传从自己平板提取的 5 个构建期固件（约 `150 KiB`），手动运行内置工作流 **`.github/workflows/private-personal-build.yml`** 即可在 `macos-15` Runner 上自动产出约 `90–110 MiB` 的压缩启动镜像供自己下载（或按小时租用云 Mac / 借用朋友的 Mac）；详见 **[docs/FIRST_TIME_INSTALL.md · 没有物理 Mac 的 0→1 装机方案](FIRST_TIME_INSTALL.md#没有物理-mac-的-01-装机方案windows--linux-用户必读)**。
+  - 一旦首次进入平板 macOS 27.3 并配置双系统与 `sudo opd-updater init-builder`，后续所有升级均可直接在平板本机完成，再也不需要 Mac！
 
 ### Q1：执行 `fastboot boot` 时一直卡在 `< waiting for any device >` 或报不支持？
 - 本项目**仅支持 GBL Fastboot**，**不支持** Android 原厂 Fastboot（不要用 `adb reboot bootloader` 或「电源键 + 音量下键」）。

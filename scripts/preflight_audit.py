@@ -866,6 +866,7 @@ def gate_c_host_unit_test(
             ROOT / "releases/THIRD_PARTY_NOTICES.md",
             ROOT / "releases/efi/LICENSE",
             ROOT / "board/opd2515/package/qcom_iris/LICENSE",
+            ROOT / ".github/workflows/private-personal-build.yml",
             *sorted((ROOT / "LICENSES").glob("*.txt")),
         ]
         jobs.append(
@@ -883,6 +884,16 @@ def gate_c_host_unit_test(
                 "test_runtime_inputs_helper",
                 rt_test,
                 [ROOT / "scripts/prepare_runtime_inputs.py"],
+            )
+        )
+
+    shng_test = ROOT / "tests/test_build_shngroot.py"
+    if shng_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_build_shngroot",
+                shng_test,
+                [ROOT / "scripts/build_shngroot.py"],
             )
         )
 

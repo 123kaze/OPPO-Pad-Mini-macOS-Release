@@ -126,6 +126,14 @@ def require_tool(name: str, hint: str) -> str:
     return found
 
 
+IPSW_INSTALL_HINT = (
+    "Install `ipsw` (https://github.com/blacktop/ipsw/releases): "
+    "macOS: `brew install blacktop/tap/ipsw`; "
+    "Windows: `scoop install ipsw` or download Windows zip from GitHub Releases; "
+    "Linux: download tarball from GitHub Releases or `go install github.com/blacktop/ipsw/cmd/ipsw@latest`"
+)
+
+
 class RangeFile(io.RawIOBase):
     """Read-only seekable view of a remote IPSW using HTTP Range requests."""
 
@@ -405,37 +413,87 @@ def iter_dmg_raw_blocks(dmg: Path, expected_size: int):
         subprocess.run(["hdiutil", "detach", dev], capture_output=True)
 
 
-def decrypt_aea_if_needed(path: Path) -> Path:
+def resolve_aea_backend(requested: str = "auto") -> str:
+    if requested not in ("auto", "aea", "ipsw"):
+        raise BuildError(f"Unsupported AEA backend: {requested}")
+    if requested == "aea":
+        if platform.system() != "Darwin" or not Path("/usr/bin/aea").is_file():
+            raise BuildError("AEA backend 'aea' requires macOS /usr/bin/aea (use --aea-backend ipsw on Windows/Linux)")
+        return "aea"
+    if requested == "ipsw":
+        return "ipsw"
+    if platform.system() == "Darwin" and Path("/usr/bin/aea").is_file():
+        return "aea"
+    return "ipsw"
+
+
+def decrypt_aea_if_needed(path: Path, backend: str = "auto", delete_aea: bool = False) -> Path:
     if path.suffix != ".aea":
         return path
     plain = path.with_suffix("")
     rec = plain.with_suffix(plain.suffix + ".json")
     if plain.is_file() and rec.is_file():
-        meta = json.loads(rec.read_text())
+        meta = json.loads(rec.read_text(encoding="utf-8"))
         if meta.get("size") == plain.stat().st_size:
             log(f"reusing decrypted {plain.name}")
+            if delete_aea and path.is_file():
+                path.unlink()
             return plain
-    if platform.system() != "Darwin":
-        raise BuildError(
-            f"{path.name} is AEA-encrypted; decrypting Apple AEA archives requires macOS /usr/bin/aea "
-            "and `ipsw` (brew install blacktop/tap/ipsw). Run on macOS or supply pre-decrypted DMGs."
-        )
-    require_tool("aea", "macOS /usr/bin/aea is required to decrypt AEA disk images")
-    ipsw_cli = require_tool("ipsw", "Install via: brew install blacktop/tap/ipsw")
+
+    chosen = resolve_aea_backend(backend)
+    ipsw_cli = require_tool("ipsw", IPSW_INSTALL_HINT)
     log(f"fetching AEA decryption key for {path.name}...")
     res = subprocess.run([ipsw_cli, "fw", "aea", "--key", str(path)], capture_output=True, text=True)
     keys = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().startswith("base64:")]
     if res.returncode != 0 or len(keys) != 1:
         raise BuildError(f"Failed to fetch AEA key for {path.name}: {res.stderr.strip()[-300:]}")
-    partial = plain.with_suffix(plain.suffix + ".partial")
-    log(f"decrypting {path.name} -> {plain.name}...")
-    res = subprocess.run(["/usr/bin/aea", "decrypt", "-i", str(path), "-o", str(partial), "-key-value", keys[0]],
-                         capture_output=True, text=True)
-    if res.returncode != 0:
-        partial.unlink(missing_ok=True)
-        raise BuildError(f"aea decrypt failed for {path.name}: {res.stderr.strip()[-300:]}")
-    partial.rename(plain)
-    rec.write_text(json.dumps({"source": path.name, "size": plain.stat().st_size}, indent=2) + "\n")
+    key_prefixed = keys[0]
+    key_b64 = key_prefixed[len("base64:"):] if key_prefixed.startswith("base64:") else key_prefixed
+
+    if chosen == "aea":
+        require_tool("aea", "macOS /usr/bin/aea is required when --aea-backend=aea")
+        partial = plain.with_suffix(plain.suffix + ".partial")
+        log(f"decrypting {path.name} -> {plain.name} (macOS /usr/bin/aea)...")
+        res = subprocess.run(
+            ["/usr/bin/aea", "decrypt", "-i", str(path), "-o", str(partial), "-key-value", key_prefixed],
+            capture_output=True, text=True,
+        )
+        if res.returncode != 0:
+            partial.unlink(missing_ok=True)
+            raise BuildError(f"aea decrypt failed for {path.name}: {res.stderr.strip()[-300:]}")
+        os.replace(partial, plain)
+    else:
+        log(f"decrypting {path.name} -> {plain.name} (cross-platform ipsw fw aea)...")
+        tmp_dir = Path(tempfile.mkdtemp(prefix=f".{plain.name}.", dir=str(plain.parent)))
+        try:
+            res = subprocess.run(
+                [ipsw_cli, "fw", "aea", "--key-val", key_b64, "--output", str(tmp_dir), str(path)],
+                capture_output=True, text=True,
+            )
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout).strip()[-300:]
+                raise BuildError(f"ipsw fw aea decrypt failed for {path.name}: {detail}")
+            candidate = tmp_dir / plain.name
+            if not candidate.is_file():
+                extracted_files = [p for p in tmp_dir.rglob("*") if p.is_file()]
+                if len(extracted_files) == 1:
+                    candidate = extracted_files[0]
+                else:
+                    raise BuildError(
+                        f"ipsw fw aea did not produce expected {plain.name} in {tmp_dir} "
+                        f"(found: {[p.name for p in extracted_files]})"
+                    )
+            os.replace(candidate, plain)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    rec.write_text(
+        json.dumps({"source": path.name, "size": plain.stat().st_size, "backend": chosen}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    if delete_aea and path.is_file():
+        log(f"removing decrypted AEA archive {path.name} (--delete-aea)")
+        path.unlink()
     return plain
 
 
@@ -502,7 +560,7 @@ def extract_ipsw_member(zf: zipfile.ZipFile, stream, is_remote: bool, member_pat
     if partial.stat().st_size != info.file_size:
         partial.unlink(missing_ok=True)
         raise BuildError(f"Incomplete extraction of {member_path}")
-    partial.rename(dst)
+    os.replace(partial, dst)
     return dst
 
 
@@ -630,7 +688,7 @@ def build_shngroot_from_streams(window_specs: list[dict], stream_fn, out_img: Pa
         target.seek(0)
         target.write(header)
 
-    partial.rename(out_img)
+    os.replace(partial, out_img)
     manifest_sha = hashlib.sha256(bytes(header)).hexdigest()
     report = {
         "format": "SHNGROOT",
@@ -731,6 +789,12 @@ def main() -> int:
                     help="Cache directory for extracted DMG members")
     ap.add_argument("--jobs", type=int, default=16, help="Parallel HTTP range workers for remote IPSW (1..32, default: 16)")
     ap.add_argument("--check-only", action="store_true", help="Verify host tools & IPSW manifest without downloading/building")
+    ap.add_argument("--extract-os-dmg-only", action="store_true",
+                    help="Extract & decrypt ONLY the OS DMG into --cache-dir (for Data seed creation without writing 16.4 GiB SHNGROOT)")
+    ap.add_argument("--aea-backend", choices=("auto", "aea", "ipsw"), default="auto",
+                    help="AEA decryption backend: auto (macOS /usr/bin/aea on Darwin, ipsw fw aea on Windows/Linux), aea, or ipsw")
+    ap.add_argument("--delete-aea", action="store_true",
+                    help="Delete each .aea archive immediately after successful decryption to save disk space")
     ap.add_argument("--verify", type=Path, default=None, help="Verify an existing SHNGROOT v2 image against OPD2515 pins")
     ap.add_argument("--self-test", action="store_true", help="Run offline unit test on synthetic data")
     args = ap.parse_args()
@@ -742,10 +806,12 @@ def main() -> int:
             verify_shngroot(args.verify, check_pins=True)
             return 0
 
+        aea_backend = resolve_aea_backend(args.aea_backend)
         if platform.system() == "Darwin":
             require_tool("hdiutil", "macOS built-in hdiutil is required")
+            log(f"macOS host detected: using hdiutil + AEA backend '{aea_backend}'")
         else:
-            log("Linux host detected: using built-in UDIF decoder (install 'lzfse' if DMG contains LZFSE chunks)")
+            log(f"{platform.system()} host detected: using built-in raw/UDIF reader + AEA backend '{aea_backend}'")
 
         stream, zf, is_remote = open_ipsw(args.ipsw)
         try:
@@ -754,24 +820,33 @@ def main() -> int:
             log(f"IPSW BuildManifest verified: macOS {TARGET_PROFILE['version']} ({TARGET_PROFILE['build']}) "
                 f"for {TARGET_PROFILE['product']} ({TARGET_PROFILE['device_class']})")
 
+            selected_windows = [w for w in PINNED_WINDOWS if w["name"] == "OS"] if args.extract_os_dmg_only else PINNED_WINDOWS
             members = []
-            for w in PINNED_WINDOWS:
+            needs_aea = False
+            for w in selected_windows:
                 comp = w["component"]
                 if comp not in manifest:
                     raise BuildError(f"IPSW missing component: {comp}")
                 mpath = manifest[comp]["Info"]["Path"]
+                if mpath.endswith(".aea"):
+                    needs_aea = True
                 zinfo = zf.getinfo(mpath)
                 log(f"  component {w['name']:8s} -> {mpath} ({zinfo.file_size / MIB:.1f} MiB)")
                 members.append((w, mpath))
 
+            if needs_aea:
+                require_tool("ipsw", IPSW_INSTALL_HINT)
+                if aea_backend == "aea":
+                    require_tool("aea", "macOS /usr/bin/aea is required when --aea-backend=aea")
+
             if args.check_only:
-                log("Check-only passed! Ready to build 16.395 GiB SHNGROOT v2 image.")
+                log(f"Check-only passed! Ready to build 16.395 GiB SHNGROOT v2 image (AEA backend: {aea_backend}).")
                 return 0
 
             dmgs: list[dict] = []
             for w, mpath in members:
                 extracted = extract_ipsw_member(zf, stream, is_remote, mpath, args.cache_dir, max(1, min(32, args.jobs)))
-                plain = decrypt_aea_if_needed(extracted)
+                plain = decrypt_aea_if_needed(extracted, backend=aea_backend, delete_aea=args.delete_aea)
                 raw_size = dmg_raw_size(plain)
                 if raw_size != w["image_bytes"]:
                     raise BuildError(
@@ -785,6 +860,13 @@ def main() -> int:
         finally:
             zf.close()
             stream.close()
+
+        if args.extract_os_dmg_only:
+            os_dmg = dmgs[0]["dmg_path"]
+            log("=" * 72)
+            log(f"SUCCESS: OS DMG ready at {os_dmg} ({dmgs[0]['actual_bytes']:,} B)")
+            log("Next step: python3 scripts/prepare_runtime_inputs.py build-data-seed --os-dmg " + str(os_dmg))
+            return 0
 
         report = build_shngroot_from_streams(
             dmgs,

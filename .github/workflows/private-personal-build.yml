@@ -1,0 +1,283 @@
+name: Private Personal Build (macOS Boot Image)
+
+# Personal cloud-macOS builder for users without a physical Apple Silicon Mac.
+#
+# Compliance & safety design:
+# - Manual `workflow_dispatch` ONLY (never runs automatically on push/PR).
+# - Hard-refuses to run on ANY public repository (verifies both event payload
+#   and live GitHub API `private == true`).
+# - Builds ONLY the ~184 MiB memory-only `out/opd2515-stage6b.img` (compressed
+#   to ~90-110 MiB `.zst`) for personal use on your own OPD2515 tablet.
+# - The 16.395 GiB SHNGROOT v2 root image should be built locally on your
+#   Windows/Linux PC via `scripts/build_shngroot.py` (cross-platform), keeping
+#   cloud disk usage & download bandwidth minimal.
+# - NEVER publicly redistribute the resulting artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      data_gib:
+        description: "APFS Data seed size in GiB (512GB tablet: 306; 256GB tablet: 128 or 96)"
+        required: true
+        default: "306"
+        type: choice
+        options:
+          - "306"
+          - "128"
+          - "96"
+          - "64"
+      firmware_release_tag:
+        description: "Private release tag in THIS private repo holding your opd2515-my-fw.tar.gz (leave empty to use OPD2515_FIRMWARE_URL secret)"
+        required: false
+        default: "my-device-fw"
+        type: string
+      user_account:
+        description: "Initial macOS admin account in USER:PASSWORD format"
+        required: true
+        default: "macos:macos"
+        type: string
+      ipsw_url:
+        description: "Optional custom HTTPS URL for UniversalMac_27.3_26C5035r_Restore.ipsw (empty = default Apple CDN)"
+        required: false
+        default: ""
+        type: string
+      runner:
+        description: "GitHub Apple Silicon macOS runner image"
+        required: true
+        default: "macos-15"
+        type: choice
+        options:
+          - "macos-15"
+          - "macos-26"
+          - "macos-latest"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: private-personal-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-boot-image:
+    name: Personal macOS Boot Image (${{ inputs.data_gib }} GiB)
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 180
+    steps:
+      - name: Enforce private repository compliance guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_PRIVATE: ${{ github.event.repository.private }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          API_PRIVATE="$(gh api "repos/${REPO_SLUG}" --jq '.private')"
+          if [[ "${EVENT_PRIVATE}" != "true" || "${API_PRIVATE}" != "true" ]]; then
+            echo "ERROR: Refusing to build or upload opd2515-stage6b.img on a PUBLIC repository!" >&2
+            echo "This workflow may ONLY be executed in your own PRIVATE mirror/copy repository." >&2
+            echo "See docs/FIRST_TIME_INSTALL.md ('没有物理 Mac 的 0→1 装机方案') for setup steps." >&2
+            exit 1
+          fi
+          echo "Compliance guard passed: repository ${REPO_SLUG} is private."
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Fetch and verify user-extracted build firmware (fail-fast)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FW_TAG: ${{ inputs.firmware_release_tag }}
+          FW_URL: ${{ secrets.OPD2515_FIRMWARE_URL }}
+          FW_AUTH_HEADER: ${{ secrets.OPD2515_FIRMWARE_AUTH_HEADER }}
+          FW_PASSPHRASE: ${{ secrets.OPD2515_FIRMWARE_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/opd-fw-dl inputs/gpu-firmware inputs/wifi-bdf
+
+          ARCHIVE="/tmp/opd-fw-dl/firmware.bundle"
+          if [[ -n "${FW_TAG}" ]]; then
+            echo "Downloading personal firmware archive from private release tag '${FW_TAG}'..."
+            gh release download "${FW_TAG}" --dir /tmp/opd-fw-dl --clobber
+            FOUND="$(find /tmp/opd-fw-dl -maxdepth 1 -type f | head -n 1 || true)"
+            if [[ -z "${FOUND}" ]]; then
+              echo "ERROR: No file attached to private release '${FW_TAG}'." >&2
+              exit 1
+            fi
+            ARCHIVE="${FOUND}"
+          elif [[ -n "${FW_URL}" ]]; then
+            echo "Downloading personal firmware archive from OPD2515_FIRMWARE_URL secret..."
+            CURL_ARGS=(-fsSL -o "${ARCHIVE}")
+            if [[ -n "${FW_AUTH_HEADER}" ]]; then
+              CURL_ARGS+=(-H "${FW_AUTH_HEADER}")
+            fi
+            curl "${CURL_ARGS[@]}" "${FW_URL}"
+          else
+            echo "ERROR: Provide either firmware_release_tag (attached in this private repo) or OPD2515_FIRMWARE_URL secret." >&2
+            exit 1
+          fi
+
+          if [[ -n "${FW_PASSPHRASE}" ]]; then
+            echo "Decrypting AES-256-CBC firmware archive using OPD2515_FIRMWARE_PASSPHRASE..."
+            printf '%s' "${FW_PASSPHRASE}" | openssl enc -d -aes-256-cbc -pbkdf2 -pass stdin -in "${ARCHIVE}" -out /tmp/opd-fw-dl/decrypted.tar
+            ARCHIVE="/tmp/opd-fw-dl/decrypted.tar"
+          fi
+
+          mkdir -p /tmp/opd-fw-unpack
+          if [[ "${ARCHIVE}" == *.zip ]]; then
+            unzip -q -o "${ARCHIVE}" -d /tmp/opd-fw-unpack
+          else
+            tar -xf "${ARCHIVE}" -C /tmp/opd-fw-unpack
+          fi
+
+          for f in gen80900_gmu.bin gen80900_sqe.fw gen80900_zap.mbn; do
+            SRC="$(find /tmp/opd-fw-unpack -type f -name "${f}" | head -n 1 || true)"
+            if [[ -z "${SRC}" ]]; then
+              echo "ERROR: Missing required GPU firmware '${f}' inside uploaded archive." >&2
+              exit 1
+            fi
+            cp "${SRC}" "inputs/gpu-firmware/${f}"
+          done
+          for f in bdwlan.elf regdb.bin; do
+            SRC="$(find /tmp/opd-fw-unpack -type f -name "${f}" | head -n 1 || true)"
+            if [[ -z "${SRC}" ]]; then
+              echo "ERROR: Missing required Wi-Fi BDF '${f}' inside uploaded archive." >&2
+              exit 1
+            fi
+            cp "${SRC}" "inputs/wifi-bdf/${f}"
+          done
+          rm -rf /tmp/opd-fw-dl /tmp/opd-fw-unpack
+
+          python3 - <<'PY'
+          import hashlib, pathlib, sys
+
+          root = pathlib.Path(".")
+          for pins_rel, inp_rel in (
+              ("board/opd2515/configs/gpu-firmware.pins", "inputs/gpu-firmware"),
+              ("board/opd2515/configs/wifi-bdf.pins", "inputs/wifi-bdf"),
+          ):
+              for raw in (root / pins_rel).read_text(encoding="utf-8").splitlines():
+                  line = raw.split("#", 1)[0].strip()
+                  if not line:
+                      continue
+                  expected_sha, expected_sz, fname = line.split()
+                  p = root / inp_rel / fname
+                  actual_sz = p.stat().st_size
+                  actual_sha = hashlib.sha256(p.read_bytes()).hexdigest()
+                  if actual_sz != int(expected_sz) or actual_sha != expected_sha.lower():
+                      sys.exit(
+                          f"ERROR: Firmware pin mismatch for {fname}: "
+                          f"got size={actual_sz} sha256={actual_sha}, "
+                          f"expected size={expected_sz} sha256={expected_sha}"
+                      )
+                  print(f"  [PASS] {inp_rel}/{fname} ({actual_sz} B, sha256={actual_sha[:16]}...)")
+          PY
+
+      - name: Free disk space on macOS runner
+        run: |
+          set -euo pipefail
+          echo "=== Disk before cleanup ==="
+          df -h /
+          ACTIVE_DEV="$(xcode-select -p)"
+          ACTIVE_XCODE="${ACTIVE_DEV%/Contents/Developer}"
+          echo "Active Xcode: ${ACTIVE_XCODE}"
+          for x in /Applications/Xcode*.app; do
+            if [[ -d "${x}" && "${x}" != "${ACTIVE_XCODE}" ]]; then
+              echo "Removing unused ${x}..."
+              sudo rm -rf "${x}" || true
+            fi
+          done
+          sudo rm -rf /Users/runner/Library/Android /usr/local/share/android-sdk /Library/Developer/CoreSimulator/Volumes/* || true
+          xcrun simctl delete unavailable || true
+          echo "=== Disk after cleanup ==="
+          df -h /
+
+      - name: Install build dependencies (Homebrew + Rust nightly)
+        run: |
+          set -euo pipefail
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          brew install python@3.12 llvm lld zstd mtools dtc cmake unifdef blacktop/tap/ipsw bison glslang meson ninja
+          echo "/opt/homebrew/opt/python@3.12/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install nightly --profile minimal
+          rustup component add rust-src --toolchain nightly
+
+      - name: Setup UniXNU fork, fetch upstream sources, and run defconfig
+        run: |
+          set -euo pipefail
+          python3 --version
+          bash scripts/setup_build.sh
+          (cd work/UniXNU && ./unixnu fetch && ./unixnu defconfig)
+
+      - name: Build APFS Data seed (then immediately reclaim 13.5 GiB OS DMG)
+        env:
+          DATA_GIB: ${{ inputs.data_gib }}
+          USER_ACCOUNT: ${{ inputs.user_account }}
+          IPSW_URL: ${{ inputs.ipsw_url }}
+        run: |
+          set -euo pipefail
+          SHNG_ARGS=(--extract-os-dmg-only --delete-aea)
+          if [[ -n "${IPSW_URL}" ]]; then
+            SHNG_ARGS+=(--ipsw "${IPSW_URL}")
+          fi
+          python3 scripts/build_shngroot.py "${SHNG_ARGS[@]}"
+          python3 scripts/prepare_runtime_inputs.py build-data-seed \
+            --gib "${DATA_GIB}" \
+            --user "${USER_ACCOUNT}"
+          echo "Reclaiming decrypted OS DMG space..."
+          rm -rf .shngroot-cache/26C5035r/*.dmg .shngroot-cache/26C5035r/*.dmg.*
+          df -h /
+
+      - name: Build NativeAdrenoMetal, BlueTool, AutoLogin, and TrustCache bundle
+        env:
+          USER_ACCOUNT: ${{ inputs.user_account }}
+          IPSW_URL: ${{ inputs.ipsw_url }}
+        run: |
+          set -euo pipefail
+          GPU_ARGS=(build-gpu-and-trust --build-plugin --user "${USER_ACCOUNT}")
+          if [[ -n "${IPSW_URL}" ]]; then
+            GPU_ARGS+=(--ipsw "${IPSW_URL}")
+          fi
+          python3 scripts/prepare_runtime_inputs.py "${GPU_ARGS[@]}"
+          python3 scripts/prepare_runtime_inputs.py check
+
+      - name: Compile kernel, pack boot image, and run 4-gate preflight audit
+        run: |
+          set -euo pipefail
+          bash scripts/build_and_audit.sh
+
+      - name: Compress boot image and generate SHA-256 checksums
+        run: |
+          set -euo pipefail
+          mkdir -p out/artifact
+          zstd -T0 -9 -f out/opd2515-stage6b.img -o out/artifact/opd2515-stage6b.img.zst
+          (
+            cd out
+            shasum -a 256 opd2515-stage6b.img > artifact/SHA256SUMS.txt
+          )
+          (
+            cd out/artifact
+            shasum -a 256 opd2515-stage6b.img.zst >> SHA256SUMS.txt
+          )
+          ls -lh out/opd2515-stage6b.img out/artifact/
+          cat out/artifact/SHA256SUMS.txt
+
+      - name: Upload personal boot image artifact (private repo only, 3-day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2515-personal-boot-img-${{ inputs.data_gib }}g
+          path: |
+            out/artifact/opd2515-stage6b.img.zst
+            out/artifact/SHA256SUMS.txt
+          retention-days: 3
+          if-no-files-found: error

@@ -32,52 +32,6 @@ struct OPDDiagRecorderStatus {
     let klogAvailable: Bool
 }
 
-enum OPDLogSanitizer {
-    private struct Rule {
-        let regex: NSRegularExpression
-        let template: String
-    }
-
-    private static let rules: [Rule] = {
-        let defs: [(String, String)] = [
-            // Key-value secrets / Wi-Fi identifiers / hardware serials
-            (#"(?i)\b(psk|passphrase|password|passwd|secret|token|apikey|api_key)\s*([=:])\s*(\"[^\"]*\"|'[^']*'|\S+)"#, "$1$2<REDACTED>"),
-            (#"(?i)\b(ssid|bssid)\s*([=:])\s*(\"[^\"]*\"|'[^']*'|\S+)"#, "$1$2<REDACTED>"),
-            // OPD2515 Wi-Fi driver / wifi_diag inline SSID formats
-            (#"(#\d+:[A-Z]+/\d+@\d+\([^)]*\))'[^']*'"#, "$1'<SSID>'"),
-            (#"(\bJOIN:?\s+)'[^']*'"#, "$1'<SSID>'"),
-            (#"(\bLink UP \()([^,\)]+)(,\s*\d+\s*MHz)"#, "$1<SSID>$3"),
-            (#"(?i)\b(serialno|serial-number|ro\.serialno|ro\.boot\.serialno|uniquechipid|unique-chip-id|ecid|mlbsn|mlb-serial-number)\s*([=:])\s*(\"[^\"]*\"|'[^']*'|\S+)"#, "$1$2<REDACTED>"),
-            // Emails / Apple IDs
-            (#"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#, "<EMAIL>"),
-            // Home paths (keep /Users/Shared)
-            (#"/Users/(?!Shared(?:/|$))[A-Za-z0-9._\-]+"#, "/Users/<user>"),
-            // MAC addresses
-            (#"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])"#, "<MAC>"),
-            // IPv6 link-local (preserve zone suffix if any) & global IPv6
-            (#"(?i)\bfe80:(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{0,4}(%[A-Za-z0-9._\-]+)?"#, "<LINK_LOCAL_V6$1>"),
-            (#"(?i)\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\b"#, "<IPV6>"),
-            // Private vs public IPv4 (preserve 127.0.0.1)
-            (#"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"#, "<LAN_IP>"),
-            (#"\b(?!127\.0\.0\.1\b)(?!0\.0\.0\.0\b)(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\b"#, "<IP>")
-        ]
-        return defs.compactMap { pat, tmpl in
-            guard let re = try? NSRegularExpression(pattern: pat, options: []) else { return nil }
-            return Rule(regex: re, template: tmpl)
-        }
-    }()
-
-    static func sanitize(_ input: String) -> String {
-        guard !input.isEmpty else { return input }
-        var out = input
-        for r in rules {
-            let range = NSRange(out.startIndex..<out.endIndex, in: out)
-            out = r.regex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: r.template)
-        }
-        return out
-    }
-}
-
 final class OPDLogRecorder {
     static let shared = OPDLogRecorder()
 
@@ -604,7 +558,7 @@ final class OPDLogRecorder {
         var md = "# OPD2515 诊断摘要 (\(stamp))\n\n"
         md += "- **分类**: \(category.rawValue)\n"
         if !cleanNote.isEmpty { md += "- **用户备注**: \(cleanNote)\n" }
-        md += "- **构建指纹**: `\(buildInfo)`\n"
+        md += "- **构建指纹**: `\(OPDLogSanitizer.sanitize(buildInfo))`\n"
         md += "- **脱敏状态**: 已自动脱敏（SSID/BSSID/MAC/IP/用户名/序列号/邮箱；已排除输入法日志）\n"
         md += String(format: "- **运行态**: uptime `%.0fs` | 电量 `%d%%` (`%d mW`, `%d mV`) | 峰值温度 `%.1f°C` | `%.1f fps` (`P99 %.2f ms`)\n",
                      uptimeSec, soc, pMw, vMv, tMax, fps, p99)

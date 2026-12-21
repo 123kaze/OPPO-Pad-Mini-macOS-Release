@@ -825,6 +825,8 @@ public enum OPDLocalBuilderBridge {
     public static func buildFromSourceTarball(
         tarballURL: URL,
         unixnuCommit: String,
+        release: String = "",
+        gitSha: String = "",
         outDir: URL,
         onProgress: ((OPDProgressEvent) -> Void)?
     ) throws -> (kernelArgs: String, components: [OPDOtaComponent], localURLs: [String: URL]) {
@@ -842,6 +844,12 @@ public enum OPDLocalBuilderBridge {
         ]
         if !unixnuCommit.isEmpty {
             args += ["--unixnu-commit", unixnuCommit]
+        }
+        if !release.isEmpty {
+            args += ["--release", release]
+        }
+        if !gitSha.isEmpty {
+            args += ["--git-sha", gitSha]
         }
         proc.arguments = args
         let outPipe = Pipe()
@@ -1158,6 +1166,8 @@ public final class OPDUpdaterEngine {
             let built = try OPDLocalBuilderBridge.buildFromSourceTarball(
                 tarballURL: srcTar,
                 unixnuCommit: sb.unixnuCommit,
+                release: manifest.release,
+                gitSha: manifest.gitSha,
                 outDir: buildOutDir,
                 onProgress: onProgress
             )

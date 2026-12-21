@@ -456,6 +456,8 @@ def build_from_source_tarball(
     workspace: Path,
     out_dir: Path,
     unixnu_commit: str = "",
+    release: str = "",
+    git_sha: str = "",
     progress: bool = False,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -477,6 +479,10 @@ def build_from_source_tarball(
         env["OPD_OTA_SRC_ROOT"] = str(src_root)
         env["OPD_OTA_WORKSPACE"] = str(workspace)
         env["OPD_OTA_OUT_IMG"] = str(mock_img)
+        if release:
+            env["OPD_BUILD_RELEASE"] = release
+        if git_sha:
+            env["OPD_BUILD_SHA"] = git_sha[:8]
         subprocess.run(mock_cmd, shell=True, check=True, env=env)
         emit_progress(progress, "local_build", "解包本机构建内核与载荷并校验 SHA-256…", 0.58)
         kernel_args, components = extract_payloads_from_bootimg(mock_img, out_dir, src_root / "scripts")
@@ -506,6 +512,10 @@ def build_from_source_tarball(
         out_img = workspace / "out" / "opd2515-ota-local.img"
         env = dict(os.environ)
         env["OPD2515_OUT_IMG"] = str(out_img)
+        if release:
+            env["OPD_BUILD_RELEASE"] = release
+        if git_sha:
+            env["OPD_BUILD_SHA"] = git_sha[:8]
         subprocess.run(["bash", str(src_root / "scripts" / "build_and_audit.sh")], cwd=str(src_root), env=env, check=True)
 
         built_img = out_img if out_img.is_file() else (workspace / "out" / "opd2515-stage6b.img")
@@ -614,6 +624,8 @@ def main() -> int:
     p_bld.add_argument("--workspace", type=Path, default=Path(os.environ.get("OPD_OTA_BUILDER_ROOT") or str(DEFAULT_WORKSPACE)))
     p_bld.add_argument("--out-dir", type=Path, required=True)
     p_bld.add_argument("--unixnu-commit", default="")
+    p_bld.add_argument("--release", default="")
+    p_bld.add_argument("--git-sha", default="")
     p_bld.add_argument("--progress-ndjson", action="store_true")
     p_bld.add_argument("--json", action="store_true")
 
@@ -656,6 +668,8 @@ def main() -> int:
             workspace=args.workspace,
             out_dir=args.out_dir,
             unixnu_commit=args.unixnu_commit,
+            release=args.release,
+            git_sha=args.git_sha,
             progress=args.progress_ndjson,
         )
         if args.json or not args.progress_ndjson:

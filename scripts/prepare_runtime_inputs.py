@@ -568,6 +568,31 @@ def _codesign_cdhash(path: Path) -> str:
     return m.group(1)
 
 
+def _find_opd_camera_binary(cam_dir: Path) -> Path | None:
+    """Locate the OPDCamera.systemextension Mach-O executable inside an extracted OPDCamera-kit."""
+    for sysex in sorted(cam_dir.rglob("OPDCamera.systemextension")):
+        if not sysex.is_dir():
+            continue
+        exec_name = "OPDCamera"
+        info_plist = sysex / "Contents/Info.plist"
+        if info_plist.is_file():
+            try:
+                pl = plistlib.loads(info_plist.read_bytes())
+                cf_exec = pl.get("CFBundleExecutable")
+                if isinstance(cf_exec, str) and cf_exec and "/" not in cf_exec and "\\" not in cf_exec and cf_exec not in (".", ".."):
+                    exec_name = cf_exec
+            except Exception:
+                pass
+        cand = sysex / "Contents/MacOS" / exec_name
+        if cand.is_file():
+            return cand
+    for name in ("OPDCamera", "OPDCameraExtension"):
+        for ext_bin in sorted(cam_dir.rglob(name)):
+            if ext_bin.is_file() and ext_bin.parent.name == "MacOS":
+                return ext_bin
+    return None
+
+
 def _fetch_ipsw_trustcaches(ipsw_spec: str, cache_dir: Path) -> list[Path]:
     """Extract the 3 official Apple 26C5035r trustcache IM4Ps (local IPSW or HTTP Range)."""
     spec = importlib.util.spec_from_file_location("build_shngroot", ROOT / "scripts/build_shngroot.py")
@@ -765,13 +790,22 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
         if cam_tar.is_file() and shutil.which("zstd"):
             cam_dir = td_p / "opdcam"
             cam_dir.mkdir()
-            p1 = subprocess.Popen(["zstd", "-dc", str(cam_tar)], stdout=subprocess.PIPE)
-            subprocess.run(["tar", "-xf", "-", "-C", str(cam_dir)], stdin=p1.stdout, check=True)
-            p1.wait()
-            for ext_bin in cam_dir.rglob("OPDCameraExtension"):
-                if ext_bin.is_file():
-                    cdhashes.append(_codesign_cdhash(ext_bin))
-                    break
+            with subprocess.Popen(["zstd", "-dc", str(cam_tar)], stdout=subprocess.PIPE) as p1:
+                try:
+                    subprocess.run(["tar", "-xf", "-", "-C", str(cam_dir)], stdin=p1.stdout, check=True)
+                finally:
+                    if p1.stdout:
+                        p1.stdout.close()
+                if p1.wait() != 0:
+                    raise RuntimeError(f"zstd decompression failed for {cam_tar}")
+            cam_bin = _find_opd_camera_binary(cam_dir)
+            if cam_bin is not None:
+                cdhashes.append(_codesign_cdhash(cam_bin))
+            else:
+                print(
+                    f"WARNING: OPDCamera executable not found inside {cam_tar}; skipping camera CDHash",
+                    file=sys.stderr,
+                )
 
         for extra in args.extra_cdhash:
             cdhashes.append(extra.lower())

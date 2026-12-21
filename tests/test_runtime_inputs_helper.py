@@ -5,9 +5,13 @@
 from __future__ import annotations
 
 import importlib.util
+import io
+import plistlib
+import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import uuid
@@ -174,6 +178,91 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             updated = local_toml.read_text(encoding="utf-8")
             self.assertIn("data-128g.dbr", updated)
             self.assertNotIn("data-306g.dbr", updated)
+
+    def test_find_opd_camera_binary_matches_kit_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cam_dir = Path(td)
+            self.assertIsNone(self.mod._find_opd_camera_binary(cam_dir))
+
+            # Loose file outside a bundle / Contents/MacOS must be ignored
+            (cam_dir / "OPDCamera").write_bytes(b"not-a-bundle")
+            self.assertIsNone(self.mod._find_opd_camera_binary(cam_dir))
+            (cam_dir / "OPDCamera").unlink()
+
+            # Standard OPDCamera-kit layout matching build_and_install.sh
+            sysex = cam_dir / "OPDCamera.systemextension"
+            macos_dir = sysex / "Contents/MacOS"
+            macos_dir.mkdir(parents=True)
+            info = {"CFBundleExecutable": "OPDCamera", "CFBundleIdentifier": "org.unixnu.opd-camera"}
+            (sysex / "Contents/Info.plist").write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_XML))
+            exe = macos_dir / "OPDCamera"
+            exe.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 60)
+            self.assertEqual(self.mod._find_opd_camera_binary(cam_dir), exe)
+
+            # Custom CFBundleExecutable in Info.plist is honored
+            custom_exe = macos_dir / "OPDCameraCustom"
+            custom_exe.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 60)
+            info["CFBundleExecutable"] = "OPDCameraCustom"
+            (sysex / "Contents/Info.plist").write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_XML))
+            self.assertEqual(self.mod._find_opd_camera_binary(cam_dir), custom_exe)
+
+            # Path-traversal CFBundleExecutable is rejected and falls back safely
+            info["CFBundleExecutable"] = "../Info.plist"
+            (sysex / "Contents/Info.plist").write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_XML))
+            self.assertEqual(self.mod._find_opd_camera_binary(cam_dir), exe)
+
+            # Corrupt Info.plist falls back safely to Contents/MacOS/OPDCamera
+            (sysex / "Contents/Info.plist").write_bytes(b"<<<not-a-plist>>>")
+            self.assertEqual(self.mod._find_opd_camera_binary(cam_dir), exe)
+
+            # Legacy executable name fallback still works
+            exe.unlink()
+            custom_exe.unlink()
+            legacy_exe = macos_dir / "OPDCameraExtension"
+            legacy_exe.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 60)
+            self.assertEqual(self.mod._find_opd_camera_binary(cam_dir), legacy_exe)
+
+    def test_find_opd_camera_binary_on_shipped_kit(self) -> None:
+        cam_tar = REPO_ROOT / "releases/companion/OPDCamera-kit.tar.zst"
+        self.assertTrue(cam_tar.is_file(), f"missing companion kit: {cam_tar}")
+
+        with tempfile.TemporaryDirectory() as td:
+            cam_dir = Path(td)
+            extracted = False
+            if shutil.which("zstd"):
+                with subprocess.Popen(["zstd", "-dc", str(cam_tar)], stdout=subprocess.PIPE) as p1:
+                    try:
+                        subprocess.run(["tar", "-xf", "-", "-C", str(cam_dir)], stdin=p1.stdout, check=True)
+                    finally:
+                        if p1.stdout:
+                            p1.stdout.close()
+                    self.assertEqual(p1.wait(), 0)
+                extracted = True
+            else:
+                try:
+                    from compression import zstd as stdlib_zstd  # type: ignore[import-not-found]
+                except ImportError:
+                    stdlib_zstd = None
+                if stdlib_zstd is not None:
+                    raw = stdlib_zstd.decompress(cam_tar.read_bytes())
+                    with tarfile.open(fileobj=io.BytesIO(raw)) as tf:
+                        if sys.version_info >= (3, 12):
+                            tf.extractall(cam_dir, filter="data")
+                        else:
+                            tf.extractall(cam_dir)
+                    extracted = True
+
+            if not extracted:
+                self.skipTest("neither `zstd` CLI nor Python 3.14 compression.zstd is available")
+
+            found = self.mod._find_opd_camera_binary(cam_dir)
+            self.assertIsNotNone(found, "failed to locate OPDCamera executable in OPDCamera-kit.tar.zst")
+            assert found is not None
+            self.assertEqual(
+                found.relative_to(cam_dir).as_posix(),
+                "OPDCamera.systemextension/Contents/MacOS/OPDCamera",
+            )
+            self.assertIn(found.read_bytes()[:4], (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"))
 
 
 if __name__ == "__main__":

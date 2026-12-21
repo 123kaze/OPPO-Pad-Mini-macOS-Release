@@ -98,7 +98,7 @@ python3 scripts/pad_ui.py tap 0.5 0.5 --norm
 python3 scripts/pad_ui.py evidence out/fail-bundle --name <case> --error "<reason>"
 ```
 - **读屏解码**：串口执行 `fb snap` 后，用 `python3 scripts/fb_snap_decode.py --from-log <log> --index -1 --out <png>` 解码。
-- **随行 App 热更新防双实例**：替换 `/Applications/OPDTouchControl.app` 时须先解压到 `/tmp/*.stage` 再原子替换，随后 `pkill -x OPDTouchControl` 由 `LaunchAgent` 单实例自动拉起。
+- **随行套件热更新防双实例与 `.app.old` 幽灵 inode（见 `docs/LESSONS_LEARNED.md` `L-21`）**：替换 `/Applications/OPDTouchControl.app`（及 `OPDPenBridge` / `OPDUnlock` / `OPDUpdater` 等 `KeepAlive` 随行套件）时，**必须先解压到 `/tmp/*.stage` 并完成磁盘原子替换，最后才 `pkill -x <Process>`** 由 `LaunchAgent` 单实例自动拉起（严禁先 `pkill` 再 `mv`）；重启后须用 `lsof -p $(pgrep -x <Process> | head -n 1) | grep Contents/MacOS/` 核验映射路径与字节数，UI 改动须再用 `scripts/pad_ui.py shot` 实机截屏确认生效。
 
 ### 4.2 性能 / 发热 / 功耗 / 120 Hz / AirDrop 量化基准与 RCA
 所有相关 PR 必须遵循 [.agents/skills/opd2515-rca/SKILL.md](../.agents/skills/opd2515-rca/SKILL.md) 的 E0–E3 证据门禁：

@@ -89,6 +89,12 @@
   2. 对比两次运行必须使用 `python3 scripts/daily_workload.py diff <base> <curr> --strict` 核验前置状态与窗口时长一致；评估 GPU 调频须按 `gx_on==1` 活跃点计算，并视觉核对系统浮窗一致。
   3. 排查 `kernel_task > 15%` 严禁凭空猜测，须运行 `python3 scripts/daily_workload.py profile-kernel --sudo-file <file>` 完成 `LC_UUID` 匹配符号化与 `≥80%` 会计闭合。
 
+### L-21：OPD 随行套件热部署严禁「先 `pkill` 后替换」，部署后须以 `lsof` 核验运行 inode 并实机视觉验收
+- **根因**：受 `launchd` `KeepAlive=true` 托管的随行套件（`OPDTouchControl`、`OPDPenBridge`、`OPDUnlock`、`OPDUpdater` 等）被 `pkill` 后会在数十毫秒内自动重启；若在替换磁盘文件前先杀进程，`launchd` 会抢先拉起旧二进制，随后 `mv` 替换仅挪走了磁盘目录，运行中进程仍映射到已删除的 `.app.old` 幽灵 inode，仅靠 `pgrep` 或 `ls` 无法发现。
+- **硬规矩**：
+  1. 严格遵循**「先解压到 `/tmp/<app>.stage` → 原子替换 `/Applications/<App>.app` → 最后再 `pkill -x <Process>`（或 `launchctl kickstart -k`）」**，严禁先 `pkill` 再 `mv`，亦严禁经 SSH `nohup` 拉起第二实例。
+  2. 重启后必须执行 `lsof -p $(pgrep -x <Process> | head -n 1) | grep Contents/MacOS/` 核验实际映射路径非 `.old` 且二进制字节数与刚编译产物一致；UI 改动必须配合 `scripts/pad_ui.py shot` 实机截屏确认新界面已渲染。
+
 ---
 
 ## 五、离线分析与迭代效率纪律（`L-01` / `L-02` / `L-03` / `L-05`）

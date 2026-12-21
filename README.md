@@ -1,4 +1,4 @@
-# OPPO Pad Mini (OPD2515) · 原生 macOS 27.3 掌上生产力终极发行版
+# OPPO Pad Mini (OPD2515) · 原生 macOS 27.3 掌上生产力
 
 <div align="center">
 

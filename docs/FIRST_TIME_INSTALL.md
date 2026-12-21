@@ -115,16 +115,132 @@ adb pull /data/local/tmp/sda-gpt-backup.orig  backup-gpt-orig/
 shasum -a 256 backup-gpt-orig/* > backup-gpt-orig/SHA256SUMS.txt
 ```
 
-### 2.2 缩小 `userdata` 并创建 `p16 unixnu`
+### 2.2 缩小 `userdata` 并创建 `p16 unixnu`（原厂 Root Android 直接提交，无需 TWRP）
 
-- **方案 A（推荐：保留 Android 数据，在线无损收缩 F2FS）**：
-  1. 确保 Android `/data` 已用空间远小于目标保留配额。
-  2. 参考 [UniXNU `scripts/dual_sys/`](https://github.com/UniXNU/UniXNU/tree/main/scripts/dual_sys)（`f2fs-shrink.c` + `gpt.py`）：
-     - 先编译静态 ARM64 工具并调用 `f2fs-shrink probe /dev/block/by-name/userdata` 核实参数；
-     - 执行 `f2fs-shrink shrink` **先收缩 F2FS 文件系统并确认成功**，再使用 `gpt.py` 按 `1 MiB` 对齐收缩 `p15 userdata` 并在尾部新建 `p16` 命名为 **`unixnu`**；
-     - `sync` 后**重启一次进入原厂 Android**，验证 ColorOS 正常进入且 `/dev/block/by-name/unixnu` 容量达到上表目标值。
-- **方案 B（全新空机无数据需保留）**：
-  - 在带 Root 的 Recovery 下用 `sgdisk` 删除并重建 `p15 userdata`（保留原起始 LBA、类型 GUID 与属性）及 `p16 unixnu`，随后格式化 `userdata` 并重启进入 Android。
+> [!IMPORTANT]
+> **OPD2515 无 TWRP 说明**：OPD2515 目前无适配 TWRP，因此上游 [UniXNU `scripts/dual_sys/`](https://github.com/UniXNU/UniXNU/tree/main/scripts/dual_sys) 中的 `partition.py` 与 `twrp.sh`（强校验 `ro.twrp.version`、`sys.boot_completed != 1` 与 `umount /data`）**无法直接运行**。  
+> OPD2515 实际全程在**已 Root 的原厂 Android（ColorOS 16，`adb shell su`）**下完成：
+> 1. 宿主机调用上游 `gpt.py` 离线计算新分区边界并生成 `gpt-primary.after` / `gpt-backup.after`（保持 MBR、`p1..p14` 及 `p15` 原起始 LBA、Type GUID `A03A`、Unique GUID 与属性逐字节不变）；
+> 2. 在原厂 Android Root 下对已挂载的 `/data` 在线运行 `f2fs-shrink shrink`，将 F2FS 内存上限与双份 superblock 锁定在新的 `p15` 边界内；
+> 3. 直接在原厂 Android Root 下按「先写备份 GPT 并回读 `cmp` → 再写主 GPT 并回读 `cmp` → 立即重启」提交到 `/dev/block/sda`（主/备 GPT 位于全部分区之外，**切勿**强行 `umount /data` 或执行 `partprobe` / `blockdev --rereadpt`）。  
+> 全新空机同样推荐此流程，避免手工 `sgdisk -d 15` 重建误改 `userdata` 原 Type GUID / Unique GUID。
+
+#### 2.2.1 宿主机离线规划并生成新 GPT（纯只读，0 写盘）
+
+使用第 2.1 步拉取的 `backup-gpt-orig/sda-gpt-{primary,backup}.orig` 与上游 `gpt.py`（若已执行 `setup_build.sh`，位于 `work/UniXNU/scripts/dual_sys/gpt.py`；否则可单独从 UniXNU 仓库获取 `gpt.py` 与 `f2fs-shrink.c`）：
+
+```bash
+python3 - <<'PY'
+import pathlib, sys
+
+sys.path.insert(0, "work/UniXNU/scripts/dual_sys")  # 如未跑 setup_build.sh，改为本地 gpt.py 所在目录
+from gpt import GPT, size_bytes
+
+TOTAL_BYTES = 509272391680  # 替换为 2.1 输出的 blockdev --getsize64 /dev/block/sda（256 GB 机型不同！）
+SIZE_GIB    = "328"         # 512 GB 用 "328"；256 GB 改为 "150"、"118" 或 "86"
+
+sector = 4096
+total_lba = TOTAL_BYTES // sector
+primary = pathlib.Path("backup-gpt-orig/sda-gpt-primary.orig").read_bytes()
+backup  = pathlib.Path("backup-gpt-orig/sda-gpt-backup.orig").read_bytes()
+
+g = GPT(primary, backup, sector, total_lba)
+new_p, new_b, layout = g.split(size_bytes(SIZE_GIB), userdata_index=15)
+
+pathlib.Path("backup-gpt-orig/gpt-primary.after").write_bytes(new_p)
+pathlib.Path("backup-gpt-orig/gpt-backup.after").write_bytes(new_b)
+
+print("OLD_BYTES     =", layout["old_userdata_bytes"])
+print("NEW_BYTES     =", layout["new_userdata_bytes"])
+print("LIMIT_BLOCKS  =", layout["new_userdata_bytes"] // 4096)
+print("UNIXNU_BYTES  =", layout["unixnu_bytes"])
+print("UNIXNU_LBA    =", layout["unixnu_start"], "..", layout["unixnu_end"])
+print("BACKUP_LBA    =", g.total - 1 - g.h["blocks"])
+print("PRIMARY_BLKS  =", 2 + g.h["blocks"], "BACKUP_BLKS =", 1 + g.h["blocks"])
+PY
+```
+
+记下终端输出的 **`OLD_BYTES`**、**`LIMIT_BLOCKS`** 与 **`BACKUP_LBA`**。
+
+#### 2.2.2 在原厂 Android（Root）下在线收缩 F2FS 并复核边界
+
+1. 静态编译 ARM64 Linux 版 `f2fs-shrink`（Android NDK 示例：`aarch64-linux-android34-clang -O2 -static -o f2fs-shrink f2fs-shrink.c`，或 Linux 下 `aarch64-linux-musl-gcc -O2 -static`），推入平板并探测当前状态：
+   ```bash
+   adb push f2fs-shrink /data/local/tmp/f2fs-shrink
+   adb shell su -c 'chmod 700 /data/local/tmp/f2fs-shrink && /data/local/tmp/f2fs-shrink probe /dev/block/by-name/userdata'
+   ```
+   确认返回的 `partition_bytes` 与上一步 `OLD_BYTES` 完全一致，并记下 `blocks`（即 `OLD_BLOCKS`）。
+2. 执行在线缩容（过程可能耗时数分钟，期间保持亮屏供电、勿操作其他大读写应用）：
+   ```bash
+   # 将 OLD_BYTES / OLD_BLOCKS / LIMIT_BLOCKS 替换为实际数值
+   adb shell su -c '/data/local/tmp/f2fs-shrink shrink /dev/block/by-name/userdata <OLD_BYTES> <OLD_BLOCKS> <LIMIT_BLOCKS>'
+   ```
+3. **写 GPT 前强制边界门禁**（哪怕是之前已单独完成 F2FS 缩容的用户，也必须执行本核验）：
+   ```bash
+   adb shell su -c '/data/local/tmp/f2fs-shrink probe /dev/block/by-name/userdata'
+   ```
+   **必须严格满足：`probe` 输出的新 `blocks <= LIMIT_BLOCKS`（即 `blocks * 4096 <= NEW_BYTES`）！** 若大于 `LIMIT_BLOCKS`，严禁继续写 GPT，请以正确的 `LIMIT_BLOCKS` 重新执行缩容。
+
+#### 2.2.3 在原厂 Android（Root）下按「先备后主 + 逐字节回读」提交 GPT 并立即重启
+
+```bash
+# 1. 推入新 GPT 并双端核对 SHA-256
+adb push backup-gpt-orig/gpt-primary.after /data/local/tmp/
+adb push backup-gpt-orig/gpt-backup.after  /data/local/tmp/
+shasum -a 256 backup-gpt-orig/gpt-primary.after backup-gpt-orig/gpt-backup.after
+adb shell su -c 'sha256sum /data/local/tmp/gpt-primary.after /data/local/tmp/gpt-backup.after'
+```
+
+确认宿主机与平板 SHA-256 逐字一致后，提交主/备 GPT（将 `BACKUP_LBA` 替换为 2.2.1 输出的实际值；512 GB 通常为 `124334075`，256 GB 不同，**切勿照抄**）：
+
+```bash
+adb shell su -c '
+set -eu
+BACKUP_LBA=124334075   # 替换为 2.2.1 打印的 BACKUP_LBA
+
+# 1. 再次确认当前磁盘 GPT 与 2.1 原始备份逐字节一致
+dd if=/dev/block/sda of=/data/local/tmp/p.cur bs=4096 count=6 2>/dev/null
+dd if=/dev/block/sda of=/data/local/tmp/b.cur bs=4096 skip=$BACKUP_LBA count=5 2>/dev/null
+cmp /data/local/tmp/p.cur /data/local/tmp/sda-gpt-primary.orig
+cmp /data/local/tmp/b.cur /data/local/tmp/sda-gpt-backup.orig
+
+sync
+
+# 2. 先写备份 GPT 并回读逐字节比对
+dd if=/data/local/tmp/gpt-backup.after of=/dev/block/sda bs=4096 seek=$BACKUP_LBA conv=notrunc
+sync
+dd if=/dev/block/sda of=/data/local/tmp/b.chk bs=4096 skip=$BACKUP_LBA count=5 2>/dev/null
+cmp /data/local/tmp/b.chk /data/local/tmp/gpt-backup.after
+
+# 3. 再写主 GPT 并回读逐字节比对
+dd if=/data/local/tmp/gpt-primary.after of=/dev/block/sda bs=4096 seek=0 conv=notrunc
+sync
+dd if=/dev/block/sda of=/data/local/tmp/p.chk bs=4096 count=6 2>/dev/null
+cmp /data/local/tmp/p.chk /data/local/tmp/gpt-primary.after
+
+echo "GPT_COMMIT_AND_READBACK_OK"
+'
+
+# 看到 GPT_COMMIT_AND_READBACK_OK 后立刻重启生效（切勿执行 umount /data 或 partprobe）
+adb reboot
+```
+
+> 若任一 `cmp` 报错，**不要重启**，可用 `backup-gpt-orig/sda-gpt-{backup,primary}.orig` 按同样偏移 `dd` 还原后再排查原因。
+
+#### 2.2.4 重启回 ColorOS 后验收
+
+平板正常进入原厂 Android 桌面后执行只读核验：
+
+```bash
+adb shell su -c '
+  ls -l /dev/block/by-name/unixnu
+  blockdev --getsize64 /dev/block/by-name/userdata /dev/block/by-name/unixnu
+  sgdisk --verify /dev/block/sda
+  /data/local/tmp/f2fs-shrink probe /dev/block/by-name/userdata
+'
+```
+
+预期：`sgdisk --verify` 返回 `No problems found`，`/dev/block/by-name/unixnu` 指向 `/dev/block/sda16` 且容量等于 `UNIXNU_BYTES`，`f2fs-shrink probe` 的 `partition_bytes` 等于 `NEW_BYTES` 且 `blocks * 4096 <= partition_bytes`。
 
 ---
 

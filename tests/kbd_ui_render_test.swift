@@ -30,8 +30,50 @@ enum OPDInputContextKind: Int, Equatable, Sendable {
 }
 
 final class OPDTouchBridge {
-    @discardableResult func sendKeyStateMods(_ mods: UInt8, keys: UnsafePointer<UInt8>?, count: UInt32) -> Bool { true }
-    @discardableResult func clearAllKeys() -> Bool { true }
+    var sentReports: [(mods: UInt8, keys: [UInt8])] = []
+    @discardableResult func sendKeyStateMods(_ mods: UInt8, keys: UnsafePointer<UInt8>?, count: UInt32) -> Bool {
+        var arr: [UInt8] = []
+        if let keys, count > 0 {
+            for i in 0..<Int(count) { arr.append(keys[i]) }
+        }
+        sentReports.append((mods, arr))
+        return true
+    }
+    @discardableResult func clearAllKeys() -> Bool {
+        sentReports.append((0, []))
+        return true
+    }
+    func emittedUsages() -> [UInt8] {
+        var out: [UInt8] = []
+        for r in sentReports {
+            for k in r.keys where k != 0 { out.append(k) }
+        }
+        return out
+    }
+}
+
+@MainActor
+final class MockKeyboardDelegate: OPDKeyboardViewDelegate {
+    var callouts: [(text: String, isFlick: Bool)] = []
+    var bulkDeleteCount: Int = 0
+    var typedUnicode: [String] = []
+    func keyboardViewDidRequestDismiss() {}
+    func keyboardViewDidRequestModeMenu(anchorRectInScreen: NSRect) {}
+    func keyboardViewDidRequestGlobeTap() {}
+    func keyboardViewDidRequestGlobePicker(anchorRectInScreen: NSRect) {}
+    func keyboardViewDidRequestEmoji() {}
+    func keyboardViewDidRequestDictation() {}
+    func keyboardViewDidRequestPinchMorph(shrink: Bool) {}
+    func keyboardViewDidUpdateTypedContext(_ text: String) {}
+    func keyboardViewDidBulkDelete() { bulkDeleteCount += 1 }
+    func keyboardViewDidTypeUnicodeText(_ text: String) { typedUnicode.append(text) }
+    func keyboardViewDidShowVariants(_ variants: [OPDKeyVariant], selectedIndex: Int, anchorRectInScreen: NSRect) {}
+    func keyboardViewDidHideVariants() {}
+    func keyboardViewDidShowCallout(text: String, isFlick: Bool, anchorRectInScreen: NSRect) {
+        callouts.append((text, isFlick))
+    }
+    func keyboardViewDidHideCallout() {}
+    func keyboardViewDidDragFloating(deltaScreen: NSPoint, ended: Bool) {}
 }
 
 func check(_ cond: Bool, _ msg: String) {
@@ -89,7 +131,9 @@ func runAll() {
     let topBar = OPDTopBarView()
     let keyView = OPDMultiTouchKeyView()
     let bridge = OPDTouchBridge()
+    let mockDelegate = MockKeyboardDelegate()
     keyView.bridge = bridge
+    keyView.delegate = mockDelegate
 
     // D6: Portrait Docked (660 x 336)
     keyView.isDarkAppearance = true
@@ -148,7 +192,6 @@ func runAll() {
         ("ni ha", ["你好", "你哈", "你喊", "你害", "你海", "你汉", "你航", "你汗"]),
         ("ni hao", ["你好", "拟好", "泥嚎", "你号", "尼豪", "霓虹", "你好呀", "你好吗"]),
     ]
-    let tbRep = topBar.bitmapImageRepForCachingDisplay(in: topBar.bounds)!
     // Warm one pass so symbol cache is primed for steady-state measurement
     topBar.candidateState = OPDCandidateSnapshot(
         isComposing: true, isAsciiMode: false, preedit: "ni hao", caretIndex: 6,
@@ -237,6 +280,184 @@ func runAll() {
     renderSnapshot(topBar: topBar, keyView: keyView, size: NSSize(width: 352, height: 258), isDark: true, isFloating: true, backdropColor: .white, outPath: "\(outDir)/floating-dark-over-white-url.png")
     check(keyView.grabberRect.height >= 20.0, "Floating grabber rect height \(keyView.grabberRect.height) < 20 pt")
 
+    // K5.4 Touch Gesture Trajectory & Overlay Anti-Regression Suite (G1-G6)
+    // Switch to English Landscape Pro so all gesture keys (q, w, e, r, t, space, backspace, cmd_l, c, n, i) are present.
+    keyView.isPortrait = false
+    keyView.landscapeStyle = .pro
+    keyView.isCompactFloating = false
+    keyView.isSplitLayout = false
+    keyView.isDarkAppearance = true
+    keyView.isChineseActive = false
+    keyView.inputContextKind = .normal
+    topBar.isDarkAppearance = true
+    topBar.isFloating = false
+    topBar.isChineseActive = false
+    topBar.contextKind = .normal
+    topBar.candidateState = .empty
+    renderSnapshot(
+        topBar: topBar, keyView: keyView,
+        size: NSSize(width: 980, height: 260),
+        isDark: true, isFloating: false,
+        backdropColor: .black,
+        outPath: "\(outDir)/landscape-dark-gesture-base.png"
+    )
+
+    func centerOf(_ id: String) -> NSPoint {
+        guard let c = keyView.cells.first(where: { $0.spec.id == id }) else {
+            fatalError("Missing key cell '\(id)' for gesture trajectory test")
+        }
+        return NSPoint(x: c.frame.midX, y: c.frame.midY)
+    }
+
+    // G1: QuickPath glide trajectory — upright geometry + pixel verification + 0 full draws + 0 keyplane rebuilds
+    keyView.quickPathEnabled = true
+    let qPt = centerOf("q")
+    let tPt = centerOf("t")
+    let rebuildsBeforeG1 = keyView.keyplaneRebuildCount
+    let drawsBeforeG1 = keyView.fullViewDrawCount
+    let qpUpdatesBefore = keyView.quickPathLayerUpdateCount
+    keyView.injectSyntheticTouchDown(id: 101, point: qPt)
+    for step in 1...24 {
+        let frac = CGFloat(step) / 24.0
+        let pt = NSPoint(x: qPt.x + (tPt.x - qPt.x) * frac, y: qPt.y + (tPt.y - qPt.y) * frac)
+        keyView.injectSyntheticTouchMove(id: 101, point: pt)
+    }
+    check(!keyView.quickPathTrailGeometryFlipped, "G1: quickPathLayer MUST NOT set isGeometryFlipped=true (would double-flip under flipped NSView!)")
+    check(keyView.isQuickPathTrailVisible, "G1: QuickPath trail failed to become visible during 24-pt glide")
+    check(keyView.quickPathLayerUpdateCount > qpUpdatesBefore, "G1: quickPathLayer did not update during glide")
+    let trailBox = keyView.quickPathTrailBoundingBox
+    check(abs(trailBox.midY - qPt.y) < 12.0, "G1: QuickPath path Y mismatch (got \(trailBox.midY), expected ~\(qPt.y))")
+    check(keyView.keyplaneRebuildCount == rebuildsBeforeG1, "G1: QuickPath glide rebuilt static keyplane!")
+    check(keyView.fullViewDrawCount == drawsBeforeG1, "G1: QuickPath glide invoked full-view draw(_:)!")
+
+    // Render mid-glide PNG and pixel-sample to prove blue stroke renders on TOP row (not vertically inverted to bottom row!)
+    guard let qpRep = keyView.bitmapImageRepForCachingDisplay(in: keyView.bounds) else {
+        fatalError("G1: failed to allocate bitmapImageRep")
+    }
+    keyView.cacheDisplay(in: keyView.bounds, to: qpRep)
+    if let qpPng = qpRep.representation(using: .png, properties: [:]) {
+        try! qpPng.write(to: URL(fileURLWithPath: "\(outDir)/quickpath-glide-trail.png"))
+    }
+    let scaleX = CGFloat(qpRep.pixelsWide) / keyView.bounds.width
+    let scaleY = CGFloat(qpRep.pixelsHigh) / keyView.bounds.height
+    var blueHitsExpected = 0
+    var blueHitsInverted = 0
+    for step in 4...20 {
+        let frac = CGFloat(step) / 24.0
+        let lx = qPt.x + (tPt.x - qPt.x) * frac
+        let ly = qPt.y + (tPt.y - qPt.y) * frac
+        let px = min(qpRep.pixelsWide - 1, max(0, Int(round(lx * scaleX))))
+        let pyTop = min(qpRep.pixelsHigh - 1, max(0, Int(round(ly * scaleY))))
+        let pyInv = min(qpRep.pixelsHigh - 1, max(0, Int(round((keyView.bounds.height - ly) * scaleY))))
+        if let col = qpRep.colorAt(x: px, y: pyTop)?.usingColorSpace(.sRGB),
+           col.blueComponent > col.redComponent + 0.12 {
+            blueHitsExpected += 1
+        }
+        if let col = qpRep.colorAt(x: px, y: pyInv)?.usingColorSpace(.sRGB),
+           col.blueComponent > col.redComponent + 0.12 {
+            blueHitsInverted += 1
+        }
+    }
+    check(blueHitsExpected >= 8 && blueHitsInverted == 0,
+          "G1: QuickPath trail pixels inverted or missing! expectedRowHits=\(blueHitsExpected) invertedRowHits=\(blueHitsInverted)")
+
+    keyView.injectSyntheticTouchUp(id: 101)
+    check(!keyView.isQuickPathTrailVisible, "G1: QuickPath trail did not hide cleanly on touch-up")
+    keyView.quickPathEnabled = false
+
+    // G2: Spacebar 2D cursor trackpad trajectory + cached HUD + 2nd-finger selection + warm keyplane reuse
+    let spPt = centerOf("space")
+    bridge.sentReports.removeAll()
+    keyView.injectSyntheticTouchDown(id: 201, point: spPt)
+    // Wait > 180 ms so early horizontal spacebar glide enters 2D cursor trackpad mode
+    Thread.sleep(forTimeInterval: 0.20)
+    keyView.injectSyntheticTouchMove(id: 201, point: NSPoint(x: spPt.x + 22, y: spPt.y))
+    check(keyView.cursorTrackpadActive && keyView.isCursorHudVisible, "G2: Spacebar glide failed to enter 2D cursor trackpad")
+    let hudMissAfterEnter = keyView.cursorHudCacheMissCount
+    // Drag right -> down -> left -> up (first pass populates 4 dir HUD bitmaps)
+    keyView.injectSyntheticTouchMove(id: 201, point: NSPoint(x: spPt.x + 56, y: spPt.y))
+    keyView.injectSyntheticTouchMove(id: 201, point: NSPoint(x: spPt.x + 56, y: spPt.y + 30))
+    keyView.injectSyntheticTouchMove(id: 201, point: NSPoint(x: spPt.x + 20, y: spPt.y + 30))
+    keyView.injectSyntheticTouchMove(id: 201, point: NSPoint(x: spPt.x + 20, y: spPt.y - 8))
+    let hudMissAfterFirstCycle = keyView.cursorHudCacheMissCount
+    // Repeat exact same 4 directions: MUST hit cursorHudImageCache (0 extra misses!)
+    keyView.injectSyntheticTouchMove(id: 201, point: NSPoint(x: spPt.x + 56, y: spPt.y - 8))
+    keyView.injectSyntheticTouchMove(id: 201, point: NSPoint(x: spPt.x + 56, y: spPt.y + 26))
+    keyView.injectSyntheticTouchMove(id: 201, point: NSPoint(x: spPt.x + 20, y: spPt.y + 26))
+    keyView.injectSyntheticTouchMove(id: 201, point: NSPoint(x: spPt.x + 20, y: spPt.y - 8))
+    check(keyView.cursorHudCacheMissCount == hudMissAfterFirstCycle,
+          "G2: cursorHudImageCache missed on repeated directions (\(hudMissAfterFirstCycle) -> \(keyView.cursorHudCacheMissCount))")
+    // 2nd finger tap engages selection mode and releases cleanly
+    keyView.injectSyntheticTouchDown(id: 202, point: centerOf("f"))
+    keyView.injectSyntheticTouchMove(id: 201, point: NSPoint(x: spPt.x + 50, y: spPt.y - 8))
+    keyView.injectSyntheticTouchUp(id: 202)
+    check(keyView.lastCursorStepsEmitted >= 4, "G2: expected >= 4 cursor steps, got \(keyView.lastCursorStepsEmitted)")
+    let rebuildsBeforeCursorExit = keyView.keyplaneRebuildCount
+    keyView.injectSyntheticTouchUp(id: 201)
+    check(!keyView.cursorTrackpadActive && !keyView.isCursorHudVisible, "G2: cursor trackpad did not exit cleanly")
+    // Exiting back to already-cached normal keyplane must cause 0 rebuilds!
+    check(keyView.keyplaneRebuildCount == rebuildsBeforeCursorExit,
+          "G2: exiting cursor trackpad rebuilt already-cached normal keyplane (\(rebuildsBeforeCursorExit) -> \(keyView.keyplaneRebuildCount))")
+    check(keyView.fullViewDrawCount == drawsBeforeG1, "G2: cursor trackpad invoked full-view draw(_:)!")
+    _ = hudMissAfterEnter
+
+    // G3: Key Flick-down trajectory (q -> flick '1') — preview callout + zero-Backspace commit + 0 rebuilds
+    mockDelegate.callouts.removeAll()
+    bridge.sentReports.removeAll()
+    let rebuildsBeforeG3 = keyView.keyplaneRebuildCount
+    keyView.injectSyntheticTouchDown(id: 301, point: qPt)
+    keyView.injectSyntheticTouchMove(id: 301, point: NSPoint(x: qPt.x, y: qPt.y + 11.0))
+    keyView.injectSyntheticTouchMove(id: 301, point: NSPoint(x: qPt.x, y: qPt.y + 22.0))
+    keyView.injectSyntheticTouchUp(id: 301)
+    RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+    check(mockDelegate.callouts.contains(where: { $0.isFlick }), "G3: Key Flick preview callout did not fire")
+    let g3Usages = bridge.emittedUsages()
+    check(!g3Usages.contains(OPDHidKey.backspace), "G3: Key Flick must NEVER emit Backspace hack")
+    check(keyView.keyplaneRebuildCount == rebuildsBeforeG3, "G3: Key Flick rebuilt keyplane!")
+    check(keyView.fullViewDrawCount == drawsBeforeG1, "G3: Key Flick invoked full-view draw(_:)!")
+
+    // G4: Backspace left-swipe bulk-delete trajectory
+    let bsPt = centerOf("bs")
+    let bulkBefore = mockDelegate.bulkDeleteCount
+    let rebuildsBeforeG4 = keyView.keyplaneRebuildCount
+    keyView.injectSyntheticTouchDown(id: 401, point: bsPt)
+    keyView.injectSyntheticTouchMove(id: 401, point: NSPoint(x: bsPt.x - 18.0, y: bsPt.y))
+    keyView.injectSyntheticTouchMove(id: 401, point: NSPoint(x: bsPt.x - 42.0, y: bsPt.y))
+    keyView.injectSyntheticTouchUp(id: 401)
+    check(mockDelegate.bulkDeleteCount > bulkBefore, "G4: Backspace left-swipe did not trigger bulk delete")
+    check(keyView.keyplaneRebuildCount == rebuildsBeforeG4, "G4: Backspace swipe rebuilt keyplane!")
+    check(keyView.fullViewDrawCount == drawsBeforeG1, "G4: Backspace swipe invoked full-view draw(_:)!")
+
+    // G5: Modifier chord-slide trajectory (cmd_l -> c)
+    let cmdPt = centerOf("cmd_l")
+    let cPt = centerOf("c")
+    bridge.sentReports.removeAll()
+    keyView.injectSyntheticTouchDown(id: 501, point: cmdPt)
+    keyView.injectSyntheticTouchMove(id: 501, point: cPt)
+    check(keyView.activeChordSlideTargetID == "c", "G5: Cmd chord-slide did not target 'c'")
+    keyView.injectSyntheticTouchUp(id: 501)
+    RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+    check(bridge.sentReports.contains(where: { ($0.mods & OPDHidMod.cmd) != 0 && $0.keys.contains(OPDHidKey.c) }),
+          "G5: Cmd->C chord-slide did not emit Cmd+C HID report")
+    check(keyView.fullViewDrawCount == drawsBeforeG1, "G5: chord-slide invoked full-view draw(_:)!")
+
+    // G6: Overlapping 2-finger rollover trajectory ('n' down -> 'i' down -> 'n' up -> 'i' up)
+    let nPt = centerOf("n")
+    let iPt = centerOf("i")
+    bridge.sentReports.removeAll()
+    let rebuildsBeforeG6 = keyView.keyplaneRebuildCount
+    keyView.injectSyntheticTouchDown(id: 601, point: nPt)
+    keyView.injectSyntheticTouchDown(id: 602, point: iPt)
+    keyView.injectSyntheticTouchUp(id: 601)
+    keyView.injectSyntheticTouchUp(id: 602)
+    RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+    let g6Usages = bridge.emittedUsages()
+    let idxN = g6Usages.firstIndex(of: OPDHidKey.n)
+    let idxI = g6Usages.firstIndex(of: 0x0C) // HID usage for 'i'
+    check(idxN != nil && idxI != nil && idxN! < idxI!, "G6: 2-finger rollover order broken: \(g6Usages)")
+    check(keyView.keyplaneRebuildCount == rebuildsBeforeG6, "G6: 2-finger rollover rebuilt keyplane!")
+    check(keyView.fullViewDrawCount == drawsBeforeG1, "G6: 2-finger rollover invoked full-view draw(_:)!")
+
     // D9: IPC round-trip test
     let kbdSock = "/tmp/opd-test-kbd-\(getpid()).sock"
     let imSock  = "/tmp/opd-test-im-\(getpid()).sock"
@@ -276,8 +497,8 @@ func runAll() {
     kbdEP.stop()
     imEP.stop()
 
-    print(String(format: "PASS: kbd_ui_render_test (portrait space=%.1f%%, a=%.1fpt, candRebuilds=%d->%d, topBar50x=%.3fms/iter symMiss=%d, fullDraw=%d, audioMain=%.3fms, 5 PNGs rendered to %@, IPC round-trip OK)",
-                 spaceRatio * 100.0, aCell.frame.width, rebuildsBefore, rebuildsAfterCand, avgTopBarMs, symMissDelta, keyView.fullViewDrawCount, audioMainThreadMs, outDir))
+    print(String(format: "PASS: kbd_ui_render_test (portrait space=%.1f%%, a=%.1fpt, candRebuilds=%d->%d, topBar50x=%.3fms/iter symMiss=%d, fullDraw=%d, audioMain=%.3fms, gestures=G1..G6 OK [qpHits=%d/0, hudCacheOK], 7 PNGs rendered to %@, IPC round-trip OK)",
+                 spaceRatio * 100.0, aCell.frame.width, rebuildsBefore, rebuildsAfterCand, avgTopBarMs, symMissDelta, keyView.fullViewDrawCount, audioMainThreadMs, blueHitsExpected, outDir))
 }
 
 @main

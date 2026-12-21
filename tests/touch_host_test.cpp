@@ -995,6 +995,119 @@ static void testTrackpadPostUnlockHoverStabilizerAndThreeFingerDragJitter() {
     assert(lift.emitTrackpad && lift.buttons == 0u);
 }
 
+// =========================================================================
+// Suite 18: 4-Way Touch & Trackpad Gesture Trajectory Anti-Regression
+//   Verifies smooth curved/diagonal direct-touch drags (1-Euro + slot pin),
+//   1-finger trackpad diagonal trajectories, 2-finger V/H scroll + 0.998^ms
+//   inertia tails, and clean 2-finger pinch/lift across all 4 rotations.
+// =========================================================================
+static void testFourWayTouchAndTrackpadGestureTrajectories() {
+    for (uint8_t rot = 0u; rot < 4u; ++rot) {
+        // 18a. Direct-touch smooth diagonal/curved drag: exact touch-down pass-through,
+        //      0 slot swaps, bounded per-frame step (no jumps), exact clean lift.
+        TouchSlotState ts;
+        initTouchSlotState(ts);
+        TouchOneEuroSlot oe = {};
+        uint32_t t = 5000u;
+        int32_t prevX = -1, prevY = -1;
+        int32_t maxStepPx = 0;
+        int32_t firstX = 0, firstY = 0;
+        for (int step = 0; step <= 32; ++step) {
+            const int32_t lx = 400 + step * 18;
+            const int32_t ly = 600 + step * 14 + ((step * (32 - step)) / 16);
+            int32_t px = 0, py = 0;
+            logicalToPhysPx(lx, ly, rot, px, py);
+            int32_t fx = 0, fy = 0;
+            filterOneEuroStep(oe, px, py, 2u, fx, fy);
+            if (step == 0) {
+                // Touch-down MUST pass through exact raw coordinates (0 latency lag)
+                assert(fx == px && fy == py);
+                firstX = fx; firstY = fy;
+            }
+            const int32_t rawIds[1] = { 0 };
+            const int32_t rawXs[1]  = { fx };
+            const int32_t rawYs[1]  = { fy };
+            const int32_t rawWs[1]  = { 160 };
+            uint8_t rep[kTouchReportLen] = {};
+            assert(encodeTouchReport(ts, 1u, rawXs, rawYs, rawIds, rawWs, static_cast<uint16_t>(t), rep));
+            // Slot 0 must remain pinned with Tip=1, Confidence=1
+            const uint8_t flags = rep[1];
+            assert((flags & kFlagTip) != 0u && (flags & kFlagConfidence) != 0u);
+            const int32_t rx = static_cast<int32_t>(rdLe16(rep + 3));
+            const int32_t ry = static_cast<int32_t>(rdLe16(rep + 5));
+            if (prevX >= 0) {
+                const int32_t dx = iabs32(rx - prevX);
+                const int32_t dy = iabs32(ry - prevY);
+                const int32_t st = (dx > dy) ? dx : dy;
+                if (st > maxStepPx) maxStepPx = st;
+            }
+            prevX = rx; prevY = ry;
+            t += 8u;
+        }
+        assert(maxStepPx > 0 && maxStepPx <= 40);
+        // Clean lift preserves final coordinates and clears active count
+        uint8_t liftRep[kTouchReportLen] = {};
+        assert(encodeTouchReport(ts, 0u, nullptr, nullptr, nullptr, nullptr, static_cast<uint16_t>(t), liftRep));
+        assert((liftRep[1] & kFlagTip) == 0u);
+        assert(liftRep[kTouchReportLen - 1] == 0u);
+        const int32_t liftX = static_cast<int32_t>(rdLe16(liftRep + 3));
+        const int32_t liftY = static_cast<int32_t>(rdLe16(liftRep + 5));
+        assert(liftX == prevX && liftY == prevY);
+        assert(iabs32(liftX - firstX) + iabs32(liftY - firstY) > 300);
+
+        // 18b. Trackpad 1-finger diagonal trajectory across all 4 rotations:
+        //      monotonic positive logical +X/+Y without reversals or spikes.
+        TouchGestureEngine g;
+        initGestureEngine(g);
+        g.cfg.displayRotation = rot;
+        g.cfg.gainNum = 12;
+        g.cfg.gainDen = 16;
+        int32_t id1[1] = { 0 };
+        int32_t sumRelX = 0, sumRelY = 0, revX = 0, revY = 0, maxRel = 0;
+        t += 60u;
+        for (int step = 0; step <= 24; ++step) {
+            int32_t px = 0, py = 0;
+            logicalToPhysPx(500 + step * 14, 500 + step * 10, rot, px, py);
+            GestureOutput o = processGestureFrame(g, kModeTrackpad, 1, &px, &py, id1, t);
+            t += 8u;
+            if (o.emitTrackpad) {
+                sumRelX += o.relX;
+                sumRelY += o.relY;
+                if (o.relX < 0) revX++;
+                if (o.relY < 0) revY++;
+                const int32_t m = iabs32(o.relX) > iabs32(o.relY) ? iabs32(o.relX) : iabs32(o.relY);
+                if (m > maxRel) maxRel = m;
+            }
+        }
+        assert(sumRelX > 120 && sumRelY > 80);
+        assert(revX == 0 && revY == 0);
+        assert(maxRel <= 60);
+        processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, t);
+        t += 60u;
+
+        // 18c. Trackpad 2-finger smooth vertical scroll trajectory + 0.998^ms inertia tail
+        int32_t ids2[2] = { 0, 1 }, xs2[2] = {}, ys2[2] = {};
+        int32_t activeScroll = 0, inertiaScroll = 0;
+        for (int step = 0; step <= 14; ++step) {
+            for (int k = 0; k < 2; ++k) {
+                logicalToPhysPx(700 + k * 150, 900 - step * 22, rot, xs2[k], ys2[k]);
+            }
+            GestureOutput o = processGestureFrame(g, kModeTrackpad, 2, xs2, ys2, ids2, t);
+            t += 8u;
+            if (o.emitTrackpad) activeScroll += o.scrollV;
+        }
+        processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, t);
+        for (int tick = 0; tick < 60 && gestureNeedsTick(g); ++tick) {
+            t += 8u;
+            GestureOutput o = processGestureTick(g, t);
+            if (o.emitTrackpad) inertiaScroll += o.scrollV;
+        }
+        assert(activeScroll != 0 && inertiaScroll != 0);
+        // Active scroll and inertia tail must share the same sign (no reversal on lift!)
+        assert((activeScroll > 0 && inertiaScroll > 0) || (activeScroll < 0 && inertiaScroll < 0));
+    }
+}
+
 int main() {
     testSingleTapPreservesLiftCoordinatesAndConfidence();
     testMultiTouchSlotPinningNoSwapOrStuckFinger();
@@ -1013,6 +1126,7 @@ int main() {
     testIPadOSDeceleration0998AndVelocityWindow();
     testDirectTouchIPadOSSystemAndEditGesturesFourWay();
     testTrackpadPostUnlockHoverStabilizerAndThreeFingerDragJitter();
-    printf("PASS: touch_host_test (17/17 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer 100%% GREEN)\n");
+    testFourWayTouchAndTrackpadGestureTrajectories();
+    printf("PASS: touch_host_test (18/18 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories 100%% GREEN)\n");
     return 0;
 }

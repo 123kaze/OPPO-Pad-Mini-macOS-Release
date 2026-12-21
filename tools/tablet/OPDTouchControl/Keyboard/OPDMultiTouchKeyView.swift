@@ -140,15 +140,21 @@ final class OPDMultiTouchKeyView: NSView {
     }()
     private var activeHighlightCount: Int = 0
     private var pressedKeyImageCache: [String: CGImage] = [:]
+    private var cursorHudImageCache: [String: CGImage] = [:]
+    private(set) var cursorHudCacheMissCount: Int = 0
+    private(set) var quickPathLayerUpdateCount: Int = 0
 
-    // Pre-rendered static Retina keyplane bitmap cache
+    // Pre-rendered static Retina keyplane bitmap cache (keeps dimmed + normal variants warm)
+    private var keyplaneImageCache: [String: CGImage] = [:]
     private var cachedKeyplaneImage: CGImage?
     private var cachedKeyplaneSig: String = ""
 
     private func invalidateKeyplaneCache() {
+        keyplaneImageCache.removeAll(keepingCapacity: true)
         cachedKeyplaneImage = nil
         cachedKeyplaneSig = ""
         pressedKeyImageCache.removeAll(keepingCapacity: true)
+        cursorHudImageCache.removeAll(keepingCapacity: true)
     }
 
     private func ensureSublayersAttached() {
@@ -176,6 +182,11 @@ final class OPDMultiTouchKeyView: NSView {
         let sig = currentKeyplaneCacheSignature(shiftEngaged: shiftEngaged, cmdEngaged: cmdEngaged)
         if sig == cachedKeyplaneSig, let img = cachedKeyplaneImage {
             return img
+        }
+        if let hit = keyplaneImageCache[sig] {
+            cachedKeyplaneImage = hit
+            cachedKeyplaneSig = sig
+            return hit
         }
         keyplaneRebuildCount &+= 1
         let scale = max(1.0, window?.backingScaleFactor ?? 2.0)
@@ -209,6 +220,12 @@ final class OPDMultiTouchKeyView: NSView {
         NSGraphicsContext.restoreGraphicsState()
 
         let img = ctx.makeImage()
+        if let img {
+            if keyplaneImageCache.count >= 4 {
+                keyplaneImageCache.removeAll(keepingCapacity: true)
+            }
+            keyplaneImageCache[sig] = img
+        }
         cachedKeyplaneImage = img
         cachedKeyplaneSig = sig
         return img
@@ -332,6 +349,29 @@ final class OPDMultiTouchKeyView: NSView {
         init(mouseToken: NSObject) {
             self.key = AnyHashable(mouseToken)
         }
+
+        init(syntheticID: Int) {
+            self.key = AnyHashable("synth:\(syntheticID)")
+        }
+    }
+
+    var isQuickPathTrailVisible: Bool { !quickPathLayer.isHidden && quickPathLayer.path != nil }
+    var quickPathTrailGeometryFlipped: Bool { quickPathLayer.isGeometryFlipped }
+    var quickPathTrailBoundingBox: CGRect { quickPathLayer.path?.boundingBoxOfPath ?? .zero }
+    var isCursorHudVisible: Bool { !cursorHudLayer.isHidden && cursorHudLayer.contents != nil }
+    var activeChordSlideTargetID: String? { contacts.values.compactMap { $0.chordSlideTargetID }.first }
+    var lastCursorStepsEmitted: Int { cursorStepsEmitted }
+
+    func injectSyntheticTouchDown(id: Int, point: NSPoint, source: String = "synth") {
+        handleContactDown(id: TouchContactID(syntheticID: id), at: point, source: source)
+    }
+
+    func injectSyntheticTouchMove(id: Int, point: NSPoint) {
+        handleContactMove(id: TouchContactID(syntheticID: id), to: point)
+    }
+
+    func injectSyntheticTouchUp(id: Int, cancelled: Bool = false) {
+        handleContactUp(id: TouchContactID(syntheticID: id), cancelled: cancelled)
     }
 
     private(set) var cells: [OPDKeyCell] = []
@@ -785,7 +825,7 @@ final class OPDMultiTouchKeyView: NSView {
             cursorSelectingText = true
             cursorSelectFingerID = id
             soundEngine.play(.modifier)
-            needsDisplay = true
+            syncOverlayLayers()
             return
         }
 
@@ -1056,8 +1096,8 @@ final class OPDMultiTouchKeyView: NSView {
                 if cursorLastDir != usage { cursorLastDir = usage; dirChanged = true }
                 emitted += 1
             }
-            if dirChanged { needsDisplay = true }
             contacts[id] = c
+            if dirChanged { syncOverlayLayers() }
             return
         }
 
@@ -1114,7 +1154,7 @@ final class OPDMultiTouchKeyView: NSView {
                 }
                 if quickPathActive {
                     contacts[id] = c
-                    needsDisplay = true
+                    syncOverlayLayers()
                     return
                 }
             }
@@ -1203,7 +1243,7 @@ final class OPDMultiTouchKeyView: NSView {
         if cursorSelectFingerID == id {
             cursorSelectFingerID = nil
             cursorSelectingText = false
-            needsDisplay = true
+            syncOverlayLayers()
             return
         }
 
@@ -1226,7 +1266,8 @@ final class OPDMultiTouchKeyView: NSView {
                     consumeOneShotModifiersAfterKey()
                     replaceTrailingPartialWord(charsToDelete: 0, with: finalWord)
                 }
-                needsDisplay = true
+                syncOverlayLayers()
+                syncHighlightLayers()
                 return
             }
         }
@@ -1245,8 +1286,7 @@ final class OPDMultiTouchKeyView: NSView {
             cursorStepsEmitted = 0
             quickTapQueue.removeAll { $0.isCursorStep }
             stateMachine.clearContext()
-            invalidateKeyplaneCache()
-            needsDisplay = true
+            syncAllLayersNow()
             return
         }
 
@@ -1419,8 +1459,7 @@ final class OPDMultiTouchKeyView: NSView {
         cursorLastDir = 0
         cursorStepsEmitted = 0
         soundEngine.play(.modifier)
-        invalidateKeyplaneCache()
-        needsDisplay = true
+        syncAllLayersNow()
     }
 
     // MARK: - Auto-Repeat
@@ -1758,8 +1797,11 @@ final class OPDMultiTouchKeyView: NSView {
             let pr = NSRect(x: round((bounds.width - pillW) * 0.5), y: round((bounds.height - pillH) * 0.48), width: pillW, height: pillH)
             cursorHudLayer.frame = pr
             cursorHudLayer.contentsScale = scale
-            cursorHudLayer.contents = renderCursorHudImage(size: pr.size, scale: scale)
-            cursorHudLayer.isHidden = false
+            let hudImg = cachedCursorHudImage(size: pr.size, scale: scale)
+            if (cursorHudLayer.contents as AnyObject?) !== (hudImg as AnyObject?) {
+                cursorHudLayer.contents = hudImg
+            }
+            if cursorHudLayer.isHidden { cursorHudLayer.isHidden = false }
         } else if !cursorHudLayer.isHidden {
             cursorHudLayer.isHidden = true
         }
@@ -1773,6 +1815,7 @@ final class OPDMultiTouchKeyView: NSView {
             quickPathLayer.frame = bounds
             quickPathLayer.path = cgPath
             quickPathLayer.isHidden = false
+            quickPathLayerUpdateCount &+= 1
         } else if !quickPathLayer.isHidden {
             quickPathLayer.isHidden = true
             quickPathLayer.path = nil
@@ -1832,6 +1875,18 @@ final class OPDMultiTouchKeyView: NSView {
             pressedKeyImageCache.removeAll(keepingCapacity: true)
         }
         pressedKeyImageCache[key] = img
+        return img
+    }
+
+    private func cachedCursorHudImage(size: NSSize, scale: CGFloat) -> CGImage? {
+        let key = "\(cursorLastDir)|\(cursorSelectingText ? 1 : 0)|\(isDarkAppearance ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(Int(round(size.width)))x\(Int(round(size.height)))@\(Int((scale * 10).rounded()))"
+        if let hit = cursorHudImageCache[key] { return hit }
+        cursorHudCacheMissCount &+= 1
+        guard let img = renderCursorHudImage(size: size, scale: scale) else { return nil }
+        if cursorHudImageCache.count >= 24 {
+            cursorHudImageCache.removeAll(keepingCapacity: true)
+        }
+        cursorHudImageCache[key] = img
         return img
     }
 

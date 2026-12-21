@@ -155,6 +155,11 @@ def main():
         and "highlightLayers" in mt_code
         and "setNeedsDisplay(" not in mt_code
     )
+    gesture_overlay_ok = (
+        "isGeometryFlipped = true" not in mt_code
+        and "cursorHudImageCache" in mt_code
+        and "syncOverlayLayers()" in mt_code
+    )
     topbar_cache_ok = (
         "CTLineDraw(" in tb_src
         and "symbolCache" in tb_src
@@ -196,13 +201,14 @@ def main():
             "pass": bool(
                 uses_sm and uses_composer and no_flick_bs and serial_replace and non_activating
                 and audio_non_blocking and no_fullwidth_glass and gpu_callout_ok
-                and calayer_keys_ok and topbar_cache_ok
+                and calayer_keys_ok and gesture_overlay_ok and topbar_cache_ok
             ),
             "note": (
                 f"uses_sm={uses_sm} uses_composer={uses_composer} no_flick_bs={no_flick_bs} "
                 f"serial_replace={serial_replace} non_activating={non_activating} "
                 f"audio_non_blocking={audio_non_blocking} no_fullwidth_glass={no_fullwidth_glass} "
-                f"gpu_callout_ok={gpu_callout_ok} calayer_keys_ok={calayer_keys_ok} topbar_cache_ok={topbar_cache_ok}"
+                f"gpu_callout_ok={gpu_callout_ok} calayer_keys_ok={calayer_keys_ok} "
+                f"gesture_overlay_ok={gesture_overlay_ok} topbar_cache_ok={topbar_cache_ok}"
             ),
         },
         "L1_Gestures_Wiring": {

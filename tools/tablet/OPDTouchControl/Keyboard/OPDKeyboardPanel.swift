@@ -1513,6 +1513,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         case "context:messaging": applyContextKind(.messaging)
         case "sound:on":      keySoundEnabled = true
         case "sound:off":     keySoundEnabled = false
+        case "quicktype:on":  quickTypeEnabled = true
+        case "quicktype:off": quickTypeEnabled = false
         case "quickpath:on":  quickPathEnabled = true
         case "quickpath:off": quickPathEnabled = false
         case "hitbias:on":    dynamicHitBiasEnabled = true

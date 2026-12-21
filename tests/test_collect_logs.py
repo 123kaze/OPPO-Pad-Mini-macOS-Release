@@ -67,22 +67,45 @@ class CollectLogsTests(unittest.TestCase):
 
     def test_successful_ssh_capture_redacts_all_saved_logs(self) -> None:
         target = "fixture-owner@lab-pad"
+        reports_payload = (
+            '{"summary": "proc=WeChat path=/Users/fixture-owner/app exc=EXC_BAD_ACCESS", '
+            '"raw_crashes": {"WeChat-2026.ips": "{\\"procPath\\": \\"/Users/fixture-owner/WeChat\\"}"}}'
+        )
         captures = [
             (0, f"macOS 27.3 on {target}", ""),
             (0, "peer=[2001:db8::1234] status=OK", ""),
             (0, "target=lab-pad log=pen-connected", ""),
+            (0, "=== ps ===\n100 1 S 1.0 0.5 4096 00:10 /Users/fixture-owner/app", ""),
+            (0, "2026-12-21 native-metal: ok on lab-pad", ""),
+            (0, "2026-12-21 NativeAdrenoMetal info on lab-pad", ""),
+            (0, reports_payload, ""),
         ]
         with tempfile.TemporaryDirectory() as td, patch.object(collect_logs, "run_cmd", side_effect=captures) as run:
             stage = Path(td)
             result = collect_logs.collect_ssh(target, stage)
             self.assertEqual(result["ssh_rc"], "0")
             self.assertEqual(result["ssh_target"], "<SSH_ENDPOINT>")
+            self.assertEqual(result["raw_crashes_count"], "1")
             self.assertIn("ls -lan", run.call_args_list[0].args[0][-1])
             self.assertIn("macOS 27.3", (stage / "ssh-diag.txt").read_text(encoding="utf-8"))
             self.assertEqual((stage / "klog-current.log").read_text(encoding="utf-8"),
                              "peer=[<IPV6>] status=OK")
             self.assertEqual((stage / "companion-logs.txt").read_text(encoding="utf-8"),
                              "target=<SSH_ENDPOINT> log=pen-connected")
+            self.assertIn("/Users/<user>/app", (stage / "process-snapshot.txt").read_text(encoding="utf-8"))
+            self.assertIn("native-metal: ok on <SSH_ENDPOINT>", (stage / "unified-log-5m.txt").read_text(encoding="utf-8"))
+            self.assertIn("NativeAdrenoMetal info on <SSH_ENDPOINT>", (stage / "gpu-metal-log.txt").read_text(encoding="utf-8"))
+            self.assertIn("/Users/<user>/app", (stage / "reports-summary.txt").read_text(encoding="utf-8"))
+            self.assertIn("/Users/<user>/WeChat", (stage / "crashes" / "WeChat-2026.ips").read_text(encoding="utf-8"))
+
+    def test_link_local_ssh_cmd_uses_ipv6_and_skips_known_hosts(self) -> None:
+        cmd = collect_logs._build_ssh_base_cmd("macos@fe80::1234%en18")
+        self.assertIn("-6", cmd)
+        self.assertIn("StrictHostKeyChecking=no", cmd)
+        self.assertIn("UserKnownHostsFile=/dev/null", cmd)
+        self.assertNotIn("composedMessage", collect_logs.UNIFIED_LOG_PREDICATE)
+        self.assertIn("eventMessage CONTAINS", collect_logs.UNIFIED_LOG_PREDICATE)
+        self.assertIn("NativeAdrenoMetal", collect_logs.GPU_METAL_LOG_PREDICATE)
 
 
 if __name__ == "__main__":

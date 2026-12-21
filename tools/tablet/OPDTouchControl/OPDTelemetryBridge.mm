@@ -578,16 +578,76 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
 - (NSArray<NSString *> *)recentIpsPathsWithLimit:(NSUInteger)limit {
     NSUInteger maxCount = (limit > 0) ? limit : 5;
     NSString *userDir = [@"~/Library/Logs/DiagnosticReports" stringByExpandingTildeInPath];
-    NSArray<NSString *> *dirs = @[ @"/Library/Logs/DiagnosticReports", userDir ?: @"" ];
-    NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
-    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSArray<NSString *> *dirs = @[
+        @"/Library/Logs/DiagnosticReports",
+        @"/Library/Logs/DiagnosticReports/Retired",
+        userDir ?: @"",
+        userDir.length > 0 ? [userDir stringByAppendingPathComponent:@"Retired"] : @""
+    ];
+    NSMutableArray<NSDictionary *> *panics = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *others = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenDirs = [NSMutableSet set];
+    NSMutableSet<NSString *> *seenNames = [NSMutableSet set];
     NSFileManager *fm = [NSFileManager defaultManager];
     for (NSString *dir in dirs) {
-        if (dir.length == 0 || [seen containsObject:dir]) continue;
-        [seen addObject:dir];
+        if (dir.length == 0 || [seenDirs containsObject:dir]) continue;
+        [seenDirs addObject:dir];
         for (NSString *fn in [fm contentsOfDirectoryAtPath:dir error:nil]) {
             if (![fn hasSuffix:@".ips"]) continue;
+            if ([seenNames containsObject:fn]) continue;
             NSString *full = [dir stringByAppendingPathComponent:fn];
+            BOOL isDir = NO;
+            if (![fm fileExistsAtPath:full isDirectory:&isDir] || isDir) continue;
+            [seenNames addObject:fn];
+            NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
+            NSDate *mt = attrs[NSFileModificationDate] ?: [NSDate distantPast];
+            NSString *lower = fn.lowercaseString;
+            if ([lower hasPrefix:@"panic-"] || [lower hasPrefix:@"panic_"]) {
+                [panics addObject:@{ @"path": full, @"mtime": mt }];
+            } else {
+                [others addObject:@{ @"path": full, @"mtime": mt }];
+            }
+        }
+    }
+    NSComparator byNewest = ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [b[@"mtime"] compare:a[@"mtime"]];
+    };
+    [panics sortUsingComparator:byNewest];
+    [others sortUsingComparator:byNewest];
+    NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:maxCount];
+    // Always preserve up to 4 newest kernel panic reports first so user-space crash loops never evict them.
+    for (NSUInteger i = 0; i < panics.count && i < 4 && out.count < maxCount; ++i) {
+        [out addObject:panics[i][@"path"]];
+    }
+    for (NSUInteger i = 0; i < others.count && out.count < maxCount; ++i) {
+        [out addObject:others[i][@"path"]];
+    }
+    return out;
+}
+
+- (NSArray<NSString *> *)recentHangDiagPathsWithLimit:(NSUInteger)limit {
+    NSUInteger maxCount = (limit > 0) ? limit : 16;
+    NSString *userDir = [@"~/Library/Logs/DiagnosticReports" stringByExpandingTildeInPath];
+    NSArray<NSString *> *dirs = @[
+        @"/Library/Logs/DiagnosticReports",
+        @"/Library/Logs/DiagnosticReports/Retired",
+        userDir ?: @"",
+        userDir.length > 0 ? [userDir stringByAppendingPathComponent:@"Retired"] : @""
+    ];
+    NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenDirs = [NSMutableSet set];
+    NSMutableSet<NSString *> *seenNames = [NSMutableSet set];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *dir in dirs) {
+        if (dir.length == 0 || [seenDirs containsObject:dir]) continue;
+        [seenDirs addObject:dir];
+        for (NSString *fn in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+            if (!([fn hasSuffix:@".spin"] || [fn hasSuffix:@".hang"] || [fn hasSuffix:@".diag"])) continue;
+            if ([seenNames containsObject:fn]) continue;
+            NSString *full = [dir stringByAppendingPathComponent:fn];
+            BOOL isDir = NO;
+            if (![fm fileExistsAtPath:full isDirectory:&isDir] || isDir) continue;
+            [seenNames addObject:fn];
             NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
             NSDate *mt = attrs[NSFileModificationDate] ?: [NSDate distantPast];
             [items addObject:@{ @"path": full, @"mtime": mt }];

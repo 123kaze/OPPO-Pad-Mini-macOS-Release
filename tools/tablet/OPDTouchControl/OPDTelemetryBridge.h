@@ -168,6 +168,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable NSData *)readKlogTailBytes:(NSUInteger)maxBytes;
 - (nullable NSString *)readSysctlString:(NSString *)name maxBytes:(NSUInteger)maxBytes;
 - (NSArray<NSString *> *)recentIpsPathsWithLimit:(NSUInteger)limit;
+- (NSArray<NSString *> *)recentHangDiagPathsWithLimit:(NSUInteger)limit;
 - (NSDictionary<NSString *, id> *)buildSanitizedSnapshotDictionary;
 - (NSString *)buildSanitizedSnapshotMarkdown;
 - (uint64_t)readBootTimeEpochSec;

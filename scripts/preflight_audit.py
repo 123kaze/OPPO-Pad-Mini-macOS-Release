@@ -796,6 +796,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    swift_diag = ROOT / "tools/tablet/OPDTouchControl/OPDDiagCore.swift"
+    swift_diag_test = ROOT / "tests/diag_core_swift_test.swift"
+    if swift_sanitizer.is_file() and swift_diag.is_file() and swift_diag_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "diag_core_swift_test",
+                [swift_sanitizer, swift_diag, swift_diag_test],
+                frameworks=["Foundation"],
+            )
+        )
+
     swift_ota = ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift"
     swift_ota_test = ROOT / "tests/ota_updater_swift_test.swift"
     if swift_ota.is_file() and swift_ota_test.is_file():

@@ -357,10 +357,12 @@ final class OPDLogRecorder {
         var snapDict: [String: Any] = [:]
         var snapMd = ""
         var ipsPaths: [String] = []
+        var hangPaths: [String] = []
         DispatchQueue.main.sync {
             snapDict = bridge.buildSanitizedSnapshotDictionary()
             snapMd = bridge.buildSanitizedSnapshotMarkdown()
-            ipsPaths = bridge.recentIpsPaths(withLimit: 5)
+            ipsPaths = bridge.recentIpsPaths(withLimit: 64)
+            hangPaths = bridge.recentHangDiagPaths(withLimit: 32)
         }
         if let jdata = try? JSONSerialization.data(withJSONObject: snapDict, options: [.prettyPrinted, .sortedKeys]),
            let jstr = String(data: jdata, encoding: .utf8) {
@@ -456,16 +458,73 @@ final class OPDLogRecorder {
             try? compCombined.write(to: logsDirectoryURL.appendingPathComponent("companion-current.log"), atomically: true, encoding: .utf8)
         }
 
-        // 6. Recent .ips crash summaries (header + triggered thread frames + referenced images only).
-        var ipsSummary = ""
-        var ipsHeadlines: [String] = []
+        // 6. Recent .ips crash & kernel panic summaries (read up to 8 MiB per file so large multi-thread
+        //    Electron/Chromium/WeChat .ips JSONs are never truncated mid-parse) + sanitized raw copies in crashes/.
+        var ipsContentByName: [String: String] = [:]
+        var ipsInputs: [OPDDiagReportInput] = []
         for path in ipsPaths {
-            let (headline, block) = Self.summarizeIps(atPath: path)
-            ipsHeadlines.append(headline)
-            ipsSummary += block + "\n"
+            let name = URL(fileURLWithPath: path).lastPathComponent
+            let text = Self.readHeadString(URL(fileURLWithPath: path), maxBytes: 8 * 1024 * 1024)
+            ipsContentByName[name] = text
+            ipsInputs.append(OPDDiagReportInput(fileName: name, content: text))
         }
-        if ipsSummary.isEmpty { ipsSummary = "(no .ips crash reports found)\n" }
-        try OPDLogSanitizer.sanitize(ipsSummary).write(to: stage.appendingPathComponent("ips-summary.txt"), atomically: true, encoding: .utf8)
+        let ipsBundle = OPDDiagCore.summarizeIpsReports(
+            ipsInputs,
+            maxDistinctProcesses: 10,
+            maxFramesPerReport: 25,
+            maxRawPanics: 2,
+            maxRawUserCrashes: 5
+        )
+        try OPDLogSanitizer.sanitize(ipsBundle.summaryText).write(to: stage.appendingPathComponent("ips-summary.txt"), atomically: true, encoding: .utf8)
+
+        if !ipsBundle.selectedRawFiles.isEmpty {
+            let crashesDir = stage.appendingPathComponent("crashes", isDirectory: true)
+            try? fm.createDirectory(at: crashesDir, withIntermediateDirectories: true)
+            for name in ipsBundle.selectedRawFiles {
+                guard let rawText = ipsContentByName[name], !rawText.isEmpty else { continue }
+                let capped = rawText.utf8.count > 2 * 1024 * 1024
+                    ? String(rawText.prefix(2 * 1024 * 1024))
+                    : rawText
+                try? OPDLogSanitizer.sanitize(capped).write(to: crashesDir.appendingPathComponent(name), atomically: true, encoding: .utf8)
+            }
+        }
+
+        // 6b. Recent .spin / .hang / .diag freeze & high-load reports (read up to 2 MiB; multi-process stacks)
+        //     + up to 2 deduplicated sanitized raw excerpts in hangs/.
+        var hangContentByName: [String: String] = [:]
+        var hangInputs: [OPDDiagReportInput] = []
+        for path in hangPaths {
+            let name = URL(fileURLWithPath: path).lastPathComponent
+            let text = Self.readHeadString(URL(fileURLWithPath: path), maxBytes: 2 * 1024 * 1024)
+            hangContentByName[name] = text
+            hangInputs.append(OPDDiagReportInput(fileName: name, content: text))
+        }
+        let hangBundle = OPDDiagCore.summarizeHangReports(
+            hangInputs,
+            maxDistinctReports: 8,
+            maxStackLinesPerReport: 90,
+            maxProcessesPerReport: 3,
+            maxRawHangs: 2
+        )
+        try OPDLogSanitizer.sanitize(hangBundle.summaryText).write(to: stage.appendingPathComponent("hang-summary.txt"), atomically: true, encoding: .utf8)
+
+        if !hangBundle.selectedRawFiles.isEmpty {
+            let hangsDir = stage.appendingPathComponent("hangs", isDirectory: true)
+            try? fm.createDirectory(at: hangsDir, withIntermediateDirectories: true)
+            for name in hangBundle.selectedRawFiles {
+                guard let rawText = hangContentByName[name], !rawText.isEmpty else { continue }
+                let capped = rawText.utf8.count > 512 * 1024
+                    ? String(rawText.prefix(512 * 1024))
+                    : rawText
+                try? OPDLogSanitizer.sanitize(capped).write(to: hangsDir.appendingPathComponent(name), atomically: true, encoding: .utf8)
+            }
+        }
+
+        // 6c. Sanitized live process + memory snapshot (comm only, no CLI args).
+        let psOut = Self.runBoundedCommand("/bin/ps", arguments: ["-axo", "pid,ppid,state,%cpu,%mem,rss,etime,comm"], maxBytes: 256 * 1024, timeoutSec: 2.0)
+        let vmOut = Self.runBoundedCommand("/usr/bin/vm_stat", arguments: [], maxBytes: 32 * 1024, timeoutSec: 2.0)
+        let procSnap = OPDDiagCore.formatProcessSnapshot(psOutput: psOut, vmStatOutput: vmOut)
+        try OPDLogSanitizer.sanitize(procSnap).write(to: stage.appendingPathComponent("process-snapshot.txt"), atomically: true, encoding: .utf8)
 
         // 7. Auto-frozen anomaly events (already sanitized on write).
         if let evs = try? fm.contentsOfDirectory(at: autoEventsURL, includingPropertiesForKeys: nil), !evs.isEmpty {
@@ -476,10 +535,26 @@ final class OPDLogRecorder {
             }
         }
 
-        // 8. Optional macOS unified log (last 5m kernel / error+fault, bounded 4s & 256 KiB).
+        // 8. Optional macOS unified log (last 5m noise-filtered error+fault/kernel/Metal/spindump, 6s & 512 KiB)
+        //    plus a focused 15m GPU/AdrenoMetal/spindump excerpt (preserving Info-level Metal messages).
         if includeUnifiedLog {
-            let ulog = Self.captureUnifiedLog(maxBytes: 256 * 1024, timeoutSec: 4.0)
+            let ulog = Self.captureUnifiedLog(
+                window: "5m",
+                predicate: OPDDiagCore.unifiedLogPredicate(),
+                includeInfo: false,
+                maxBytes: 512 * 1024,
+                timeoutSec: 6.0
+            )
             try OPDLogSanitizer.sanitize(ulog).write(to: stage.appendingPathComponent("unified-log-5m.txt"), atomically: true, encoding: .utf8)
+
+            let gpuLog = Self.captureUnifiedLog(
+                window: "15m",
+                predicate: OPDDiagCore.gpuMetalLogPredicate(),
+                includeInfo: true,
+                maxBytes: 256 * 1024,
+                timeoutSec: 3.5
+            )
+            try OPDLogSanitizer.sanitize(gpuLog).write(to: stage.appendingPathComponent("gpu-metal-log.txt"), atomically: true, encoding: .utf8)
         }
 
         // 9. Auto-triage SUMMARY.md.
@@ -490,7 +565,9 @@ final class OPDLogRecorder {
             buildInfo: buildInfo,
             snapDict: snapDict,
             missingFw: missingFw,
-            ipsHeadlines: ipsHeadlines,
+            ipsHeadlines: ipsBundle.headlines,
+            panicCount: ipsBundle.panicCount,
+            hangHeadlines: hangBundle.headlines,
             hasKlog: fm.fileExists(atPath: stage.appendingPathComponent("klog-current.log").path)
         )
         try summary.write(to: stage.appendingPathComponent("SUMMARY.md"), atomically: true, encoding: .utf8)
@@ -522,6 +599,8 @@ final class OPDLogRecorder {
         snapDict: [String: Any],
         missingFw: [String],
         ipsHeadlines: [String],
+        panicCount: Int,
+        hangHeadlines: [String],
         hasKlog: Bool
     ) -> String {
         let core = (snapDict["core"] as? [String: Any]) ?? [:]
@@ -551,6 +630,7 @@ final class OPDLogRecorder {
         if !missingFw.isEmpty { flags.append("缺少外置固件: `\(missingFw.joined(separator: ", "))`") }
         if tMax >= 85.0 || tPres > 0 { flags.append(String(format: "高温/温控压力: `%.1f°C` (pressure=%d)", tMax, tPres)) }
         if vMv > 0 && vMv < 3450 { flags.append("电池电压偏低: `\(vMv) mV`") }
+        if panicCount > 0 { flags.append("**检测到内核 Panic 报告: `\(panicCount)`**") }
         if newIps > 0 { flags.append("本次启动新增 `.ips` 崩溃: `\(newIps)`") }
         if !hasKlog { flags.append("未获取到内核 `klog`（请升级至支持 `kern.opd2515.klog` 的内核）") }
 
@@ -564,8 +644,12 @@ final class OPDLogRecorder {
                      uptimeSec, soc, pMw, vMv, tMax, fps, p99)
         md += "- **健康标记**: \(flags.isEmpty ? "无自动告警（`smmu_err=0`, `fault_mask=0x0`）" : flags.joined(separator: " · "))\n"
         if !ipsHeadlines.isEmpty {
-            md += "\n## 最近崩溃报告 (`.ips`)\n"
-            for h in ipsHeadlines.prefix(5) { md += "- \(OPDLogSanitizer.sanitize(h))\n" }
+            md += "\n## 最近崩溃 / Panic 报告 (`.ips`, 按进程去重)\n"
+            for h in ipsHeadlines.prefix(12) { md += "- \(OPDLogSanitizer.sanitize(h))\n" }
+        }
+        if !hangHeadlines.isEmpty {
+            md += "\n## 最近卡死 / 高负载报告 (`.spin` / `.hang` / `.diag`)\n"
+            for h in hangHeadlines.prefix(8) { md += "- \(OPDLogSanitizer.sanitize(h))\n" }
         }
         return md
     }
@@ -610,61 +694,22 @@ final class OPDLogRecorder {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func summarizeIps(atPath path: String) -> (String, String) {
-        let name = URL(fileURLWithPath: path).lastPathComponent
-        guard let fh = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else {
-            return (name, "=== \(name) (unreadable) ===\n")
-        }
+    private static func readHeadString(_ url: URL, maxBytes: Int) -> String {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return "" }
         defer { try? fh.close() }
-        let data = (try? fh.read(upToCount: 1_024 * 1024)) ?? Data()
-        guard let text = String(data: data, encoding: .utf8), !text.isEmpty else {
-            return (name, "=== \(name) (non-utf8) ===\n")
-        }
-        // Apple .ips v2 is 1 JSON header line + JSON payload body.
-        var lines = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
-        let bodyStr = lines.count == 2 ? String(lines[1]) : text
-        guard let bdata = bodyStr.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: bdata) as? [String: Any] else {
-            return (name, "=== \(name) ===\n\(text.prefix(1024))\n")
-        }
-        let proc = obj["procName"] as? String ?? name
-        let exc = obj["exception"] as? [String: Any] ?? [:]
-        let excType = exc["type"] as? String ?? "?"
-        let excSignal = exc["signal"] as? String ?? ""
-        let headline = "`\(name)` — `\(proc)` (\(excType) \(excSignal))"
-        var out = "=== \(name) ===\nproc=\(proc) exc=\(excType) \(excSignal)\n"
-        if let term = obj["termination"] as? [String: Any], let indicator = term["indicator"] as? String {
-            out += "termination=\(indicator)\n"
-        }
-        if let threads = obj["threads"] as? [[String: Any]],
-           let trig = threads.first(where: { ($0["triggered"] as? Bool) == true }),
-           let frames = trig["frames"] as? [[String: Any]] {
-            let images = obj["usedImages"] as? [[String: Any]] ?? []
-            out += "triggered frames (top \(min(frames.count, 20))):\n"
-            for (i, f) in frames.prefix(20).enumerated() {
-                let idx = f["imageIndex"] as? Int ?? -1
-                let off = f["imageOffset"] as? UInt64 ?? 0
-                let sym = f["symbol"] as? String
-                let loc = f["symbolLocation"] as? UInt64 ?? 0
-                let imgName = (idx >= 0 && idx < images.count) ? (images[idx]["name"] as? String ?? "img\(idx)") : "img\(idx)"
-                if let sym {
-                    out += String(format: "  #%02d %@ + 0x%llx (%@ + %llu)\n", i, imgName, off, sym, loc)
-                } else {
-                    out += String(format: "  #%02d %@ + 0x%llx\n", i, imgName, off)
-                }
-            }
-        }
-        lines.removeAll()
-        return (headline, out)
+        let data = (try? fh.read(upToCount: maxBytes)) ?? Data()
+        return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
     }
 
-    private static func captureUnifiedLog(maxBytes: Int, timeoutSec: TimeInterval) -> String {
+    private static func runBoundedCommand(
+        _ executable: String,
+        arguments: [String],
+        maxBytes: Int,
+        timeoutSec: TimeInterval
+    ) -> String {
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/log")
-        proc.arguments = [
-            "show", "--last", "5m", "--style", "compact", "--no-debug", "--no-info",
-            "--predicate", "eventType == logEvent AND (messageType >= 16 OR senderImagePath CONTAINS \"kernel\")"
-        ]
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = arguments
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
@@ -677,7 +722,7 @@ final class OPDLogRecorder {
         do {
             try proc.run()
         } catch {
-            return "(log show failed to launch: \(error.localizedDescription))\n"
+            return "(\(executable) failed to launch: \(error.localizedDescription))\n"
         }
         let deadline = Date().addingTimeInterval(timeoutSec)
         while proc.isRunning && Date() < deadline {
@@ -690,8 +735,23 @@ final class OPDLogRecorder {
         if collected.count > maxBytes {
             collected = collected.subdata(in: (collected.count - maxBytes)..<collected.count)
         }
-        let str = String(data: collected, encoding: .utf8) ?? ""
-        return str.isEmpty ? "(no recent error/fault unified log entries)\n" : str
+        return String(data: collected, encoding: .utf8) ?? String(data: collected, encoding: .isoLatin1) ?? ""
+    }
+
+    private static func captureUnifiedLog(
+        window: String,
+        predicate: String,
+        includeInfo: Bool,
+        maxBytes: Int,
+        timeoutSec: TimeInterval
+    ) -> String {
+        var args = ["show", "--last", window, "--style", "compact", "--no-debug"]
+        if !includeInfo {
+            args.append("--no-info")
+        }
+        args.append(contentsOf: ["--predicate", predicate])
+        let str = runBoundedCommand("/usr/bin/log", arguments: args, maxBytes: maxBytes, timeoutSec: timeoutSec)
+        return str.isEmpty ? "(no recent unified log entries matching filter)\n" : str
     }
 
     private static func timestampString() -> String {

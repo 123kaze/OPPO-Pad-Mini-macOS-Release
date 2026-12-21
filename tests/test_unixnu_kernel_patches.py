@@ -379,9 +379,12 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         tf_body = re.sub(r"#.*", "", tf_m.group(1))
         entries = re.findall(r'"([^"]+)"', tf_body)
         self.assertLessEqual(
-            len(entries), 32,
-            f"text_fixups exceeds CS_TEXT_FIXUP_MAX=32 ({len(entries)} entries)",
+            len(entries), 64,
+            f"text_fixups exceeds CS_TEXT_FIXUP_MAX=64 ({len(entries)} entries)",
         )
+        # Ensure XNU patch bumping CS_TEXT_FIXUP_MAX to 64 is wired into series
+        xnu_series = (BOARD_DIR / "patches" / "xnu" / "series").read_text(encoding="utf-8")
+        self.assertIn("0038-opd2515-text-fixup-max-64.patch", xnu_series)
         seen_keys: set[tuple[str, int]] = set()
         parsed: dict[tuple[str, int], tuple[bytes, bytes]] = {}
         for entry in entries:
@@ -407,7 +410,9 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             seen_keys.add(key)
             parsed[key] = (orig, repl)
 
-        # 3. Required rounded-corner, orientation-aware Menu Bar height & ATLM cursor fixups (26C5035r)
+        # 3. Required rounded-corner, orientation-aware Menu Bar height, ATLM cursor & DP mirroring fixups (26C5035r)
+        # QuartzCore IOMFBDisplay::clone_update: allow MetalContext::copy_surface GPU fallback for Display Mirroring
+        self.assertIn(("dyld_shared_cache_arm64e.03", 0x5DFDE50), parsed)
         # CoreUI part=9 (Dynamic Island) suppression
         self.assertIn(("dyld_shared_cache_arm64e.03", 0x6FCD28C), parsed)
         self.assertIn(("dyld_shared_cache_arm64e.03", 0x6FCD7B4), parsed)

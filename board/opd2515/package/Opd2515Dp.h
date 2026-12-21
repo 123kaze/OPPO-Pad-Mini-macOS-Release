@@ -65,6 +65,12 @@ int      opd2515_dpout_register(void *ctx, opd2515_dpo_prep_t prep, opd2515_dpo_
 int      opd2515_dpout_set_mode(uint32_t index);
 void     opd2515_dpout_set_want(uint32_t wantMode); // 0=off, 2=RAM color-bars, 1=macOS desktop
 int      opd2515_dpout_is_hw_on(void);
+uint32_t opd2515_dpout_map_slot(unsigned slot, const uint64_t *pages, unsigned count);
+bool     opd2515_dpout_flip(uint32_t iova, uint32_t stride,
+                            uint32_t srcX, uint32_t srcY, uint32_t srcW, uint32_t srcH,
+                            uint32_t dstX, uint32_t dstY, uint32_t dstW, uint32_t dstH);
+bool     opd2515_dpout_flushed(void);
+uint32_t opd2515_dpout_boot_iova(void);
 
 #ifdef __cplusplus
 }

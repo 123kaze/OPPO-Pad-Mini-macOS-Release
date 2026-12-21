@@ -194,10 +194,20 @@ struct OPDUpdateView: View {
                             Button {
                                 updateStore.stageUpdate()
                             } label: {
-                                let label = isLocal
-                                    ? "写入 \(rel) 到 next 槽位"
-                                    : "下载并写入 \(rel) 到 next 槽位（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）"
-                                Label(label, systemImage: "arrow.down.circle.fill")
+                                let isSourceBuild = (res.manifest.sourceBuild != nil)
+                                let isOssOnly = (res.manifest.otaMode == "oss_only" && !isSourceBuild)
+                                let label: String = {
+                                    if isLocal {
+                                        return "写入 \(rel) 到 next 槽位"
+                                    } else if isSourceBuild {
+                                        return "下载源码并在本机编译写入 \(rel) 到 next 槽位（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）"
+                                    } else if isOssOnly {
+                                        return "更新开源组件 \(rel)（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）"
+                                    } else {
+                                        return "下载并写入 \(rel) 到 next 槽位（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）"
+                                    }
+                                }()
+                                Label(label, systemImage: isSourceBuild ? "hammer.circle.fill" : "arrow.down.circle.fill")
                             }
                             .buttonStyle(.borderedProminent)
                             .disabled(updateStore.phase.isBusy)

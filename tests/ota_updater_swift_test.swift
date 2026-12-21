@@ -220,6 +220,78 @@ private func testDeferredCommitAndRollbackStateMachine() {
            "no pending must return noPending")
 }
 
+func testCompliantSchemaV2SourceBuildAndOssOnly() {
+    let sb = OPDOtaSourceBuild(
+        repoUrl: "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release.git",
+        ref: "v0.4.1",
+        commit: "e897fb21",
+        sourceTarballAsset: "opd2515-v0.4.1-src.tar.gz",
+        sourceTarballSha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        sourceTarballSize: 2_500_000,
+        unixnuForkUrl: "https://github.com/GuangYiDing/UniXNU.git",
+        unixnuCommit: "8a9f5f3d",
+        kernelArgs: "rootdev=md0 armcpu-edge=1",
+        requiresLocalFirmwarePins: ["board/opd2515/configs/gpu-firmware.pins"]
+    )
+    let srcManifest = OPDOtaManifest(
+        schemaVersion: 2,
+        otaMode: "source_build",
+        release: "v0.4.1",
+        gitSha: "e897fb21",
+        abiEpoch: 1,
+        minUpdaterVersion: "2.0.0",
+        minEfiVersion: "0x3d,0x3e-74ed59f",
+        components: [],
+        companions: [],
+        sourceBuild: sb
+    )
+    let goodBuild = OPDBuildInfo(release: "v0.4.0", git: "1111aaaa", abi: "v1", boot: "esp", vroot: "vroot", espFound: true, espRw: false)
+
+    // 1. Uninitialized local builder MUST emit builder_not_ready blocker
+    let blocked = OPDBreakingGate.evaluate(
+        manifest: srcManifest,
+        buildInfo: goodBuild,
+        efiVersion: "0x3d,0x3e-74ed59f",
+        firmwareVerifier: { _ in (true, true) },
+        builderVerifier: { _ in OPDLocalBuilderCheck(ready: false, detail: "missing UniXNU", remediation: "run init-builder") }
+    )
+    expect(blocked.contains(where: { $0.code == .builderNotReady }), "source_build must block when local builder not ready")
+
+    // 2. Ready local builder passes cleanly & diffPlan includes source-tarball
+    let okBlockers = OPDBreakingGate.evaluate(
+        manifest: srcManifest,
+        buildInfo: goodBuild,
+        efiVersion: "0x3d,0x3e-74ed59f",
+        firmwareVerifier: { _ in (true, true) },
+        builderVerifier: { _ in OPDLocalBuilderCheck(ready: true, detail: "ready", remediation: "") }
+    )
+    expect(okBlockers.isEmpty, "ready local builder must have 0 blockers")
+    let plan = OPDDiffPlanner.plan(manifest: srcManifest, installedEspHashes: [:], installedCompanionHashes: [:])
+    expect(plan.downloadBytes == 2_500_000, "diffPlan must include source tarball download bytes")
+    expect(plan.items.contains(where: { $0.id == "source-tarball" && $0.kind == "source" }), "diffPlan must list source-tarball")
+
+    // 3. Companion-only oss_only manifest allowed even on ramdisk boot
+    let ossCompOnly = OPDOtaManifest(
+        schemaVersion: 2,
+        otaMode: "oss_only",
+        release: "v0.4.1",
+        gitSha: "e897fb21",
+        abiEpoch: 1,
+        minUpdaterVersion: "2.0.0",
+        minEfiVersion: "",
+        components: [],
+        companions: [OPDOtaCompanion(id: "OPDTouchControl", bundleId: "org.unixnu.OPDTouchControl", installPath: "/Applications/OPDTouchControl.app", assetName: "OPDTouchControl-v0.4.1.tar.gz", size: 3_000_000, sha256: "bbbb")]
+    )
+    let ramBuild = OPDBuildInfo(release: "v0.4.0", git: "1111aaaa", abi: "v1", boot: "ramdisk", vroot: "vroot", espFound: false, espRw: false)
+    let ossBlockers = OPDBreakingGate.evaluate(
+        manifest: ossCompOnly,
+        buildInfo: ramBuild,
+        efiVersion: "",
+        firmwareVerifier: { _ in (true, true) }
+    )
+    expect(ossBlockers.isEmpty, "companion-only oss_only OTA should not require ESP boot")
+}
+
 @main
 struct OtaUpdaterSwiftTestMain {
     static func main() {
@@ -229,6 +301,7 @@ struct OtaUpdaterSwiftTestMain {
         testDifferentialPlanner()
         testDualSlotUnixnuTomlPatcher()
         testDeferredCommitAndRollbackStateMachine()
-        print("PASS: ota_updater_swift_test (6/6 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback 100% GREEN)")
+        testCompliantSchemaV2SourceBuildAndOssOnly()
+        print("PASS: ota_updater_swift_test (7/7 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only 100% GREEN)")
     }
 }

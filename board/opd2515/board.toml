@@ -99,10 +99,15 @@ timeout = 3
 # Signed-text fixups applied when each page passes code-signing validation:
 # 1. WindowServer presents 8-bit BGRA so GopFramebuffer CPU presenter can scan out directly
 #    (26C5035r dyld_shared_cache_arm64e.03 offset 0x5de1134: tbnz w8, #0 -> nop).
-# 2. appstoreagent MacLaunchServicesCatalog (26C5035r +0x6d3388): scan @"/System/Volumes/Data"
+# 2. QuartzCore IOMFBDisplay::clone_update (26C5035r dyld_shared_cache_arm64e.03 +0x5dfde50):
+#    replace `orr w3, w22, w8, lsl #12` with `mov w3, w22` so CADeviceIsVirtualized=1 does not set
+#    copy_surface flag bit 12 (0x1000), which otherwise forces HW-only M2Scaler (absent) and disables
+#    MetalContext::copy_surface GPU fallback, causing Display Mirroring to freeze.
+# 3. appstoreagent MacLaunchServicesCatalog (26C5035r +0x6d3388): scan @"/System/Volumes/Data"
 #    so Mac App Store recognizes installed apps across separate System/Data APFS containers.
 text_fixups = [
   "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
+  "dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a",
   "appstoreagent,6d3388,412a009021801f91,c12a009021803391",
   # CoreUI CUICreateDisplayShapeAndComputeCornerRadius (26C5035r):
   # Suppress part=9 (Dynamic Island) on Eraserhead_1986 so only the 4 continuous rounded corners

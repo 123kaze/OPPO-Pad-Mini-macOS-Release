@@ -120,4 +120,9 @@ clang -arch arm64e -O2 tools/tablet/opd-hw-check.c -o out/opd-hw-check
 
 - **Xcode 更新后 XNU 增量编译报 SDK 路径错误**：删除 `work/UniXNU/out/opd2515/.../tree/build/xnu/ios-obj` 缓存或重新运行 `(cd work/UniXNU && ./unixnu defconfig)`。
 - **GBL 0 按键重启 Fork（可选）**：[GuangYiDing/gbl_root_canoe](https://github.com/GuangYiDing/gbl_root_canoe)（`opd2515` 分支，可通过 `bash scripts/setup_build.sh --with-gbl` 检出），基于 `SuperTurtleDev/gbl_root_canoe@74ed59f` 集成 `0x3d` 一键进 GBL Fastboot、`0x3e` 一次性切回原厂 Android 与链式启动 USB 恢复。
+- **合规双槽 OTA 构建与发布（维护者与平板本机自编译）**：
+  - **平板端一次性初始化免电脑构建工作区**：`sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware`（或直接运行 `python3 scripts/ota_local_build.py init`），之后即可在平板 `OPDTouchControl → 系统更新` 直接一键拉取 `source_build` 源码包并在本机完成增量编译、纯 Python `XnuPrelink` 与 `p17` 双槽安全写入。
+  - **维护者签发合规 GitHub Release OTA 清单**：
+    - 纯开源 EFI + 随行套件模式：`python3 scripts/build_ota_manifest.py --mode oss-only --release v0.4.1 --unixnu-efi releases/efi/UniXNU.efi --darwinboot-efi releases/efi/DarwinBoot.efi --companion ... --out out/ota-oss`
+    - 零电脑本机源码编译双槽模式：`python3 scripts/build_ota_manifest.py --mode source-build --release v0.4.1 --unixnu-efi releases/efi/UniXNU.efi --darwinboot-efi releases/efi/DarwinBoot.efi --companion ... --out out/ota-src`（自动校验并打包纯开源 `opd2515-<release>-src.tar.gz`，机械拒绝任何私有固件/闭源二进制）。
 - **许可证与禁止再分发组合内核说明**：本仓库默认采用 `BSD-2-Clause-Patent`；`board/opd2515/package/qcom_iris/` 下源自 `UniXNU/QcomIris` / Linux kernel Iris 驱动的 25 个文件采用 `GPL-2.0-only`。由于本地构建生成的 `kernel.macho` / `boot.img` 同时包含用户本地提取的私有固件、Apple `26C5035r` 闭源 kext 与 `GPL-2.0-only` 组件，**本地构建产物仅供个人在自有设备上使用，严禁公开再分发**。详见根目录 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md` 与 `LICENSES/`。

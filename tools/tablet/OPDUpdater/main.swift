@@ -33,6 +33,7 @@ private func usage() {
       commit-pending [--json]
       promote-stable [--json]
       rollback [--json]
+      init-builder [--workspace <dir>] [--repo-dir <dir>] [--fw-dir <dir>] [--skip-clone] [--skip-kernelcache] [--json]
       update-companions --from <dir> [--json]
       daemon [--socket <path>]
     """
@@ -127,6 +128,20 @@ struct OPDUpdaterCLI {
                     printJSON(OPDCommandEnvelope(ok: true, command: cmd, data: st))
                 } else {
                     print("ROLLED BACK default -> macos-stable successfully.")
+                }
+
+            case "init-builder":
+                let out = try OPDLocalBuilderBridge.initBuilder(
+                    workspace: flagValue("--workspace"),
+                    repoDir: flagValue("--repo-dir"),
+                    fwDir: flagValue("--fw-dir"),
+                    skipClone: rest.contains("--skip-clone"),
+                    skipKernelCache: rest.contains("--skip-kernelcache")
+                )
+                if wantJSON {
+                    print(out)
+                } else {
+                    print("Builder initialized:\n\(out)")
                 }
 
             case "update-companions":

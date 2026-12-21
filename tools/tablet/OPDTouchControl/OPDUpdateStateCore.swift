@@ -135,6 +135,9 @@ public enum OPDUpdateUIStateMachine {
         case .noNextCanaryConfirmed:
             icon = "checkmark.shield"
             diag = false
+        case .builderNotReady:
+            icon = "hammer.circle.fill"
+            diag = false
         }
         return OPDBlockerCardModel(
             code: b.code,

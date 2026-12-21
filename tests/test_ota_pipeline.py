@@ -377,6 +377,289 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         self.assertEqual(rc, 0, res)
         self.assertEqual(res["data"]["defaultEntry"], "macos-stable")
 
+    def _start_mock_github_server(self, tag: str, assets_dir: Path):
+        """Start a local HTTP server emulating GitHub Releases API + asset downloads."""
+        import http.server
+        import socketserver
+        import threading
+
+        files = {p.name: p for p in assets_dir.iterdir() if p.is_file()}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/releases":
+                    port = self.server.server_address[1]
+                    rel_json = json.dumps([
+                        {
+                            "tag_name": tag,
+                            "draft": False,
+                            "prerelease": False,
+                            "assets": [
+                                {
+                                    "name": name,
+                                    "size": files[name].stat().st_size,
+                                    "browser_download_url": f"http://127.0.0.1:{port}/assets/{name}",
+                                }
+                                for name in sorted(files)
+                            ],
+                        }
+                    ]).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(rel_json)))
+                    self.end_headers()
+                    self.wfile.write(rel_json)
+                    return
+                if self.path.startswith("/assets/"):
+                    name = self.path[len("/assets/"):]
+                    fp = files.get(name)
+                    if fp and fp.is_file():
+                        data = fp.read_bytes()
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        port = srv.server_address[1]
+        return srv, f"http://127.0.0.1:{port}/releases"
+
+    def test_oss_only_compliant_ota_e2e(self) -> None:
+        """Compliant oss-only GitHub Release OTA: updates open-source EFI + companion without touching kernels."""
+        work = Path(self._td.name) / "oss-only-e2e"
+        work.mkdir(parents=True)
+        key_seed = hashlib.sha256(b"opd2515-oss-only-test-seed").digest()
+        key_file = work / "test.key"
+        key_file.write_text(key_seed.hex() + "\n", encoding="utf-8")
+
+        uni_efi_new = work / "UniXNU.efi"
+        uni_efi_new.write_bytes(b"UNIXNU_EFI_OSS_V2" * 128)
+        db_efi_new = work / "DarwinBoot.efi"
+        db_efi_new.write_bytes(b"DARWINBOOT_OSS_V2" * 128)
+
+        apps_dir = work / "Applications"
+        old_app = apps_dir / "OPDTouchControl.app"
+        (old_app / "Contents").mkdir(parents=True)
+        (old_app / "Contents/version.txt").write_text("v0.4.0", encoding="utf-8")
+
+        new_app_stage = work / "new_app" / "OPDTouchControl.app"
+        (new_app_stage / "Contents").mkdir(parents=True)
+        (new_app_stage / "Contents/version.txt").write_text("v0.4.1-oss", encoding="utf-8")
+
+        ota_out = work / "ota-oss"
+        out = subprocess.check_output(
+            [
+                sys.executable,
+                str(BUILD_MANIFEST_PY),
+                "--mode", "oss-only",
+                "--release", "v0.4.1",
+                "--git-sha", "beef0401",
+                "--unixnu-efi", str(uni_efi_new),
+                "--darwinboot-efi", str(db_efi_new),
+                "--companion", f"OPDTouchControl:org.unixnu.OPDTouchControl:{old_app}:{new_app_stage}",
+                "--key", str(key_file),
+                "--out", str(ota_out),
+            ],
+            text=True,
+        )
+        pub_hex = next(l.split("->")[-1].strip() for l in out.splitlines() if "Public Key" in l)
+
+        # Compliance audit on generated assets: ZERO kernel/boot/opdpkg/firmware files, notices present!
+        names = {p.name for p in ota_out.iterdir()}
+        self.assertTrue({"LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "EFI-LICENSE.txt", "manifest.json", "manifest.json.sig"}.issubset(names))
+        for n in names:
+            self.assertNotIn("kernel.macho", n)
+            self.assertFalse(n.endswith((".opdpkg", ".img", ".img.zst", ".dbr", ".dbr.zst")))
+
+        esp_img = work / "mock_esp_oss.img"
+        stable_k = b"KERNEL_STABLE_UNCHANGED" * 2048
+        next_k = b"KERNEL_NEXT_UNCHANGED" * 2048
+        identity_bin = b"IDENTITY_64_BYTES_UNTOUCHED" + b"\x44" * 37
+        scratch_img = b"SCRATCH_DATA_SEED" * 512
+        make_fat32_image(
+            esp_img,
+            36,
+            {
+                "EFI/BOOT/BOOTAA64.EFI": b"OLD_UNIXNU_EFI" * 64,
+                "EFI/UniXNU/UniXNU.efi": b"OLD_UNIXNU_EFI" * 64,
+                "EFI/UniXNU/Drivers/DarwinBoot.efi": b"OLD_DARWINBOOT" * 64,
+                "EFI/UniXNU/IDENTITY.BIN": identity_bin,
+                "EFI/UniXNU/unixnu.toml": TMPL_TOML.read_bytes(),
+                "EFI/UniXNU/Payloads/scratch-data.img": scratch_img,
+                "EFI/UniXNU/Payloads/kernel-stable.macho": stable_k,
+                "EFI/UniXNU/Payloads/kernel-next.macho": next_k,
+            },
+        )
+
+        srv, api_url = self._start_mock_github_server("v0.4.1", ota_out)
+        try:
+            env = {
+                "OPD_OTA_GITHUB_API": api_url,
+                "OPD_OTA_SUPPORT_DIR": str(work / "support"),
+                "OPD_OTA_PUBKEY_HEX": pub_hex,
+                "OPD_OTA_MOCK_ESP_IMG": str(esp_img),
+                "OPD_OTA_MOCK_EFI_VERSION": "0x3d,0x3e-74ed59f",
+                "OPD_OTA_ALLOW_ADHOC_TEST": "1",
+                "OPD_OTA_MOCK_BUILD_INFO": "release=v0.4.0 git=0000aaaa abi=v1 boot=esp vroot=any esp_found=1 esp_rw=0",
+                "OPD_OTA_MOCK_BOOT_GUARD": "sdam=1 sz=0x04 wr=1 state=valid slot=stable pending=0 fails=0 tripped=0 wdog=0 timeout=120 ws_pid=100 confirmed=0 raw=0x0",
+            }
+            rc, res = self._run_updater(["check", "--json"], env)
+            self.assertEqual(rc, 0, res)
+            self.assertTrue(res["data"]["canInstall"])
+            self.assertEqual(res["data"]["manifest"]["ota_mode"], "oss_only")
+
+            rc, res = self._run_updater(["stage-next", "--release", "v0.4.1", "--json"], env)
+            self.assertEqual(rc, 0, res)
+            # EFI & BOOTAA64 updated, companion immediately swapped, kernels & default slot untouched!
+            self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/UniXNU.efi"), uni_efi_new.read_bytes())
+            self.assertEqual(read_fat32_file(esp_img, "EFI/BOOT/BOOTAA64.EFI"), uni_efi_new.read_bytes())
+            self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Drivers/DarwinBoot.efi"), db_efi_new.read_bytes())
+            self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Payloads/kernel-stable.macho"), stable_k)
+            self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Payloads/kernel-next.macho"), next_k)
+            self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/IDENTITY.BIN"), identity_bin)
+            self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Payloads/scratch-data.img"), scratch_img)
+            self.assertEqual(res["data"]["defaultEntry"], "macos-stable")
+            self.assertEqual((old_app / "Contents/version.txt").read_text(), "v0.4.1-oss")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_source_build_on_device_dual_slot_ota_e2e(self) -> None:
+        """Compliant zero-PC source_build dual-slot OTA: download open-source tarball -> local build -> p17 next -> promote."""
+        work = Path(self._td.name) / "src-build-e2e"
+        work.mkdir(parents=True)
+        key_seed = hashlib.sha256(b"opd2515-source-build-test-seed").digest()
+        key_file = work / "test.key"
+        key_file.write_text(key_seed.hex() + "\n", encoding="utf-8")
+
+        ota_out = work / "ota-src"
+        out = subprocess.check_output(
+            [
+                sys.executable,
+                str(BUILD_MANIFEST_PY),
+                "--mode", "source-build",
+                "--release", "v0.4.2",
+                "--git-sha", "d00d0402",
+                "--kernel-args", "rootdev=md0 armcpu-edge=1 gpuprobe=215",
+                "--key", str(key_file),
+                "--out", str(ota_out),
+            ],
+            text=True,
+        )
+        pub_hex = next(l.split("->")[-1].strip() for l in out.splitlines() if "Public Key" in l)
+
+        # Verify source tarball is 100% clean (contains LICENSE/NOTICE/THIRD_PARTY_NOTICES.md, zero proprietary blobs)
+        src_tar = ota_out / "opd2515-v0.4.2-src.tar.gz"
+        self.assertTrue(src_tar.is_file())
+        with tarfile.open(src_tar, "r:gz") as tf:
+            members = tf.getnames()
+            self.assertIn("LICENSE", members)
+            self.assertIn("NOTICE", members)
+            self.assertIn("THIRD_PARTY_NOTICES.md", members)
+            for m in members:
+                self.assertFalse(m.startswith(("inputs/", "work/", "out/", "capture/")))
+                self.assertFalse(m.endswith((".macho", ".mbn", ".fw", ".elf", ".img", ".dbr", ".opdpkg")))
+
+        # Verify tar-slip protection in ota_local_build.safe_extract_tarball
+        sys.path.insert(0, str(RELEASE_ROOT / "scripts"))
+        import ota_local_build as olb
+        bad_tar = work / "evil.tar.gz"
+        with tarfile.open(bad_tar, "w:gz") as tf:
+            info = tarfile.TarInfo(name="../escape.txt")
+            data = b"pwn"
+            info.size = len(data)
+            tf.addfile(info, __import__("io").BytesIO(data))
+        with self.assertRaises(ValueError):
+            olb.safe_extract_tarball(bad_tar, work / "evil-out")
+
+        # Prepare mock local build script that builds a synthetic boot.img with new locally compiled kernel
+        new_kernel = b"LOCALLY_BUILT_KERNEL_V042" * 2048
+        new_adt = b"LOCALLY_BUILT_ADT_V042" * 64
+        new_vroot = b"VROOT_V042" * 64
+        new_tc = b"TC_V042" * 128
+        new_gpu = b"GPUADDON_V042" * 256
+        mock_boot_src = work / "mock-built-v042.img"
+        make_synthetic_boot_img(
+            mock_boot_src,
+            {
+                "kernel.macho": new_kernel,
+                "kernel.macho.adt": new_adt,
+                "kernel.macho.vroot": new_vroot,
+                "kernel.macho.trustcache": new_tc,
+                "kernel.macho.gpuaddon": new_gpu,
+            },
+            kernel_args="rootdev=md0 armcpu-edge=1 gpuprobe=215",
+        )
+
+        esp_img = work / "mock_esp_src.img"
+        old_kernel = b"OLD_STABLE_KERNEL_V040" * 2048
+        identity_bin = b"IDENTITY_SRC_E2E_64B" + b"\x55" * 44
+        scratch_img = b"SCRATCH_SRC_E2E" * 512
+        make_fat32_image(
+            esp_img,
+            36,
+            {
+                "EFI/UniXNU/UniXNU.efi": b"UNIXNU_EFI" * 64,
+                "EFI/UniXNU/Drivers/DarwinBoot.efi": b"DARWINBOOT" * 64,
+                "EFI/UniXNU/IDENTITY.BIN": identity_bin,
+                "EFI/UniXNU/unixnu.toml": TMPL_TOML.read_bytes(),
+                "EFI/UniXNU/Payloads/scratch-data.img": scratch_img,
+                "EFI/UniXNU/Payloads/kernel-stable.macho": old_kernel,
+                "EFI/UniXNU/Payloads/kernel-next.macho": old_kernel,
+            },
+        )
+
+        builder_ws = work / "builder-ws"
+        builder_ws.mkdir()
+        srv, api_url = self._start_mock_github_server("v0.4.2", ota_out)
+        try:
+            env = {
+                "OPD_OTA_GITHUB_API": api_url,
+                "OPD_OTA_SUPPORT_DIR": str(work / "support"),
+                "OPD_OTA_PUBKEY_HEX": pub_hex,
+                "OPD_OTA_MOCK_ESP_IMG": str(esp_img),
+                "OPD_OTA_MOCK_EFI_VERSION": "0x3d,0x3e-74ed59f",
+                "OPD_OTA_ALLOW_ADHOC_TEST": "1",
+                "OPD_OTA_BUILDER_ROOT": str(builder_ws),
+                "OPD_OTA_BUILDER_SCRIPT": str(RELEASE_ROOT / "scripts" / "ota_local_build.py"),
+                "OPD_OTA_BUILDER_MOCK_CMD": f'cp "{mock_boot_src}" "$OPD_OTA_OUT_IMG"',
+                "OPD_OTA_MOCK_BUILD_INFO": "release=v0.4.0 git=0000aaaa abi=v1 boot=esp vroot=any esp_found=1 esp_rw=0",
+                "OPD_OTA_MOCK_BOOT_GUARD": "sdam=1 sz=0x04 wr=1 state=valid slot=stable pending=0 fails=0 tripped=0 wdog=0 timeout=120 ws_pid=100 confirmed=0 raw=0x0",
+            }
+            # 1. Before builder workspace is initialized -> MUST block with builder_not_ready
+            rc, res = self._run_updater(["check", "--json"], env)
+            self.assertEqual(rc, 0, res)
+            self.assertFalse(res["data"]["canInstall"])
+            self.assertTrue(any(b["code"] == "builder_not_ready" for b in res["data"]["blockers"]))
+
+            # 2. Mark builder ready -> check passes & stage-next builds locally and writes next slot!
+            (builder_ws / ".mock-builder-ready").write_text("ready\n", encoding="utf-8")
+            rc, res = self._run_updater(["check", "--json"], env)
+            self.assertEqual(rc, 0, res)
+            self.assertTrue(res["data"]["canInstall"])
+            self.assertEqual(res["data"]["manifest"]["ota_mode"], "source_build")
+
+            rc, res = self._run_updater(["stage-next", "--release", "v0.4.2", "--json"], env)
+            self.assertEqual(rc, 0, res)
+            self.assertEqual(res["data"]["defaultEntry"], "macos-next")
+            self.assertEqual(res["data"]["fallbackEntry"], "macos-stable")
+            self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Payloads/kernel-next.macho"), new_kernel)
+            self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Payloads/kernel-next.macho.adt"), new_adt)
+            self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Payloads/kernel-stable.macho"), old_kernel)
+            self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/IDENTITY.BIN"), identity_bin)
+            self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Payloads/scratch-data.img"), scratch_img)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

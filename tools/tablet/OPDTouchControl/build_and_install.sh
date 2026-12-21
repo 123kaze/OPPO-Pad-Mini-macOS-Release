@@ -226,10 +226,14 @@ cat > "$OUT_DIR/widget.entitlements" <<'ENT'
 </plist>
 ENT
 
-echo "==> [4.5/5] Building & bundling opd-updater CLI/daemon + LaunchDaemon plist..."
+echo "==> [4.5/5] Building & bundling opd-updater CLI/daemon + ota_local_build.py + LaunchDaemon plist..."
 UPDATER_STAGE="$OUT_DIR/OPDUpdater"
 bash "$REPO_ROOT/tools/tablet/OPDUpdater/build_and_install.sh" "$UPDATER_STAGE"
 cp "$UPDATER_STAGE/opd-updater" "$APP/Contents/Helpers/opd-updater"
+mkdir -p "$APP/Contents/Resources/ota"
+cp "$REPO_ROOT/scripts/ota_local_build.py" "$APP/Contents/Resources/ota/ota_local_build.py"
+cp "$REPO_ROOT/scripts/prepare_esp_upgrade.py" "$APP/Contents/Resources/ota/prepare_esp_upgrade.py"
+chmod 644 "$APP/Contents/Resources/ota/ota_local_build.py" "$APP/Contents/Resources/ota/prepare_esp_upgrade.py"
 cp "$UPDATER_STAGE/org.unixnu.opd-updaterd.plist" "$APP/Contents/Library/LaunchDaemons/org.unixnu.opd-updaterd.plist"
 
 echo "==> [5/5] Signing appex, opd-updater helper & app..."

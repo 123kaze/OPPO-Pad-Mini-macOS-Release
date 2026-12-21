@@ -11,8 +11,8 @@ import Foundation
 public enum OPDUpdaterConstants {
     public static let githubRepo = "GuangYiDing/OPPO-Pad-Mini-macOS-Release"
     public static let githubReleasesAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases"
-    public static let updaterVersion = "1.0.0"
-    public static let supportedSchemaVersion = 1
+    public static let updaterVersion = "2.0.0"
+    public static let supportedSchemaVersion = 2
     public static let currentAbiEpoch = 1
     public static let expectedTeamID = "NCZGHKR266"
     public static let trustedClientBundleID = "org.unixnu.OPDTouchControl"
@@ -111,8 +111,71 @@ public struct OPDOtaCompanion: Codable, Equatable, Sendable {
     }
 }
 
+public struct OPDOtaSourceBuild: Codable, Equatable, Sendable {
+    public var repoUrl: String
+    public var ref: String
+    public var commit: String
+    public var sourceTarballAsset: String
+    public var sourceTarballSha256: String
+    public var sourceTarballSize: UInt64
+    public var unixnuForkUrl: String
+    public var unixnuCommit: String
+    public var kernelArgs: String
+    public var requiresLocalFirmwarePins: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case repoUrl = "repo_url"
+        case ref
+        case commit
+        case sourceTarballAsset = "source_tarball_asset"
+        case sourceTarballSha256 = "source_tarball_sha256"
+        case sourceTarballSize = "source_tarball_size"
+        case unixnuForkUrl = "unixnu_fork_url"
+        case unixnuCommit = "unixnu_commit"
+        case kernelArgs = "kernel_args"
+        case requiresLocalFirmwarePins = "requires_local_firmware_pins"
+    }
+
+    public init(
+        repoUrl: String = "",
+        ref: String = "",
+        commit: String = "",
+        sourceTarballAsset: String,
+        sourceTarballSha256: String,
+        sourceTarballSize: UInt64,
+        unixnuForkUrl: String = "",
+        unixnuCommit: String = "",
+        kernelArgs: String = "",
+        requiresLocalFirmwarePins: [String] = []
+    ) {
+        self.repoUrl = repoUrl
+        self.ref = ref
+        self.commit = commit
+        self.sourceTarballAsset = sourceTarballAsset
+        self.sourceTarballSha256 = sourceTarballSha256
+        self.sourceTarballSize = sourceTarballSize
+        self.unixnuForkUrl = unixnuForkUrl
+        self.unixnuCommit = unixnuCommit
+        self.kernelArgs = kernelArgs
+        self.requiresLocalFirmwarePins = requiresLocalFirmwarePins
+    }
+}
+
+public struct OPDLocalBuilderCheck: Codable, Equatable, Sendable {
+    public var ready: Bool
+    public var detail: String
+    public var remediation: String
+
+    public init(ready: Bool, detail: String = "", remediation: String = "") {
+        self.ready = ready
+        self.detail = detail
+        self.remediation = remediation
+    }
+}
+
 public struct OPDOtaManifest: Codable, Equatable, Sendable {
     public var schemaVersion: Int
+    public var otaMode: String?
     public var release: String
     public var channel: String
     public var publishedAt: String
@@ -127,9 +190,11 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
     public var changelogMd: String
     public var components: [OPDOtaComponent]
     public var companions: [OPDOtaCompanion]
+    public var sourceBuild: OPDOtaSourceBuild?
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
+        case otaMode = "ota_mode"
         case release
         case channel
         case publishedAt = "published_at"
@@ -144,10 +209,12 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
         case changelogMd = "changelog_md"
         case components
         case companions
+        case sourceBuild = "source_build"
     }
 
     public init(
         schemaVersion: Int = 1,
+        otaMode: String? = nil,
         release: String,
         channel: String = "stable",
         publishedAt: String = "",
@@ -161,9 +228,11 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
         kernelArgs: String = "",
         changelogMd: String = "",
         components: [OPDOtaComponent] = [],
-        companions: [OPDOtaCompanion] = []
+        companions: [OPDOtaCompanion] = [],
+        sourceBuild: OPDOtaSourceBuild? = nil
     ) {
         self.schemaVersion = schemaVersion
+        self.otaMode = otaMode
         self.release = release
         self.channel = channel
         self.publishedAt = publishedAt
@@ -178,6 +247,7 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
         self.changelogMd = changelogMd
         self.components = components
         self.companions = companions
+        self.sourceBuild = sourceBuild
     }
 }
 
@@ -299,6 +369,7 @@ public enum OPDBlockerCode: String, Codable, Sendable {
     case breakingLevelUnsupported = "breaking_level_unsupported"
     case invalidSignature = "invalid_signature"
     case noNextCanaryConfirmed = "no_next_canary_confirmed"
+    case builderNotReady = "builder_not_ready"
 }
 
 public struct OPDGateBlocker: Codable, Equatable, Sendable, Identifiable {
@@ -670,15 +741,16 @@ public enum OPDBreakingGate {
         updaterVersion: String = OPDUpdaterConstants.updaterVersion,
         currentAbiEpoch: Int = OPDUpdaterConstants.currentAbiEpoch,
         firmwareVerifier: (OPDOtaFirmwareRequirement) -> (exists: Bool, shaMatches: Bool),
-        allowRamdiskCheckOnly: Bool = false
+        allowRamdiskCheckOnly: Bool = false,
+        builderVerifier: ((OPDOtaSourceBuild) -> OPDLocalBuilderCheck)? = nil
     ) -> [OPDGateBlocker] {
         var blockers: [OPDGateBlocker] = []
 
-        if manifest.schemaVersion != OPDUpdaterConstants.supportedSchemaVersion {
+        if manifest.schemaVersion < 1 || manifest.schemaVersion > OPDUpdaterConstants.supportedSchemaVersion {
             blockers.append(OPDGateBlocker(
                 code: .schemaUnsupported,
                 title: "清单协议版本不兼容 (schema v\(manifest.schemaVersion))",
-                detail: "当前更新器仅支持 schema_version=\(OPDUpdaterConstants.supportedSchemaVersion)。",
+                detail: "当前更新器仅支持 schema_version 1..\(OPDUpdaterConstants.supportedSchemaVersion)。",
                 remediation: "请先升级 OPPO Pad 控制中心与 opd-updater 至最新版本。"
             ))
         }
@@ -701,7 +773,8 @@ public enum OPDBreakingGate {
             ))
         }
 
-        if !allowRamdiskCheckOnly {
+        let isCompanionOnlyOss = (manifest.otaMode == "oss_only" && manifest.sourceBuild == nil && manifest.components.isEmpty)
+        if !allowRamdiskCheckOnly && !isCompanionOnlyOss {
             if buildInfo.boot != "esp" {
                 blockers.append(OPDGateBlocker(
                     code: .ramdiskBoot,
@@ -764,6 +837,20 @@ public enum OPDBreakingGate {
             }
         }
 
+        if let sb = manifest.sourceBuild, let verifyBuilder = builderVerifier {
+            let bCheck = verifyBuilder(sb)
+            if !bCheck.ready {
+                blockers.append(OPDGateBlocker(
+                    code: .builderNotReady,
+                    title: "本机合规构建环境尚未就绪",
+                    detail: bCheck.detail.isEmpty ? "本版本采用开源源码本机增量编译 OTA，需先初始化本机工作区。" : bCheck.detail,
+                    remediation: bCheck.remediation.isEmpty
+                        ? "在平板终端运行 `sudo opd-updater init-builder` 初始化本地 UniXNU 工作区与固件缓存（仅需一次）。"
+                        : bCheck.remediation
+                ))
+            }
+        }
+
         return blockers
     }
 }
@@ -781,6 +868,20 @@ public enum OPDDiffPlanner {
         var download: UInt64 = 0
         var reused: UInt64 = 0
         var skipped = 0
+
+        if let sb = manifest.sourceBuild, !sb.sourceTarballAsset.isEmpty {
+            total &+= sb.sourceTarballSize
+            download &+= sb.sourceTarballSize
+            items.append(OPDDiffPlanItem(
+                id: "source-tarball",
+                kind: "source",
+                assetName: sb.sourceTarballAsset,
+                espRelpath: "builder/src",
+                size: sb.sourceTarballSize,
+                sha256: sb.sourceTarballSha256.lowercased(),
+                action: "download"
+            ))
+        }
 
         for comp in manifest.components {
             total &+= comp.size

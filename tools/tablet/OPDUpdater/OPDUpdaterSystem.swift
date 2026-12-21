@@ -710,6 +710,194 @@ public final class OPDLocalPackage {
 
 // MARK: - Core Engine Actions (`status`, `check`, `stage-next`, `commit-pending`, `promote-stable`, `rollback`, `update-companions`)
 
+// MARK: - Self-Hosted Compliant Local Builder Bridge (`ota_local_build.py`)
+
+public enum OPDLocalBuilderBridge {
+    private struct BuiltComponentJSON: Codable {
+        let id: String
+        let esp_relpath: String
+        let stable_relpath: String
+        let local_path: String
+        let size: UInt64
+        let sha256: String
+        let required: Bool
+    }
+
+    private struct BuildResultJSON: Codable {
+        let ok: Bool
+        let kernel_args: String
+        let components: [BuiltComponentJSON]
+    }
+
+    private struct CheckResultJSON: Codable {
+        let ready: Bool
+        let detail: String?
+        let remediation: String?
+    }
+
+    public static var workspaceURL: URL {
+        if let ov = ProcessInfo.processInfo.environment["OPD_OTA_BUILDER_ROOT"], !ov.isEmpty {
+            return URL(fileURLWithPath: ov)
+        }
+        return OPDSystemProbe.supportDirURL.appendingPathComponent("builder")
+    }
+
+    public static func builderScriptPath() -> String? {
+        if let ov = ProcessInfo.processInfo.environment["OPD_OTA_BUILDER_SCRIPT"],
+           !ov.isEmpty, FileManager.default.fileExists(atPath: ov) {
+            return ov
+        }
+        let exeDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+        let candidates = [
+            exeDir.appendingPathComponent("../Resources/ota/ota_local_build.py").standardizedFileURL.path,
+            exeDir.appendingPathComponent("ota_local_build.py").path,
+            "/Applications/OPDTouchControl.app/Contents/Resources/ota/ota_local_build.py",
+            "/Library/Application Support/org.unixnu.OPDUpdater/ota_local_build.py",
+            "/usr/local/share/opd-updater/ota_local_build.py",
+        ]
+        for c in candidates {
+            if FileManager.default.fileExists(atPath: c) { return c }
+        }
+        return nil
+    }
+
+    public static func checkBuilder(_ sb: OPDOtaSourceBuild) -> OPDLocalBuilderCheck {
+        guard let script = builderScriptPath() else {
+            return OPDLocalBuilderCheck(
+                ready: false,
+                detail: "未找到本机构建辅助脚本 ota_local_build.py",
+                remediation: "请先升级新版 OPDTouchControl.app（内置 ota_local_build.py）或设置 OPD_OTA_BUILDER_SCRIPT。"
+            )
+        }
+        do {
+            let out = try OPDProcessRunner.run(
+                "/usr/bin/python3",
+                [script, "check", "--workspace", workspaceURL.path, "--json"]
+            )
+            if let data = out.stdout.data(using: .utf8),
+               let parsed = try? JSONDecoder().decode(CheckResultJSON.self, from: data) {
+                return OPDLocalBuilderCheck(
+                    ready: parsed.ready,
+                    detail: parsed.detail ?? "",
+                    remediation: parsed.remediation ?? ""
+                )
+            }
+            return OPDLocalBuilderCheck(
+                ready: out.exitCode == 0,
+                detail: (out.stderr + " " + out.stdout).trimmingCharacters(in: .whitespacesAndNewlines),
+                remediation: "运行 `sudo opd-updater init-builder` 初始化本地构建工作区。"
+            )
+        } catch {
+            return OPDLocalBuilderCheck(
+                ready: false,
+                detail: error.localizedDescription,
+                remediation: "请确认本机已安装 python3 与 Xcode CLT。"
+            )
+        }
+    }
+
+    public static func initBuilder(
+        workspace: String? = nil,
+        repoDir: String? = nil,
+        fwDir: String? = nil,
+        skipClone: Bool = false,
+        skipKernelCache: Bool = false
+    ) throws -> String {
+        guard let script = builderScriptPath() else {
+            throw OPDUpdaterSysError.stateInvalid("ota_local_build.py not found")
+        }
+        var args = [script, "init", "--workspace", workspace ?? workspaceURL.path, "--json"]
+        if let repoDir, !repoDir.isEmpty { args += ["--repo-dir", repoDir] }
+        if let fwDir, !fwDir.isEmpty { args += ["--fw-dir", fwDir] }
+        if skipClone { args.append("--skip-clone") }
+        if skipKernelCache { args.append("--skip-kernelcache") }
+        let out = try OPDProcessRunner.run("/usr/bin/python3", args)
+        if out.exitCode != 0 {
+            throw OPDUpdaterSysError.commandFailed(
+                "ota_local_build.py init",
+                out.exitCode,
+                (out.stderr + " " + out.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        }
+        return out.stdout
+    }
+
+    public static func buildFromSourceTarball(
+        tarballURL: URL,
+        unixnuCommit: String,
+        outDir: URL,
+        onProgress: ((OPDProgressEvent) -> Void)?
+    ) throws -> (kernelArgs: String, components: [OPDOtaComponent], localURLs: [String: URL]) {
+        guard let script = builderScriptPath() else {
+            throw OPDUpdaterSysError.stateInvalid("ota_local_build.py not found for source_build OTA")
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        var args = [
+            script, "build",
+            "--source-tarball", tarballURL.path,
+            "--workspace", workspaceURL.path,
+            "--out-dir", outDir.path,
+            "--progress-ndjson",
+        ]
+        if !unixnuCommit.isEmpty {
+            args += ["--unixnu-commit", unixnuCommit]
+        }
+        proc.arguments = args
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        try proc.run()
+
+        let decoder = JSONDecoder()
+        var lineBuf = Data()
+        let fh = outPipe.fileHandleForReading
+        while true {
+            let chunk = try fh.read(upToCount: 4096) ?? Data()
+            if chunk.isEmpty { break }
+            lineBuf.append(chunk)
+            while let nl = lineBuf.firstIndex(of: UInt8(ascii: "\n")) {
+                let line = Data(lineBuf[..<nl])
+                lineBuf.removeSubrange(...nl)
+                if let ev = try? decoder.decode(OPDProgressEvent.self, from: line), ev.type == "progress" {
+                    onProgress?(ev)
+                }
+            }
+        }
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        if proc.terminationStatus != 0 {
+            let errStr = String(data: errData, encoding: .utf8) ?? ""
+            throw OPDUpdaterSysError.commandFailed("ota_local_build.py build", proc.terminationStatus, errStr.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+
+        let resPath = outDir.appendingPathComponent("local-build-result.json")
+        let resData = try Data(contentsOf: resPath)
+        let parsed = try JSONDecoder().decode(BuildResultJSON.self, from: resData)
+        guard parsed.ok, !parsed.components.isEmpty else {
+            throw OPDUpdaterSysError.invalidPackage("Local source build produced no kernel payload components")
+        }
+
+        var comps: [OPDOtaComponent] = []
+        var urls: [String: URL] = [:]
+        for c in parsed.components {
+            let assetKey = "local-built-\(c.id)"
+            comps.append(OPDOtaComponent(
+                id: c.id,
+                espRelpath: c.esp_relpath,
+                stableRelpath: c.stable_relpath,
+                assetName: assetKey,
+                size: c.size,
+                sha256: c.sha256,
+                required: c.required
+            ))
+            urls[assetKey] = URL(fileURLWithPath: c.local_path)
+        }
+        return (parsed.kernel_args, comps, urls)
+    }
+}
+
 public final class OPDUpdaterEngine {
     public static func computeInstalledEspHashes(espRoot: URL) -> [String: String] {
         let base = espRoot.appendingPathComponent("EFI/UniXNU")
@@ -847,7 +1035,8 @@ public final class OPDUpdaterEngine {
             manifest: manifest,
             buildInfo: st.buildInfo,
             efiVersion: st.efiVersion,
-            firmwareVerifier: verifyFirmware
+            firmwareVerifier: verifyFirmware,
+            builderVerifier: OPDLocalBuilderBridge.checkBuilder
         )
         let diff = OPDDiffPlanner.plan(
             manifest: manifest,
@@ -956,66 +1145,115 @@ public final class OPDUpdaterEngine {
             bytesDone &+= item.size
         }
 
-        // Write ONLY `next` slot on p17 unixnu_esp under timed RW lease
-        onProgress?(OPDProgressEvent(stage: "esp_write", message: "申请 p17 临时写租约并写入 next 槽位…", fraction: 0.65))
-        try OPDEspMountSession.withMountedESP(writable: true) { mnt in
-            let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
-            let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
-            let existingToml = try String(contentsOf: tomlURL, encoding: .utf8)
+        var effectiveComponents = manifest.components
+        var effectiveKernelArgs = manifest.kernelArgs
 
-            // Guardrail: never allow any manifest component to overwrite stable slot or IDENTITY.BIN / scratch-data.img
-            for comp in manifest.components {
-                let rel = comp.espRelpath
-                if rel.contains("..") || rel.hasPrefix("/") ||
-                    rel.localizedCaseInsensitiveContains("kernel-stable") ||
-                    rel.localizedCaseInsensitiveContains("IDENTITY.BIN") ||
-                    rel.localizedCaseInsensitiveContains("scratch-data.img") {
-                    throw OPDUpdaterSysError.invalidPackage("Forbidden ESP write target in manifest: \(rel)")
-                }
-                let targetURL = uniDir.appendingPathComponent(rel)
-                let stableURL = uniDir.appendingPathComponent(comp.stableRelpath)
-
-                // Check if target already matches SHA-256
-                if FileManager.default.fileExists(atPath: targetURL.path),
-                   let curSha = try? OPDOtaCrypto.sha256Hex(fileURL: targetURL),
-                   curSha.lowercased() == comp.sha256.lowercased() {
-                    continue
-                }
-                if let downloaded = fetchedAssets[comp.assetName] {
-                    try copyAtomicVerified(from: downloaded, to: targetURL, expectedSha: comp.sha256)
-                } else if FileManager.default.fileExists(atPath: stableURL.path),
-                          let stSha = try? OPDOtaCrypto.sha256Hex(fileURL: stableURL),
-                          stSha.lowercased() == comp.sha256.lowercased() {
-                    try copyAtomicVerified(from: stableURL, to: targetURL, expectedSha: comp.sha256)
-                } else {
-                    throw OPDUpdaterSysError.invalidPackage("Component \(comp.id) missing downloaded source and no matching local stable copy")
-                }
+        // Compliant self-hosted local build mode: compile locally from Ed25519-verified open-source tarball
+        if let sb = manifest.sourceBuild {
+            guard let srcTar = fetchedAssets[sb.sourceTarballAsset] else {
+                throw OPDUpdaterSysError.invalidPackage("Source tarball \(sb.sourceTarballAsset) not downloaded")
             }
-
-            // Patch ONLY macos-next args + default="macos-next" (preserve fallback="macos-stable" & max_failures=2)
-            let patchedToml = try OPDUnixnuToml.patchForStageNext(existingToml, nextArgs: manifest.kernelArgs)
-            let tomlTmp = uniDir.appendingPathComponent(".unixnu.toml.ota-tmp")
-            try patchedToml.write(to: tomlTmp, atomically: true, encoding: .utf8)
-            if FileManager.default.fileExists(atPath: tomlURL.path) {
-                try FileManager.default.removeItem(at: tomlURL)
+            onProgress?(OPDProgressEvent(stage: "local_build", message: "开始本机合规增量编译与本地 XnuPrelink…", fraction: 0.25))
+            let buildOutDir = dlDir.appendingPathComponent("local-build-out")
+            let built = try OPDLocalBuilderBridge.buildFromSourceTarball(
+                tarballURL: srcTar,
+                unixnuCommit: sb.unixnuCommit,
+                outDir: buildOutDir,
+                onProgress: onProgress
+            )
+            effectiveComponents.append(contentsOf: built.components)
+            for (k, v) in built.localURLs {
+                fetchedAssets[k] = v
             }
-            try FileManager.default.moveItem(at: tomlTmp, to: tomlURL)
+            if !built.kernelArgs.isEmpty {
+                effectiveKernelArgs = built.kernelArgs
+            } else if !sb.kernelArgs.isEmpty {
+                effectiveKernelArgs = sb.kernelArgs
+            }
+        }
 
-            // Re-verify all target components on ESP before unmount + fsck_msdos -n + lease relock
-            onProgress?(OPDProgressEvent(stage: "esp_verify", message: "复核 next 槽位 SHA-256 并回锁只读…", fraction: 0.85))
-            for comp in manifest.components {
-                let targetURL = uniDir.appendingPathComponent(comp.espRelpath)
-                let actual = try OPDOtaCrypto.sha256Hex(fileURL: targetURL)
-                guard actual.lowercased() == comp.sha256.lowercased() else {
-                    throw OPDUpdaterSysError.hashMismatch(comp.espRelpath, expected: comp.sha256, actual: actual)
+        let hasKernelPayload = effectiveComponents.contains(where: { $0.espRelpath.contains("kernel-next.macho") })
+
+        // Write ONLY `next` slot (and/or open-source EFI) on p17 unixnu_esp under timed RW lease
+        if !effectiveComponents.isEmpty {
+            onProgress?(OPDProgressEvent(stage: "esp_write", message: "申请 p17 临时写租约并写入更新组件…", fraction: 0.65))
+            try OPDEspMountSession.withMountedESP(writable: true) { mnt in
+                let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
+                let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
+                let existingToml = try String(contentsOf: tomlURL, encoding: .utf8)
+
+                // Guardrail: never allow any manifest component to overwrite stable slot or IDENTITY.BIN / scratch-data.img
+                for comp in effectiveComponents {
+                    let rel = comp.espRelpath
+                    if rel.contains("..") || rel.hasPrefix("/") ||
+                        rel.localizedCaseInsensitiveContains("kernel-stable") ||
+                        rel.localizedCaseInsensitiveContains("IDENTITY.BIN") ||
+                        rel.localizedCaseInsensitiveContains("scratch-data.img") {
+                        throw OPDUpdaterSysError.invalidPackage("Forbidden ESP write target in manifest: \(rel)")
+                    }
+                    let targetURL = uniDir.appendingPathComponent(rel)
+                    let stableURL = uniDir.appendingPathComponent(comp.stableRelpath)
+
+                    // Check if target already matches SHA-256
+                    if FileManager.default.fileExists(atPath: targetURL.path),
+                       let curSha = try? OPDOtaCrypto.sha256Hex(fileURL: targetURL),
+                       curSha.lowercased() == comp.sha256.lowercased() {
+                        continue
+                    }
+                    if let downloaded = fetchedAssets[comp.assetName] {
+                        try copyAtomicVerified(from: downloaded, to: targetURL, expectedSha: comp.sha256)
+                        if comp.id == "UniXNU.efi" {
+                            let bootFallback = mnt.appendingPathComponent("EFI/BOOT/BOOTAA64.EFI")
+                            if FileManager.default.fileExists(atPath: bootFallback.path) {
+                                try copyAtomicVerified(from: downloaded, to: bootFallback, expectedSha: comp.sha256)
+                            }
+                        }
+                    } else if FileManager.default.fileExists(atPath: stableURL.path),
+                              let stSha = try? OPDOtaCrypto.sha256Hex(fileURL: stableURL),
+                              stSha.lowercased() == comp.sha256.lowercased() {
+                        try copyAtomicVerified(from: stableURL, to: targetURL, expectedSha: comp.sha256)
+                    } else {
+                        throw OPDUpdaterSysError.invalidPackage("Component \(comp.id) missing source and no matching local stable copy")
+                    }
+                }
+
+                // Patch ONLY macos-next args + default="macos-next" when a kernel payload was staged
+                if hasKernelPayload {
+                    let patchedToml = try OPDUnixnuToml.patchForStageNext(existingToml, nextArgs: effectiveKernelArgs)
+                    let tomlTmp = uniDir.appendingPathComponent(".unixnu.toml.ota-tmp")
+                    try patchedToml.write(to: tomlTmp, atomically: true, encoding: .utf8)
+                    if FileManager.default.fileExists(atPath: tomlURL.path) {
+                        try FileManager.default.removeItem(at: tomlURL)
+                    }
+                    try FileManager.default.moveItem(at: tomlTmp, to: tomlURL)
+                }
+
+                // Re-verify all target components on ESP before unmount + fsck_msdos -n + lease relock
+                onProgress?(OPDProgressEvent(stage: "esp_verify", message: "复核 p17 SHA-256 并回锁只读…", fraction: 0.85))
+                for comp in effectiveComponents {
+                    let targetURL = uniDir.appendingPathComponent(comp.espRelpath)
+                    let actual = try OPDOtaCrypto.sha256Hex(fileURL: targetURL)
+                    guard actual.lowercased() == comp.sha256.lowercased() else {
+                        throw OPDUpdaterSysError.hashMismatch(comp.espRelpath, expected: comp.sha256, actual: actual)
+                    }
                 }
             }
         }
 
-        // Stage companions for deferred two-stage commit AFTER rebooting into the new kernel
-        onProgress?(OPDProgressEvent(stage: "stage_companions", message: "暂存随行套件，待重启进新内核后原子切换…", fraction: 0.92))
+        // Stage companions: deferred two-stage commit when a new kernel was staged,
+        // or immediate atomic install for pure oss_only companion/EFI updates!
         var state = OPDSystemProbe.loadState()
-        if !manifest.companions.isEmpty {
+        if !manifest.companions.isEmpty && !hasKernelPayload && manifest.otaMode == "oss_only" {
+            onProgress?(OPDProgressEvent(stage: "stage_companions", message: "原子更新开源随行套件…", fraction: 0.92))
+            let installed = try installCompanions(from: dlDir, companions: manifest.companions)
+            for (k, v) in installed {
+                state.installedCompanionSha256[k] = v
+            }
+            state.lastCommittedRelease = manifest.release
+            state.lastCommittedGitSha = manifest.gitSha
+            state.pendingCommit = nil
+        } else if !manifest.companions.isEmpty {
+            onProgress?(OPDProgressEvent(stage: "stage_companions", message: "暂存随行套件，待重启进新内核后原子切换…", fraction: 0.92))
             let pendingRoot = OPDSystemProbe.supportDirURL
                 .appendingPathComponent(OPDUpdaterConstants.pendingDirName)
                 .appendingPathComponent(manifest.release)
@@ -1048,7 +1286,10 @@ public final class OPDUpdaterEngine {
         state.lastRollback = nil
         try OPDSystemProbe.saveState(state)
 
-        onProgress?(OPDProgressEvent(stage: "done", message: "next 槽位准备就绪，重启后将自动试飞新版本。", fraction: 1.0))
+        let doneMsg = hasKernelPayload
+            ? "next 槽位准备就绪，重启后将自动试飞新版本。"
+            : "开源组件更新已完成。"
+        onProgress?(OPDProgressEvent(stage: "done", message: doneMsg, fraction: 1.0))
         return status()
     }
 
@@ -1331,7 +1572,7 @@ public final class OPDUpdaterDaemon {
         }
 
         let peer = verifyPeerAuthorized(fd)
-        let isMutating = ["stage-next", "promote-stable", "rollback", "commit-pending", "update-companions", "reboot"].contains(cmd)
+        let isMutating = ["stage-next", "promote-stable", "rollback", "commit-pending", "update-companions", "init-builder", "reboot"].contains(cmd)
         if isMutating && !peer.isRoot && !peer.isTrustedApp {
             let err = OPDCommandEnvelope<String>(ok: false, command: cmd, error: "unauthorized", detail: "Peer failed NCZGHKR266 OPDTouchControl code-signature verification")
             if let d = try? JSONEncoder().encode(err) { writeLine(fd, d) }
@@ -1373,6 +1614,11 @@ public final class OPDUpdaterDaemon {
                 _ = try OPDUpdaterEngine.commitPending()
                 let st = OPDUpdaterEngine.status(daemonReachable: true)
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: st)))
+            case "init-builder":
+                let ws = obj["workspace"] as? String
+                let fwDir = obj["fwDir"] as? String
+                let out = try OPDLocalBuilderBridge.initBuilder(workspace: ws, fwDir: fwDir)
+                writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: out)))
             case "reboot":
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: "rebooting")))
                 DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) {

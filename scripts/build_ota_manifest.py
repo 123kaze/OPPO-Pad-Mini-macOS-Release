@@ -1,11 +1,22 @@
 #!/usr/bin/env python3
-"""Build, split, sign (Ed25519), and optionally pack offline `.opdpkg` OTA releases
-for OPPO Pad Mini (OPD2515) GitHub Releases distribution.
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
+"""Build & Ed25519-sign compliant OTA releases for OPPO Pad Mini (OPD2515).
 
-Online distribution source is exclusively GitHub Releases (`manifest.json`,
-`manifest.json.sig`, and differential component assets). Private signing keys
-are NEVER committed to Git (default lookup: `OPD_OTA_SIGNING_KEY` or gitignored
-`../capture/.ota_keys/ota-release.ed25519.key`).
+Compliant public GitHub Releases modes (ZERO proprietary Apple/Qualcomm/GPLv2-linked binaries):
+  - `--mode oss-only` (default): distributes ONLY open-source UEFI loaders (UniXNU.efi,
+    DarwinBoot.efi) and original open-source companion apps, plus LICENSE/NOTICE/THIRD_PARTY_NOTICES.md.
+  - `--mode source-build`: distributes an audited 100% open-source source tarball
+    (`opd2515-<release>-src.tar.gz`) + open-source UEFI loaders + open-source companion apps
+    so tablets perform zero-PC local incremental compilation & XnuPrelink on-device into p17
+    `macos-next` with Boot Guard protection.
+
+Private local testing only (NEVER upload to public GitHub Releases):
+  - `--mode local-offline-bootimg`: extracts payloads from a locally built boot.img into a
+    local offline `.opdpkg` for host E2E tests or personal USB/AirDrop sideloading.
+
+Private signing keys are NEVER committed to Git (default lookup: `OPD_OTA_SIGNING_KEY` or
+gitignored `../capture/.ota_keys/ota-release.ed25519.key`).
 """
 from __future__ import annotations
 
@@ -109,6 +120,207 @@ def default_key_path(repo_root: Path) -> Path:
     if env:
         return Path(env)
     return repo_root.parent / "capture" / ".ota_keys" / "ota-release.ed25519.key"
+
+
+FORBIDDEN_SRC_PREFIXES = (
+    "inputs/",
+    "work/",
+    "out/",
+    "capture/",
+    ".git/",
+    "releases/opd2515-macos-27.3-boot.img",
+)
+FORBIDDEN_SRC_EXTS = {
+    ".macho",
+    ".mbn",
+    ".fw",
+    ".elf",
+    ".img",
+    ".dbr",
+    ".opdpkg",
+    ".ipsw",
+    ".dmg",
+    ".ko",
+}
+
+
+def pack_compliant_source_tarball(repo_root: Path, out_tar: Path) -> tuple[int, str]:
+    """Pack a clean 100% open-source tarball from git HEAD (excluding proprietary/large binary blobs)."""
+    # Use git ls-files so only tracked open-source files are packaged (excludes gitignored work/inputs/out)
+    files = subprocess.check_output(["git", "-C", str(repo_root), "ls-files", "-z"]).split(b"\x00")
+    rel_paths = [f.decode("utf-8") for f in files if f]
+    required_notices = {"LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"}
+    present = set(rel_paths)
+    missing = required_notices - present
+    if missing:
+        raise RuntimeError(f"Repository missing required compliance notice files: {sorted(missing)}")
+
+    with tarfile.open(out_tar, "w:gz") as tf:
+        for rel in sorted(rel_paths):
+            # Exclude releases/ binary tarballs & screenshots to keep source OTA tiny (~2 MiB)
+            if rel.startswith(("releases/", "assets/screenshots/")):
+                continue
+            if any(rel.startswith(p) for p in FORBIDDEN_SRC_PREFIXES):
+                raise RuntimeError(f"Forbidden path tracked in repository: {rel}")
+            if Path(rel).suffix.lower() in FORBIDDEN_SRC_EXTS:
+                raise RuntimeError(f"Forbidden binary extension tracked in repository: {rel}")
+            fp = repo_root / rel
+            if fp.is_file():
+                tf.add(fp, arcname=rel)
+    return out_tar.stat().st_size, sha256_file(out_tar)
+
+
+def extract_unixnu_commit_from_setup(repo_root: Path) -> str:
+    setup = repo_root / "scripts" / "setup_build.sh"
+    if not setup.is_file():
+        return ""
+    for line in setup.read_text(encoding="utf-8").splitlines():
+        if line.strip().startswith("UNIXNU_COMMIT="):
+            return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+
+def copy_compliance_notices(repo_root: Path, out_dir: Path) -> None:
+    for src_rel, dst_name in (
+        ("LICENSE", "LICENSE"),
+        ("NOTICE", "NOTICE"),
+        ("THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"),
+        ("releases/efi/LICENSE", "EFI-LICENSE.txt"),
+    ):
+        src = repo_root / src_rel
+        if src.is_file():
+            shutil.copy2(src, out_dir / dst_name)
+
+
+def build_compliant_ota_release(
+    *,
+    mode: str,
+    repo_root: Path,
+    out_dir: Path,
+    release: str,
+    channel: str,
+    git_sha: str,
+    abi_epoch: int,
+    breaking_level: str,
+    min_updater_version: str,
+    min_efi_version: str,
+    required_vroot_sha256: str,
+    required_firmware: list[dict[str, str]],
+    changelog_md: str,
+    unixnu_efi: Path | None,
+    darwinboot_efi: Path | None,
+    companions: list[tuple[str, str, str, Path]],
+    signing_key_path: Path,
+    kernel_args: str = "",
+    team_id: str = "NCZGHKR266",
+) -> tuple[Path, Path, str]:
+    assert mode in ("oss-only", "source-build")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    seed = load_ed25519_seed(signing_key_path)
+    copy_compliance_notices(repo_root, out_dir)
+
+    comp_entries: list[dict[str, object]] = []
+    if unixnu_efi is not None and unixnu_efi.is_file():
+        asset_name = f"opd2515-{release}-UniXNU.efi"
+        dst = out_dir / asset_name
+        shutil.copy2(unixnu_efi, dst)
+        comp_entries.append({
+            "id": "UniXNU.efi",
+            "esp_relpath": "UniXNU.efi",
+            "stable_relpath": "UniXNU.efi",
+            "asset_name": asset_name,
+            "size": dst.stat().st_size,
+            "sha256": sha256_file(dst),
+            "required": False,
+        })
+    if darwinboot_efi is not None and darwinboot_efi.is_file():
+        asset_name = f"opd2515-{release}-DarwinBoot.efi"
+        dst = out_dir / asset_name
+        shutil.copy2(darwinboot_efi, dst)
+        comp_entries.append({
+            "id": "DarwinBoot.efi",
+            "esp_relpath": "Drivers/DarwinBoot.efi",
+            "stable_relpath": "Drivers/DarwinBoot.efi",
+            "asset_name": asset_name,
+            "size": dst.stat().st_size,
+            "sha256": sha256_file(dst),
+            "required": False,
+        })
+
+    companion_entries: list[dict[str, object]] = []
+    for cid, bundle_id, install_path, src_arc in companions:
+        asset_name = f"{cid}-{release}.tar.gz"
+        dst = out_dir / asset_name
+        if src_arc.is_dir():
+            with tarfile.open(dst, "w:gz") as tf:
+                tf.add(src_arc, arcname=src_arc.name)
+        else:
+            shutil.copy2(src_arc, dst)
+        companion_entries.append({
+            "id": cid,
+            "bundle_id": bundle_id,
+            "install_path": install_path,
+            "asset_name": asset_name,
+            "size": dst.stat().st_size,
+            "sha256": sha256_file(dst),
+            "team_id": team_id,
+        })
+
+    source_build_obj = None
+    if mode == "source-build":
+        src_asset = f"opd2515-{release}-src.tar.gz"
+        src_tar = out_dir / src_asset
+        src_size, src_sha = pack_compliant_source_tarball(repo_root, src_tar)
+        full_commit = git_sha
+        try:
+            full_commit = subprocess.check_output(["git", "-C", str(repo_root), "rev-parse", "HEAD"], text=True).strip()
+        except Exception:
+            pass
+        source_build_obj = {
+            "repo_url": "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release.git",
+            "ref": release,
+            "commit": full_commit,
+            "source_tarball_asset": src_asset,
+            "source_tarball_sha256": src_sha,
+            "source_tarball_size": src_size,
+            "unixnu_fork_url": "https://github.com/GuangYiDing/UniXNU.git",
+            "unixnu_commit": extract_unixnu_commit_from_setup(repo_root),
+            "kernel_args": kernel_args,
+            "requires_local_firmware_pins": [
+                "board/opd2515/configs/gpu-firmware.pins",
+                "board/opd2515/configs/wifi-bdf.pins",
+            ],
+        }
+
+    manifest: dict[str, object] = {
+        "schema_version": 2,
+        "ota_mode": "source_build" if mode == "source-build" else "oss_only",
+        "release": release,
+        "channel": channel,
+        "published_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "git_sha": git_sha,
+        "abi_epoch": abi_epoch,
+        "breaking_level": breaking_level,
+        "min_updater_version": min_updater_version,
+        "min_efi_version": min_efi_version,
+        "required_root_vroot_sha256": required_vroot_sha256,
+        "required_firmware": required_firmware,
+        "kernel_args": kernel_args,
+        "changelog_md": changelog_md,
+        "components": comp_entries,
+        "companions": companion_entries,
+    }
+    if source_build_obj is not None:
+        manifest["source_build"] = source_build_obj
+
+    manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    manifest_path = out_dir / "manifest.json"
+    manifest_path.write_bytes(manifest_bytes)
+
+    sig64, pub32 = ed25519_sign_and_pubkey(manifest_bytes, seed)
+    sig_path = out_dir / "manifest.json.sig"
+    sig_path.write_text(base64.b64encode(sig64).decode("ascii") + "\n", encoding="utf-8")
+    return manifest_path, sig_path, pub32.hex()
 
 
 def build_ota_release(
@@ -248,9 +460,16 @@ def build_ota_release(
 
 def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
-    ap = argparse.ArgumentParser(description="Build & Ed25519-sign OPD2515 GitHub Releases OTA manifest and components.")
-    ap.add_argument("--boot-img", type=Path, required=True, help="Input opd2515 boot.img (or .img.zst)")
-    ap.add_argument("--release", required=True, help="Release version tag (e.g. v0.3.3)")
+    ap = argparse.ArgumentParser(description="Build & Ed25519-sign OPD2515 compliant OTA manifest and assets.")
+    ap.add_argument(
+        "--mode",
+        choices=("oss-only", "source-build", "local-offline-bootimg"),
+        default=None,
+        help="oss-only (open-source EFI + companions), source-build (zero-PC on-device kernel build OTA), "
+             "or local-offline-bootimg (private local offline .opdpkg testing only; never publish).",
+    )
+    ap.add_argument("--boot-img", type=Path, default=None, help="Input local boot.img (required ONLY for --mode local-offline-bootimg)")
+    ap.add_argument("--release", required=True, help="Release version tag (e.g. v0.4.1)")
     ap.add_argument("--channel", choices=("stable", "prerelease"), default="stable")
     ap.add_argument("--git-sha", default="", help="Short git SHA (defaults to HEAD)")
     ap.add_argument("--abi-epoch", type=int, default=1)
@@ -260,12 +479,18 @@ def main() -> int:
     ap.add_argument("--required-vroot-sha256", default="")
     ap.add_argument("--required-firmware", action="append", default=[], help="Spec: path:sha256:label")
     ap.add_argument("--changelog", type=Path, default=None, help="Markdown changelog file")
-    ap.add_argument("--darwinboot-efi", type=Path, default=None, help="Optional explicit DarwinBoot.efi override")
+    ap.add_argument("--unixnu-efi", type=Path, default=None, help="Optional open-source UniXNU.efi binary")
+    ap.add_argument("--darwinboot-efi", type=Path, default=None, help="Optional open-source DarwinBoot.efi binary")
+    ap.add_argument("--kernel-args", default="", help="Optional kernel boot args for source-build mode")
     ap.add_argument("--companion", action="append", default=[], help="Spec: id:bundle_id:install_path:tar_gz_or_app_dir")
     ap.add_argument("--key", type=Path, default=None, help="Offline Ed25519 private key path (never committed)")
-    ap.add_argument("--out", type=Path, required=True, help="Output directory for GitHub Releases assets")
-    ap.add_argument("--pack-opdpkg", action="store_true", help="Also emit offline opd2515-<release>.opdpkg archive")
+    ap.add_argument("--out", type=Path, required=True, help="Output directory for OTA assets")
+    ap.add_argument("--pack-opdpkg", action="store_true", help="Emit private local offline opd2515-<release>.opdpkg archive (local-offline-bootimg only)")
     args = ap.parse_args()
+
+    mode = args.mode
+    if mode is None:
+        mode = "local-offline-bootimg" if args.boot_img is not None else "oss-only"
 
     git_sha = args.git_sha
     if not git_sha:
@@ -279,25 +504,53 @@ def main() -> int:
     comp_specs = [parse_companion_spec(s) for s in args.companion]
     key_path = args.key or default_key_path(repo_root)
 
-    m_path, s_path, pub_hex = build_ota_release(
-        boot_img=args.boot_img,
-        out_dir=args.out,
-        release=args.release,
-        channel=args.channel,
-        git_sha=git_sha,
-        abi_epoch=args.abi_epoch,
-        breaking_level=args.breaking_level,
-        min_updater_version=args.min_updater_version,
-        min_efi_version=args.min_efi_version,
-        required_vroot_sha256=args.required_vroot_sha256,
-        required_firmware=fw_reqs,
-        changelog_md=changelog_md,
-        darwinboot_efi=args.darwinboot_efi,
-        companions=comp_specs,
-        signing_key_path=key_path,
-        pack_opdpkg=args.pack_opdpkg,
-    )
-    print(f"OK: Signed OTA manifest -> {m_path}")
+    if mode in ("oss-only", "source-build"):
+        if args.boot_img is not None:
+            ap.error(f"--boot-img is forbidden in compliant public mode --mode {mode} (never distribute prebuilt kernel/boot images)")
+        if args.pack_opdpkg:
+            ap.error(f"--pack-opdpkg is not used in --mode {mode}")
+        m_path, s_path, pub_hex = build_compliant_ota_release(
+            mode=mode,
+            repo_root=repo_root,
+            out_dir=args.out,
+            release=args.release,
+            channel=args.channel,
+            git_sha=git_sha,
+            abi_epoch=args.abi_epoch,
+            breaking_level=args.breaking_level,
+            min_updater_version=args.min_updater_version,
+            min_efi_version=args.min_efi_version,
+            required_vroot_sha256=args.required_vroot_sha256,
+            required_firmware=fw_reqs,
+            changelog_md=changelog_md,
+            unixnu_efi=args.unixnu_efi,
+            darwinboot_efi=args.darwinboot_efi,
+            companions=comp_specs,
+            signing_key_path=key_path,
+            kernel_args=args.kernel_args,
+        )
+    else:
+        if args.boot_img is None:
+            ap.error("--mode local-offline-bootimg requires --boot-img")
+        m_path, s_path, pub_hex = build_ota_release(
+            boot_img=args.boot_img,
+            out_dir=args.out,
+            release=args.release,
+            channel=args.channel,
+            git_sha=git_sha,
+            abi_epoch=args.abi_epoch,
+            breaking_level=args.breaking_level,
+            min_updater_version=args.min_updater_version,
+            min_efi_version=args.min_efi_version,
+            required_vroot_sha256=args.required_vroot_sha256,
+            required_firmware=fw_reqs,
+            changelog_md=changelog_md,
+            darwinboot_efi=args.darwinboot_efi,
+            companions=comp_specs,
+            signing_key_path=key_path,
+            pack_opdpkg=args.pack_opdpkg,
+        )
+    print(f"OK: Signed OTA manifest ({mode}) -> {m_path}")
     print(f"    Signature          -> {s_path}")
     print(f"    Ed25519 Public Key -> {pub_hex}")
     return 0

@@ -1,0 +1,13 @@
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index 3d96b9ac..e7f8a102 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -6181,7 +6181,7 @@ cs_validate_hash(
+  * the original bytes match, so a different file or build is left alone.
+  */
+ #include <pexpert/device_tree.h>
+-#define CS_TEXT_FIXUP_MAX 32
++#define CS_TEXT_FIXUP_MAX 64
+ #define CS_TEXT_FIXUP_BYTES 16
+ struct cs_text_fixup {
+ 	char            name[64];

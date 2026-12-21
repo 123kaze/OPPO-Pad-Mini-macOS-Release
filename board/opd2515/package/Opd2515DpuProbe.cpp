@@ -87,17 +87,20 @@ constexpr uint32_t kTcr2_40Bit   = 2u | (7u << 15);
 constexpr uint32_t kMair0        = 0x44u | (0xffu << 8) | (0x04u << 16) | (0xf4u << 24);
 constexpr uint32_t kDispAsid     = 0x2du;
 
-constexpr uint32_t kSlotBase     = 0x80000000u;
-constexpr uint32_t kSlotBytes    = 32u << 20; // 32 MiB per slot
-constexpr uint32_t kSlots        = 4u;
-constexpr uint32_t kSlotL3Count  = kSlots * (kSlotBytes >> 21); // 64 L3 tables (0x80000000..0x87ffffff)
-constexpr uint32_t kDpoIova      = kSlotBase + kSlots * kSlotBytes; // 0x88000000 (2 x 32 MiB halves)
-constexpr uint32_t kDpoHalfBytes = 32u << 20;
-constexpr uint32_t kDpoL3Count   = (2u * kDpoHalfBytes) >> 21; // 32 L3 tables (0x88000000..0x8bffffff)
-constexpr uint32_t kDpoPagesMax  = kDpoHalfBytes / 4096u;      // 8192 x 4 KiB pages per half
-constexpr uint32_t kDpoMaxWidth  = 2560u;                      // SM8845P single LM width (live.dts 0xa00)
-constexpr uint32_t kSplashL3Count = 22u; // 0xfc800000..0xff3fffff = 22 x 2 MiB
-constexpr uint32_t kTotalTables  = 3u + kSlotL3Count + kDpoL3Count + kSplashL3Count; // 121 x 4 KiB pages
+constexpr uint32_t kSlotBase       = 0x80000000u;
+constexpr uint32_t kSlotBytes      = 32u << 20; // 32 MiB per slot
+constexpr uint32_t kSlots          = 4u;
+constexpr uint32_t kSlotL3Count    = kSlots * (kSlotBytes >> 21); // 64 L3 tables (0x80000000..0x87ffffff)
+constexpr uint32_t kDpoDirBase     = kSlotBase + kSlots * kSlotBytes; // 0x88000000 (4 x 32 MiB dpout direct slots)
+constexpr uint32_t kDpoDirSlots    = 4u;
+constexpr uint32_t kDpoDirL3Count  = kDpoDirSlots * (kSlotBytes >> 21); // 64 L3 tables (0x88000000..0x8fffffff)
+constexpr uint32_t kDpoIova        = kDpoDirBase + kDpoDirSlots * kSlotBytes; // 0x90000000 (2 x 32 MiB static/boot/colorbar halves)
+constexpr uint32_t kDpoHalfBytes   = 32u << 20;
+constexpr uint32_t kDpoL3Count     = (2u * kDpoHalfBytes) >> 21; // 32 L3 tables (0x90000000..0x93ffffff)
+constexpr uint32_t kDpoPagesMax    = kDpoHalfBytes / 4096u;      // 8192 x 4 KiB pages per slot/half
+constexpr uint32_t kDpoMaxWidth    = 2560u;                      // SM8845P single LM width (live.dts 0xa00)
+constexpr uint32_t kSplashL3Count  = 22u; // 0xfc800000..0xff3fffff = 22 x 2 MiB
+constexpr uint32_t kTotalTables    = 3u + kSlotL3Count + kDpoDirL3Count + kDpoL3Count + kSplashL3Count; // 185 x 4 KiB pages
 
 // DPU 13.0 DP-out block offsets (verified against capture/live.dts)
 constexpr uint32_t kDpoTopStatus = 0x001014u;
@@ -261,6 +264,7 @@ static volatile uint32_t gUlpsExitCnt  = 0u;
 static volatile uint32_t gSavedAutoref = 0x80000001u;
 static volatile uint32_t gSavedPhyClkLn = 0u;
 static IOLock *gDsiLock = nullptr;
+static IOLock *gCb3Lock = nullptr;
 static bool gPanelAsleep = false; // guarded by gDsiLock
 static opd2515_disp::DsiCmdBatch gFpsBatch;
 
@@ -1097,7 +1101,8 @@ bool opd2515_dpu_direct_start(void) {
         return false;
     }
 
-    // 3. Allocate 89 contiguous 4 KiB page-table pages below 40-bit PA
+    // 3. Allocate kTotalTables (185) contiguous 4 KiB page-table pages below 40-bit PA
+    if (!gCb3Lock) gCb3Lock = IOLockAlloc();
     gDir.ptBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task,
         static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
@@ -1122,15 +1127,21 @@ bool opd2515_dpu_direct_start(void) {
     for (uint32_t k = 0; k < kSlotL3Count; ++k) {
         ptPage(1)[((kSlotBase >> 21) & 0x1ffu) + k] = (gDir.tablesPa + static_cast<uint64_t>(3u + k) * 4096u) | 3ULL;
     }
-    for (uint32_t k = 0; k < kDpoL3Count; ++k) {
-        ptPage(1)[((kDpoIova >> 21) & 0x1ffu) + k] = (gDir.tablesPa + static_cast<uint64_t>(3u + kSlotL3Count + k) * 4096u) | 3ULL;
+    for (uint32_t k = 0; k < kDpoDirL3Count; ++k) {
+        ptPage(1)[((kDpoDirBase >> 21) & 0x1ffu) + k] =
+            (gDir.tablesPa + static_cast<uint64_t>(3u + kSlotL3Count + k) * 4096u) | 3ULL;
     }
+    for (uint32_t k = 0; k < kDpoL3Count; ++k) {
+        ptPage(1)[((kDpoIova >> 21) & 0x1ffu) + k] =
+            (gDir.tablesPa + static_cast<uint64_t>(3u + kSlotL3Count + kDpoDirL3Count + k) * 4096u) | 3ULL;
+    }
+    const uint32_t splashL3First = 3u + kSlotL3Count + kDpoDirL3Count + kDpoL3Count;
     const uint32_t splashL2Base = (static_cast<uint32_t>(kSplashPhys) >> 21) & 0x1ffu;
     for (uint32_t k = 0; k < kSplashL3Count; ++k) {
-        ptPage(2)[splashL2Base + k] = (gDir.tablesPa + static_cast<uint64_t>(3u + kSlotL3Count + kDpoL3Count + k) * 4096u) | 3ULL;
+        ptPage(2)[splashL2Base + k] = (gDir.tablesPa + static_cast<uint64_t>(splashL3First + k) * 4096u) | 3ULL;
     }
     // Identity-map entire 43 MiB cont_splash_region (0xfc800000..0xff2fffff, incl. GOP FB & DSI pkt 0xff2ff000)
-    uint64_t *splashL3 = ptPage(3u + kSlotL3Count + kDpoL3Count);
+    uint64_t *splashL3 = ptPage(splashL3First);
     const uint32_t splashFirst = (static_cast<uint32_t>(kSplashPhys) >> 12) & 0x1ffu;
     for (uint64_t off = 0; off < kSplashSize; off += 4096ULL) {
         splashL3[splashFirst + (off >> 12)] = pteLeafRo(kSplashPhys + off);
@@ -1187,6 +1198,7 @@ uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count
     if (!gDir.live || slot >= kSlots || count == 0u || count > (kSlotBytes / 4096u)) {
         return 0u;
     }
+    if (gCb3Lock) IOLockLock(gCb3Lock);
     uint64_t *l3 = ptPage(3u + slot * (kSlotBytes >> 21));
     const uint32_t nEntries = kSlotBytes / 4096u;
     for (uint32_t i = 0; i < nEntries; ++i) {
@@ -1194,6 +1206,7 @@ uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count
     }
     cleanDcacheRange(l3, static_cast<size_t>(nEntries) * sizeof(uint64_t));
     cbTlbAll();
+    if (gCb3Lock) IOLockUnlock(gCb3Lock);
     return kSlotBase + slot * kSlotBytes;
 }
 
@@ -1301,6 +1314,7 @@ uint32_t opd2515_dpu_get_fps(void) {
 
 void opd2515_dpu_probe_init(void) {
     if (!gDsiLock) gDsiLock = IOLockAlloc();
+    if (!gCb3Lock) gCb3Lock = IOLockAlloc();
     unsigned bootHz = 120u;
     if (PE_parse_boot_argn("vsync", &bootHz, sizeof(bootHz)) && opd2515_disp::findModeByHz(bootHz)) {
         __atomic_store_n(&gFpsCur, bootHz, __ATOMIC_RELEASE);
@@ -1322,6 +1336,7 @@ namespace {
 struct DpoState {
     bool                 inited;
     IOLock              *lock;
+    IOLock              *flipLock;   // leaf lock: ONLY opd2515_dpout_flip & hwOn=0 transition (strict DAG)
     volatile uint32_t    wantMode;   // 0=off, 1=macOS desktop, 2=RAM 8-bar test pattern
     volatile uint32_t    hwOn;
     volatile uint32_t    killed;
@@ -1332,6 +1347,11 @@ struct DpoState {
     uint32_t             failedWant;
     uint32_t             underCnt;
     uint32_t             lastFrame;
+    uint32_t             directFlips;
+    uint32_t             directFaults;
+    uint32_t             lastIova;
+    uint32_t             lastStride;
+    uint32_t             lastDstX, lastDstY, lastDstW, lastDstH;
     uint32_t             jn;
     uint32_t             jo[kDpoJournalCap];
     uint32_t             jv[kDpoJournalCap];
@@ -1350,12 +1370,14 @@ static DpoState gDpo = {};
 __attribute__((noinline))
 uint32_t dpoMapHalf(uint32_t half, const uint64_t *pages, uint32_t count) {
     if (!gDir.live || half > 1u || count > kDpoPagesMax) return 0u;
-    uint64_t *l3 = ptPage(3u + kSlotL3Count) + static_cast<size_t>(half) * kDpoPagesMax;
+    if (gCb3Lock) IOLockLock(gCb3Lock);
+    uint64_t *l3 = ptPage(3u + kSlotL3Count + kDpoDirL3Count) + static_cast<size_t>(half) * kDpoPagesMax;
     for (uint32_t i = 0u; i < kDpoPagesMax; ++i) {
         l3[i] = (pages && i < count) ? pteLeafRo(pages[i]) : 0ULL;
     }
     cleanDcacheRange(l3, static_cast<size_t>(kDpoPagesMax) * sizeof(uint64_t));
     cbTlbAll();
+    if (gCb3Lock) IOLockUnlock(gCb3Lock);
     return kDpoIova + half * kDpoHalfBytes;
 }
 
@@ -1587,9 +1609,20 @@ bool dpoFlipHalfLocked(uint32_t half, uint32_t pageCount) {
     if (!gDir.live || !gDir.mdss || !gDpo.pages) return false;
     const uint32_t iova = dpoMapHalf(half, gDpo.pages, pageCount);
     if (iova == 0u) return false;
+    const Opd2515DpMode &m = gDpo.curLink.modes[gDpo.curLink.chosen];
+    const uint32_t w = m.hdisplay, h = m.vdisplay;
+    const uint32_t size = (h << 16) | w;
+    const uint32_t r0 = kDpoDma0Off + 0x1000u;
     const uint32_t dmaBit = 1u << 11;
-    dpoJournalWrite(kDpoDma0Off + 0x104cu, iova);
+    if (gDpo.flipLock) IOLockLock(gDpo.flipLock);
+    mmioWr32(gDir.mdss, r0 + 0x14u, size);
+    mmioWr32(gDir.mdss, r0 + 0x18u, 0u);
+    mmioWr32(gDir.mdss, r0 + 0x1cu, size);
+    mmioWr32(gDir.mdss, r0 + 0x20u, 0u);
+    mmioWr32(gDir.mdss, r0 + 0x4cu, iova);
+    mmioWr32(gDir.mdss, r0 + 0x5cu, w * 4u);
     mmioWr32(gDir.mdss, kDpoCtl1Off + 0x018u, dmaBit);
+    if (gDpo.flipLock) IOLockUnlock(gDpo.flipLock);
     uint32_t ms = 0u;
     for (; ms < 100u && (mmioRd32(gDir.mdss, kDpoCtl1Off + 0x018u) & dmaBit); ++ms) {
         IOSleep(1);
@@ -1603,7 +1636,9 @@ bool dpoFlipHalfLocked(uint32_t half, uint32_t pageCount) {
 __attribute__((noinline))
 void dpoOffLocked(bool quiet) {
     if (__atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) == 0u) return;
+    if (!quiet && gDpo.flipLock) IOLockLock(gDpo.flipLock);
     __atomic_store_n(&gDpo.hwOn, 0u, __ATOMIC_RELEASE);
+    if (!quiet && gDpo.flipLock) IOLockUnlock(gDpo.flipLock);
     if (!gDir.mdss) return;
     if (!quiet) opd2515_dp_stream(false);
     const uint32_t f0 = mmioRd32(gDir.mdss, kDpoIntf0Off + 0xacu);
@@ -1613,6 +1648,9 @@ void dpoOffLocked(bool quiet) {
     }
     dpoUndoJournal(quiet);
     if (gDir.live) {
+        for (uint32_t s = 0u; s < kDpoDirSlots; ++s) {
+            (void)opd2515_dpout_map_slot(s, nullptr, 0u);
+        }
         (void)dpoMapHalf(0u, nullptr, 0u);
         (void)dpoMapHalf(1u, nullptr, 0u);
     }
@@ -1727,10 +1765,13 @@ void dpoPrintStatus(void) {
     const uint32_t ln = (hw && gDir.mdss) ? mmioRd32(gDir.mdss, kDpoIntf0Off + 0xb0u) : 0u;
     const uint32_t fl = (hw && gDir.mdss) ? mmioRd32(gDir.mdss, kDpoCtl1Off + 0x018u) : 0u;
     const uint32_t fsr = (gDir.smmu && gDir.cbOff) ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
-    sm8845_usbcon_printf("\r\n[dpout] want=%u hw=%u plugged=%u half=%u seq=%u fr=%u ln=%u ctl1_fl=0x%08x under=%u cb3_fsr=0x%08x reg=%u\r\n",
-                         __atomic_load_n(&gDpo.wantMode, __ATOMIC_ACQUIRE), hw, gDpo.plugged ? 1u : 0u,
-                         gDpo.activeHalf, gDpo.seq, fr, ln, fl, gDpo.underCnt, fsr,
-                         gDpo.dispPrep ? 1u : 0u);
+    sm8845_usbcon_printf(
+        "\r\n[dpout] want=%u hw=%u plugged=%u half=%u seq=%u fr=%u ln=%u ctl1_fl=0x%08x under=%u cb3_fsr=0x%08x reg=%u\r\n"
+        "[dpout] direct: flips=%u faults=%u lastIova=0x%08x stride=%u dst=%ux%u@(%u,%u)\r\n",
+        __atomic_load_n(&gDpo.wantMode, __ATOMIC_ACQUIRE), hw, gDpo.plugged ? 1u : 0u,
+        gDpo.activeHalf, gDpo.seq, fr, ln, fl, gDpo.underCnt, fsr, gDpo.dispPrep ? 1u : 0u,
+        gDpo.directFlips, gDpo.directFaults, gDpo.lastIova, gDpo.lastStride,
+        gDpo.lastDstW, gDpo.lastDstH, gDpo.lastDstX, gDpo.lastDstY);
 }
 
 uint32_t opd2515_dpout_max_width(void) {
@@ -1740,13 +1781,80 @@ uint32_t opd2515_dpout_max_width(void) {
 void opd2515_dpout_start(void) {
     if (gDpo.inited) return;
     gDpo.lock = IOLockAlloc();
+    gDpo.flipLock = IOLockAlloc();
     gDpo.pages = static_cast<uint64_t *>(IOMallocData(static_cast<size_t>(kDpoPagesMax) * sizeof(uint64_t)));
-    if (!gDpo.lock || !gDpo.pages) return;
+    if (!gDpo.lock || !gDpo.flipLock || !gDpo.pages) return;
     gDpo.inited = true;
     thread_t th = nullptr;
     if (kernel_thread_start(dpoWatchThread, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);
     }
+}
+
+uint32_t opd2515_dpout_map_slot(unsigned slot, const uint64_t *pages, unsigned count) {
+    if (!gDir.live || slot >= kDpoDirSlots || count > kDpoPagesMax) {
+        return 0u;
+    }
+    if (gCb3Lock) IOLockLock(gCb3Lock);
+    uint64_t *l3 = ptPage(3u + kSlotL3Count + slot * (kSlotBytes >> 21));
+    for (uint32_t i = 0u; i < kDpoPagesMax; ++i) {
+        l3[i] = (pages && i < count) ? pteLeafRo(pages[i]) : 0ULL;
+    }
+    cleanDcacheRange(l3, static_cast<size_t>(kDpoPagesMax) * sizeof(uint64_t));
+    cbTlbAll();
+    if (gCb3Lock) IOLockUnlock(gCb3Lock);
+    return (pages && count > 0u) ? (kDpoDirBase + slot * kSlotBytes) : 0u;
+}
+
+bool opd2515_dpout_flip(uint32_t iova, uint32_t stride,
+                        uint32_t srcX, uint32_t srcY, uint32_t srcW, uint32_t srcH,
+                        uint32_t dstX, uint32_t dstY, uint32_t dstW, uint32_t dstH) {
+    if (!gDpo.inited || !gDir.live || !gDir.mdss) return false;
+    if (stride == 0u || stride > 0xffffu || srcW == 0u || srcH == 0u || dstW == 0u || dstH == 0u) return false;
+    if (gDpo.flipLock) IOLockLock(gDpo.flipLock);
+    if (__atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) == 0u) {
+        if (gDpo.flipLock) IOLockUnlock(gDpo.flipLock);
+        return false;
+    }
+    const uint32_t fsr = (gDir.smmu && gDir.cbOff) ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
+    if (fsr & kFsrFault) {
+        gDpo.directFaults++;
+        const uint32_t farHi = mmioRd32(gDir.smmu, gDir.cbOff + 0x64u);
+        const uint32_t farLo = mmioRd32(gDir.smmu, gDir.cbOff + 0x60u);
+        if (gDpo.flipLock) IOLockUnlock(gDpo.flipLock);
+        sm8845_usbcon_printf("[dpout] DIRECT FAULT on flip #%u: CB%u FSR=0x%08x FAR=0x%08x%08x\r\n",
+                             gDpo.directFlips, gDir.bank, fsr, farHi, farLo);
+        return false;
+    }
+    const uint32_t r0 = kDpoDma0Off + 0x1000u;
+    mmioWr32(gDir.mdss, r0 + 0x14u, (srcH << 16) | (srcW & 0xffffu));
+    mmioWr32(gDir.mdss, r0 + 0x18u, (srcY << 16) | (srcX & 0xffffu));
+    mmioWr32(gDir.mdss, r0 + 0x1cu, (dstH << 16) | (dstW & 0xffffu));
+    mmioWr32(gDir.mdss, r0 + 0x20u, (dstY << 16) | (dstX & 0xffffu));
+    mmioWr32(gDir.mdss, r0 + 0x4cu, iova);
+    mmioWr32(gDir.mdss, r0 + 0x5cu, stride & 0xffffu);
+    mmioWr32(gDir.mdss, kDpoCtl1Off + 0x018u, 1u << 11); // DMA_0 flush
+    gDpo.directFlips++;
+    gDpo.lastIova   = iova;
+    gDpo.lastStride = stride;
+    gDpo.lastDstX   = dstX;
+    gDpo.lastDstY   = dstY;
+    gDpo.lastDstW   = dstW;
+    gDpo.lastDstH   = dstH;
+    if (gDpo.flipLock) IOLockUnlock(gDpo.flipLock);
+    return true;
+}
+
+bool opd2515_dpout_flushed(void) {
+    if (!gDpo.inited || !gDir.live || !gDir.mdss ||
+        __atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) == 0u) {
+        return true;
+    }
+    return (mmioRd32(gDir.mdss, kDpoCtl1Off + 0x018u) & (1u << 11)) == 0u;
+}
+
+uint32_t opd2515_dpout_boot_iova(void) {
+    return kDpoIova + kDpoHalfBytes;
 }
 
 int opd2515_dpout_register(void *ctx, opd2515_dpo_prep_t prep, opd2515_dpo_plug_t plug) {

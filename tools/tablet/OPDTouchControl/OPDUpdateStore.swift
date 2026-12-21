@@ -237,9 +237,10 @@ final class OPDUpdateStore: ObservableObject {
             req["release"] = res.releaseTag
         }
         let targetRel = res.manifest.release
+        let isOssOnlyNoKernel = (res.manifest.otaMode == "oss_only" && res.manifest.sourceBuild == nil && !res.manifest.components.contains(where: { $0.espRelpath.contains("kernel-next.macho") }))
 
         Task.detached(priority: .userInitiated) {
-            let data = OPDUpdaterDaemonClient.sendStreaming(req, timeoutSec: 600) { ev in
+            let data = OPDUpdaterDaemonClient.sendStreaming(req, timeoutSec: 1200) { ev in
                 Task { @MainActor in
                     self.phase = .staging(
                         stage: ev.stage,
@@ -260,8 +261,13 @@ final class OPDUpdateStore: ObservableObject {
                env.ok, let st = env.data {
                 await MainActor.run {
                     self.status = st
-                    self.phase = .stagedReadyToReboot(release: targetRel)
-                    self.infoMessage = "已安全写入 next 槽位并通过 SHA-256 与 fsck_msdos 校验，p17 已自动回锁只读。"
+                    if isOssOnlyNoKernel {
+                        self.phase = .upToDate
+                        self.infoMessage = "开源组件（EFI / 随行套件）已完成 SHA-256 校验与安全更新。"
+                    } else {
+                        self.phase = .stagedReadyToReboot(release: targetRel)
+                        self.infoMessage = "已安全写入 next 槽位并通过 SHA-256 与 fsck_msdos 校验，p17 已自动回锁只读。"
+                    }
                 }
             } else if let errEnv = try? JSONDecoder().decode(OPDCommandEnvelope<String>.self, from: data) {
                 await MainActor.run {

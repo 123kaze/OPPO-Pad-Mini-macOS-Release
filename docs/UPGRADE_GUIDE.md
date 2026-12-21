@@ -4,7 +4,10 @@
 > 本次 `v0.4.0` 的 `kernel.macho.vroot`（`51a95d311f3d`）与 `scratch-data.img`（`adc71c25f5f3`）与所有旧版（`v0.1.0`–`v0.3.2`）**逐字节一致**；`DarwinBoot.efi`（`5f0c2ef9…`）也与 `v0.3.0`–`v0.3.2` 完全一致。你**不需要**重建 `16.395 GiB` macOS 根盘，**不需要**清空 `SHNGDATA` 个人数据卷（无论 512 GB 的 `306 GiB` 还是 **256 GB 的 `96/128 GiB` 自定义种子**），也**不需要**重提外置固件或改写 `BOOTENTRIES` / GPT / `sde88`。  
 > **本次 `v0.4.0` 重点变化（必须同步更新全部 5 个内核组件！）**：`v0.4.0` 同时更新了 `kernel.macho`、`kernel.macho.adt`（117 px 原生圆角与菜单栏 fixups）、**`kernel.macho.gpuaddon`**（`AdrenoMetal` `IOSurfaceGetSeed` 防闪烁 + 照片 `BGR10_XR` 回退）与 **`kernel.macho.trustcache`**（含 `OPDCamera` 双摄静态信任模块与新版 `NativeAdrenoMetal` 签名）。升级 `p17 unixnu_esp` 时**务必同步替换全部 5 个 `kernel-*.macho*` 文件**（切勿只替换 `kernel.macho`！）。  
 > **双槽位 Boot Guard & FDT-less 兜底（推荐同步更新 `UniXNU.efi`）**：`v0.4.0` 更新了 `releases/efi/UniXNU.efi`（`115,712 B`，SHA-256 `45c277c7…`），在无 FDT 的 BDS 引导路径下也可正常驱动 PMK8550 `sdam@7100@0xb8` 双槽位自动回退。不更新旧版 `UniXNU.efi` 仍可正常启动，但推荐按步骤 B.3–B.4 一并更新。  
-> **原生双槽离线升级入口（`v0.4.0` 起开启）**：升至 `v0.4.0` 并更新新版 `OPDTouchControl.app` 后，后续在本地编译出新的 `boot.img`（或 `.img.zst`）时，可直接拷贝/AirDrop 到平板并拖入 **「OPPO Pad 控制中心 → 系统更新」**（或使用终端 `opd-updater`）完成 `p17` 双槽试飞与 `BootGuard` 自动回退保护，无需再切回 Android 挂载分区！（为遵守开源与版权合规要求，GitHub Releases 不再分发预编译内核镜像与在线内核 `.opdpkg`，内核镜像由用户按 [docs/BUILD_FROM_SOURCE.md](BUILD_FROM_SOURCE.md) 在本地构建。）
+> **合规免电脑双槽 OTA（`opd-updater v2.0`）**：升级并安装新版 `OPDTouchControl.app`（内置 `opd-updater v2.0` 与 `ota_local_build.py`）后，支持 **3 种 100% 开源合规的双槽升级模式**（均由 Ed25519 签名、`p17` 写租约与 `BootGuard` 自动回退保护，GitHub Releases 绝不分发 Apple/高通闭源二进制或 GPLv2 链接内核）：
+> 1. **开源组件极速在线 OTA（`oss_only`）**：3 秒在线更新纯开源 `UniXNU.efi`、`DarwinBoot.efi` 与 `OPDTouchControl` / `OPDCamera` / `OPDPenBridge` / `OPDUnlock` 等随行套件（无需编译器、不触碰内核）；
+> 2. **免外接电脑 · 平板本机增量编译双槽 OTA（`source_build`）**：在平板终端执行一次 `sudo opd-updater init-builder`（克隆 `UniXNU`、从 Apple 官方 CDN HTTP Range 直拉并校验 26C5035r `KernelCache`、导入你本机提取的固件），之后直接在 **「OPPO Pad 控制中心 → 系统更新」** 点一键更新——平板自动下载几 MB 的已验签纯开源源码包，用 8 核 Oryon 在本机增量编译并执行纯 Python `XnuPrelink`，自动写入 `p17` `macos-next` 槽位并经 `BootGuard` 重启试飞；
+> 3. **本地离线拖入升级（`local_bootimg`）**：把自己在 Mac 上用 `build_and_audit.sh` 编译出的 `boot.img` / `.img.zst` 直接拖入 **「OPPO Pad 控制中心 → 系统更新」** 即可完成双槽试飞与晋升，无需切回 Android！
 
 ---
 

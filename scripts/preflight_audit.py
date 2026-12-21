@@ -784,6 +784,7 @@ def gate_c_host_unit_test(
     if sys.platform == "darwin" and ota_pipeline_test.is_file():
         ota_watched = [
             ROOT / "scripts/build_ota_manifest.py",
+            ROOT / "scripts/ota_local_build.py",
             ROOT / "scripts/prepare_esp_upgrade.py",
             ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift",
             ROOT / "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",

@@ -495,7 +495,7 @@ static inline DpcdCaps parseDpcdCaps(const uint8_t raw[16]) {
     return c;
 }
 
-constexpr uint32_t kMaxParsedModes = 24u;
+constexpr uint32_t kMaxParsedModes = 32u;
 
 struct DpTimingMode {
     uint32_t pclkKhz;
@@ -529,17 +529,22 @@ struct BuiltinTiming {
     uint32_t pclkKhz;
 };
 
-constexpr BuiltinTiming kBuiltinTimings[21] = {
+constexpr BuiltinTiming kBuiltinTimings[34] = {
     {  640,  480,  800,  525,  16,  96, 10,  2, 3,  1,  25175u },
+    {  640,  480,  840,  500,  16,  64,  1,  3, 3,  0,  31500u }, // 75 Hz DMT
     {  720,  400,  900,  449,  18, 108, 12,  2, 1,  0,  28322u },
     {  720,  480,  858,  525,  16,  62,  9,  6, 3,  2,  27000u },
     {  720,  576,  864,  625,  12,  64,  5,  5, 3, 17,  27000u },
     {  800,  600, 1056,  628,  40, 128,  1,  4, 0,  0,  40000u },
+    {  800,  600, 1056,  625,  16,  80,  1,  3, 0,  0,  49500u }, // 75 Hz DMT
     { 1024,  768, 1344,  806,  24, 136,  3,  6, 3,  0,  65000u },
+    { 1024,  768, 1312,  800,  16,  96,  1,  3, 0,  0,  78750u }, // 75 Hz DMT
+    { 1152,  864, 1600,  900,  64, 128,  1,  3, 0,  0, 108000u }, // 75 Hz DMT
     { 1280,  720, 1650,  750, 110,  40,  5,  5, 0,  4,  74250u },
     { 1280,  720, 1980,  750, 440,  40,  5,  5, 0, 19,  74250u },
     { 1280,  800, 1680,  831,  72, 128,  3,  6, 1,  0,  83500u },
     { 1280, 1024, 1688, 1066,  48, 112,  1,  3, 0,  0, 108000u },
+    { 1280, 1024, 1688, 1066,  16, 144,  1,  3, 0,  0, 135000u }, // 75 Hz DMT
     { 1360,  768, 1792,  795,  64, 112,  3,  6, 0,  0,  85500u },
     { 1366,  768, 1792,  798,  70, 143,  3,  3, 0,  0,  85500u },
     { 1440,  900, 1904,  934,  80, 152,  3,  6, 1,  0, 106500u },
@@ -548,9 +553,17 @@ constexpr BuiltinTiming kBuiltinTimings[21] = {
     { 1920, 1080, 2200, 1125,  88,  44,  4,  5, 0, 16, 148500u },
     { 1920, 1080, 2640, 1125, 528,  44,  4,  5, 0, 31, 148500u },
     { 1920, 1080, 2200, 1125,  88,  44,  4,  5, 0, 34,  74250u },
+    { 1920, 1080, 2080, 1119,  48,  32,  3,  5, 2,  0, 174500u }, // 75 Hz CVT-RB
+    { 1920, 1080, 2200, 1125,  88,  44,  4,  5, 0, 63, 297000u }, // 120 Hz VIC 63
+    { 1920, 1080, 2080, 1144,  48,  32,  3,  5, 2,  0, 342500u }, // 144 Hz CVT-RB
     { 1920, 1200, 2080, 1235,  48,  32,  3,  6, 2,  0, 154000u },
     { 2560, 1440, 2720, 1481,  48,  32,  3,  5, 2,  0, 241500u },
+    { 2560, 1440, 2720, 1491,  48,  32,  3,  5, 2,  0, 304250u }, // 75 Hz CVT-RB
+    { 2560, 1440, 2720, 1525,  48,  32,  3,  5, 2,  0, 497750u }, // 120 Hz CVT-RB
+    { 2560, 1440, 2640, 1539,   8,  32, 25,  8, 2,  0, 585000u }, // 144 Hz CVT-RBv2
     { 3840, 2160, 4400, 2250, 176,  88,  8, 10, 0, 95, 297000u },
+    { 3840, 2160, 5280, 2250,1056,  88,  8, 10, 0, 96, 594000u }, // 4K50 VIC 96
+    { 3840, 2160, 4400, 2250, 176,  88,  8, 10, 0, 97, 594000u }, // 4K60 VIC 97
 };
 
 static inline void appendEdidModeUnique(EdidSummary *s, const DpTimingMode &m);
@@ -643,8 +656,10 @@ static inline void appendEdidModeUnique(EdidSummary *s, const DpTimingMode &m) {
     if (!s || m.interlaced || s->modeCount >= kMaxParsedModes) return;
     for (uint32_t i = 0; i < s->modeCount; ++i) {
         const DpTimingMode &e = s->modes[i];
-        if (e.hdisplay == m.hdisplay && e.vdisplay == m.vdisplay &&
-            e.pclkKhz == m.pclkKhz) {
+        const uint32_t dr = (e.vrefreshMhz > m.vrefreshMhz)
+            ? (e.vrefreshMhz - m.vrefreshMhz)
+            : (m.vrefreshMhz - e.vrefreshMhz);
+        if (e.hdisplay == m.hdisplay && e.vdisplay == m.vdisplay && dr < 500u) {
             return;
         }
     }
@@ -704,10 +719,14 @@ static inline void parseEdidInto(const uint8_t *buf, uint32_t len, EdidSummary *
 
     // Standard timings (bytes 38..53) & established timings (bytes 35..36)
     for (int k = 38; k < 54; k += 2) parseStdTimingPair(out, buf[k], buf[k + 1]);
-    if (buf[35] & 0x80u) findAndAppendBuiltin(out,  720u, 400u, 70u, 0u);
-    if (buf[35] & 0x20u) findAndAppendBuiltin(out,  640u, 480u, 60u, 0u);
-    if (buf[35] & 0x01u) findAndAppendBuiltin(out,  800u, 600u, 60u, 0u);
-    if (buf[36] & 0x08u) findAndAppendBuiltin(out, 1024u, 768u, 60u, 0u);
+    if (buf[35] & 0x80u) findAndAppendBuiltin(out,  720u,  400u, 70u, 0u);
+    if (buf[35] & 0x20u) findAndAppendBuiltin(out,  640u,  480u, 60u, 0u);
+    if (buf[35] & 0x04u) findAndAppendBuiltin(out,  640u,  480u, 75u, 0u);
+    if (buf[35] & 0x01u) findAndAppendBuiltin(out,  800u,  600u, 60u, 0u);
+    if (buf[36] & 0x40u) findAndAppendBuiltin(out,  800u,  600u, 75u, 0u);
+    if (buf[36] & 0x08u) findAndAppendBuiltin(out, 1024u,  768u, 60u, 0u);
+    if (buf[36] & 0x02u) findAndAppendBuiltin(out, 1024u,  768u, 75u, 0u);
+    if (buf[36] & 0x01u) findAndAppendBuiltin(out, 1280u, 1024u, 75u, 0u);
 
     // Optional CTA-861 extension block 1 (SVDs + DTDs)
     if (len >= 256u && out->extCount >= 1u && buf[128] == 0x02u && edidBlockChecksumOk(buf + 128)) {
@@ -1038,21 +1057,16 @@ static inline bool dpTrainFallback(bool eqStage, const uint8_t s[6],
 static inline bool dpModeFitsAll(const DpTimingMode &m, const EdidSummary &edid,
                                  uint8_t bwCode, uint8_t lanes,
                                  uint32_t maxWidthPx, uint32_t maxTmdsKhz) {
+    (void)edid;
+    // Per VESA EDID 1.4, Monitor Range Limits (0xFD) constrain inferred GTF/CVT timings,
+    // NOT explicit DTD / CTA-861 SVD / Established modes (e.g. DELL D2421H advertises
+    // rangeVmin=56 Hz alongside explicit 1080p50 / 720p50 CTA-861 SVDs). Filter strictly
+    // against real hardware bounds: link bandwidth, DPU single-LM width, TMDS cap, 32 MiB FB.
     if (m.interlaced || m.hdisplay < 640u || m.vdisplay < 480u || m.pclkKhz == 0u) return false;
     if (maxWidthPx && m.hdisplay > maxWidthPx) return false;
     if (static_cast<uint64_t>(m.hdisplay) * static_cast<uint64_t>(m.vdisplay) * 4ULL > (32ULL << 20)) return false;
     if (!dpModeFitsLink(m.pclkKhz, bwCode, lanes, 24u)) return false;
     if (maxTmdsKhz && m.pclkKhz > maxTmdsKhz) return false;
-    if (edid.rangeVmax) {
-        const uint32_t htot = static_cast<uint32_t>(m.hdisplay) + m.hfp + m.hsync + m.hbp;
-        const uint32_t hk = htot ? (m.pclkKhz / htot) : 0u;
-        if (m.vrefreshMhz + 500u < static_cast<uint32_t>(edid.rangeVmin) * 1000u ||
-            m.vrefreshMhz > static_cast<uint32_t>(edid.rangeVmax) * 1000u + 500u ||
-            hk + 1u < edid.rangeHminKhz || hk > static_cast<uint32_t>(edid.rangeHmaxKhz) + 1u ||
-            (edid.rangePclkKhz && m.pclkKhz > edid.rangePclkKhz)) {
-            return false;
-        }
-    }
     return true;
 }
 

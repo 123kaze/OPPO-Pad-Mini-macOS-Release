@@ -180,15 +180,48 @@ static void testRealCapturedDellD2421hEdid() {
     bad[127] ^= 1u;
     assert(!parseEdid(bad, 128u).valid);
 
-    // Phase 3: range limits, standard timings, CTA SVDs, and best-mode picker
+    // Phase 3: range limits, standard timings, CTA SVDs, established 75Hz & refresh-rate dedup
     assert(!e.placeholder);
     assert(e.rangeVmin == 56u && e.rangeVmax == 76u);
     assert(e.rangeHminKhz == 30u && e.rangeHmaxKhz == 83u);
     assert(e.rangePclkKhz == 170000u);
-    assert(e.modeCount >= 8u); // DTD + std + established + CTA SVDs
+    assert(e.modeCount >= 14u); // DTD + std(75Hz) + established(60/75Hz) + CTA SVDs(50/60Hz)
+    auto hasMode = [&](uint16_t w, uint16_t h, uint32_t hz) {
+        for (uint32_t i = 0; i < e.modeCount; ++i) {
+            const auto &m = e.modes[i];
+            if (m.hdisplay == w && m.vdisplay == h &&
+                m.vrefreshMhz + 500u >= hz * 1000u && m.vrefreshMhz <= hz * 1000u + 500u) {
+                return dpModeFitsAll(m, e, kRateHbr3, 2u, 2560u, 0u);
+            }
+        }
+        return false;
+    };
+    // Both 60Hz and 50Hz MUST survive dedup and rangeVmin=56 (same pclk=148.5/74.25 MHz!)
+    assert(hasMode(1920u, 1080u, 60u));
+    assert(hasMode(1920u, 1080u, 50u));
+    assert(hasMode(1280u,  720u, 60u));
+    assert(hasMode(1280u,  720u, 50u));
+    // Established & Standard 75Hz modes MUST survive alongside 60Hz
+    assert(hasMode(1280u, 1024u, 60u) && hasMode(1280u, 1024u, 75u));
+    assert(hasMode(1152u,  864u, 75u));
+    assert(hasMode(1024u,  768u, 60u) && hasMode(1024u,  768u, 75u));
+    assert(hasMode( 800u,  600u, 60u) && hasMode( 800u,  600u, 75u));
+    assert(hasMode( 640u,  480u, 60u) && hasMode( 640u,  480u, 75u));
     const int best = pickBestDpMode(e, kRateHbr3, 2u, 2560u, 0u);
     assert(best == 0); // 1920x1080@60 preferred
     assert(pickMinRateIdxForMode(e.modes[best].pclkKhz, 3, 2u) == 1); // HBR (2.7G) is minimum for 1080p60 x2L
+
+    // High-refresh & 4K60 CTA-861 VIC lookup + hardware width/link bounds
+    EdidSummary hi = {};
+    findAndAppendBuiltin(&hi, 0u, 0u, 0u, 16u); // 1080p60
+    findAndAppendBuiltin(&hi, 0u, 0u, 0u, 63u); // 1080p120
+    findAndAppendBuiltin(&hi, 2560u, 1440u, 120u, 0u);
+    findAndAppendBuiltin(&hi, 0u, 0u, 0u, 97u); // 4K60
+    assert(hi.modeCount == 4u);
+    assert(dpModeFitsAll(hi.modes[1], hi, kRateHbr3, 2u, 2560u, 0u));  // 1080p120 fits 2L HBR3 & 2560px LM
+    assert(dpModeFitsAll(hi.modes[2], hi, kRateHbr3, 2u, 2560u, 0u));  // 1440p120 fits 2L HBR3 (497.75 <= 536.76 MHz)
+    assert(!dpModeFitsAll(hi.modes[3], hi, kRateHbr3, 2u, 2560u, 0u)); // 4K60 rejected by 2560px single-LM & 2L BW
+    assert(dpModeFitsAll(hi.modes[3], hi, kRateHbr2, 4u, 3840u, 0u));  // 4K60 fits 4L HBR2 when maxW=3840
 }
 
 static void testPixel0MndAndTu() {

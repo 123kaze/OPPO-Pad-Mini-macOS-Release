@@ -638,4 +638,112 @@ enum OPDDiagCore {
         }
         return out
     }
+
+    /// Compute newly appended klog content between T0 and T1.
+    /// Uses `klog_head` byte delta when valid, falling back to trailing-line anchor matching.
+    static func computeKlogDelta(
+        before: String,
+        after: String,
+        beforeHead: UInt64,
+        afterHead: UInt64
+    ) -> String {
+        guard !after.isEmpty else { return "" }
+        guard !before.isEmpty else { return after }
+        if afterHead > 0 && beforeHead > 0 && afterHead >= beforeHead {
+            let delta = afterHead - beforeHead
+            if delta == 0 { return "" }
+            let afterData = Data(after.utf8)
+            if delta < UInt64(afterData.count) {
+                let start = afterData.count - Int(delta)
+                return String(decoding: afterData.subdata(in: start..<afterData.count), as: UTF8.self)
+            }
+            return after
+        }
+        if after.hasPrefix(before) {
+            return String(after.dropFirst(before.count))
+        }
+        let bLines = before.components(separatedBy: "\n")
+        let aLines = after.components(separatedBy: "\n")
+        var anchorLen = min(8, bLines.count)
+        while anchorLen > 0 {
+            let anchor = Array(bLines.suffix(anchorLen))
+            if aLines.count >= anchorLen {
+                for idx in stride(from: aLines.count - anchorLen, through: 0, by: -1) {
+                    if Array(aLines[idx..<(idx + anchorLen)]) == anchor {
+                        let tail = aLines[(idx + anchorLen)...]
+                        return tail.joined(separator: "\n")
+                    }
+                }
+            }
+            anchorLen -= 1
+        }
+        return after
+    }
+
+    /// Build a length-bounded, sanitized GitHub Issue Form prefill URL targeting `bug_report.yml`.
+    static func buildGitHubIssueURL(
+        repo: String = "GuangYiDing/OPPO-Pad-Mini-macOS-Release",
+        title: String,
+        category: String,
+        buildInfo: String,
+        summary: String,
+        triggerSteps: String,
+        maxURLChars: Int = 6500
+    ) -> URL? {
+        let base = "https://github.com/\(repo)/issues/new"
+        let cleanTitle = OPDLogSanitizer.sanitize(title.trimmingCharacters(in: .whitespacesAndNewlines))
+        let finalTitle = cleanTitle.isEmpty
+            ? "[Bug] \(category)"
+            : (cleanTitle.hasPrefix("[") ? cleanTitle : "[Bug] \(cleanTitle)")
+        let cleanBuild = OPDLogSanitizer.sanitize(buildInfo.trimmingCharacters(in: .whitespacesAndNewlines))
+        let versionStr = cleanBuild.isEmpty
+            ? "OPD2515 (see SUMMARY.md)"
+            : "OPD2515 · \(String(cleanBuild.prefix(120)))"
+        let stageVal = category.contains("崩溃") || category.contains("重启")
+            ? "D. 脱线双系统日常使用中突发重启或卡死"
+            : "E. 已进桌面，单个功能异常（Wi-Fi/蓝牙/触控/键盘/笔/显示/快充等）"
+
+        let cleanSummary = OPDLogSanitizer.sanitize(summary)
+        let cleanSteps = OPDLogSanitizer.sanitize(triggerSteps.trimmingCharacters(in: .whitespacesAndNewlines))
+        let descBase = cleanSteps.isEmpty
+            ? "（请补充具体触发步骤、复现频率、预期行为与实际现象；完整脱敏摘要已复制到剪贴板）"
+            : "触发操作与现象：\n\(cleanSteps)"
+
+        func truncate(_ s: String, maxLen: Int) -> String {
+            guard s.count > maxLen else { return s }
+            let marker = "\n... [truncated; full log in opd2515-diag-*.zip]"
+            let keep = max(120, maxLen - marker.count)
+            return String(s.prefix(keep)) + marker
+        }
+
+        var sumBudget = 1600
+        var descBudget = 1800
+        for _ in 0..<6 {
+            var comps = URLComponents(string: base)
+            comps?.queryItems = [
+                URLQueryItem(name: "template", value: "bug_report.yml"),
+                URLQueryItem(name: "title", value: String(finalTitle.prefix(140))),
+                URLQueryItem(name: "stage", value: stageVal),
+                URLQueryItem(name: "version", value: String(versionStr.prefix(160))),
+                URLQueryItem(name: "summary", value: truncate(cleanSummary, maxLen: sumBudget)),
+                URLQueryItem(name: "description", value: truncate(descBase, maxLen: descBudget)),
+            ]
+            if let url = comps?.url, url.absoluteString.count <= maxURLChars {
+                return url
+            }
+            sumBudget = max(240, Int(Double(sumBudget) * 0.65))
+            descBudget = max(240, Int(Double(descBudget) * 0.65))
+        }
+
+        var fallback = URLComponents(string: base)
+        fallback?.queryItems = [
+            URLQueryItem(name: "template", value: "bug_report.yml"),
+            URLQueryItem(name: "title", value: String(finalTitle.prefix(100))),
+            URLQueryItem(name: "stage", value: stageVal),
+            URLQueryItem(name: "version", value: String(versionStr.prefix(120))),
+            URLQueryItem(name: "summary", value: "（完整脱敏摘要已复制到剪贴板，请直接粘贴并拖入桌面 opd2515-diag-*.zip）"),
+            URLQueryItem(name: "description", value: truncate(descBase, maxLen: 300)),
+        ]
+        return fallback?.url
+    }
 }

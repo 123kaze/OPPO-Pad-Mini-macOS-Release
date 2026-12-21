@@ -484,9 +484,12 @@ struct OPDDiagExportSheet: View {
 
     @State private var category: OPDDiagCategory = .other
     @State private var note: String = ""
+    @State private var triggerSteps: String = ""
     @State private var includePreviousBoot: Bool = true
-    @State private var includeUnifiedLog: Bool = false
+    @State private var includeUnifiedLog: Bool = true
     @State private var exporting: Bool = false
+    @State private var startingRepro: Bool = false
+    @State private var reproBaseline: OPDReproBaseline? = OPDLogRecorder.shared.activeReproBaseline
     @State private var result: OPDDiagExportResult? = nil
     @State private var errorMsg: String? = nil
     @State private var copiedSummary: Bool = false
@@ -498,7 +501,7 @@ struct OPDDiagExportSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("导出脱敏诊断日志包", systemImage: "doc.zipper")
+                Label("导出脱敏诊断日志包 / 上报问题", systemImage: "doc.zipper")
                     .font(.headline)
                 Spacer()
                 Button("关闭") { closeSheet() }
@@ -512,7 +515,8 @@ struct OPDDiagExportSheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(res.zipURL.lastPathComponent)
                             .font(.subheadline.weight(.semibold))
-                        Text("已保存至桌面 · \(ByteCountFormatter.string(fromByteCount: res.sizeBytes, countStyle: .file)) · 已自动脱敏")
+                        let reproBadge = res.reproDurationSec.map { " · 含 T0→T1 录制 (\($0)s, 新增报告 \(res.reproNewReportsCount))" } ?? ""
+                        Text("已保存至桌面 · \(ByteCountFormatter.string(fromByteCount: res.sizeBytes, countStyle: .file)) · 已自动脱敏\(reproBadge)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -528,11 +532,21 @@ struct OPDDiagExportSheet: View {
                 .frame(height: 190)
                 .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
 
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    if let ghURL = res.githubIssueURL {
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(res.summary, forType: .string)
+                            copiedSummary = true
+                            NSWorkspace.shared.open(ghURL)
+                        } label: {
+                            Label("在 GitHub 预填提交", systemImage: "ladybug.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                     ShareLink(item: res.zipURL) {
                         Label("AirDrop / 分享", systemImage: "square.and.arrow.up")
                     }
-                    .buttonStyle(.borderedProminent)
                     Button {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(res.summary, forType: .string)
@@ -543,24 +557,68 @@ struct OPDDiagExportSheet: View {
                     Button {
                         NSWorkspace.shared.activateFileViewerSelecting([res.zipURL])
                     } label: {
-                        Label("在访达中显示", systemImage: "folder")
+                        Label("访达定位 .zip", systemImage: "folder")
                     }
                     Spacer()
                 }
             } else {
+                // Repro capture card (T0 -> reproduce -> T1)
+                HStack(spacing: 10) {
+                    Image(systemName: reproBaseline != nil ? "record.circle.fill" : "record.circle")
+                        .foregroundStyle(reproBaseline != nil ? .red : .secondary)
+                        .font(.title3)
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let base = reproBaseline {
+                            Text("复现录制进行中（T0: \(base.startIso)）")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.red)
+                            Text("请切去复现问题（可先关闭本弹窗，再点「导出日志」结束并生成精准增量包）。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("复现录制模式（T0→T1 精准增量，推荐）")
+                                .font(.subheadline.weight(.medium))
+                            Text("先打点 T0 → 复现一次异常 → 回来导出，自动截取案发窗口内核增量与新增崩溃。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    if reproBaseline != nil {
+                        Button("取消") {
+                            OPDLogRecorder.shared.cancelReproCapture()
+                            reproBaseline = nil
+                        }
+                        .controlSize(.small)
+                    } else {
+                        Button(startingRepro ? "打点中…" : "开始录制") {
+                            startRepro()
+                        }
+                        .disabled(startingRepro || exporting)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(10)
+                .background(
+                    (reproBaseline != nil ? Color.red.opacity(0.08) : Color.secondary.opacity(0.08)),
+                    in: RoundedRectangle(cornerRadius: 10)
+                )
+
                 Form {
                     Picker("问题分类", selection: $category) {
                         ForEach(OPDDiagCategory.allCases) { c in
                             Text(c.rawValue).tag(c)
                         }
                     }
-                    TextField("可选备注（如：切横屏时卡顿约 2 秒）", text: $note)
+                    TextField("简短现象（如：打开某 App 白屏 / 切横屏卡顿）", text: $note)
+                    TextField("触发步骤（可选，用换行或分号分隔）", text: $triggerSteps, axis: .vertical)
+                        .lineLimit(2...4)
                     Toggle("包含上次启动日志（适合刚经历意外重启）", isOn: $includePreviousBoot)
                         .disabled(!telemetry.recorderStatus.hasPreviousBoot)
-                    Toggle("附带系统近 5 分钟错误日志（log show）", isOn: $includeUnifiedLog)
+                    Toggle("附带系统近 5 分钟错误日志与 Metal 日志（log show）", isOn: $includeUnifiedLog)
                 }
                 .formStyle(.grouped)
-                .frame(height: 190)
+                .frame(height: 230)
 
                 Text("将自动脱敏 SSID/BSSID/MAC/IP/用户名/序列号/邮箱，并排除输入法日志（/tmp/opd-rime-logs）。所有数据仅保存在本地桌面，不会自动上传。")
                     .font(.caption)
@@ -581,7 +639,7 @@ struct OPDDiagExportSheet: View {
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     } else {
-                        Button("开始导出 (.zip)") {
+                        Button(reproBaseline != nil ? "结束录制并导出 (.zip)" : "开始导出 (.zip)") {
                             runExport()
                         }
                         .buttonStyle(.borderedProminent)
@@ -591,9 +649,19 @@ struct OPDDiagExportSheet: View {
             }
         }
         .padding(18)
-        .frame(width: 480)
+        .frame(width: 540)
         .onAppear {
+            reproBaseline = OPDLogRecorder.shared.activeReproBaseline
             telemetry.refreshRecorderStatus()
+        }
+    }
+
+    private func startRepro() {
+        startingRepro = true
+        errorMsg = nil
+        OPDLogRecorder.shared.startReproCapture(bridge: telemetry.bridge) { base in
+            startingRepro = false
+            reproBaseline = base
         }
     }
 
@@ -605,12 +673,15 @@ struct OPDDiagExportSheet: View {
             bridge: telemetry.bridge,
             category: category,
             note: note,
+            triggerSteps: triggerSteps,
+            reproBaseline: reproBaseline,
             includePreviousBoot: includePreviousBoot && telemetry.recorderStatus.hasPreviousBoot,
             includeUnifiedLog: includeUnifiedLog
         ) { outcome in
             exporting = false
             switch outcome {
             case .success(let res):
+                reproBaseline = nil
                 result = res
                 telemetry.refreshRecorderStatus()
             case .failure(let err):

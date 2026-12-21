@@ -1,0 +1,162 @@
+name: Issue Auto-Triage
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Parse opd2515-report metadata, apply area labels, and guide missing diagnostics
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            if (!issue) return;
+
+            const title = issue.title || '';
+            const body = issue.body || '';
+            const lowerTitle = title.toLowerCase();
+            const lowerBody = body.toLowerCase();
+            const existingLabels = new Set((issue.labels || []).map((l) => l.name));
+
+            const labelsToAdd = new Set();
+
+            // 1. Parse machine-readable metadata emitted by scripts/report_issue.py
+            const metaMatch = body.match(/<!--\s*opd2515-report:\s*v1([\s\S]*?)-->/);
+            let hasStructuredReport = false;
+            if (metaMatch) {
+              hasStructuredReport = true;
+              const metaLines = metaMatch[1].split(/\r?\n/);
+              const meta = {};
+              for (const raw of metaLines) {
+                const m = raw.match(/^\s*([a-z0-9_]+)\s*:\s*(.+?)\s*$/i);
+                if (m) meta[m[1].toLowerCase()] = m[2].toLowerCase();
+              }
+              const validAreas = new Set([
+                'gpu', 'wifi', 'bluetooth', 'usb', 'audio', 'touch', 'power', 'boot', 'build', 'crash'
+              ]);
+              if (meta.topic && validAreas.has(meta.topic)) {
+                labelsToAdd.add(`area:${meta.topic}`);
+              }
+              if (meta.has_diag_bundle === 'true') {
+                labelsToAdd.add('has-diag');
+              }
+              if (meta.has_repro_window === 'true') {
+                labelsToAdd.add('repro-window');
+              }
+              if (meta.dirty_build === 'true') {
+                labelsToAdd.add('dirty-build');
+              }
+            }
+
+            // 2. Check whether the issue looks like a bug report and whether diagnostics are present
+            const isBugLike =
+              existingLabels.has('bug') ||
+              /^\[bug\]/i.test(title.trim()) ||
+              /^bug\s*:/i.test(title.trim());
+
+            const hasDiagEvidence =
+              hasStructuredReport ||
+              body.includes('OPD2515 诊断摘要') ||
+              body.includes('opd2515-diag-') ||
+              body.includes('build_id=') ||
+              body.includes('kern.opd2515') ||
+              body.includes('```') ||
+              /\.zip\b/i.test(body) ||
+              body.includes('user-attachments/files/');
+
+            if (hasDiagEvidence && !hasStructuredReport && isBugLike) {
+              labelsToAdd.add('has-diag');
+            }
+
+            // 3. Ensure target labels exist before adding (best-effort, non-fatal)
+            const labelColors = {
+              'has-diag': '0e8a16',
+              'repro-window': '1d76db',
+              'dirty-build': 'fbca04',
+              'needs-diag': 'd93f0b',
+              'area:gpu': '5319e7',
+              'area:wifi': '0052cc',
+              'area:bluetooth': '006b75',
+              'area:usb': '1d76db',
+              'area:audio': 'c5def5',
+              'area:touch': 'bfdadc',
+              'area:power': 'e99695',
+              'area:boot': 'b60205',
+              'area:build': 'f9d0c4',
+              'area:crash': 'd93f0b',
+            };
+
+            if (isBugLike && !hasDiagEvidence) {
+              labelsToAdd.add('needs-diag');
+            }
+
+            const finalLabels = [];
+            for (const name of labelsToAdd) {
+              if (existingLabels.has(name)) continue;
+              try {
+                await github.rest.issues.getLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  name,
+                });
+              } catch (err) {
+                if (err.status === 404) {
+                  try {
+                    await github.rest.issues.createLabel({
+                      owner: context.repo.owner,
+                      repo: context.repo.repo,
+                      name,
+                      color: labelColors[name] || 'ededed',
+                    });
+                  } catch (_) {
+                    // Ignore race/permission errors creating labels
+                  }
+                }
+              }
+              finalLabels.push(name);
+            }
+
+            if (finalLabels.length > 0) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                labels: finalLabels,
+              });
+            }
+
+            // 4. Gently guide bug reports that lack diagnostic logs (idempotent)
+            if (isBugLike && !hasDiagEvidence) {
+              const marker = '<!-- opd2515-triage-guide -->';
+              const { data: comments } = await github.rest.issues.listComments({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                per_page: 20,
+              });
+              const alreadyPosted = comments.some((c) => (c.body || '').includes(marker));
+              if (!alreadyPosted) {
+                const guide = [
+                  marker,
+                  '感谢反馈！为了让维护者能最快复现并定位问题，建议补充一份**自动脱敏后的现场诊断日志**（不会包含 Wi-Fi 密码、MAC、IP、序列号、Token 或输入法日志）：',
+                  '',
+                  '- **🤖 用 AI Agent 一键采集并补充到本 Issue**（Claude Code / Codex / Cursor / Antigravity / OpenCode）：',
+                  `  > 请按本仓库的 \`opd2515-report-issue\` 采集我这台平板的现场日志（如需现场复现请用 \`--repro\`），脱敏并给我预览确认后，通过 \`scripts/report_issue.py --submit gh --comment-on ${issue.number} --confirm\` 补充到本 Issue。`,
+                  '- **📱 已进平板 macOS 桌面**：打开菜单栏 `OPDTouchControl` → 右上角「**导出日志**」（支持复现录制），将桌面 `opd2515-diag-*.zip` 拖入本评论区并粘贴 `SUMMARY.md`。',
+                  '- **🔌 卡在启动 / Panic / Fastboot / 本地构建报错**：连接 USB-C 线并在电脑运行 `python3 scripts/report_issue.py --comment-on ' + issue.number + '`（或 `python3 scripts/collect_logs.py`）。',
+                ].join('\n');
+
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  body: guide,
+                });
+              }
+            }

@@ -230,6 +230,35 @@ do {
     check(clean.contains("/Users/<user>/Desktop"), "username redacted")
 }
 
+// 6. Klog T0->T1 delta computation (cursor delta, no-op, ring wraparound)
+do {
+    let before = "line1\nline2\nline3\n"
+    let after = "line1\nline2\nline3\nline4\nline5\n"
+    check(OPDDiagCore.computeKlogDelta(before: before, after: after, beforeHead: 18, afterHead: 30) == "line4\nline5\n", "head delta extracts exact suffix")
+    check(OPDDiagCore.computeKlogDelta(before: before, after: before, beforeHead: 18, afterHead: 18) == "", "equal head produces empty delta")
+    let wrapBefore = "old0\nline1\nline2\nline3"
+    let wrapAfter = "line1\nline2\nline3\nnewA\nnewB"
+    check(OPDDiagCore.computeKlogDelta(before: wrapBefore, after: wrapAfter, beforeHead: 0, afterHead: 0) == "newA\nnewB", "wraparound anchor matching extracts delta")
+}
+
+// 7. GitHub Issue Form prefill URL generation (sanitization + URL length cap)
+do {
+    let hugeSummary = String(repeating: "user=/Users/alice/app ip=192.168.1.42 mac=aa:bb:cc:dd:ee:ff\n", count: 200)
+    let url = OPDDiagCore.buildGitHubIssueURL(
+        title: "FlClash 白屏 /Users/alice",
+        category: "画面 / 掉帧 / 旋屏",
+        buildInfo: "release=v0.5.0 git=64cf0770",
+        summary: hugeSummary,
+        triggerSteps: "1. 打开 FlClash\n2. 连接 10.0.0.5"
+    )
+    check(url != nil, "builds valid GitHub prefill URL")
+    if let s = url?.absoluteString {
+        check(s.count <= 6500, "prefill URL stays within 6500-char safety bound (got \(s.count))")
+        check(s.contains("template=bug_report.yml"), "targets bug_report.yml template")
+        check(!s.contains("alice") && !s.contains("192.168.1.42") && !s.contains("10.0.0.5") && !s.contains("aa:bb:cc"), "prefill URL redacts private paths, IPs, and MACs")
+    }
+}
+
 print("diag_core_swift_test: passed=\(passed) failed=\(failed)")
 exit(failed == 0 ? 0 : 1)
 }

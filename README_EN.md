@@ -59,8 +59,8 @@ This repo includes a safety-first runbook for AI agents in **[AGENTS.md](AGENTS.
 - **4. Existing User Safe Upgrade (`v0.1.0`–`v0.4.0` → Latest, Keeps All Personal Data, 512 GB & 256 GB)**:
   > Strictly follow `AGENTS.md`, `docs/BUILD_FROM_SOURCE.md`, and `docs/UPGRADE_GUIDE.md`, and NEVER pass `--init-data`. First sync my repo with `git fetch origin && git reset --hard origin/main`; back up my `p17 unixnu_esp`, import my existing `.gpuaddon`/`.trustcache`/`scratch-data.img` in 3 seconds via `scripts/prepare_runtime_inputs.py import-from-esp` (skipping Mesa/Rust rebuilds), run `scripts/build_and_audit.sh` to build `out/opd2515-stage6b.img`, then stage into `macos-next` via `OPDTouchControl → System Update` or `scripts/prepare_esp_upgrade.py` (or initialize zero-PC on-device OTA with `sudo opd-updater init-builder`), asking my confirmation before writing or promoting; finally update open-source companion apps.
 
-- **5. One-Command Redacted Diagnostics for Troubleshooting (100% Read-Only)**:
-  > Strictly follow `AGENTS.md` (read-only only, never write disks). Run `python3 scripts/collect_logs.py` to auto-detect the tablet mode and capture `opd2515-diag-*.zip` (or inspect the desktop bundle I share: `SUMMARY.md`, `hardware.json`, `sysctls.txt`, `klog-current.log`) and tell me the most likely root cause and safest next step.
+- **5. One-Command On-Scene Diagnostics & Guided GitHub Issue Reporting (100% Read-Only)**:
+  > Strictly follow `AGENTS.md` and `.agents/skills/opd2515-report-issue/SKILL.md` (read-only only; never write disks or post without my explicit confirmation). Run `python3 scripts/report_issue.py --json` to capture redacted on-scene diagnostics (use `--repro` for a T0→T1 differential capture if reproducible, or `--build-env` for build failures), ask me only for missing trigger steps, run local self-triage and GitHub duplicate search, show me the redacted draft preview, and submit via `gh` or prefilled GitHub Issue Form only after I confirm.
 
 ---
 
@@ -205,7 +205,7 @@ This repo includes a safety-first runbook for AI agents in **[AGENTS.md](AGENTS.
 | [`scripts/check_prereqs.sh`](scripts/check_prereqs.sh) · [`boot_macos.sh`](scripts/boot_macos.sh) | — | 100% read-only prerequisite checker; one-command RAM-only `fastboot boot` of your locally built boot image (`--init-data` for first boot) |
 | [`scripts/build_shngroot.py`](scripts/build_shngroot.py) · [`extract_vendor_fw.sh`](scripts/extract_vendor_fw.sh) | — | 0→1 setup tools: build & pin-verify `SHNGROOT v2` from Apple `26C5035r` IPSW; extract device build-time & runtime firmware |
 | [`scripts/extract_esp_kit.py`](scripts/extract_esp_kit.py) · [`prepare_esp_upgrade.py`](scripts/prepare_esp_upgrade.py) | — | Untethered dual-boot EFI unpacker & host-only zero-write dual-slot ESP upgrade stager |
-| [`scripts/collect_logs.py`](scripts/collect_logs.py) · [`usb_console.py`](scripts/usb_console.py) · [`AGENTS.md`](AGENTS.md) | — | One-command multi-transport redacted diagnostics collector, USB-C serial console, and AI agent safety runbook |
+| [`scripts/report_issue.py`](scripts/report_issue.py) · [`collect_logs.py`](scripts/collect_logs.py) · [`usb_console.py`](scripts/usb_console.py) · [`AGENTS.md`](AGENTS.md) | — | AI Agent one-command on-scene issue reporter (with `T0→T1` repro delta capture, self-triage, dedup & privacy leak gate), USB-C serial console, and AI runbooks/skills |
 
 ---
 

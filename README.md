@@ -59,8 +59,8 @@
 - **④ 存量用户从旧版无损升级（`v0.1.0`–`v0.4.0` → 最新版，保留全部个人数据，512 GB / 256 GB 通用）**：
   > 请严格阅读并遵守本仓库的 `AGENTS.md`、`docs/BUILD_FROM_SOURCE.md` 与 `docs/UPGRADE_GUIDE.md`，绝不要使用 `--init-data`。先用 `git fetch origin && git reset --hard origin/main` 对齐最新源码；备份我的 `p17 unixnu_esp` 后，用 `scripts/prepare_runtime_inputs.py import-from-esp` 3 秒导入我现有的 `.gpuaddon`/`.trustcache`/`scratch-data.img`（免编 Mesa/Rust），运行 `scripts/build_and_audit.sh` 编译新版 `out/opd2515-stage6b.img`，经我确认后通过 `OPDTouchControl → 系统更新` 或 `scripts/prepare_esp_upgrade.py` 写入 `next` 槽位验证并升格（或在平板上初始化 `sudo opd-updater init-builder` 开启免电脑双槽 OTA），最后更新开源随行套件。
 
-- **⑤ 一键采集脱敏诊断包排查问题（100% 只读）**：
-  > 请严格遵守 `AGENTS.md`（仅只读，绝不写盘）。运行 `python3 scripts/collect_logs.py` 自动探测平板状态并生成脱敏诊断包 `opd2515-diag-*.zip`（或阅读我提供的桌面导出包中的 `SUMMARY.md`、`hardware.json`、`sysctls.txt` 与 `klog-current.log`），给出最可能的根因和最小安全排查步骤。
+- **⑤ 一键采集现场、补齐触发操作并上报 GitHub Issue（100% 只读）**：
+  > 请严格遵守 `AGENTS.md` 与 `.agents/skills/opd2515-report-issue/SKILL.md`（仅只读，绝不写盘、绝不未经我确认自动发帖）。用 `python3 scripts/report_issue.py --json` 采集我这台平板的脱敏现场日志（可现场复现的问题请开启 `--repro` 录制 T0→T1 增量，构建报错请用 `--build-env`），向我补齐触发操作步骤、先做本地自诊与 GitHub 查重，并展示脱敏草稿预览，经我确认后再通过 `gh` 一键提交（或打开预填好的 GitHub Issue 表单）。
 
 ---
 
@@ -205,7 +205,7 @@
 | [`scripts/check_prereqs.sh`](scripts/check_prereqs.sh) · [`boot_macos.sh`](scripts/boot_macos.sh) | — | 100% 只读前置体检脚本；一键校验并纯内存 `fastboot boot` 本地构建的启动镜像（首次建盘支持 `--init-data`） |
 | [`scripts/build_shngroot.py`](scripts/build_shngroot.py) · [`extract_vendor_fw.sh`](scripts/extract_vendor_fw.sh) | — | 0→1 装机工具：从 Apple 官方 `26C5035r` IPSW 构建校验 `SHNGROOT v2`；从本机 Android 提取构建期与运行期固件 |
 | [`scripts/extract_esp_kit.py`](scripts/extract_esp_kit.py) · [`prepare_esp_upgrade.py`](scripts/prepare_esp_upgrade.py) | — | 脱线双系统 EFI 拆包与双槽位 ESP 宿主机 0 写盘安全升级准备脚本 |
-| [`scripts/collect_logs.py`](scripts/collect_logs.py) · [`usb_console.py`](scripts/usb_console.py) · [`AGENTS.md`](AGENTS.md) | — | 一键多通道脱敏诊断包采集工具、USB-C 串口调试终端、AI Agent 安全操作规范 |
+| [`scripts/report_issue.py`](scripts/report_issue.py) · [`collect_logs.py`](scripts/collect_logs.py) · [`usb_console.py`](scripts/usb_console.py) · [`AGENTS.md`](AGENTS.md) | — | AI Agent 一键采集现场（含 `T0→T1` 复现录制）/ 自诊查重 / 隐私阻断审计 / GitHub Issue 上报器、USB-C 串口终端、AI 安全规范与 Skills |
 
 ---
 

@@ -883,6 +883,16 @@ def gate_c_host_unit_test(
             )
         )
 
+    report_issue_test = ROOT / "tests/test_report_issue.py"
+    if report_issue_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_report_issue",
+                report_issue_test,
+                [ROOT / "scripts/report_issue.py", ROOT / "scripts/collect_logs.py"],
+            )
+        )
+
     kpatch_test = ROOT / "tests/test_unixnu_kernel_patches.py"
     if kpatch_test.is_file():
         kpatch_watched = [

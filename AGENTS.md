@@ -10,6 +10,7 @@
 > - **[.agents/skills/opd2515-rca/SKILL.md](.agents/skills/opd2515-rca/SKILL.md)**：性能/发热/功耗/掉线/卡顿类 PR 强制遵守的 **E0–E3 证据门禁 + 独立 Skeptic 审稿** SOP。
 > - **[.agents/skills/opd2515-pad-gui/SKILL.md](.agents/skills/opd2515-pad-gui/SKILL.md)**：宿主机自动化操作平板 macOS GUI 与 E2E UI 验收 SOP（`scripts/pad_ui.py`）。
 > - **[.agents/skills/opd2515-fast-bringup/SKILL.md](.agents/skills/opd2515-fast-bringup/SKILL.md)**：硬件 Bring-Up、缓存逆向、0 按键迭代与防空转 Runbook。
+- **[.agents/skills/opd2515-report-issue/SKILL.md](.agents/skills/opd2515-report-issue/SKILL.md)**：AI Agent 一键采集现场、补齐触发步骤、查重脱敏并上报 GitHub Issue SOP（`scripts/report_issue.py`）。
 
 ---
 
@@ -116,6 +117,14 @@
 1. **严禁使用 `--init-data`**（会清空 `SHNGDATA`）。先 `git fetch origin && git reset --hard origin/main` 对齐最新主分支。
 2. 按 [docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md) 选择三条路线之一：Mac 宿主机 `import-from-esp` 3 分钟极速重编 + `prepare_esp_upgrade.py --slot next` 双槽试跑；或平板本机 `sudo opd-updater init-builder` 免电脑双槽 OTA；或仅更新 `releases/companion/` 开源随行套件。写入/升格槽位前须征得用户明确确认。
 3. 升级后运行 `~/bin/opd-hw-check --doctor` 确认 `HEALTHY`。
+
+### 模式 D：AI 一键采集现场并上报 GitHub Issue（100% 只读）
+
+严格遵守 [.agents/skills/opd2515-report-issue/SKILL.md](.agents/skills/opd2515-report-issue/SKILL.md)：
+1. 按问题类型调用 `python3 scripts/report_issue.py --json`（可现场复现问题优先 `--repro` 截取 `T0→T1` 增量，构建/`.pins` 失败用 `--build-env --topic build`，平板本机用 `--local`，或用 `--bundle` 导入桌面 `opd2515-diag-*.zip`）。
+2. 机器自动采集的硬件/指纹/崩溃信息不重复追问，仅用最多 1 轮极简追问补齐「触发步骤 / 复现频率 / 预期与实际现象」。
+3. 先处理本地自诊提示（如误进 ABL Fastboot、缺外置固件）与 GitHub 查重（命中已有 Open Issue `#N` 时优先 `--comment-on N` 补充现场）。
+4. 确认 `privacy_audit_passed == true` 并将标题、分类、脱敏正文预览呈现给用户，**严禁未经用户明确确认自动发布到 GitHub**；确认后再用 `--submit gh --confirm`（可选 `--attach-gist`）或 `--submit web --open` 提交，且原始日志事实与可选 AI 初步观察（`--ai-note`）必须物理隔离。
 
 ### 异常排障与安全退路
 - **镜像校验失败**：严禁启动受损镜像，重新核验构建或网络下载。

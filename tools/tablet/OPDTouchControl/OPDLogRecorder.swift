@@ -20,10 +20,25 @@ enum OPDDiagCategory: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+struct OPDReproBaseline {
+    let startedAt: Date
+    let startIso: String
+    let klogHead: UInt64
+    let klogTailSnapshot: String
+    let smmuErrCount: UInt32
+    let subsysFaultMask: UInt32
+    let existingIpsNames: Set<String>
+    let existingHangNames: Set<String>
+}
+
 struct OPDDiagExportResult {
     let zipURL: URL
     let summary: String
     let sizeBytes: Int64
+    let buildInfo: String
+    let githubIssueURL: URL?
+    let reproDurationSec: Int?
+    let reproNewReportsCount: Int
 }
 
 struct OPDDiagRecorderStatus {
@@ -38,6 +53,9 @@ final class OPDLogRecorder {
     let logsDirectoryURL: URL
     private let autoEventsURL: URL
     private let ioQueue = DispatchQueue(label: "org.unixnu.opd.logrecorder", qos: .utility)
+
+    /// Active T0 repro capture baseline (persists if user closes & reopens export sheet during repro).
+    private(set) var activeReproBaseline: OPDReproBaseline? = nil
 
     private var initialized = false
     private var lastPersistTs: TimeInterval = 0
@@ -310,10 +328,66 @@ final class OPDLogRecorder {
         }
     }
 
+    func startReproCapture(bridge: OPDTelemetryBridge, completion: @escaping (OPDReproBaseline) -> Void) {
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            self.ensureInitialized(bootEpoch: bridge.readBootTimeEpochSec())
+            self.drainKlogLocked(bridge: bridge)
+            let now = Date()
+            let iso = Self.logShowTimestampString(now)
+            let head = bridge.readKlogHead()
+            let klogSnap: String
+            if let raw = bridge.readKlogTailBytes(512 * 1024) {
+                klogSnap = String(data: raw, encoding: .utf8) ?? String(data: raw, encoding: .isoLatin1) ?? ""
+            } else {
+                klogSnap = ""
+            }
+            var ipsNames = Set<String>()
+            var hangNames = Set<String>()
+            var smmuErr: UInt32 = 0
+            var faultMask: UInt32 = 0
+            DispatchQueue.main.sync {
+                for p in bridge.recentIpsPaths(withLimit: 64) {
+                    ipsNames.insert(URL(fileURLWithPath: p).lastPathComponent)
+                }
+                for p in bridge.recentHangDiagPaths(withLimit: 32) {
+                    hangNames.insert(URL(fileURLWithPath: p).lastPathComponent)
+                }
+                let snap = bridge.buildSanitizedSnapshotDictionary()
+                let core = (snap["core"] as? [String: Any]) ?? [:]
+                smmuErr = UInt32(max(0, core["smmuErrCount"] as? Int ?? 0))
+                if let hex = core["subsysFaultMask"] as? String {
+                    let cleanHex = hex.hasPrefix("0x") ? String(hex.dropFirst(2)) : hex
+                    faultMask = UInt32(cleanHex, radix: 16) ?? 0
+                }
+            }
+            let baseline = OPDReproBaseline(
+                startedAt: now,
+                startIso: iso,
+                klogHead: head,
+                klogTailSnapshot: klogSnap,
+                smmuErrCount: smmuErr,
+                subsysFaultMask: faultMask,
+                existingIpsNames: ipsNames,
+                existingHangNames: hangNames
+            )
+            DispatchQueue.main.async {
+                self.activeReproBaseline = baseline
+                completion(baseline)
+            }
+        }
+    }
+
+    func cancelReproCapture() {
+        activeReproBaseline = nil
+    }
+
     func exportDiagnosticBundle(
         bridge: OPDTelemetryBridge,
         category: OPDDiagCategory,
         note: String,
+        triggerSteps: String = "",
+        reproBaseline: OPDReproBaseline? = nil,
         includePreviousBoot: Bool,
         includeUnifiedLog: Bool,
         completion: @escaping (Result<OPDDiagExportResult, Error>) -> Void
@@ -325,10 +399,17 @@ final class OPDLogRecorder {
                     bridge: bridge,
                     category: category,
                     note: note,
+                    triggerSteps: triggerSteps,
+                    reproBaseline: reproBaseline,
                     includePreviousBoot: includePreviousBoot,
                     includeUnifiedLog: includeUnifiedLog
                 )
-                DispatchQueue.main.async { completion(.success(result)) }
+                DispatchQueue.main.async {
+                    if reproBaseline != nil {
+                        self.activeReproBaseline = nil
+                    }
+                    completion(.success(result))
+                }
             } catch {
                 DispatchQueue.main.async { completion(.failure(error)) }
             }
@@ -339,6 +420,8 @@ final class OPDLogRecorder {
         bridge: OPDTelemetryBridge,
         category: OPDDiagCategory,
         note: String,
+        triggerSteps: String,
+        reproBaseline: OPDReproBaseline?,
         includePreviousBoot: Bool,
         includeUnifiedLog: Bool
     ) throws -> OPDDiagExportResult {
@@ -557,11 +640,109 @@ final class OPDLogRecorder {
             try OPDLogSanitizer.sanitize(gpuLog).write(to: stage.appendingPathComponent("gpu-metal-log.txt"), atomically: true, encoding: .utf8)
         }
 
+        // 8b. Repro T0 -> T1 differential window capture (when active) & structured repro.json.
+        var reproDurationSec: Int? = nil
+        var reproNewReports: [String] = []
+        if let base = reproBaseline {
+            let endDate = Date()
+            let endIso = Self.logShowTimestampString(endDate)
+            let dur = max(0, Int(endDate.timeIntervalSince(base.startedAt)))
+            reproDurationSec = dur
+            let endHead = bridge.readKlogHead()
+            let liveAfter: String
+            if let raw = bridge.readKlogTailBytes(512 * 1024) {
+                liveAfter = String(data: raw, encoding: .utf8) ?? String(data: raw, encoding: .isoLatin1) ?? ""
+            } else {
+                liveAfter = ""
+            }
+            let klogDelta = OPDDiagCore.computeKlogDelta(
+                before: base.klogTailSnapshot,
+                after: liveAfter,
+                beforeHead: base.klogHead,
+                afterHead: endHead
+            )
+            try OPDLogSanitizer.sanitize(klogDelta).write(
+                to: stage.appendingPathComponent("klog-delta.log"),
+                atomically: true,
+                encoding: .utf8
+            )
+
+            let curIpsSet = Set(ipsPaths.map { URL(fileURLWithPath: $0).lastPathComponent })
+            let curHangSet = Set(hangPaths.map { URL(fileURLWithPath: $0).lastPathComponent })
+            let newIps = curIpsSet.subtracting(base.existingIpsNames)
+            let newHangs = curHangSet.subtracting(base.existingHangNames)
+            reproNewReports = Array(newIps.union(newHangs)).sorted()
+
+            let coreNow = (snapDict["core"] as? [String: Any]) ?? [:]
+            let smmuNow = coreNow["smmuErrCount"] as? Int ?? 0
+            let fMaskNow = coreNow["subsysFaultMask"] as? String ?? "0x0"
+            var diffTxt = "=== Repro Capture Window (T0 -> T1) ===\n"
+            diffTxt += "T0: \(base.startIso) (klog_head=\(base.klogHead), smmu_err=\(base.smmuErrCount), fault_mask=0x\(String(base.subsysFaultMask, radix: 16)))\n"
+            diffTxt += "T1: \(endIso) (klog_head=\(endHead), smmu_err=\(smmuNow), fault_mask=\(fMaskNow))\n"
+            diffTxt += "Duration: \(dur)s\n"
+            diffTxt += "klog_delta_bytes: \(klogDelta.utf8.count)\n"
+            diffTxt += "New DiagnosticReports (\(reproNewReports.count)): \(reproNewReports.isEmpty ? "(none)" : reproNewReports.joined(separator: ", "))\n"
+            try OPDLogSanitizer.sanitize(diffTxt).write(
+                to: stage.appendingPathComponent("repro-diff.txt"),
+                atomically: true,
+                encoding: .utf8
+            )
+
+            let uRepro = Self.captureUnifiedLogRange(
+                startIso: base.startIso,
+                endIso: endIso,
+                predicate: OPDDiagCore.unifiedLogPredicate(),
+                includeInfo: false,
+                maxBytes: 256 * 1024,
+                timeoutSec: 5.0
+            )
+            try OPDLogSanitizer.sanitize(uRepro).write(
+                to: stage.appendingPathComponent("unified-log-repro.txt"),
+                atomically: true,
+                encoding: .utf8
+            )
+            let gRepro = Self.captureUnifiedLogRange(
+                startIso: base.startIso,
+                endIso: endIso,
+                predicate: OPDDiagCore.gpuMetalLogPredicate(),
+                includeInfo: true,
+                maxBytes: 128 * 1024,
+                timeoutSec: 3.5
+            )
+            try OPDLogSanitizer.sanitize(gRepro).write(
+                to: stage.appendingPathComponent("gpu-metal-log-repro.txt"),
+                atomically: true,
+                encoding: .utf8
+            )
+        }
+
+        let cleanSteps = OPDLogSanitizer.sanitize(triggerSteps.trimmingCharacters(in: .whitespacesAndNewlines))
+        let stepLines = cleanSteps
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let reproJsonObj: [String: Any] = [
+            "schema": "opd2515-repro-v1",
+            "timestamp": stamp,
+            "category": category.rawValue,
+            "note": OPDLogSanitizer.sanitize(note.trimmingCharacters(in: .whitespacesAndNewlines)),
+            "trigger_steps": stepLines,
+            "repro_window_used": reproBaseline != nil,
+            "repro_duration_sec": reproDurationSec ?? 0,
+            "repro_new_reports": reproNewReports,
+        ]
+        if let rData = try? JSONSerialization.data(withJSONObject: reproJsonObj, options: [.prettyPrinted, .sortedKeys]) {
+            try rData.write(to: stage.appendingPathComponent("repro.json"))
+        }
+
         // 9. Auto-triage SUMMARY.md.
         let summary = buildSummaryMarkdown(
             stamp: stamp,
             category: category,
             note: note,
+            triggerSteps: stepLines,
+            reproDurationSec: reproDurationSec,
+            reproNewReports: reproNewReports,
             buildInfo: buildInfo,
             snapDict: snapDict,
             missingFw: missingFw,
@@ -588,13 +769,34 @@ final class OPDLogRecorder {
                           userInfo: [NSLocalizedDescriptionKey: "ditto 打包失败 (exit \(proc.terminationStatus))"])
         }
         let sz = (try? fm.attributesOfItem(atPath: zipURL.path)[.size] as? Int64) ?? 0
-        return OPDDiagExportResult(zipURL: zipURL, summary: summary, sizeBytes: sz)
+        let ghTitle = note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "[Bug] \(category.rawValue)"
+            : "[Bug] \(category.rawValue): \(note.trimmingCharacters(in: .whitespacesAndNewlines))"
+        let ghURL = OPDDiagCore.buildGitHubIssueURL(
+            title: ghTitle,
+            category: category.rawValue,
+            buildInfo: buildInfo,
+            summary: summary,
+            triggerSteps: cleanSteps
+        )
+        return OPDDiagExportResult(
+            zipURL: zipURL,
+            summary: summary,
+            sizeBytes: sz,
+            buildInfo: buildInfo,
+            githubIssueURL: ghURL,
+            reproDurationSec: reproDurationSec,
+            reproNewReportsCount: reproNewReports.count
+        )
     }
 
     private func buildSummaryMarkdown(
         stamp: String,
         category: OPDDiagCategory,
         note: String,
+        triggerSteps: [String],
+        reproDurationSec: Int?,
+        reproNewReports: [String],
         buildInfo: String,
         snapDict: [String: Any],
         missingFw: [String],
@@ -638,11 +840,21 @@ final class OPDLogRecorder {
         var md = "# OPD2515 诊断摘要 (\(stamp))\n\n"
         md += "- **分类**: \(category.rawValue)\n"
         if !cleanNote.isEmpty { md += "- **用户备注**: \(cleanNote)\n" }
+        if let dur = reproDurationSec {
+            let nr = reproNewReports.isEmpty ? "无新增崩溃" : "新增报告: `\(reproNewReports.joined(separator: ", "))`"
+            md += "- **复现录制窗口 (T0→T1)**: `\(dur)s` · \(nr)\n"
+        }
         md += "- **构建指纹**: `\(OPDLogSanitizer.sanitize(buildInfo))`\n"
         md += "- **脱敏状态**: 已自动脱敏（SSID/BSSID/MAC/IP/用户名/序列号/邮箱；已排除输入法日志）\n"
         md += String(format: "- **运行态**: uptime `%.0fs` | 电量 `%d%%` (`%d mW`, `%d mV`) | 峰值温度 `%.1f°C` | `%.1f fps` (`P99 %.2f ms`)\n",
                      uptimeSec, soc, pMw, vMv, tMax, fps, p99)
         md += "- **健康标记**: \(flags.isEmpty ? "无自动告警（`smmu_err=0`, `fault_mask=0x0`）" : flags.joined(separator: " · "))\n"
+        if !triggerSteps.isEmpty {
+            md += "\n## 触发操作步骤\n"
+            for (idx, step) in triggerSteps.enumerated() {
+                md += "\(idx + 1). \(step)\n"
+            }
+        }
         if !ipsHeadlines.isEmpty {
             md += "\n## 最近崩溃 / Panic 报告 (`.ips`, 按进程去重)\n"
             for h in ipsHeadlines.prefix(12) { md += "- \(OPDLogSanitizer.sanitize(h))\n" }
@@ -752,6 +964,29 @@ final class OPDLogRecorder {
         args.append(contentsOf: ["--predicate", predicate])
         let str = runBoundedCommand("/usr/bin/log", arguments: args, maxBytes: maxBytes, timeoutSec: timeoutSec)
         return str.isEmpty ? "(no recent unified log entries matching filter)\n" : str
+    }
+
+    private static func captureUnifiedLogRange(
+        startIso: String,
+        endIso: String,
+        predicate: String,
+        includeInfo: Bool,
+        maxBytes: Int,
+        timeoutSec: TimeInterval
+    ) -> String {
+        var args = ["show", "--start", startIso, "--end", endIso, "--style", "compact", "--no-debug"]
+        if !includeInfo {
+            args.append("--no-info")
+        }
+        args.append(contentsOf: ["--predicate", predicate])
+        let str = runBoundedCommand("/usr/bin/log", arguments: args, maxBytes: maxBytes, timeoutSec: timeoutSec)
+        return str.isEmpty ? "(no unified log entries in repro window)\n" : str
+    }
+
+    private static func logShowTimestampString(_ date: Date) -> String {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return df.string(from: date)
     }
 
     private static func timestampString() -> String {

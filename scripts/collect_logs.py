@@ -18,7 +18,9 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as _dt
+import errno
 import glob
+import hashlib
 import ipaddress
 import json
 import os
@@ -36,6 +38,21 @@ from typing import Callable, Iterable
 
 REPO_DIR = Path(__file__).resolve().parents[1]
 
+VALID_TOPICS = (
+    "auto",
+    "gpu",
+    "wifi",
+    "bluetooth",
+    "usb",
+    "audio",
+    "touch",
+    "power",
+    "boot",
+    "build",
+    "crash",
+    "other",
+)
+
 
 def _redact_ipv6(match: re.Match[str]) -> str:
     token = match.group(0)
@@ -52,6 +69,11 @@ def _redact_ipv6(match: re.Match[str]) -> str:
 
 
 _SANITIZE_RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "<REDACTED_PRIVATE_KEY>"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"), "<REDACTED_GH_TOKEN>"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "<REDACTED_GH_TOKEN>"),
+    (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._\-+/=]{16,}"), r"\1<REDACTED>"),
+    (re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_\-]{20,}\b"), "<REDACTED_API_KEY>"),
     (re.compile(r'(?i)\b(psk|passphrase|password|passwd|secret|token|apikey|api_key)\s*([=:])\s*("[^"]*"|\'[^\']*\'|\S+)'), r"\1\2<REDACTED>"),
     (re.compile(r'(?i)\b(ssid|bssid)\s*([=:])\s*("[^"]*"|\'[^\']*\'|\S+)'), r"\1\2<REDACTED>"),
     (re.compile(r"(#\d+:[A-Z]+/\d+@\d+\([^)]*\))'[^']*'"), r"\1'<SSID>'"),
@@ -80,6 +102,60 @@ def sanitize_text(text: str) -> str:
     return out
 
 
+def _run_cmd_posix_spawn(cmd: list[str], timeout: float) -> tuple[int, str, str]:
+    """Fallback executor using os.posix_spawn when Python 3.9 fork_exec hits EBADF on macOS 27.3."""
+    if not cmd:
+        return 127, "", "empty command"
+    exe = cmd[0] if os.path.sep in cmd[0] else (shutil.which(cmd[0]) or "")
+    if not exe or not os.path.isfile(exe):
+        return 127, "", f"command not found: {cmd[0]}"
+    with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+        actions = [
+            (os.POSIX_SPAWN_DUP2, out_f.fileno(), 1),
+            (os.POSIX_SPAWN_DUP2, err_f.fileno(), 2),
+        ]
+        try:
+            pid = os.posix_spawn(exe, cmd, os.environ, file_actions=actions)
+        except FileNotFoundError:
+            return 127, "", f"command not found: {cmd[0]}"
+        except OSError as e:
+            return 1, "", str(e)
+        deadline = time.monotonic() + max(0.1, timeout)
+        timed_out = False
+        rc = 1
+        while True:
+            wpid, st = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                rc = os.waitstatus_to_exitcode(st) if hasattr(os, "waitstatus_to_exitcode") else ((st >> 8) & 0xFF)
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                try:
+                    os.kill(pid, 15)  # SIGTERM
+                except OSError:
+                    pass
+                time.sleep(0.15)
+                wpid, _ = os.waitpid(pid, os.WNOHANG)
+                if wpid == 0:
+                    try:
+                        os.kill(pid, 9)  # SIGKILL
+                    except OSError:
+                        pass
+                    try:
+                        os.waitpid(pid, 0)
+                    except OSError:
+                        pass
+                break
+            time.sleep(0.02)
+        out_f.seek(0)
+        err_f.seek(0)
+        out_s = out_f.read().decode("utf-8", "replace")
+        err_s = err_f.read().decode("utf-8", "replace")
+        if timed_out:
+            return 124, out_s, err_s + f"\n[timeout after {timeout:.1f}s]"
+        return rc, out_s, err_s
+
+
 def run_cmd(cmd: list[str], timeout: float = 8.0) -> tuple[int, str, str]:
     try:
         p = subprocess.run(
@@ -97,6 +173,575 @@ def run_cmd(cmd: list[str], timeout: float = 8.0) -> tuple[int, str, str]:
         out = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         err = e.stderr.decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
         return 124, out, err + f"\n[timeout after {timeout:.1f}s]"
+    except OSError as e:
+        if e.errno == errno.EBADF and hasattr(os, "posix_spawn"):
+            return _run_cmd_posix_spawn(cmd, timeout)
+        return 1, "", str(e)
+
+
+def discover_ecm_ssh_targets(user: str = "macos") -> list[str]:
+    """Auto-discover OPD2515 USB-C CDC-ECM link-local IPv6 SSH targets.
+
+    The OPD2515 USB-C ECM gadget uses deterministic locally-administered MACs
+    (host side `02:4f:50:44:25:16`, tablet side `02:4f:50:44:25:17`).
+    """
+    sysname = platform.system()
+    targets: list[str] = []
+    if sysname == "Darwin":
+        # macOS redacts `ifconfig` MAC addresses to 02:00:00:00:00:00 for unsigned Python processes,
+        # so use `networksetup -listallhardwareports` to reliably locate the OPD2515 USB-C ECM device.
+        ecm_ifaces: list[str] = []
+        rc_ns, ns_out, _ = run_cmd(["/usr/sbin/networksetup", "-listallhardwareports"], timeout=3.0)
+        if rc_ns == 0:
+            cur_port = ""
+            cur_dev = ""
+            for line in ns_out.splitlines() + [""]:
+                s = line.strip()
+                if not s:
+                    if cur_dev and ("opd2515" in cur_port.lower()):
+                        if cur_dev not in ecm_ifaces:
+                            ecm_ifaces.append(cur_dev)
+                    cur_port = ""
+                    cur_dev = ""
+                elif s.startswith("Hardware Port:"):
+                    cur_port = s.split(":", 1)[1].strip()
+                elif s.startswith("Device:"):
+                    cur_dev = s.split(":", 1)[1].strip()
+                elif s.startswith("Ethernet Address:"):
+                    mac = s.split(":", 1)[1].strip().lower()
+                    if mac == "02:4f:50:44:25:16" and cur_dev and cur_dev not in ecm_ifaces:
+                        ecm_ifaces.append(cur_dev)
+
+        # Also gather host link-local addresses on those interfaces so we exclude our own loopback reply.
+        rc_if, if_out, _ = run_cmd(["/sbin/ifconfig"], timeout=3.0)
+        host_ll_addrs: set[str] = set()
+        if rc_if == 0:
+            cur_iface = ""
+            for line in if_out.splitlines():
+                if line and not line[0].isspace() and ":" in line:
+                    cur_iface = line.split(":", 1)[0].strip()
+                elif cur_iface:
+                    low = line.lower()
+                    if "ether 02:4f:50:44:25:16" in low and cur_iface not in ecm_ifaces:
+                        ecm_ifaces.append(cur_iface)
+                    elif cur_iface in ecm_ifaces and "inet6 fe80::" in low:
+                        tok = line.split()[1].strip()
+                        host_ll_addrs.add(tok.lower())
+
+        ping_peers: list[str] = []
+        for iface in ecm_ifaces:
+            # -c 2 ensures we don't exit on the host's own 0.1ms loopback reply before the tablet replies (~10ms).
+            _, p_out, _ = run_cmd(["/sbin/ping6", "-c", "2", "-i", "0.2", f"ff02::1%{iface}"], timeout=3.0)
+            for m in re.finditer(r"from\s+(fe80::[0-9a-fA-F:]+%[^\s,]+)", p_out):
+                addr = m.group(1).strip()
+                if addr.lower() not in host_ll_addrs and addr not in ping_peers:
+                    ping_peers.append(addr)
+
+        ndp_bin = shutil.which("ndp") or "/usr/sbin/ndp"
+        rc, out, _ = run_cmd([ndp_bin, "-an"], timeout=3.0)
+        if rc == 0:
+            for line in out.splitlines():
+                low = line.lower()
+                if "2:4f:50:44:25:17" in low or "02:4f:50:44:25:17" in low:
+                    addr = line.split()[0].strip()
+                    if addr.lower().startswith("fe80::") and "%" in addr:
+                        cand = f"{user}@{addr}"
+                        if cand not in targets:
+                            targets.append(cand)
+        for addr in ping_peers:
+            cand = f"{user}@{addr}"
+            if cand not in targets:
+                targets.append(cand)
+    elif sysname == "Linux":
+        rc, out, _ = run_cmd(["ip", "-6", "neigh", "show"], timeout=3.0)
+        if rc == 0:
+            for line in out.splitlines():
+                low = line.lower()
+                if "02:4f:50:44:25:17" in low and " dev " in low:
+                    parts = line.split()
+                    addr = parts[0]
+                    try:
+                        dev = parts[parts.index("dev") + 1]
+                    except (ValueError, IndexError):
+                        continue
+                    if addr.lower().startswith("fe80::"):
+                        cand = f"{user}@{addr}%{dev}"
+                        if cand not in targets:
+                            targets.append(cand)
+    return targets
+
+
+def is_running_on_opd2515() -> bool:
+    """Return True if this script is running directly on an OPD2515 macOS tablet."""
+    if platform.system() != "Darwin":
+        return False
+    rc, out, _ = run_cmd(["sysctl", "-n", "kern.opd2515.build_info"], timeout=2.0)
+    return rc == 0 and bool(out.strip())
+
+
+def compute_klog_delta(
+    before_text: str,
+    after_text: str,
+    before_head: int | None = None,
+    after_head: int | None = None,
+) -> str:
+    """Compute newly appended klog bytes/lines between T0 and T1.
+
+    Uses `klog_head` byte delta when available and trustworthy, falling back to
+    longest suffix/prefix overlap on the captured ring buffer text.
+    """
+    if not after_text:
+        return ""
+    if not before_text:
+        return after_text
+    if before_head is not None and after_head is not None and after_head >= before_head:
+        delta_bytes = after_head - before_head
+        if delta_bytes == 0:
+            return ""
+        raw_after = after_text.encode("utf-8", "replace")
+        if delta_bytes < len(raw_after):
+            return raw_after[-delta_bytes:].decode("utf-8", "replace")
+        return after_text
+
+    if after_text.startswith(before_text):
+        return after_text[len(before_text):]
+
+    b_lines = before_text.splitlines(keepends=True)
+    a_lines = after_text.splitlines(keepends=True)
+    # Match the trailing anchor window of T0 inside T1 to handle ring wraparound.
+    anchor_len = min(8, len(b_lines))
+    while anchor_len > 0:
+        anchor = b_lines[-anchor_len:]
+        for idx in range(len(a_lines) - anchor_len, -1, -1):
+            if a_lines[idx : idx + anchor_len] == anchor:
+                return "".join(a_lines[idx + anchor_len :])
+        anchor_len -= 1
+    return after_text
+
+
+def _topic_shell_script(topic: str) -> str:
+    """Return a read-only shell snippet collecting extra subsystem context."""
+    if topic == "gpu":
+        return (
+            "echo '=== SPDisplaysDataType ==='; system_profiler SPDisplaysDataType 2>&1; "
+            "echo '=== gpu_metal_errors_agg ==='; "
+            "/usr/bin/log show --last 15m --style compact --no-debug "
+            "--predicate 'eventMessage CONTAINS \"native-metal:\" OR eventMessage CONTAINS \"NativeAdrenoMetal\"' 2>/dev/null "
+            "| tail -n 200"
+        )
+    if topic == "wifi":
+        return (
+            "echo '=== ifconfig en0 awdl0 ==='; ifconfig en0 awdl0 2>&1; "
+            "echo '=== wifi_diag ==='; sysctl -n kern.opd2515.wifi_diag 2>&1"
+        )
+    if topic == "bluetooth":
+        return (
+            "echo '=== SPBluetoothDataType ==='; system_profiler SPBluetoothDataType 2>&1; "
+            "echo '=== qbt ==='; sysctl -a 2>/dev/null | grep -E '^kern\\.qbt' || true"
+        )
+    if topic == "usb":
+        return (
+            "echo '=== usb_status ==='; sysctl -n kern.opd2515.usb_status 2>&1; "
+            "echo '=== SPDisplaysDataType ==='; system_profiler SPDisplaysDataType 2>&1; "
+            "echo '=== SPUSBDataType ==='; system_profiler SPUSBDataType 2>&1"
+        )
+    if topic == "audio":
+        return "echo '=== SPAudioDataType ==='; system_profiler SPAudioDataType 2>&1"
+    if topic == "touch":
+        return (
+            "echo '=== penchg_status ==='; sysctl -n kern.opd2515_penchg_status 2>&1; "
+            "echo '=== touch_sysctl ==='; sysctl -a 2>/dev/null | grep -iE 'opd2515.*(touch|pen|kbd|orient)' || true"
+        )
+    if topic == "power":
+        return (
+            "echo '=== pmset ==='; pmset -g batt; pmset -g assertions 2>&1 | head -n 60; "
+            "echo '=== fastchg_log ==='; sysctl -n kern.opd2515_fastchg_log 2>&1"
+        )
+    return ""
+
+
+def _parse_int_or_none(text: str) -> int | None:
+    m = re.search(r"-?\d+", text or "")
+    return int(m.group(0)) if m else None
+
+
+def _run_remote_or_local(cmd_str: str, base_cmd: list[str] | None, timeout: float = 12.0) -> tuple[int, str, str]:
+    if base_cmd is None:
+        return run_cmd(["/bin/sh", "-c", cmd_str], timeout=timeout)
+    return run_cmd(base_cmd + [cmd_str], timeout=timeout)
+
+
+def _capture_repro_state(base_cmd: list[str] | None) -> dict[str, object]:
+    """Capture a lightweight T0/T1 marker snapshot on the tablet (SSH or local)."""
+    script = (
+        "echo '@@ISO='$(date '+%Y-%m-%d %H:%M:%S'); "
+        "echo '@@EPOCH='$(date +%s); "
+        "echo '@@KLOG_HEAD='$(sysctl -n kern.opd2515.klog_head 2>/dev/null || echo ''); "
+        "echo '@@SMMU='$(sysctl -n kern.opd2515.smmu_err 2>/dev/null || echo ''); "
+        "echo '@@WIFI_BEGIN@@'; sysctl -n kern.opd2515.wifi_diag 2>/dev/null | head -n 20; echo '@@WIFI_END@@'; "
+        "echo '@@USB_BEGIN@@'; sysctl -n kern.opd2515.usb_status 2>/dev/null | head -n 20; echo '@@USB_END@@'; "
+        "echo '@@REPORTS_BEGIN@@'; "
+        "ls -1 /Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports/Retired "
+        "~/Library/Logs/DiagnosticReports ~/Library/Logs/DiagnosticReports/Retired 2>/dev/null | sort -u; "
+        "echo '@@REPORTS_END@@'"
+    )
+    _, out, _ = _run_remote_or_local(script, base_cmd, timeout=10.0)
+    _, klog_text, _ = _run_remote_or_local("sysctl -n kern.opd2515.klog 2>/dev/null", base_cmd, timeout=10.0)
+
+    def _grab(prefix: str) -> str:
+        for ln in out.splitlines():
+            if ln.startswith(prefix):
+                return ln[len(prefix):].strip()
+        return ""
+
+    def _section(tag: str) -> str:
+        m = re.search(rf"@@{tag}_BEGIN@@\n(.*?)@@{tag}_END@@", out, re.S)
+        return m.group(1).strip() if m else ""
+
+    reports = {
+        ln.strip()
+        for ln in _section("REPORTS").splitlines()
+        if ln.strip() and not ln.endswith(":")
+    }
+    return {
+        "iso": _grab("@@ISO="),
+        "epoch": _parse_int_or_none(_grab("@@EPOCH=")) or int(time.time()),
+        "klog_head": _parse_int_or_none(_grab("@@KLOG_HEAD=")),
+        "smmu_err": _parse_int_or_none(_grab("@@SMMU=")),
+        "wifi_diag": _section("WIFI"),
+        "usb_status": _section("USB"),
+        "reports": reports,
+        "klog": klog_text,
+    }
+
+
+def _collect_repro_window(
+    stage: Path,
+    base_cmd: list[str] | None,
+    sanitizer: Callable[[str], str],
+    repro_wait: float,
+    repro_cmd: str,
+) -> dict[str, str]:
+    """Run Before (T0) -> Action -> After (T1) differential capture on tablet."""
+    info: dict[str, str] = {"repro_mode": "ssh" if base_cmd is not None else "local"}
+    print("[repro] Capturing T0 baseline on tablet...")
+    t0 = _capture_repro_state(base_cmd)
+    info["repro_t0"] = str(t0["iso"] or "")
+
+    if repro_cmd:
+        print(f"[repro] Running trigger command between T0 and T1...")
+        rc, out, err = _run_remote_or_local(repro_cmd, base_cmd, timeout=max(15.0, repro_wait + 10.0))
+        info["repro_cmd_rc"] = str(rc)
+        if out or err:
+            (stage / "repro-trigger-output.txt").write_text(
+                sanitizer(f"rc={rc}\n--- stdout ---\n{out}\n--- stderr ---\n{err}\n"),
+                encoding="utf-8",
+            )
+        if repro_wait > 0:
+            time.sleep(repro_wait)
+    elif repro_wait > 0:
+        print(f"[repro] T0 marked. Reproduce the issue on the tablet now (waiting {repro_wait:.1f}s)...")
+        time.sleep(repro_wait)
+    else:
+        print("[repro] T0 marked! Please reproduce the issue on the tablet now, then press Enter...")
+        try:
+            input()
+        except EOFError:
+            time.sleep(3.0)
+
+    print("[repro] Capturing T1 delta on tablet...")
+    t1 = _capture_repro_state(base_cmd)
+    info["repro_t1"] = str(t1["iso"] or "")
+    dur = max(0, int(t1["epoch"]) - int(t0["epoch"]))  # type: ignore[arg-type]
+    info["repro_duration_sec"] = str(dur)
+
+    delta_klog = compute_klog_delta(
+        str(t0["klog"]),
+        str(t1["klog"]),
+        t0["klog_head"],  # type: ignore[arg-type]
+        t1["klog_head"],  # type: ignore[arg-type]
+    )
+    (stage / "klog-delta.log").write_text(sanitizer(delta_klog), encoding="utf-8")
+    info["repro_klog_delta_bytes"] = str(len(delta_klog))
+
+    t0_reports: set[str] = t0["reports"]  # type: ignore[assignment]
+    t1_reports: set[str] = t1["reports"]  # type: ignore[assignment]
+    new_reports = sorted(t1_reports - t0_reports)
+    info["repro_new_reports_count"] = str(len(new_reports))
+    if new_reports:
+        info["repro_new_reports"] = ", ".join(new_reports[:10])
+
+    # Extract focused unified & GPU/Metal logs strictly for the [T0, T1] window.
+    t0_iso = str(t0["iso"] or "")
+    t1_iso = str(t1["iso"] or "")
+    if t0_iso and t1_iso:
+        pred_sq = UNIFIED_LOG_PREDICATE.replace("'", "'\\''")
+        _, uout, _ = _run_remote_or_local(
+            f"/usr/bin/log show --start '{t0_iso}' --end '{t1_iso}' --style compact --no-debug --no-info "
+            f"--predicate '{pred_sq}' 2>/dev/null | tail -c 262144",
+            base_cmd,
+            timeout=12.0,
+        )
+        if uout:
+            (stage / "unified-log-repro.txt").write_text(sanitizer(uout), encoding="utf-8")
+            info["repro_unified_log_bytes"] = str(len(uout))
+
+        gpu_sq = GPU_METAL_LOG_PREDICATE.replace("'", "'\\''")
+        _, gout, _ = _run_remote_or_local(
+            f"/usr/bin/log show --start '{t0_iso}' --end '{t1_iso}' --style compact --no-debug "
+            f"--predicate '{gpu_sq}' 2>/dev/null | tail -c 131072",
+            base_cmd,
+            timeout=10.0,
+        )
+        if gout:
+            (stage / "gpu-metal-log-repro.txt").write_text(sanitizer(gout), encoding="utf-8")
+            info["repro_gpu_log_bytes"] = str(len(gout))
+
+    diff_lines = [
+        f"=== Repro Capture Window (T0 -> T1) ===",
+        f"T0: {t0_iso or 'unknown'} (klog_head={t0['klog_head']}, smmu_err={t0['smmu_err']})",
+        f"T1: {t1_iso or 'unknown'} (klog_head={t1['klog_head']}, smmu_err={t1['smmu_err']})",
+        f"Duration: {dur}s",
+        f"klog_delta_bytes: {len(delta_klog)}",
+        f"New DiagnosticReports ({len(new_reports)}): " + (", ".join(new_reports) if new_reports else "(none)"),
+    ]
+    if t0["wifi_diag"] != t1["wifi_diag"]:
+        diff_lines += ["", "--- wifi_diag changed ---", "[T0]", str(t0["wifi_diag"]), "[T1]", str(t1["wifi_diag"])]
+    if t0["usb_status"] != t1["usb_status"]:
+        diff_lines += ["", "--- usb_status changed ---", "[T0]", str(t0["usb_status"]), "[T1]", str(t1["usb_status"])]
+    (stage / "repro-diff.txt").write_text(sanitizer("\n".join(diff_lines) + "\n"), encoding="utf-8")
+    return info
+
+
+def collect_local(stage: Path, topic: str = "auto") -> dict[str, str]:
+    """Collect full macOS diagnostics directly on the OPD2515 tablet (no SSH)."""
+    info: dict[str, str] = {"local_host": "opd2515-local"}
+    remote_script = (
+        "export PATH=\"$PATH:/usr/local/bin:$HOME/bin\"; "
+        "echo '=== build_info ==='; sysctl -n kern.opd2515.build_info 2>&1; "
+        "echo '=== kern.version ==='; sysctl -n kern.version 2>&1; "
+        "echo '=== kern.bootargs ==='; sysctl -n kern.bootargs 2>&1; "
+        "echo '=== opd-hw-check --doctor ==='; "
+        "(command -v opd-hw-check >/dev/null 2>&1 && opd-hw-check --doctor --no-color || echo '(opd-hw-check not installed)') 2>&1; "
+        "echo '=== wifi_diag ==='; sysctl -n kern.opd2515.wifi_diag 2>&1; "
+        "echo '=== usb_status ==='; sysctl -n kern.opd2515.usb_status 2>&1; "
+        "echo '=== fastchg_log ==='; sysctl -n kern.opd2515_fastchg_log 2>&1; "
+        "echo '=== penchg_status ==='; sysctl -n kern.opd2515_penchg_status 2>&1; "
+        "echo '=== qbt ==='; sysctl -n kern.qbt_boot kern.qbt_power_on kern.qbt_firmware 2>&1; "
+        "echo '=== firmware ==='; ls -lan ~/Library/Firmware 2>&1; shasum -a 256 ~/Library/Firmware/* 2>&1; "
+        "echo '=== ips ==='; ls -ltn /Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports/Retired ~/Library/Logs/DiagnosticReports ~/Library/Logs/DiagnosticReports/Retired 2>/dev/null | head -n 30"
+    )
+    rc, out, err = run_cmd(["/bin/sh", "-c", remote_script], timeout=15.0)
+    info["local_rc"] = str(rc)
+    (stage / "local-diag.txt").write_text(sanitize_text(out + "\n" + err), encoding="utf-8")
+
+    _, kout, _ = run_cmd(["sysctl", "-n", "kern.opd2515.klog"], timeout=10.0)
+    if kout:
+        (stage / "klog-current.log").write_text(sanitize_text(kout), encoding="utf-8")
+        info["klog_bytes"] = str(len(kout))
+
+    prev_klog = Path.home() / "Library/Logs/OPD2515/klog-prev-1.log"
+    if prev_klog.is_file():
+        data = prev_klog.read_bytes()[-524288:].decode("utf-8", "replace")
+        (stage / "klog-prev-1.log").write_text(sanitize_text(data), encoding="utf-8")
+        info["prev_klog_bytes"] = str(len(data))
+
+    _, cout, _ = run_cmd(
+        ["/bin/sh", "-c", "tail -c 204800 /tmp/opd-touch-ui.log /var/log/opd-unlockd.err /tmp/opd-pen-bridge.log 2>/dev/null"],
+        timeout=8.0,
+    )
+    if cout:
+        (stage / "companion-logs.txt").write_text(sanitize_text(cout), encoding="utf-8")
+
+    _, pout, _ = run_cmd(
+        [
+            "/bin/sh",
+            "-c",
+            "echo '=== ps (comm only, top CPU) ==='; ps -axo pid,ppid,state,%cpu,%mem,rss,etime,comm | head -n 1; "
+            "ps -axo pid,ppid,state,%cpu,%mem,rss,etime,comm | tail -n +2 | sort -k4 -rn | head -n 40; "
+            "echo '=== blocked (U/Z/T) ==='; ps -axo pid,ppid,state,%cpu,%mem,rss,etime,comm | awk 'NR>1 && $3 ~ /[UZT]/'; "
+            "echo '=== vm_stat ==='; vm_stat",
+        ],
+        timeout=8.0,
+    )
+    if pout:
+        (stage / "process-snapshot.txt").write_text(sanitize_text(pout), encoding="utf-8")
+
+    pred_sq = UNIFIED_LOG_PREDICATE.replace("'", "'\\''")
+    _, uout, _ = run_cmd(
+        ["/bin/sh", "-c", f"/usr/bin/log show --last 5m --style compact --no-debug --no-info --predicate '{pred_sq}' 2>/dev/null | tail -c 524288"],
+        timeout=12.0,
+    )
+    if uout:
+        (stage / "unified-log-5m.txt").write_text(sanitize_text(uout), encoding="utf-8")
+        info["unified_log_bytes"] = str(len(uout))
+
+    gpu_sq = GPU_METAL_LOG_PREDICATE.replace("'", "'\\''")
+    _, gout, _ = run_cmd(
+        ["/bin/sh", "-c", f"/usr/bin/log show --last 15m --style compact --no-debug --predicate '{gpu_sq}' 2>/dev/null | tail -c 262144"],
+        timeout=10.0,
+    )
+    if gout:
+        (stage / "gpu-metal-log.txt").write_text(sanitize_text(gout), encoding="utf-8")
+        info["gpu_metal_log_bytes"] = str(len(gout))
+
+    _, rout, _ = run_cmd([sys.executable, "-c", _REMOTE_REPORTS_SCRIPT], timeout=15.0)
+    if rout:
+        try:
+            payload = json.loads(rout)
+            summary_txt = payload.get("summary", "")
+            if summary_txt:
+                (stage / "reports-summary.txt").write_text(sanitize_text(summary_txt), encoding="utf-8")
+            raw_crashes = payload.get("raw_crashes") or {}
+            if raw_crashes:
+                crashes_dir = stage / "crashes"
+                crashes_dir.mkdir(exist_ok=True)
+                for fname, body in raw_crashes.items():
+                    safe_name = os.path.basename(fname)
+                    if safe_name:
+                        (crashes_dir / safe_name).write_text(sanitize_text(body), encoding="utf-8")
+                info["raw_crashes_count"] = str(len(raw_crashes))
+        except Exception:
+            (stage / "reports-summary.txt").write_text(sanitize_text(rout), encoding="utf-8")
+
+    t_script = _topic_shell_script(topic)
+    if t_script:
+        _, tout, terr = run_cmd(["/bin/sh", "-c", t_script], timeout=12.0)
+        if tout or terr:
+            (stage / "topic-diag.txt").write_text(sanitize_text(tout + "\n" + terr), encoding="utf-8")
+            info["topic_diag"] = topic
+    return info
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(131072)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def collect_build_env(stage: Path, build_log: str = "", repo_dir: Path | None = None) -> dict[str, str]:
+    """Collect read-only local build/source/pins state (NEVER copies proprietary binaries)."""
+    repo = repo_dir or REPO_DIR
+    info: dict[str, str] = {"build_env": "collected"}
+    lines: list[str] = ["=== Git Repository State ==="]
+    for label, cmd in (
+        ("head", ["git", "-C", str(repo), "rev-parse", "HEAD"]),
+        ("branch", ["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"]),
+        ("status", ["git", "-C", str(repo), "status", "-sb"]),
+        ("diff_stat", ["git", "-C", str(repo), "diff", "--stat"]),
+        ("recent_commits", ["git", "-C", str(repo), "log", "-n", "5", "--oneline"]),
+    ):
+        rc, out, err = run_cmd(cmd, timeout=5.0)
+        body = (out or err).strip()
+        lines.append(f"--- {label} (rc={rc}) ---\n{body}")
+        if label == "head" and rc == 0 and body:
+            info["repo_head"] = body[:12]
+        if label == "status" and rc == 0:
+            dirty_lines = [l for l in body.splitlines()[1:] if l.strip()]
+            info["repo_dirty"] = "true" if dirty_lines else "false"
+
+    unixnu_dir = repo / "work" / "UniXNU"
+    if unixnu_dir.is_dir():
+        lines.append("\n=== work/UniXNU State ===")
+        for label, cmd in (
+            ("unixnu_head", ["git", "-C", str(unixnu_dir), "rev-parse", "HEAD"]),
+            ("unixnu_status", ["git", "-C", str(unixnu_dir), "status", "-sb"]),
+            ("unixnu_submodules", ["git", "-C", str(unixnu_dir), "submodule", "status"]),
+        ):
+            rc, out, err = run_cmd(cmd, timeout=5.0)
+            body = (out or err).strip()
+            lines.append(f"--- {label} (rc={rc}) ---\n{body}")
+            if label == "unixnu_head" and rc == 0 and body:
+                info["unixnu_head"] = body[:12]
+
+    lines.append("\n=== Toolchain Versions ===")
+    for tool, args in (
+        ("python3", ["--version"]),
+        ("clang", ["--version"]),
+        ("swift", ["--version"]),
+        ("zstd", ["--version"]),
+        ("xcode-select", ["-p"]),
+    ):
+        if shutil.which(tool):
+            rc, out, err = run_cmd([tool, *args], timeout=4.0)
+            first = (out or err).strip().splitlines()[:2]
+            lines.append(f"{tool}: {' | '.join(first)}")
+        else:
+            lines.append(f"{tool}: missing")
+
+    # Audit .pins SHA-256 & byte length ONLY (strictly never copy or dump proprietary blobs).
+    pins_dir = repo / "board" / "opd2515" / "configs"
+    inputs_dir = repo / "inputs"
+    pins_mismatches: list[str] = []
+    pins_missing: list[str] = []
+    if pins_dir.is_dir():
+        lines.append("\n=== Firmware .pins Verification (hashes/sizes only) ===")
+        for pin_file in sorted(pins_dir.glob("*.pins")):
+            lines.append(f"-- {pin_file.name} --")
+            for raw_ln in pin_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                ln = raw_ln.strip()
+                if not ln or ln.startswith("#"):
+                    continue
+                parts = ln.split()
+                if len(parts) < 2:
+                    continue
+                # Support both "<sha256> <relpath> [bytes]" and "<relpath> <sha256> [bytes]" formats.
+                if re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+                    exp_sha, rel = parts[0].lower(), parts[1]
+                    exp_sz = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else None
+                elif re.fullmatch(r"[0-9a-fA-F]{64}", parts[1]):
+                    rel, exp_sha = parts[0], parts[1].lower()
+                    exp_sz = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else None
+                else:
+                    continue
+                cand = inputs_dir / rel
+                if not cand.is_file():
+                    cand = inputs_dir / Path(rel).name
+                if not cand.is_file():
+                    pins_missing.append(Path(rel).name)
+                    lines.append(f"  MISSING  {rel} (expected sha={exp_sha[:12]}...)")
+                    continue
+                act_sz = cand.stat().st_size
+                act_sha = _sha256_file(cand)
+                sz_ok = (exp_sz is None) or (act_sz == exp_sz)
+                if act_sha == exp_sha and sz_ok:
+                    lines.append(f"  OK       {rel} ({act_sz} B, sha={act_sha[:12]}...)")
+                else:
+                    pins_mismatches.append(Path(rel).name)
+                    lines.append(
+                        f"  MISMATCH {rel} (actual={act_sz}B sha={act_sha[:16]}... "
+                        f"expected={exp_sz or '?'}B sha={exp_sha[:16]}...)"
+                    )
+    if pins_mismatches:
+        info["pins_mismatch"] = ",".join(pins_mismatches)
+    if pins_missing:
+        info["pins_missing"] = ",".join(pins_missing)
+
+    out_dir = repo / "out"
+    if out_dir.is_dir():
+        metas = sorted(out_dir.glob("*.meta.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:3]
+        if metas:
+            lines.append("\n=== Recent out/*.meta.json ===")
+            for mp in metas:
+                lines.append(f"-- {mp.name} --")
+                lines.append(mp.read_text(encoding="utf-8", errors="replace")[:4096])
+
+    (stage / "build-env.txt").write_text(sanitize_text("\n".join(lines) + "\n"), encoding="utf-8")
+
+    if build_log:
+        lp = Path(build_log).expanduser()
+        if lp.is_file():
+            raw = lp.read_bytes()[-204800:].decode("utf-8", "replace")
+            (stage / "build-log-tail.txt").write_text(sanitize_text(raw), encoding="utf-8")
+            info["build_log_bytes"] = str(len(raw))
+        else:
+            info["build_log_error"] = "file not found"
+    return info
 
 
 def discover_serial_ports() -> list[str]:
@@ -577,7 +1222,7 @@ def _build_ssh_base_cmd(target: str) -> list[str]:
     return cmd
 
 
-def collect_ssh(target: str, stage: Path) -> dict[str, str]:
+def collect_ssh(target: str, stage: Path, topic: str = "auto") -> dict[str, str]:
     info: dict[str, str] = {"ssh_target": "<SSH_ENDPOINT>"}
     base_cmd = _build_ssh_base_cmd(target)
     remote_script = (
@@ -661,6 +1306,12 @@ def collect_ssh(target: str, stage: Path) -> dict[str, str]:
                     info["raw_crashes_count"] = str(len(raw_crashes))
             except Exception:
                 (stage / "reports-summary.txt").write_text(_sanitize_ssh_text(rout, target), encoding="utf-8")
+        t_script = _topic_shell_script(topic)
+        if t_script:
+            _, tout, terr = run_cmd(base_cmd + [t_script], timeout=12.0)
+            if tout or terr:
+                (stage / "topic-diag.txt").write_text(_sanitize_ssh_text(tout + "\n" + terr, target), encoding="utf-8")
+                info["topic_diag"] = topic
     return info
 
 
@@ -715,7 +1366,7 @@ def collect_adb(stage: Path) -> dict[str, str]:
     return info
 
 
-def build_summary(stamp: str, mode: str, meta: dict[str, str], stage: Path, note: str) -> str:
+def _extract_triage_flags(mode: str, meta: dict[str, str], stage: Path) -> list[str]:
     flags: list[str] = []
     prod = meta.get("fastboot_product")
     if prod and prod != "canoe":
@@ -730,24 +1381,44 @@ def build_summary(stamp: str, mode: str, meta: dict[str, str], stage: Path, note
         if m and int(m.group(1)) > 0:
             flags.append(f"`smmu_err={m.group(1)}`")
 
-    ssh_p = stage / "ssh-diag.txt"
-    if ssh_p.is_file():
-        st = ssh_p.read_text(encoding="utf-8", errors="replace")
-        if "[FAIL]" in st:
-            flags.append("`opd-hw-check --doctor` 存在 `[FAIL]` 项")
-        for fw in ("vpu40_1v.mbn", "sensors_registry.bin"):
-            if fw not in st:
-                flags.append(f"可能缺少外置固件 `{fw}`")
+    for diag_name in ("ssh-diag.txt", "local-diag.txt"):
+        diag_p = stage / diag_name
+        if diag_p.is_file():
+            st = diag_p.read_text(encoding="utf-8", errors="replace")
+            if "[FAIL]" in st:
+                flags.append("`opd-hw-check --doctor` 存在 `[FAIL]` 项")
+            for fw in ("vpu40_1v.mbn", "sensors_registry.bin"):
+                if fw not in st:
+                    flags.append(f"可能缺少外置固件 `{fw}`")
+            if "dirty=1" in st or "-dirty" in st:
+                flags.append("检测到本地未提交改动构建（`dirty build`）")
+            break
+
+    rep_p = stage / "reports-summary.txt"
+    if rep_p.is_file():
+        rt = rep_p.read_text(encoding="utf-8", errors="replace")
+        if "KERNEL_PANIC" in rt:
+            flags.append("检测到内核 Panic 报告（`panic-*.ips`）")
+
+    if meta.get("pins_mismatch"):
+        flags.append(f"本地固件与 `.pins` 校验不一致：`{meta['pins_mismatch']}`")
+    if meta.get("repro_new_reports_count") and int(meta["repro_new_reports_count"]) > 0:
+        flags.append(f"复现窗口 `[T0, T1]` 新增崩溃/卡死报告：`{meta.get('repro_new_reports', meta['repro_new_reports_count'])}`")
 
     if mode == "none":
         flags.append("未检测到在线设备（仅收集了宿主机环境与前置条件信息）")
+    return flags
+
+
+def build_summary(stamp: str, mode: str, meta: dict[str, str], stage: Path, note: str) -> str:
+    flags = _extract_triage_flags(mode, meta, stage)
 
     lines = [
         f"# OPD2515 诊断摘要 ({stamp})",
         "",
         f"- **采集通道**: `{mode}`",
         f"- **宿主机**: `{platform.platform()}` ({platform.machine()})",
-        f"- **脱敏状态**: 已自动脱敏（SSID/BSSID/MAC/IP/用户名/序列号/邮箱；排除输入法日志）",
+        f"- **脱敏状态**: 已自动脱敏（SSID/BSSID/MAC/IP/用户名/序列号/邮箱/Token；排除输入法日志）",
     ]
     if note.strip():
         lines.append(f"- **用户备注**: {sanitize_text(note.strip())}")
@@ -760,11 +1431,36 @@ def build_summary(stamp: str, mode: str, meta: dict[str, str], stage: Path, note
     return "\n".join(lines) + "\n"
 
 
+def _extract_build_info_from_stage(stage: Path) -> str:
+    for fname in ("ssh-diag.txt", "local-diag.txt"):
+        p = stage / fname
+        if p.is_file():
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            m = re.search(r"=== build_info ===\s*\n([^\n]+)", txt)
+            if m and m.group(1).strip() and "unknown oid" not in m.group(1).lower():
+                return m.group(1).strip()
+    ser = stage / "serial-console.log"
+    if ser.is_file():
+        txt = ser.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"\[opd-id\]\s*([^\r\n]+)", txt)
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Collect sanitized OPD2515 diagnostic logs into a .zip archive.")
     ap.add_argument("--ssh", default="", help="Explicit SSH target (e.g. macos@fe80::...%%en5 or macos@192.168.x.x)")
+    ap.add_argument("--auto-ecm-ssh", action="store_true", help="Auto-discover USB-C ECM link-local IPv6 SSH if --ssh is omitted")
+    ap.add_argument("--local", action="store_true", help="Collect diagnostics directly on the OPD2515 tablet (no SSH)")
     ap.add_argument("--port", default="", help="Explicit serial port (/dev/cu.usbmodem*, /dev/ttyACM*, COMx)")
     ap.add_argument("--watch", type=float, default=0.0, help="Extra seconds to keep listening on serial")
+    ap.add_argument("--topic", choices=VALID_TOPICS, default="auto", help="Subsystem focus for targeted extra diagnostics")
+    ap.add_argument("--repro", action="store_true", help="Capture T0 -> reproduce -> T1 differential window (klog delta + new crashes)")
+    ap.add_argument("--repro-wait", type=float, default=0.0, help="Non-interactive seconds to wait between T0 and T1 in --repro mode")
+    ap.add_argument("--repro-cmd", default="", help="Optional command executed between T0 and T1 in --repro mode")
+    ap.add_argument("--build-env", action="store_true", help="Collect read-only local repo, toolchain, and .pins verification state")
+    ap.add_argument("--build-log", default="", help="Optional path to a failed build/audit log file (sanitized tail included)")
     ap.add_argument("--note", default="", help="Optional 1-line description of what happened")
     ap.add_argument("--out", default="", help="Output .zip path (default: ./opd2515-diag-<ts>.zip)")
     ap.add_argument("--serial-only", action="store_true", help="Skip SSH/Fastboot/ADB and only capture serial")
@@ -781,26 +1477,61 @@ def main(argv: list[str] | None = None) -> int:
 
         meta: dict[str, str] = {}
         modes: list[str] = []
+        if args.topic and args.topic != "auto":
+            meta["topic"] = args.topic
 
-        if args.ssh and not args.serial_only:
-            print(f"[1/3] Collecting via SSH ({args.ssh})...")
-            meta.update(collect_ssh(args.ssh, stage))
-            modes.append("ssh")
+        repro_done = False
+
+        if args.local and not args.serial_only:
+            print("[1/3] Collecting directly on local OPD2515 tablet...")
+            if args.repro:
+                meta.update(_collect_repro_window(stage, None, sanitize_text, args.repro_wait, args.repro_cmd))
+                repro_done = True
+            meta.update(collect_local(stage, topic=args.topic))
+            modes.append("local")
+        else:
+            ssh_target = args.ssh
+            if not ssh_target and args.auto_ecm_ssh and not args.serial_only:
+                cands = discover_ecm_ssh_targets()
+                if cands:
+                    ssh_target = cands[0]
+                    print(f"[auto] Discovered USB-C ECM SSH target: {ssh_target}")
+            if ssh_target and not args.serial_only:
+                print(f"[1/3] Collecting via SSH ({ssh_target})...")
+                if args.repro:
+                    base_cmd = _build_ssh_base_cmd(ssh_target)
+                    meta.update(
+                        _collect_repro_window(
+                            stage,
+                            base_cmd,
+                            lambda t, tgt=ssh_target: _sanitize_ssh_text(t, tgt),
+                            args.repro_wait,
+                            args.repro_cmd,
+                        )
+                    )
+                    repro_done = True
+                meta.update(collect_ssh(ssh_target, stage, topic=args.topic))
+                modes.append("ssh")
 
         port = args.port
-        if not port:
+        if not port and not args.local:
             ports = discover_serial_ports()
             if ports:
                 port = ports[0]
         if port:
             print(f"[2/3] Collecting via USB-C serial ({port})...")
             try:
-                meta.update(collect_serial(port, stage, watch_sec=args.watch))
+                watch_s = args.watch
+                if args.repro and not repro_done:
+                    watch_s = max(watch_s, args.repro_wait if args.repro_wait > 0 else 8.0)
+                    print(f"[repro] Monitoring serial stream for {watch_s:.1f}s during reproduction...")
+                    repro_done = True
+                meta.update(collect_serial(port, stage, watch_sec=watch_s))
                 modes.append("serial")
             except Exception as e:
                 meta["serial_error"] = str(e)
 
-        if not args.serial_only:
+        if not args.serial_only and not args.local:
             if shutil.which("fastboot"):
                 fb = collect_fastboot(stage)
                 if fb:
@@ -814,9 +1545,34 @@ def main(argv: list[str] | None = None) -> int:
                     meta.update(ab)
                     modes.append("adb")
 
+        if args.build_env or args.build_log or args.topic == "build":
+            print("[2/3] Collecting read-only build/repo/.pins state...")
+            meta.update(collect_build_env(stage, build_log=args.build_log))
+            modes.append("build-env")
+
         mode_str = "+".join(modes) if modes else "none"
+        flags = _extract_triage_flags(mode_str, meta, stage)
         summary = build_summary(stamp, mode_str, meta, stage, args.note)
         (stage / "SUMMARY.md").write_text(summary, encoding="utf-8")
+
+        build_info = _extract_build_info_from_stage(stage)
+        manifest = {
+            "schema": "opd2515-diag-v2",
+            "stamp": stamp,
+            "mode": mode_str,
+            "modes": modes,
+            "topic": args.topic,
+            "repro": bool(args.repro),
+            "note": sanitize_text(args.note.strip()) if args.note.strip() else "",
+            "build_info": sanitize_text(build_info),
+            "triage_flags": flags,
+            "meta": {k: sanitize_text(v) for k, v in sorted(meta.items())},
+            "files": sorted(p.relative_to(stage).as_posix() for p in stage.rglob("*") if p.is_file()),
+        }
+        (stage / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
         out_zip.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:

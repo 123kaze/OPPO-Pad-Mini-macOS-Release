@@ -11,6 +11,12 @@ enum OPDLogSanitizer {
     }
 
     private static let preIPv6Rules: [Rule] = compile([
+        // Private keys, GitHub / API tokens, Bearer credentials
+        (#"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#, "<REDACTED_PRIVATE_KEY>"),
+        (#"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"#, "<REDACTED_GH_TOKEN>"),
+        (#"\bgithub_pat_[A-Za-z0-9_]{20,}\b"#, "<REDACTED_GH_TOKEN>"),
+        (#"(?i)\b(Bearer\s+)[A-Za-z0-9._\-+/=]{16,}"#, "$1<REDACTED>"),
+        (#"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_\-]{20,}\b"#, "<REDACTED_API_KEY>"),
         // Key-value secrets / Wi-Fi identifiers / hardware serials
         (#"(?i)\b(psk|passphrase|password|passwd|secret|token|apikey|api_key)\s*([=:])\s*(\"[^\"]*\"|'[^']*'|\S+)"#, "$1$2<REDACTED>"),
         (#"(?i)\b(ssid|bssid)\s*([=:])\s*(\"[^\"]*\"|'[^']*'|\S+)"#, "$1$2<REDACTED>"),

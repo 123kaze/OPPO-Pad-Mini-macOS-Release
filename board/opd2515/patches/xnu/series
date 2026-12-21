@@ -33,3 +33,4 @@
 0036-opd2515-reboot-android-0x3e-and-bootguard.patch
 0037-opd2515-ufs-esp-write-window.patch
 0038-opd2515-text-fixup-max-64.patch
+0039-opd2515-early-panic-backtrace.patch

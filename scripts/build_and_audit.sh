@@ -92,7 +92,7 @@ elif command -v brew >/dev/null 2>&1; then
   if [[ -n "$_LLVM_PREFIX" && -d "$_LLVM_PREFIX/bin" ]]; then
     case ":$PATH:" in
       *":$_LLVM_PREFIX/bin:"*) ;;
-      *) export PATH="$_LLVM_PREFIX/bin:$PATH" ;;
+      *) export PATH="$PATH:$_LLVM_PREFIX/bin" ;;
     esac
   fi
   unset _LLVM_PREFIX
@@ -117,6 +117,14 @@ if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 ]]; then
 fi
 
 if [[ "$AUDIT_ONLY" -eq 0 && "$BUILD_ONLY" -eq 0 ]]; then
+  if [[ ! -f "$UNIXNU_EFI" && -f "$ROOT/releases/efi/UniXNU.efi" ]]; then
+    echo "    (using open-source releases/efi/UniXNU.efi)"
+    UNIXNU_EFI="$ROOT/releases/efi/UniXNU.efi"
+  fi
+  if [[ ! -f "$DARWINBOOT_EFI" && -f "$ROOT/releases/efi/DarwinBoot.efi" ]]; then
+    echo "    (using open-source releases/efi/DarwinBoot.efi)"
+    DARWINBOOT_EFI="$ROOT/releases/efi/DarwinBoot.efi"
+  fi
   echo "==> [2/3] Packing memory-only boot image -> $OUTPUT_IMG..."
   T2=$SECONDS
   mkdir -p "$(dirname "$OUTPUT_IMG")"

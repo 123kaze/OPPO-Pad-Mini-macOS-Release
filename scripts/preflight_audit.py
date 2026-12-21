@@ -22,6 +22,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -114,6 +115,26 @@ def load_driver_obj_audit():
     return mod
 
 
+def _find_llvm_tool(name: str) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    for base in ("/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"):
+        cand = Path(base) / name
+        if cand.is_file():
+            return str(cand)
+    return name
+
+
+def _host_cc(cxx: bool = False) -> str:
+    name = "clang++" if cxx else "clang"
+    if sys.platform == "darwin":
+        apple = Path("/usr/bin") / name
+        if apple.is_file():
+            return str(apple)
+    return name
+
+
 def gate_a_binary_audit():
     print("[Gate A] Binary object audit (stack frames / chkstk / weak / all-driver Gunyah ISV=1)...")
     objs = sorted(BUILD_DIR.glob("opd2515-drivers/*.o"))
@@ -128,7 +149,11 @@ def gate_a_binary_audit():
         return ["Gate A: no built driver objects found under build/opd2515-drivers"]
 
     audit_mod = load_driver_obj_audit()
-    max_by_name, mmio_count, errs = audit_mod.audit_objects(objs)
+    max_by_name, mmio_count, errs = audit_mod.audit_objects(
+        objs,
+        llvm_nm=_find_llvm_tool("llvm-nm"),
+        llvm_objdump=_find_llvm_tool("llvm-objdump"),
+    )
 
     for req_obj in ("Opd2515Wifi.o", "Opd2515WifiNet.o", "Opd2515Ethernet.late.o", "Opd2515UsbNet.late.o", "Opd2515Bluetooth.o", "Opd2515ThermalPower.o"):
         if req_obj not in max_by_name:
@@ -418,9 +443,20 @@ def gate_b_stock_ko_crosscheck(public_mode: bool = False, allow_skip_ko: bool = 
                 'isAllowedAwdlVdevType', 'auto-recover vdev1', 'RAW BAD', 'decapAwdlRaw80211Multi',
                 'opd2515_wifi_awdl_sleep_quiesce_hw', 'wifiHandleBlockAckAction',
                 'encodeReoCmdUpdateRxQueueBe', 'parseApSecurity', 'saeProcessPeerCommit',
-                'wifiHandleSaQueryAction', 'kWmiPhyMode11axHe160'):
+                'wifiHandleSaQueryAction', 'kWmiPhyMode11axHe160',
+                'gotAwdlPeerCreateConf', 'gotAwdlPeerAssocConf',
+                'gotAwdlPeerDeleteResp', 'gotAwdlVdevDeleteResp', 'kWmiEvtVdevDeleteResp'):
         if tok not in wifi_src:
             errs.append(f"Gate B: zero-silence observability token missing in Opd2515Wifi.cpp: {tok}")
+
+    # 4b. AWDL cold-boot publication & vdev 1 WMI anti-regression guards
+    eth_src = (ROOT / "board/opd2515/package/Opd2515Ethernet.cpp").read_text()
+    wifinet_src = (ROOT / "board/opd2515/package/Opd2515WifiNet.cpp").read_text()
+    for tok in ("wifiBackendDeferred", "opd2515_ethernet_publish_ready", "__atomic_store_n(&gAwdlKernelRequest"):
+        if tok not in eth_src:
+            errs.append(f"Gate B: Opd2515Ethernet.cpp missing deferred-publish guard: {tok}")
+    if "opd2515_ethernet_publish_ready();" not in wifinet_src:
+        errs.append("Gate B: Opd2515WifiNet.cpp must publish en0/awdl0 via opd2515_ethernet_publish_ready() after attach")
 
     # 5. Virtual keyboard anti-regression audit (docs/36 K5.2: RC1/RC2/RC3/RC4)
     errs.extend(_audit_keyboard_anti_regression("Gate B"))
@@ -560,15 +596,16 @@ def gate_c_host_unit_test(
         if not src_path.is_file():
             return label, "FAIL", f"Gate C: missing real-source host test {src_path}", False
         deps = _collect_local_includes([src_path], [PKG_DIR, UNLOCK_DIR, ROOT / "tools/tablet/OPDCamera"])
+        cxx = _host_cc(cxx=True)
         flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined"]
-        key = _compute_cache_key(label, deps, ["clang++", *flags])
+        key = _compute_cache_key(label, deps, [cxx, *flags])
         if use_cache:
             cached = _read_gate_c_cache(label, key)
             if cached is not None:
                 return label, "PASS", cached, True
         with tempfile.TemporaryDirectory() as td:
             exe = Path(td) / label
-            cmd = ["clang++", *flags, "-I", str(PKG_DIR), "-I", str(UNLOCK_DIR), str(src_path), "-o", str(exe)]
+            cmd = [cxx, *flags, "-I", str(PKG_DIR), "-I", str(UNLOCK_DIR), str(src_path), "-o", str(exe)]
             c = subprocess.run(cmd, capture_output=True, text=True)
             if c.returncode != 0:
                 return label, "FAIL", f"Gate C ({label}): host test compile failed:\n{c.stderr}", False
@@ -594,15 +631,16 @@ def gate_c_host_unit_test(
         inc_dirs = [iris_dir / "include", iris_dir / "src", iris_dir / "shim", iris_linux]
         # Upstream vendored iris_vpu_buffer.{h,c} has unused parameters; enforce -Werror on everything else.
         flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-O2", "-fsanitize=address,undefined"]
+        cc = _host_cc(cxx=False)
         deps = _collect_local_includes(srcs, inc_dirs)
-        key = _compute_cache_key(label, deps, ["clang", *flags])
+        key = _compute_cache_key(label, deps, [cc, *flags])
         if use_cache:
             cached = _read_gate_c_cache(label, key)
             if cached is not None:
                 return label, "PASS", cached, True
         with tempfile.TemporaryDirectory() as td:
             exe = Path(td) / label
-            cmd = ["clang", *flags]
+            cmd = [cc, *flags]
             for d in inc_dirs:
                 cmd.extend(["-I", str(d)])
             cmd.extend(str(s) for s in srcs)
@@ -993,11 +1031,12 @@ def main():
             all_errs.extend(gate_c_host_unit_test(use_cache=use_cache, include_workspace_tests=include_ws))
         all_errs.extend(gate_d_image_check())
     if all_errs:
-        print("\nPRE-FLIGHT AUDIT FAILED:", file=sys.stderr)
+        sys.stdout.flush()
+        print("\nPRE-FLIGHT AUDIT FAILED:", file=sys.stderr, flush=True)
         for e in all_errs:
-            print(f"  - {e}", file=sys.stderr)
+            print(f"  - {e}", file=sys.stderr, flush=True)
         sys.exit(1)
-    print("\nALL PRE-FLIGHT GATES PASSED (100% GREEN).")
+    print("\nALL PRE-FLIGHT GATES PASSED (100% GREEN).", flush=True)
 
 
 if __name__ == "__main__":

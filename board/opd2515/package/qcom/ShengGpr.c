@@ -61,8 +61,19 @@ void gpr_spf_init(GprSpfProbe *s, uint32_t port, uint32_t max_queries)
 uint32_t gpr_spf_next(GprSpfProbe *s, uint8_t out[GPR_HEADER_BYTES])
 {
     if (s->state != SpfIdle || s->queries >= s->max_queries) return 0;
-    const GprPacket p = {.dst_domain = GPR_DOMAIN_ADSP, .src_domain = GPR_DOMAIN_APPS, .src_port = s->port, .dst_port = GPR_PORT_APM,
-                         .token = ++s->token, .opcode = GPR_OP_APM_GET_SPF_STATE};
+    const GprPacket p = {
+        .version = GPR_VERSION,
+        .header_bytes = GPR_HEADER_BYTES,
+        .size = GPR_HEADER_BYTES,
+        .dst_domain = GPR_DOMAIN_ADSP,
+        .src_domain = GPR_DOMAIN_APPS,
+        .src_port = s->port,
+        .dst_port = GPR_PORT_APM,
+        .token = ++s->token,
+        .opcode = GPR_OP_APM_GET_SPF_STATE,
+        .payload = 0,
+        .payload_bytes = 0,
+    };
     s->queries++;
     s->state = SpfWaiting;
     return gpr_encode(out, GPR_HEADER_BYTES, &p, 0, 0);

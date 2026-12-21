@@ -301,6 +301,7 @@ jobs:
       - name: Compile kernel, pack boot image, and run 4-gate preflight audit
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_IPSW: ${{ inputs.ipsw_url }}
         run: |
           set -euo pipefail
           bash scripts/build_and_audit.sh

@@ -35,10 +35,11 @@ from typing import Any
 
 DEFAULT_WORKSPACE = Path("/Library/Application Support/OPDUpdater/builder")
 DEFAULT_IPSW_URL = (
-    "https://updates.cdn-apple.com/2026WinterSeed/fullrestores/"
-    "093-68482/A12C20C4-54FB-4B80-B05B-64B584E6CF0D/UniversalMac_27.3_26C5035r_Restore.ipsw"
+    "https://updates.cdn-apple.com/2026FallSeed/"
+    "53df7654-4865-4259-8dae-30177b76f104/"
+    "UniversalMac_27.3_26C5035r_Restore.ipsw"
 )
-DEFAULT_KERNELCACHE_PIN = "d1003b511e5d328b8db17e5b8e3e9485469500a0389098f986ef02506704b391"
+DEFAULT_KERNELCACHE_PIN = "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
 PAYLOAD_FILES = (
     "kernel.macho",
     "kernel.macho.adt",

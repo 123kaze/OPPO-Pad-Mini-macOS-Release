@@ -868,6 +868,16 @@ def gate_c_host_unit_test(
             )
         )
 
+    rt_test = ROOT / "tests/test_runtime_inputs_helper.py"
+    if rt_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_runtime_inputs_helper",
+                rt_test,
+                [ROOT / "scripts/prepare_runtime_inputs.py"],
+            )
+        )
+
     if include_workspace_tests and WORKSPACE_ROOT != ROOT:
         ws_lease = WORKSPACE_ROOT / "tests/test_device_lease.py"
         if ws_lease.is_file():

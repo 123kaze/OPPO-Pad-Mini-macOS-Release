@@ -1,11 +1,33 @@
 # 版本更新日志 / Changelog
 
-完整二进制发布包与 SHA-256 校验清单见 [GitHub Releases](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases) 与 [releases/SHA256SUMS.txt](releases/SHA256SUMS.txt)。  
-从任意旧版本（`v0.1.0`–`v0.3.2`）升级均 100% 保留个人数据（512 GB 与 12+256 GB 机型通用，升级时**严禁**使用 `--init-data`），详细步骤见 **[docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)**。
+纯开源 EFI 引导器、随行套件及 SHA-256 校验清单见 [GitHub Releases](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases) 与 [releases/SHA256SUMS.txt](releases/SHA256SUMS.txt)（本仓库不分发闭源预编译 `boot.img` / `kernel.macho`，详见 [docs/BUILD_FROM_SOURCE.md](docs/BUILD_FROM_SOURCE.md)）。  
+全新用户 0→1 装机见 **[docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md)**；从任意旧版本（`v0.1.0`–`v0.4.0`）升级均 100% 保留个人数据（512 GB 与 12+256 GB 机型通用，升级时**严禁**使用 `--init-data`），详细步骤见 **[docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)**。
 
 ---
 
-## [`v0.4.0`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.4.0)（当前最新）
+## `[Unreleased]`（下一版本待发布 · 相对 `v0.4.0` 新增）
+
+- **USB-C DisplayPort Alt-Mode 原生外接双屏、有源 PD 扩展坞与 DP/USB-C 数字音频（A1.3 / A1.4 / A6.1 / A6.2）**（`c177278` / `387e4f2` / `86ad1cd` + `UniXNU@ec9c337`）：
+  - **外接双屏（A1.4）与 DP 音频（A6.2）**：完整打通 QMP DP PHY / DPU DP Controller / AUX 通道，支持 USB-C 直连外接显示器或扩展坞原生双屏输出及 DP 数字音频回传；
+  - **有源 PD/DP 扩展坞自动 Host（A1.3）**：接入自供电 PD/DP UFP 扩展坞时自动进入 USB Host 模式且不开启 5V OTG 反向升压，支持边充边用；
+  - **USB-C 数字音频（A6.1）**：在 `UniXNU@ec9c337` 预链接 `AppleUSBAudio`，支持 USB-C 数字耳机/声卡即插即用；
+  - **热拔稳定性与圆角补丁扩容**：根治拔掉 DP 线时的 CB3 SMMU 故障与离开 xHCI 时的 teardown Panic，新增 `0038-opd2515-text-fixup-max-64.patch` 将内核 `text_fixups` 上限扩至 64。
+- **虚拟键盘呼出与打字延迟全面根治（K1–K5）**（`1eb8c78` / `6ff33f8` / `6a2b7dd`）：
+  - 移除悬浮虚拟键盘全宽重度 `.glassEffect`、将 `AVAudioEngine` 移出 `@MainActor` 并加退避重试、改用 `CALayer` 零重绘高亮、全缓存 CoreText 指标与 SF Symbols；
+  - 新增 K5.4 划键轨迹与游标 HUD 渲染防回退门禁（消除 `quickPathLayer` 双翻转与重复重绘），大幅降低打字 CPU 占用与呼出延迟。
+- **100% 开源合规整改（[#26](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/26)）**（`e897fb2`）：
+  - 恢复标准 `BSD-2-Clause-Patent` 根 `LICENSE`，补全 `NOTICE`、`THIRD_PARTY_NOTICES.md`、`LICENSES/` 与 54 个派生源文件的版权/SPDX 头；
+  - 彻底清理仓库 Git 历史与 GitHub Releases 中的所有预编译 `boot.img` / `kernel.macho` / `.opdpkg` / `data-*.dbr` 等闭源/组合二进制，新增 `tests/test_license_compliance.py` 机械守卫。
+- **100% 开源合规双槽 OTA v2.0（`oss_only` + 免电脑 `source_build`）**（`8c80d41`）：
+  - 新增 `scripts/ota_local_build.py`（锁定 Apple 官方 CDN `26C5035r` `KernelCache` HTTP Range 拉取与校验）与 `scripts/build_ota_manifest.py` v2（`--mode oss-only` 与 `--mode source-build`）；
+  - 升级 `OPDUpdater v2.0` 与 `OPDTouchControl.app`：支持 3 秒在线更新纯开源 EFI/随行套件、**平板本机 8 核 Oryon 免电脑增量编译 + 纯 Python `XnuPrelink` 双槽更新**，以及拖入本地编译 `boot.img` 离线更新。
+- **新增 / 存量用户全链路构建工具与教程升级**：
+  - 新增 `scripts/prepare_runtime_inputs.py`（+ Gate C 单测）：存量用户 3 秒从自己 `p17` 备份导入并校验 `.gpuaddon`/`.trustcache`/`scratch-data.img`（免编 Mesa/Rust，自动适配 512 GB/256 GB）；新用户一键构建 Data 种子、编译 `BlueTool` 并组装 `NativeAdrenoMetal` 与 Apple 官方 `TrustCache`；
+  - 全面重写 `docs/BUILD_FROM_SOURCE.md`、`docs/FIRST_TIME_INSTALL.md` 与 `docs/UPGRADE_GUIDE.md`。
+
+---
+
+## [`v0.4.0`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.4.0)
 
 - **前后双摄像头 + 后置手电筒全链路落地（A5.1–A5.4）**（`8a205a3` / `3229fdb` / `33cd812` / `561d9f1` / `b226220`）：
   - **PM8550 后置闪光灯/手电筒**：支持 4 档调光、熄灭零漏电与 `OPDTouchControl` UI 一键开关；

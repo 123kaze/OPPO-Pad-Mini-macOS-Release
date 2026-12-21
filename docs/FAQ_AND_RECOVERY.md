@@ -29,9 +29,10 @@
 
 ## 三、常见问答（FAQ）
 
-### Q0：单靠仓库里的 `184 MiB` `opd2515-macos-27.3-boot.img` 就能直接启动 macOS 吗？
-- **不能！** `184 MiB` 镜像只包含 `UniXNU.efi`、`DarwinBoot.efi`、XNU 内核、OPD2515 硬件驱动、Turnip GPU 插件与 `19 MiB` 空白 `306 GiB` Data 稀疏种子（512 GB 机型默认），**不含** Apple 版权所有的 `16.395 GiB` macOS 27.3 操作系统本体。
-- 新机器必须先按 **[docs/FIRST_TIME_INSTALL.md](FIRST_TIME_INSTALL.md)** 用本仓库的 `scripts/build_shngroot.py` 从 Apple 官方 `26C5035r` IPSW 构建并校验 `16.395 GiB SHNGROOT v2` 写入 `p16 unixnu`，再用 `scripts/extract_vendor_fw.sh` 提取本机 `vpu40_1v.mbn` + `sensors_registry.bin`，并首次初始化 `SHNGDATA` 持久层（512 GB 机型直接 `bash scripts/boot_macos.sh --init-data`；**12+256 GB 机型**配合 `data-128g.dbr.zst` / `data-96g.dbr.zst` 运行 `bash scripts/boot_macos.sh --seed ./data-128g.dbr.zst --init-data`）。
+### Q0：为什么仓库不直接提供 `opd2515-macos-27.3-boot.img` 下载？单靠本地编出来的 `184 MiB` `boot.img` 就能启动 macOS 吗？
+- **不分发预编译 `boot.img`**：为遵守开源许可证（`BSD-2-Clause-Patent`、`GPL-2.0-only`）与第三方版权合规规范，本仓库与 GitHub Releases 仅分发纯开源源码、EFI 与随行套件，请按 **[docs/BUILD_FROM_SOURCE.md](BUILD_FROM_SOURCE.md)** 在 Apple Silicon Mac 上本地构建 `out/opd2515-stage6b.img`。
+- **单靠 `184 MiB` `boot.img` 也不能直接启动全新平板！** 它只包含 `UniXNU.efi`、`DarwinBoot.efi`、XNU 内核、OPD2515 硬件驱动、GPU 插件与 `19 MiB` 空白 Data 稀疏种子，**不含** Apple 版权所有的 `16.395 GiB` macOS 27.3 操作系统本体。
+- 新机器必须按 **[docs/FIRST_TIME_INSTALL.md](FIRST_TIME_INSTALL.md)** 用 `scripts/build_shngroot.py` 从 Apple 官方 `26C5035r` IPSW 构建并校验 `16.395 GiB SHNGROOT v2` 写入 `p16 unixnu`，用 `scripts/extract_vendor_fw.sh --for-build` 提取本机固件，用 `scripts/prepare_runtime_inputs.py build-data-seed --gib <306|128|96>` 与 `build-gpu-and-trust` 准备好本地 `runtime/` 并编译 `out/opd2515-stage6b.img`，再执行首次 `bash scripts/boot_macos.sh --init-data` 初始化 `SHNGDATA` 持久层；已有旧版的存量用户则按 **[docs/UPGRADE_GUIDE.md](UPGRADE_GUIDE.md)** 3 秒导入旧 `p17` `runtime/` 或启用平板本机免电脑双槽 OTA（严禁 `--init-data`）。
 
 ### Q1：执行 `fastboot boot` 时一直卡在 `< waiting for any device >` 或报不支持？
 - 本项目**仅支持 GBL Fastboot**，**不支持** Android 原厂 Fastboot（不要用 `adb reboot bootloader` 或「电源键 + 音量下键」）。

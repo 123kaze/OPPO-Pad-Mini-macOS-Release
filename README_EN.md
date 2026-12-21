@@ -32,14 +32,14 @@
 > **Not remote desktop, VNC, or an emulator.**  
 > This is **native ARM64e macOS 27.3 (Golden Gate `26C5035r`)** running bare-metal on **Qualcomm Snapdragon 8 Gen 5 (SM8845P / 8-core Oryon) + Adreno 829 Metal GPU + 306 GiB UFS 4.0** — featuring **60/90/120/144Hz OLED with native brightness slider**, **native AirDrop**, **AV1 10-bit hardware decode**, **SuperVOOC 67W + 3rd-party USB-PD PPS fast charging**, **OPPO Pencil 3**, a full **iPadOS-style Liquid Glass touch/keyboard/auto-rotate/lockscreen suite**, and **untethered lossless Android ↔ macOS dual-boot**.
 
-[Changelog (v0.4.0)](CHANGELOG.md) · [AI One-Sentence Boot](#ai-agent-one-sentence-auto-boot) · [Unlock & Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [First-Time Setup (0→1)](docs/FIRST_TIME_INSTALL.md) · [Safe Upgrade (→v0.4.0)](docs/UPGRADE_GUIDE.md) · [Daily Boot](docs/BOOT_GUIDE.md) · [Dual-Boot](docs/DUALBOOT_GUIDE.md) · [Build from Source](docs/BUILD_FROM_SOURCE.md) · [Risk Warning](#risk-warning-and-disclaimer) · [SHA-256](releases/SHA256SUMS.txt)
+[Changelog](CHANGELOG.md) · [AI One-Sentence Boot](#ai-agent-one-sentence-auto-boot) · [Unlock & Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [New User Setup (0→1)](docs/FIRST_TIME_INSTALL.md) · [Existing User Upgrade](docs/UPGRADE_GUIDE.md) · [Build from Source](docs/BUILD_FROM_SOURCE.md) · [Daily Boot](docs/BOOT_GUIDE.md) · [Dual-Boot](docs/DUALBOOT_GUIDE.md) · [Risk Warning](#risk-warning-and-disclaimer) · [SHA-256](releases/SHA256SUMS.txt)
 
 </div>
 
 ---
 
-> **Latest Release [`v0.4.0`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.4.0)**: Native front/rear dual cameras + rear torch (`CMIOExtension`), native dual-slot OTA updater & Liquid Glass System Update UI, native 117 px rounded corners / adaptive Menu Bar / cursor clamping (PR #18), Photos launch crash & iCloud sync fixes (PR #19 + `AdrenoMetal#2`), plus QuickTime High 3-frame flicker & 2.4 GHz Wi-Fi fixes.  
-> See **[CHANGELOG.md](CHANGELOG.md)** for full release history and **[docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)** for 100% lossless upgrades from any older version.
+> **Latest on `main` (Next Release Preview)**: Native **USB-C DisplayPort Alt-Mode dual display + DP/USB-C digital audio (`AppleUSBAudio`) + self-powered PD dock auto-Host**, **virtual keyboard K1–K5 summon & typing lag fixes**, **100% open-source compliant dual-slot OTA v2.0 (`oss_only` + zero-PC on-device `source_build`)**, and **`scripts/prepare_runtime_inputs.py`** (3-second `p17` import for existing users, automated Data/GPU/TrustCache staging for new users).  
+> See **[CHANGELOG.md](CHANGELOG.md)** for full history · New users: **[docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md)** · Existing users (`v0.1.0`–`v0.4.0`): **[docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)**.
 
 ---
 
@@ -47,8 +47,8 @@
 
 This repo includes a safety-first runbook for AI agents in **[AGENTS.md](AGENTS.md)** (read-only preflight first, hard bans on flashing critical partitions or `EF00` misuse, automatic SHA-256/model checks). Open this folder in **Claude Code / Codex / Cursor / Antigravity / T3 Code** and paste any prompt below:
 
-- **1. Brand-New First-Time Install (0→1: Build Local Boot Image + 16.4 GiB Root + Extract Firmware + First `--init-data` Boot)**:
-  > Strictly follow `AGENTS.md`, `docs/BUILD_FROM_SOURCE.md`, and `docs/FIRST_TIME_INSTALL.md`. First run `scripts/check_prereqs.sh` to audit what my OPPO Pad Mini (`OPD2515`) still needs, then guide me through `scripts/setup_build.sh`, `scripts/extract_vendor_fw.sh --for-build`, `scripts/build_and_audit.sh` (to build `out/opd2515-stage6b.img` locally), and `scripts/build_shngroot.py` (backing up and asking for my explicit confirmation before any disk write), finish the one-time `--init-data` boot, and deploy firmware and companion apps.
+- **1. Brand-New User First-Time Install (0→1: `SHNGROOT v2` + Device Firmware + Local Source Build + First `--init-data`)**:
+  > Strictly follow `AGENTS.md`, `docs/BUILD_FROM_SOURCE.md`, and `docs/FIRST_TIME_INSTALL.md`. First run `scripts/check_prereqs.sh` to audit what my OPPO Pad Mini (`OPD2515`) still needs, then guide me through `scripts/build_shngroot.py`, `scripts/extract_vendor_fw.sh --for-build`, `scripts/setup_build.sh`, `scripts/prepare_runtime_inputs.py` (to generate my Data seed and GPU/TrustCache payloads), and `scripts/build_and_audit.sh` (backing up and asking for my explicit confirmation before any disk write), finish the one-time `--init-data` boot, and deploy firmware and open-source companion apps.
 
 - **2. Daily Zero-Write RAM-Only Boot**:
   > Strictly follow `AGENTS.md`. Run `scripts/check_prereqs.sh` to verify my host, partitions, and GBL (`product=canoe`), then run `scripts/boot_macos.sh` (which boots my locally built `out/opd2515-stage6b.img`, or pass `--image <path>`) to RAM-boot native macOS 27.3 with zero disk writes.
@@ -56,8 +56,8 @@ This repo includes a safety-first runbook for AI agents in **[AGENTS.md](AGENTS.
 - **3. Deploy Untethered Lossless Dual-Boot**:
   > Strictly follow `AGENTS.md` and `docs/DUALBOOT_GUIDE.md`. Run the read-only check and full offline GPT/`efisp` backup, show me the exact partition plan and 1-minute rollback procedure for my confirmation, then deploy the `0700` FAT32 dual-boot setup.
 
-- **4. Safely Upgrade Existing Installations (Keeps All Personal Data, 512 GB & 256 GB)**:
-  > Strictly follow `AGENTS.md`, `docs/BUILD_FROM_SOURCE.md`, and `docs/UPGRADE_GUIDE.md`, and NEVER pass `--init-data`. First build an updated local `out/opd2515-stage6b.img` from source and run a RAM-only canary boot; if I have `p17 unixnu_esp`, back it up and use `scripts/prepare_esp_upgrade.py out/opd2515-stage6b.img --existing-toml ... --set-ui-scale 4 --enable-boot-guard` (or drag my local `boot.img` into `OPDTouchControl → System Update`) to stage into the `next` slot (recommended to also update `releases/efi/UniXNU.efi` for FDT-less Boot Guard fallback, leaving `stable` untouched), asking my confirmation before writing or promoting; then update open-source companion apps (`OPDTouchControl.app`, `OPDCamera-kit.tar.zst`, etc.).
+- **4. Existing User Safe Upgrade (`v0.1.0`–`v0.4.0` → Latest, Keeps All Personal Data, 512 GB & 256 GB)**:
+  > Strictly follow `AGENTS.md`, `docs/BUILD_FROM_SOURCE.md`, and `docs/UPGRADE_GUIDE.md`, and NEVER pass `--init-data`. First sync my repo with `git fetch origin && git reset --hard origin/main`; back up my `p17 unixnu_esp`, import my existing `.gpuaddon`/`.trustcache`/`scratch-data.img` in 3 seconds via `scripts/prepare_runtime_inputs.py import-from-esp` (skipping Mesa/Rust rebuilds), run `scripts/build_and_audit.sh` to build `out/opd2515-stage6b.img`, then stage into `macos-next` via `OPDTouchControl → System Update` or `scripts/prepare_esp_upgrade.py` (or initialize zero-PC on-device OTA with `sudo opd-updater init-builder`), asking my confirmation before writing or promoting; finally update open-source companion apps.
 
 - **5. One-Command Redacted Diagnostics for Troubleshooting (100% Read-Only)**:
   > Strictly follow `AGENTS.md` (read-only only, never write disks). Run `python3 scripts/collect_logs.py` to auto-detect the tablet mode and capture `opd2515-diag-*.zip` (or inspect the desktop bundle I share: `SUMMARY.md`, `hardware.json`, `sysctls.txt`, `klog-current.log`) and tell me the most likely root cause and safest next step.
@@ -179,8 +179,9 @@ This repo includes a safety-first runbook for AI agents in **[AGENTS.md](AGENTS.
 | **Sensor Hub** | ADSP SSC (IMU / ALS / Hall / Mag) | Complete | 4-way auto-rotation + under-display ALS auto-brightness + Hall magnetic cover sleep/wake + magnetometer |
 | **Battery, Fast Charge & RTC** | PMIC-GLINK + Dual `SC8547D` + PMK8550 RTC | Complete | **SuperVOOC v5 (up to 67W) + 3rd-party USB-PD PPS dual-CP direct charge / Fixed 9V/12V fallback (#14)** + 80% charge limit + persistent hardware RTC |
 | **Storage, OS & Diagnostics** | 512 GB UFS 4.0 (LUN0) | Complete | `QD=16` GIC concurrency (**`73,648 IOPS` / `1,079 MB/s`**), 306 GiB persistent Data, **ROSV shared space + `/Library/Apple` auto-migration (#4, Xcode CLT / `.pkg`)**, untethered dual-boot, `512 KiB klog` black-box & `collect_logs.py` |
-| **USB-C Host / OTG** | DWC3 xHCI + UCSI 2.1 + 5V Boost | Opt-in UI | Follows stock ColorOS behavior: zero boot-time writes (default OFF) with a one-tap **USB-C OTG** toggle in **OPPO Pad Control Center** (menu bar popover & Power/System settings; USB 2.0 stable mode + guarded 5V VBUS boost, unlimited active peripheral runtime, 10-min idle auto-off when unplugged, optional login auto-restore & experimental USB 3.x; connecting to a computer automatically stays in serial/`en1` device mode) |
-| **Experimental / Roadmap** | PSCI CL5, DP AltMode, Cameras | Evolving | PSCI CL5 sleep foundation shipped (default OFF); DP AltMode video out, full SS3 deep sleep & cameras planned — see [FAQ & Roadmap](docs/FAQ_AND_RECOVERY.md) |
+| **USB-C Display, Docks & Audio** | DWC3 xHCI + QMP DP Alt-Mode + UCSI 2.1 | Complete | **Native USB-C DisplayPort dual display (with DP audio)** + **`AppleUSBAudio` USB-C digital audio** + **self-powered PD/DP dock auto-Host without 5V boost**; bus-powered OTG stays opt-in via **OPPO Pad Control Center** (10-min idle auto-off; computer connection keeps serial & `en1` ECM) |
+| **Dual Cameras & Torch** | SC1320CS 13MP + SC820CS 8MP + PM8550 Torch | Complete | Firmware-free kernel RAW10 30 fps streaming + native macOS 27.3 `CMIOExtension` front/rear cameras (QuickTime / WebRTC) + 4-level rear torch |
+| **Experimental / Roadmap** | PSCI CL5 / Full SS3 Deep Sleep | Evolving | PSCI CL5 sleep foundation shipped (default OFF); full SS3 deep sleep in progress — see [FAQ & Roadmap](docs/FAQ_AND_RECOVERY.md) |
 
 ---
 
@@ -193,13 +194,14 @@ This repo includes a safety-first runbook for AI agents in **[AGENTS.md](AGENTS.
 | Path | Size | Description |
 |---|---:|---|
 | [`releases/efi/UniXNU.efi`](releases/efi/UniXNU.efi) / [`DarwinBoot.efi`](releases/efi/DarwinBoot.efi) / [`unixnu.toml.template`](releases/efi/unixnu.toml.template) | 113K / 60K / 1.7K | Open-source UEFI boot kit (`BSD-2-Clause-Patent` / `BSD-2-Clause`, see [`releases/efi/LICENSE`](releases/efi/LICENSE); `UniXNU.efi` adds FDT-less Boot Guard fallback; `unixnu.toml.template` sets `[ui] scale = 4`) |
-| [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 2.95 MiB | **v0.4.0** Native AppKit Liquid Glass Control Center + **Offline Dual-Slot Updater (drag & drop your locally built `boot.img` / `.img.zst`)** + **Rear Torch** + USB-C OTG + Onboarding + 6 ControlWidgets + Hardware Monitor + virtual keyboard |
+| [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | ~3.0 MiB | Native AppKit Liquid Glass Control Center + **K1–K5 keyboard lag fixes** + **Compliant Dual-Slot OTA v2.0 (`oss_only` online / zero-PC on-device `source_build` / offline local `boot.img` drop)** + Rear Torch + USB-C OTG + Onboarding + 6 ControlWidgets + Hardware Monitor |
 | [`releases/companion/OPDCamera-kit.tar.zst`](releases/companion/OPDCamera-kit.tar.zst) | 30 KiB | Native macOS 27.3 `CMIOExtension` front/rear dual-camera provider (zero-sudo `install.sh`) |
 | [`releases/companion/OPDUnlock-kit.tar.zst`](releases/companion/OPDUnlock-kit.tar.zst) | 203 KiB | 8.8" large-button Liquid Glass PIN & 3×3 pattern lockscreen plugin (with `#+=` layer & 1-second recovery script) |
 | [`releases/companion/OPDPenBridge-kit.tar.zst`](releases/companion/OPDPenBridge-kit.tar.zst) | 1.3 MiB | OPPO Pencil 3 companion kit: Liquid Glass icon, Dynamic Island HUD, BLE battery/dock state & double-tap bridge |
 | [`releases/companion/opd-hw-check.tar.zst`](releases/companion/opd-hw-check.tar.zst) | 7.3 KiB | Zero-dependency hardware health CLI (`opd-hw-check --doctor` / `--json`) |
 | [`tools/tablet/OPDInputMethod/`](tools/tablet/OPDInputMethod/) | Source | Optional Rime Chinese IME build script (build locally with Homebrew `librime` + `rime-ice`) |
-| [`scripts/setup_build.sh`](scripts/setup_build.sh) · [`build_and_audit.sh`](scripts/build_and_audit.sh) | — | One-command local `UniXNU` fork setup, kernel build, packaging, and 4-gate preflight audit (`out/opd2515-stage6b.img`) |
+| [`scripts/setup_build.sh`](scripts/setup_build.sh) · [`prepare_runtime_inputs.py`](scripts/prepare_runtime_inputs.py) · [`build_and_audit.sh`](scripts/build_and_audit.sh) | — | One-command local `UniXNU` fork setup, runtime payload staging (3-sec existing-user import / 0→1 builder), kernel build, and 4-gate preflight audit (`out/opd2515-stage6b.img`) |
+| [`scripts/ota_local_build.py`](scripts/ota_local_build.py) · [`build_ota_manifest.py`](scripts/build_ota_manifest.py) | — | Compliant dual-slot OTA v2.0 builder (zero-PC on-device incremental kernel builds + maintainer `oss-only`/`source-build` Ed25519 manifest publisher) |
 | [`scripts/check_prereqs.sh`](scripts/check_prereqs.sh) · [`boot_macos.sh`](scripts/boot_macos.sh) | — | 100% read-only prerequisite checker; one-command RAM-only `fastboot boot` of your locally built boot image (`--init-data` for first boot) |
 | [`scripts/build_shngroot.py`](scripts/build_shngroot.py) · [`extract_vendor_fw.sh`](scripts/extract_vendor_fw.sh) | — | 0→1 setup tools: build & pin-verify `SHNGROOT v2` from Apple `26C5035r` IPSW; extract device build-time & runtime firmware |
 | [`scripts/extract_esp_kit.py`](scripts/extract_esp_kit.py) · [`prepare_esp_upgrade.py`](scripts/prepare_esp_upgrade.py) | — | Untethered dual-boot EFI unpacker & host-only zero-write dual-slot ESP upgrade stager |
@@ -215,7 +217,7 @@ This repo includes a safety-first runbook for AI agents in **[AGENTS.md](AGENTS.
 |---|---|---|
 | **Device / Model** | **OPPO Pad Mini (`OPD2515` / internal codename `OP6548L1` / `ivy`)** | **Only full-stack hardware-verified model.** Do NOT attempt to boot on other brands or non-SM8845P tablets |
 | **SoC Platform** | Qualcomm Snapdragon 8 Gen 5 (`SM8845P` / `alor` / `canoe`, 8-core Oryon) | Relies on `canoe` device tree & SMMU context bank layout |
-| **RAM & Storage** | **12 GB LPDDR5X + 512 GB / 256 GB UFS 4.0** | `12+512 GB` uses the built-in `306 GiB` Data seed out of the box; **`12+256 GB` is community-verified `HEALTHY`** with `--seed data-128g.dbr.zst` / `data-96g.dbr.zst` (no kernel rebuild needed; see [FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md)); inspect `8 GB / 16 GB` SKUs read-only first |
+| **RAM & Storage** | **12 GB LPDDR5X + 512 GB / 256 GB UFS 4.0** | `12+512 GB` uses a `306 GiB` Data seed; **`12+256 GB` is community-verified `HEALTHY`** (generate `128`/`96 GiB` locally via `prepare_runtime_inputs.py build-data-seed --gib 128`, see [FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md)); inspect `8 GB / 16 GB` SKUs read-only first |
 | **Display Panel** | BOE XN254 8.8" `1680×2520 @ 60–144 Hz` OLED | 144Hz DCS switching, DCI-P3, and DSI PHY v7.2 ULPS are verified on this panel |
 | **Baseline Firmware** | `OPD2515_16.0.8.310(CN01)` | **Official downgrade-eligible build via ColorOS Assistant** — our unit downgraded from ColorOS 17 (`17.0.1.201`) to `.310` to deploy GBL, unlock BL, and install permanent KernelSU 3.3.0 LKM root (see [docs/UNLOCK_AND_ROOT_GUIDE.md](docs/UNLOCK_AND_ROOT_GUIDE.md)) |
 
@@ -231,7 +233,7 @@ This repo includes a safety-first runbook for AI agents in **[AGENTS.md](AGENTS.
 | 2 | Confirmed **OPPO Pad Mini (`OPD2515` 512 GB / 256 GB)** with **Unlocked Bootloader** & Root (KernelSU/Magisk) | Required | Unlocked only | Required |
 | 3 | **GBL Fastboot** deployed (**ONLY GBL Fastboot is supported; stock Android ABL Fastboot is NOT supported**; `fastboot getvar product` must return `canoe`) | Required | Required | Required |
 | 4 | LUN0 `p16 unixnu` (`328 GiB` recommended for 512 GB; `150` or `118 GiB` for 256 GB) flashed with the `16.395 GiB` macOS 27.3 (`26C5035r`) `SHNGROOT v2` root image built via `scripts/build_shngroot.py` | Required | Required | Required |
-| 5 | Persistent `SHNGDATA` initialized once via `bash scripts/boot_macos.sh --init-data` (add `--seed ./data-128g.dbr.zst` on 256 GB models) | Required (once) | Done | Done |
+| 5 | Persistent `SHNGDATA` initialized once via `bash scripts/boot_macos.sh --init-data` (with your locally generated `306`/`128`/`96 GiB` seed) | Required (once) | Done | Done |
 | 6 | Local `vpu40_1v.mbn` + `sensors_registry.bin` extracted via `scripts/extract_vendor_fw.sh` and copied to `/Users/macos/Library/Firmware/` | Required (VPU/IMU) | Done | Done |
 | 7 | Complete offline read-only backup of LUN0 primary/backup GPT and `efisp` | Mandatory | Recommended | Mandatory |
 
@@ -273,12 +275,18 @@ bash scripts/check_prereqs.sh
 
 ---
 
-## Quick Start Workflow
+## Quick Start Workflow (New Users vs Existing Users)
 
-### Stage 0: Brand-New OPPO Pad Mini Setup (One-Time Prerequisite)
+### Path 0: Brand-New User First-Time Setup (0→1, One-Time Prerequisite)
 
-If your tablet does not yet have GBL, the `328 GiB` `p16 unixnu` partition, and the `16.395 GiB` macOS 27.3 `SHNGROOT v2` root image, follow the complete 7-step reproducible guide first:  
-**[docs/FIRST_TIME_INSTALL.md · Complete 0→1 Reproducible Installation Guide](docs/FIRST_TIME_INSTALL.md)**
+If your tablet has never run macOS 27.3 before, follow the complete 7-step reproducible guide (downgrade & unlock → partition → build `SHNGROOT v2` → extract device firmware → local source build → one-time `--init-data` → companion apps):  
+- **[docs/FIRST_TIME_INSTALL.md · New User 0→1 Reproducible Installation Guide](docs/FIRST_TIME_INSTALL.md)**  
+- **[docs/BUILD_FROM_SOURCE.md · Build from Source Handbook (3-Source Architecture & Dependencies)](docs/BUILD_FROM_SOURCE.md)**
+
+### Path U: Existing User Safe Upgrade (`v0.1.0`–`v0.4.0` → Latest, 100% Data Preserved)
+
+If your tablet is already running an earlier release (512 GB or 256 GB), **NEVER pass `--init-data`**! Choose from 3 lossless upgrade paths (3-second `p17` import + Mac rebuild, zero-PC on-device dual-slot OTA, or 3-second open-source companion/EFI update):  
+- **[docs/UPGRADE_GUIDE.md · Existing User Safe Upgrade Guide](docs/UPGRADE_GUIDE.md)**
 
 ### Stage 1: Daily Zero-Write RAM-Only Boot (After Stage 0)
 
@@ -319,7 +327,7 @@ Please read and understand all risks below before downloading, booting, or modif
 3. **Data Loss Risk (Always Back Up First)**:
    - Partitioning LUN0 for untethered dual-boot carries inherent data-loss risk if interrupted or misconfigured. Always back up personal data plus raw LUN0 GPT & `efisp` images to an external computer first.
 4. **Research-Grade Port Limitations**:
-   - This is a community bare-metal bring-up project with no commercial SLA. Although stress-tested with `smmu_err=0`, edge-case crashes, app quirks, or elevated power draw can occur (DP AltMode video out, full SS3 deep sleep, cameras, and USB-C Host are still evolving; monitor thermals under sustained heavy load and do not rely on this as your sole irreplaceable data store).
+   - This is a community bare-metal bring-up project with no commercial SLA. Although stress-tested with `smmu_err=0`, edge-case crashes, app quirks, or elevated power draw can occur (full SS3 deep sleep is still evolving; monitor thermals under sustained heavy load and do not rely on this as your sole irreplaceable data store).
 5. **Licenses, Attribution & Special Thanks to UniXNU**:
    - **Deepest gratitude to [UniXNU](https://github.com/UniXNU/UniXNU)**: Our UEFI boot chain (`UniXNU.efi`, `DarwinBoot.efi`), `XnuPrelink`, graphics stack (`AdrenoMetal`, `Adreno740`, `ArmSmmu4K`, `AdrenoPM4`, `AirNir`), and core hardware kits stand directly on the shoulders of **[UniXNU](https://github.com/UniXNU/UniXNU)**, `UniXNU-sheng`, `UniXNU-iceland`, and all upstream contributors — **without UniXNU, this project would not exist**.
    - Default license: **`BSD-2-Clause-Patent`** (verbatim text with original copyright notices, patent grant, and uppercase `DISCLAIMER` in [`LICENSE`](LICENSE)). All third-party notices and full license texts (`BSD-2-Clause-Patent`, `MIT`, `BSD-2-Clause`, `GPL-2.0-only`, `APSL-2.0`, `GPL-3.0-only`) are documented in [`NOTICE`](NOTICE), [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), and [`LICENSES/`](LICENSES/).

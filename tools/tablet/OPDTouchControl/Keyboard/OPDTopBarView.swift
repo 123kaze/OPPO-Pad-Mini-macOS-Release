@@ -173,6 +173,7 @@ final class OPDTopBarView: NSView {
     private var ctLineCache: [String: CachedCTLine] = [:]
     private var symbolCache: [String: NSImage] = [:]
     private var chipImageCache: [String: CGImage] = [:]
+    private(set) var chipCacheMissCount: Int = 0
 
     // Pure GPU sublayer pool (eliminates 1.07 MB full-bar bitmap upload & RGBA->BGRA swizzle per keystroke!)
     private static let noImplicitActions: [String: CAAction] = [
@@ -768,6 +769,7 @@ final class OPDTopBarView: NSView {
         scale: CGFloat
     ) -> CGImage? {
         if let hit = chipImageCache[cacheKey] { return hit }
+        chipCacheMissCount &+= 1
         guard let ctx = makeNativeBgraContext(size: size, scale: scale) else { return nil }
         let localRect = NSRect(origin: .zero, size: size)
         if let bg {
@@ -795,6 +797,7 @@ final class OPDTopBarView: NSView {
         scale: CGFloat
     ) -> CGImage? {
         if let hit = chipImageCache[cacheKey] { return hit }
+        chipCacheMissCount &+= 1
         guard let ctx = makeNativeBgraContext(size: size, scale: scale) else { return nil }
         let localRect = NSRect(origin: .zero, size: size)
         fillRoundedRect(localRect, radius: 9, color: cgColor(bg), in: ctx)

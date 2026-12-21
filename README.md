@@ -68,7 +68,7 @@
 
 1. **纯触控 + 主动笔的掌上 macOS 生态（无需外接键鼠）**：原生 5 点直触 + 解锁原生「系统设置 → 触控板」11 项多指手势（四指双击毫秒切换）；Liquid Glass 虚拟键盘（6KRO / 悬浮迷你 / 竖屏全宽 / 终端快捷键栏 / 长按变 2D 光标板）+ Rime 中文输入法 + **OPPO Pencil 3 主动笔与磁吸无线充** + 大按钮 PIN / 3×3 手势锁屏 + 四向 IMU 零拷自动旋屏。
 2. **2.5K 144Hz OLED 视网膜屏 + 真息屏休眠**：`60/90/120/144 Hz` 动态热切、原生控制中心 OLED 亮度滑块、Display P3 广色域持久化 + True Tone + HBM，以及 DSI PHY v7.2 5-lane ULPS 真息屏（息屏低至 `539 mW`）与零闪屏电源键秒醒。
-3. **满血旗舰硬件 + 苹果生态**：骁龙 8 Gen 5（8 核 Oryon + ARMv8 硬件加密）、Adreno 829 Metal（120 Hz 深度降温稳帧）、Iris 4 全格式含 AV1 10-bit 600 fps 硬解、UFS 4.0（`73,648 IOPS` / `1,079 MB/s`，306 GiB 持久 Data 卷 + ROSV 原生支持 Xcode CLT）、WCN7750 Wi-Fi（WPA3 H2E / HE80 / 定位 / 自恢复）+ **原生 AirDrop** + 原生蓝牙 + **SuperVOOC 67W & 第三方 USB-PD PPS 双快充**。
+3. **满血旗舰硬件 + 苹果生态**：骁龙 8 Gen 5（8 核 Oryon + ARMv8 硬件加密）、Adreno 829 Metal（120 Hz 深度降温稳帧）、Iris 4 全格式含 AV1 10-bit 600 fps 硬解、UFS 4.0（`73,648 IOPS` / `1,079 MB/s`，306 GiB 持久 Data 卷 + ROSV 原生支持 Xcode CLT）、WCN7750 Wi-Fi（WPA3 H2E / HE80 / 定位 / 自恢复）+ **原生 AirDrop** + 原生蓝牙 + **SuperVOOC 67W & 第三方 USB-PD PPS 双快充** + **前后双摄像头 & 后置手电筒** + **USB-C DisplayPort Alt-Mode 原生外接双屏（含 DP 音频 / Type-C 数字音频 / 有源 PD 扩展坞边充边用）**。
 4. **零写盘尝鲜 + 脱线无损双系统**：支持 `fastboot boot` 零写盘纯内存体验，也支持 LUN0 独立 `512 MiB` 双槽位 ESP——出门不带线，开机按住「音量上键」即可在 macOS 27.3 与原厂 Android 间自由切换。
 
 ---

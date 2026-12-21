@@ -12,6 +12,7 @@
 #include "Opd2515Usb.h"
 #include "Opd2515UsbProto.h"
 #include "Opd2515PowerProto.h"
+#include "Opd2515Dp.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -149,10 +150,13 @@ struct UsbState {
     bool              hasLastRead;
 
     AltmodeEvent      lastAlt;
+    AltmodeEvent      lastDpAlt;
     uint32_t          altRxCnt;
+    uint32_t          dpAltRxCnt;
     uint32_t          altAckCnt;
     uint32_t          altDropCnt;
     bool              hasLastAlt;
+    bool              hasLastDpAlt;
     bool              altEnabled;
 
     // Cached SPMI v8 observer & channel for eusb2-repeater@fd00 (PPID 0x7fd)
@@ -487,9 +491,14 @@ int enterHostInternal(uint32_t returnSec, bool enableSs, bool byOtg) {
         if (returnSec > 300u) returnSec = 300u;
     }
 
+    if (enableSs && opd2515_dp_wants_4lane()) {
+        enableSs = false; // 4-lane DP Pin C/E owns all SS lanes; keep USB 2.0 Host only
+    }
     IOLockLock(gUsb.lock);
     const bool mmioOk = ensureHostMmioLocked();
-    const TypecOrientation orient = gUsb.hasLastAlt ? gUsb.lastAlt.orientation : kOrientNone;
+    const TypecOrientation orient = gUsb.hasLastDpAlt && gUsb.lastDpAlt.orientation != kOrientNone
+                                        ? gUsb.lastDpAlt.orientation
+                                        : (gUsb.hasLastAlt ? gUsb.lastAlt.orientation : kOrientNone);
     IOLockUnlock(gUsb.lock);
     if (!mmioOk) {
         sm8845_usbcon_printf("[usb] host: MMIO map failed\r\n");
@@ -766,9 +775,11 @@ void dumpStatus() {
     const UcsiReadReply lr = gUsb.lastRead;
     const bool hasLr = gUsb.hasLastRead;
     const AltmodeEvent ae = gUsb.lastAlt;
+    const AltmodeEvent dpAe = gUsb.lastDpAlt;
     const bool hasAe = gUsb.hasLastAlt;
+    const bool hasDpAe = gUsb.hasLastDpAlt;
     const uint32_t rx = gUsb.ucsiRxCnt, ntf = gUsb.ucsiNotifyCnt, tx = gUsb.ucsiTxCnt, te = gUsb.ucsiTxErr;
-    const uint32_t arx = gUsb.altRxCnt, aack = gUsb.altAckCnt, adrop = gUsb.altDropCnt;
+    const uint32_t arx = gUsb.altRxCnt, dprx = gUsb.dpAltRxCnt, aack = gUsb.altAckCnt, adrop = gUsb.altDropCnt;
     const bool aen = gUsb.altEnabled, otg = gUsb.otgEnabled, sink = gUsb.otgAllowSink;
     const bool otgSs = gUsb.otgEnableSs, vben = gUsb.vbusEnabled;
     IOLockUnlock(gUsb.lock);
@@ -794,11 +805,14 @@ void dumpStatus() {
                              lr.valid ? 1u : 0u, lr.version, lr.bufBytes, lr.cci, lr.retCode,
                              lr.msgIn[0], lr.msgIn[1], lr.msgIn[2], lr.msgIn[3]);
     }
-    sm8845_usbcon_printf("[usb] alt:    en=%u rx=%u ack=%u drop=%u", aen ? 1u : 0u, arx, aack, adrop);
+    sm8845_usbcon_printf("[usb] alt:    en=%u rx=%u(dp=%u) ack=%u drop=%u", aen ? 1u : 0u, arx, dprx, aack, adrop);
     if (hasAe) {
-        sm8845_usbcon_printf(" last(svid=0x%04x port=%u orient=%s pin=%u mode=%u hpd=%u irq=%u)",
-                             ae.svid, ae.portIndex, orientName(ae.orientation), ae.pin,
-                             static_cast<unsigned>(ae.mode), ae.hpdHigh ? 1u : 0u, ae.hpdIrq ? 1u : 0u);
+        sm8845_usbcon_printf(" usb(svid=0x%04x o=%s mux=%u)", ae.svid, orientName(ae.orientation), ae.mux);
+    }
+    if (hasDpAe) {
+        sm8845_usbcon_printf(" dp(o=%s mux=%u pin=%u m=%u hpd=%u irq=%u)",
+                             orientName(dpAe.orientation), dpAe.mux, dpAe.pin,
+                             static_cast<unsigned>(dpAe.mode), dpAe.hpdHigh ? 1u : 0u, dpAe.hpdIrq ? 1u : 0u);
     }
     sm8845_usbcon_printf("\r\n");
 }
@@ -846,13 +860,23 @@ void onUcsiRx(void *, const uint8_t *data, uint32_t len) {
 void onAltmodeRx(void *, const uint8_t *data, uint32_t len) {
     if (!gUsb.lock || len < kPmicGlinkHdrBytes) return;
     const uint32_t op = getLe32(data + 8);
+    bool dispatchDp = false;
+    AltmodeEvent dpEv = {};
     IOLockLock(gUsb.lock);
     gUsb.altRxCnt++;
     if ((op & 0xffu) == kAltmodeOpNotify) {
         AltmodeEvent ev = {};
         if (parseAltmodeNotify(data, len, &ev)) {
-            gUsb.lastAlt = ev;
-            gUsb.hasLastAlt = true;
+            if (ev.svid == kSvidDisplayPort) {
+                gUsb.lastDpAlt    = ev;
+                gUsb.hasLastDpAlt = true;
+                gUsb.dpAltRxCnt++;
+                dispatchDp = true;
+                dpEv = ev;
+            } else {
+                gUsb.lastAlt    = ev;
+                gUsb.hasLastAlt = true;
+            }
             const uint32_t ackLen = buildAltmodePanAck(gUsb.altTxBuf, ev.portIndex);
             if (opd2515_pmic_glink_send(gUsb.altTxBuf, ackLen) == 0) gUsb.altAckCnt++;
         } else {
@@ -862,6 +886,14 @@ void onAltmodeRx(void *, const uint8_t *data, uint32_t len) {
         gUsb.altDropCnt++;
     }
     IOLockUnlock(gUsb.lock);
+    if (dispatchDp) {
+        sm8845_usbcon_printf("[usb] alt-dp: port=%u orient=%s mux=%u pin=%u mode=%u hpd=%u irq=%u\r\n",
+                             dpEv.portIndex, orientName(dpEv.orientation), dpEv.mux, dpEv.pin,
+                             static_cast<unsigned>(dpEv.mode), dpEv.hpdHigh ? 1u : 0u, dpEv.hpdIrq ? 1u : 0u);
+        opd2515_dp_on_altmode(dpEv.portIndex, static_cast<uint8_t>(dpEv.orientation),
+                              dpEv.mux, dpEv.pin, static_cast<uint8_t>(dpEv.mode),
+                              dpEv.hpdHigh ? 1 : 0, dpEv.hpdIrq ? 1 : 0);
+    }
 }
 
 void onTick(thread_call_param_t, thread_call_param_t) {
@@ -887,13 +919,11 @@ void onDevon(thread_call_param_t, thread_call_param_t) {
 }
 
 bool isUsbconCableLive(const Opd2515BatteryTelemetry &tel) {
-    if (!sm8845_usbcon_is_configured()) return false;
-    // DWC3 device mode keeps QSCRATCH VBUS/BSV override latched HIGH, so unplugging the host
-    // cable does not clear sm8845_usbcon's S_CONFIGURED flag. Cross-check SOCCP VBUS/online.
-    if (tel.up == 0u) return true; // fail closed if telemetry unavailable
-    if (tel.usbOnline != 0u) return true;
     const bool boostOn = __atomic_load_n(&gUsb.vbusOn, __ATOMIC_ACQUIRE) != 0u;
-    return (!boostOn && tel.vbusMv > 1500);
+    return isUsbconCableLiveDecided(
+        sm8845_usbcon_is_configured() != 0,
+        tel.up != 0u, tel.usbOnline != 0u, boostOn, tel.vbusMv,
+        gUsb.ucsi.statusValid, gUsb.ucsi.conn.connected, gUsb.ucsi.conn.partnerType);
 }
 
 bool isPeripheralActiveLocked(const Opd2515BatteryTelemetry &tel, bool inHost) {
@@ -1479,6 +1509,21 @@ extern "C" int opd2515_usb_is_own_bus(void) {
                           __atomic_load_n(&gUsb.vbusOn, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
 }
 
+extern "C" int opd2515_usb_is_ufp_or_dp_active(void) {
+    if (!gUsb.inited) return 0;
+    const bool ufp = gUsb.ucsi.statusValid && gUsb.ucsi.conn.connected &&
+                     (gUsb.ucsi.conn.partnerType == kPartnerUfp ||
+                      gUsb.ucsi.conn.partnerType == kPartnerCableUfp);
+    const bool dp = gUsb.hasLastDpAlt && gUsb.lastDpAlt.pin != 0u &&
+                    gUsb.lastDpAlt.orientation != kOrientNone;
+    return (ufp || dp) ? 1 : 0;
+}
+
+extern "C" int opd2515_usb_is_ss_host_active(void) {
+    if (!gUsb.inited) return 0;
+    return (__atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE) != 0u && gUsb.hostSsActive) ? 1 : 0;
+}
+
 extern "C" void opd2515_usb_on_battmgr_notif(uint32_t code) {
     if (!gUsb.inited || !gUsb.lock) return;
     bool kick = false;
@@ -1630,13 +1675,18 @@ extern "C" __attribute__((noinline)) void opd2515_usb_format_status(char *buf, u
     const uint8_t partner = (gUsb.ucsi.statusValid && gUsb.ucsi.conn.connected) ? gUsb.ucsi.conn.partnerType : 0u;
     const bool dfp        = (partner == kPartnerDfp);
     const uint32_t deny   = gUsb.vbusLastDeny;
+    const bool hasDp      = gUsb.hasLastDpAlt;
+    const uint8_t dpO     = hasDp ? static_cast<uint8_t>(gUsb.lastDpAlt.orientation) : 0u;
+    const uint8_t dpP     = hasDp ? gUsb.lastDpAlt.pin : 0u;
+    const uint8_t dpH     = (hasDp && gUsb.lastDpAlt.hpdHigh) ? 1u : 0u;
     IOLockUnlock(gUsb.lock);
 
     const uint32_t devs = inHost ? opd2515_xhci_get_dev_count() : 0u;
     snprintf(buf, bufSize,
              "mode=%d host=%u ss=%u devs=%u vbus=%u vbus_mv=%d ibus_ma=%d vbus_ma=%u "
-             "idle_s=%u idle_rem=%u cid=%d partner=%s dfp=%u con=%u deny=0x%x",
+             "idle_s=%u idle_rem=%u cid=%d partner=%s dfp=%u con=%u deny=0x%x dp=%u/%u/%u",
              mode, inHost ? 1u : 0u, otgSs ? 1u : 0u, devs, vbusOn ? 1u : 0u,
              tel.vbusMv, tel.ibusMa, vbusMa, idleS, idleRem,
-             cid, partnerName(partner), dfp ? 1u : 0u, cableLive ? 1u : 0u, deny);
+             cid, partnerName(partner), dfp ? 1u : 0u, cableLive ? 1u : 0u, deny,
+             dpO, dpP, dpH);
 }

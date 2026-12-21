@@ -601,6 +601,7 @@ struct AltmodeEvent {
     uint16_t         svid;
     uint8_t          portIndex;
     TypecOrientation orientation;
+    uint8_t          mux;       // payload[2]: 0=NONE, 1=USB, 2=DP-only(4L), 3=USB+DP(2L)
     uint8_t          pin;       // 0=none, 1=A, 2=B, 3=C, 4=D, 5=E, 6=F
     bool             hpdHigh;
     bool             hpdIrq;
@@ -635,6 +636,7 @@ static inline bool parseAltmodeNotify(const uint8_t *msg, uint32_t len, AltmodeE
     out->svid        = static_cast<uint16_t>(op >> 16);
     out->portIndex   = port;
     out->orientation = orient;
+    out->mux         = payload[2];
     out->pin         = pin;
     out->hpdHigh     = hpdHigh;
     out->hpdIrq      = hpdIrq;
@@ -691,9 +693,29 @@ static inline bool isOwnBusOrVbus(bool statusValid, bool connected, bool powerSo
     return vbusOn || isOwnBus(statusValid, connected, powerSource);
 }
 
-// Interlock for Opd2515FastChg: refuse flipping WAS4783 or forcing VOOC/PD while host is active.
-static inline bool fastChgBlockedByUsb(bool hostActive, bool ownBus) {
-    return hostActive || ownBus;
+// Decides whether the Mac CDC-ACM host cable is truly live.
+// DWC3 device mode keeps QSCRATCH VBUS/BSV override latched HIGH across unplug, so
+// sm8845_usbcon_is_configured() can stay 1 when a powered PD-IN dock immediately supplies
+// external VBUS. When UCSI explicitly confirms a connected UFP peripheral/dock (NOT DFP),
+// the port is physically NOT attached to a Mac host -> allow immediate OTG host switch.
+static inline bool isUsbconCableLiveDecided(bool usbconConfigured, bool telUp, bool usbOnline,
+                                            bool boostOn, int32_t vbusMv,
+                                            bool ucsiStatusValid, bool ucsiConnected,
+                                            uint8_t partnerType) {
+    if (!usbconConfigured) return false;
+    if (ucsiStatusValid && ucsiConnected &&
+        (partnerType == kPartnerUfp || partnerType == kPartnerCableUfp)) {
+        return false;
+    }
+    if (!telUp) return true; // fail closed if telemetry unavailable
+    if (usbOnline) return true;
+    return (!boostOn && vbusMv > 1500);
+}
+
+// Interlock for Opd2515FastChg: refuse flipping WAS4783 or forcing VOOC/PD while host,
+// own-bus VBUS boost, connected UFP dock, or DP Alt-Mode is active.
+static inline bool fastChgBlockedByUsb(bool hostActive, bool ownBus, bool ufpOrDpActive = false) {
+    return hostActive || ownBus || ufpOrDpActive;
 }
 
 // ---------------------------------------------------------------------------

@@ -25,6 +25,7 @@
 #define PARAM_MEDIA_FORMAT 0x0800100Cu
 #define PARAM_MFC_OUTPUT_MF 0x08001024u
 #define PARAM_CODEC_DMA_INTF 0x08001063u
+#define PARAM_DP_INTF 0x08001154u
 #define PARAM_HW_EP_POWER_MODE 0x08001176u
 #define CONTAINER_GC 0x0B001001u
 #define MEDIA_PCM 0x09001000u
@@ -142,6 +143,24 @@ uint32_t ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port,
     return graph_open(out, capacity, port, token, &sg, &c, m, 3, l, 3);
 }
 
+uint32_t ar_open_dp_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    static const Sg sg = {AR_SG_DP_BE, PERF_LOW_LATENCY, DIR_TX, SCENARIO_PLAYBACK};
+    static const Container c = {AR_SG_DP_BE, POS_STREAM};
+    static const Module m[] = {{AR_MOD_DP_SINK, AR_IID_DP_SINK, 1, 0}};
+    return graph_open(out, capacity, port, token, &sg, &c, m, 1, 0, 0);
+}
+
+uint32_t ar_open_dp_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    static const Sg sg = {AR_SG_DP_FE, PERF_LOW_LATENCY, DIR_RX, SCENARIO_PLAYBACK};
+    static const Container c = {AR_SG_DP_FE, POS_STREAM};
+    static const Module m[] = {{AR_MOD_WR_SHMEM, AR_IID_DP_SHMEM, 0, 1}, {AR_MOD_PCM_DEC, AR_IID_DP_DEC, 1, 1},
+                               {AR_MOD_PCM_CNV, AR_IID_DP_CNV, 1, 1}};
+    static const Link l[] = {{AR_IID_DP_SHMEM, AR_IID_DP_DEC}, {AR_IID_DP_DEC, AR_IID_DP_CNV}, {AR_IID_DP_CNV, AR_IID_DP_SINK}};
+    return graph_open(out, capacity, port, token, &sg, &c, m, 3, l, 3);
+}
+
 uint32_t ar_open_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
 {
     static const Sg sg = {AR_SG_MIC, PERF_LOW_LATENCY, DIR_TX, SCENARIO_RECORD};
@@ -194,6 +213,21 @@ uint32_t ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port
     return ar_config_speaker_device_sd(out, capacity, port, token, f, I2S_SD1);
 }
 
+uint32_t ar_config_dp_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f,
+                             uint32_t channel_alloc, uint32_t mst_idx, uint32_t dptx_idx)
+{
+    W w;
+    begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    hw_ep_mf(&w, AR_IID_DP_SINK, f);
+    frame_size_factor(&w, AR_IID_DP_SINK);
+    const uint32_t at = param_begin(&w, AR_IID_DP_SINK, PARAM_DP_INTF);
+    put32(&w, channel_alloc); put32(&w, mst_idx); put32(&w, dptx_idx);
+    param_end(&w, at);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
 uint32_t ar_config_mic_device_ex(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f,
                                  uint32_t intf_type, uint32_t intf_idx, uint32_t channel_mask)
 {
@@ -235,6 +269,17 @@ uint32_t ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t por
     const uint32_t cmd = cmd_payload_start(&w);
     pcm_output(&w, AR_IID_PLAY_DEC, f, INTERLEAVED);
     pcm_output(&w, AR_IID_PLAY_CNV, f, DEINTERLEAVED_UNPACKED);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t ar_config_dp_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f)
+{
+    W w;
+    begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    pcm_output(&w, AR_IID_DP_DEC, f, INTERLEAVED);
+    pcm_output(&w, AR_IID_DP_CNV, f, DEINTERLEAVED_UNPACKED);
     cmd_payload_end(&w, cmd);
     return finish(&w);
 }
@@ -285,12 +330,12 @@ uint32_t ar_config_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port
 }
 
 /* The input media format of the playback shared memory endpoint, sent to the endpoint itself. */
-uint32_t ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f)
+static uint32_t config_shmem_ep(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t dst_iid, uint32_t token, const ArFormat *f)
 {
     W w;
-    begin(&w, out, capacity, port, AR_IID_PLAY_SHMEM, token, AR_OP_SET_CFG);
+    begin(&w, out, capacity, port, dst_iid, token, AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
-    const uint32_t at = param_begin(&w, AR_IID_PLAY_SHMEM, PARAM_MEDIA_FORMAT);
+    const uint32_t at = param_begin(&w, dst_iid, PARAM_MEDIA_FORMAT);
     const uint32_t body = align8(12u + 16u + f->channels);
     put32(&w, 1); put32(&w, MEDIA_PCM); put32(&w, body + PARAM_HEADER - 12u);
     put32(&w, f->rate); put16(&w, f->bits); put16(&w, 1); put16(&w, f->bits); put16(&w, f->bits - 1u); put16(&w, 1);
@@ -299,6 +344,16 @@ uint32_t ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port
     param_end(&w, at);
     cmd_payload_end(&w, cmd);
     return finish(&w);
+}
+
+uint32_t ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f)
+{
+    return config_shmem_ep(out, capacity, port, AR_IID_PLAY_SHMEM, token, f);
+}
+
+uint32_t ar_config_dp_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f)
+{
+    return config_shmem_ep(out, capacity, port, AR_IID_DP_SHMEM, token, f);
 }
 
 uint32_t ar_graph_command(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t opcode, uint32_t sg)
@@ -333,14 +388,25 @@ uint32_t ar_unmap(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token
     return finish(&w);
 }
 
-uint32_t ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes)
+static uint32_t write_shmem_ep(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t dst_iid, uint32_t token,
+                               uint64_t address, uint32_t handle, uint32_t bytes)
 {
     W w;
-    begin(&w, out, capacity, port, AR_IID_PLAY_SHMEM, token, AR_OP_WRITE);
+    begin(&w, out, capacity, port, dst_iid, token, AR_OP_WRITE);
     put32(&w, (uint32_t)address); put32(&w, (uint32_t)(address >> 32)); put32(&w, handle); put32(&w, bytes);
     put32(&w, 0); put32(&w, 0); put32(&w, 0xff00u);                /* NO_TIMESTAMP (q6apm-dai / SM8850 SPF) */
     put32(&w, 0); put32(&w, 0); put32(&w, 0); put32(&w, 0);        /* no metadata */
     return finish(&w);
+}
+
+uint32_t ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes)
+{
+    return write_shmem_ep(out, capacity, port, AR_IID_PLAY_SHMEM, token, address, handle, bytes);
+}
+
+uint32_t ar_write_dp(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes)
+{
+    return write_shmem_ep(out, capacity, port, AR_IID_DP_SHMEM, token, address, handle, bytes);
 }
 
 uint32_t ar_read(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes)

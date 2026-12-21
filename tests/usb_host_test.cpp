@@ -371,6 +371,35 @@ static void testOtgVbusPolicyAndPackets() {
     CHECK(!isOwnBusOrVbus(true, true, false, false));
 }
 
+static void testPoweredPdDockCableLiveAndInterlock() {
+    // Regression for Phase 1 live finding: stale sm8845_usbcon S_CONFIGURED=1 + powered PD-IN dock VBUS
+    // must NOT falsely report cableLive when UCSI confirms a connected UFP peripheral/dock!
+    CHECK(!isUsbconCableLiveDecided(true, true, true, false, 4791, true, true, kPartnerUfp));
+    CHECK(!isUsbconCableLiveDecided(true, true, true, false, 9000, true, true, kPartnerCableUfp));
+    // When connected to Mac (DFP) or UCSI not yet valid, cableLive MUST stay true (fail closed)
+    CHECK(isUsbconCableLiveDecided(true, true, true, false, 5044, true, true, kPartnerDfp));
+    CHECK(isUsbconCableLiveDecided(true, true, true, false, 5044, false, false, kPartnerNone));
+    CHECK(!isUsbconCableLiveDecided(false, true, true, false, 5044, true, true, kPartnerDfp));
+
+    // FastChg 3-arg interlock blocks during UFP dock or DP Alt-Mode even before hostActive flips
+    CHECK(fastChgBlockedByUsb(false, false, true));
+    CHECK(!fastChgBlockedByUsb(false, false, false));
+
+    // Verify AltModeEvent.mux decoded from real captured Android PD+DP Pin D notification
+    uint8_t msg[kAltmodeNotifyBytes] = {};
+    putLe32(msg + 0, kOwnerAltmode);
+    putLe32(msg + 4, kPmicGlinkTypeNotif);
+    putLe32(msg + 8, (static_cast<uint32_t>(kSvidDisplayPort) << 16) | kAltmodeOpNotify);
+    msg[12 + 0] = 0u;    // port 0
+    msg[12 + 1] = 1u;    // REVERSE
+    msg[12 + 2] = 3u;    // mux=3 (USB+DP 2L)
+    msg[12 + 8] = 0xc4u; // pin=4 (Pin D) | HPD=1 | IRQ=1
+    AltmodeEvent ev = {};
+    CHECK(parseAltmodeNotify(msg, sizeof(msg), &ev));
+    CHECK(ev.svid == kSvidDisplayPort && ev.orientation == kOrientReverse);
+    CHECK(ev.mux == 3u && ev.pin == 4u && ev.mode == kModeUsbDp && ev.hpdHigh && ev.hpdIrq);
+}
+
 int main() {
     testRepeaterTables();
     testUcsiWireAndStockVectors();
@@ -379,6 +408,7 @@ int main() {
     testHostGateAndInterlocks();
     testSmmuPlanAndTable();
     testOtgVbusPolicyAndPackets();
-    std::printf("usb_host_test: ALL PASS (7/7 suites)\n");
+    testPoweredPdDockCableLiveAndInterlock();
+    std::printf("usb_host_test: ALL PASS (8/8 suites)\n");
     return 0;
 }

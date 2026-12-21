@@ -29,6 +29,8 @@
 #include "Opd2515PowerProto.h"
 #include "Opd2515DisplayProto.h"
 #include "Opd2515Backlight.h"
+#include "Opd2515Dp.h"
+#include "Opd2515DpProto.h"
 
 extern "C" void opd2515_backlight_publish(int pct);
 extern "C" int opd2515_buttons_is_screen_off(void);
@@ -48,6 +50,7 @@ void     opd2515_dpu_direct_undo(void);
 bool     opd2515_dpu_set_fps(uint32_t hz);
 uint32_t opd2515_dpu_get_fps(void);
 void     opd2515_dpu_probe_init(void);
+void     dpoPrintStatus(void);
 }
 
 namespace {
@@ -87,9 +90,28 @@ constexpr uint32_t kDispAsid     = 0x2du;
 constexpr uint32_t kSlotBase     = 0x80000000u;
 constexpr uint32_t kSlotBytes    = 32u << 20; // 32 MiB per slot
 constexpr uint32_t kSlots        = 4u;
-constexpr uint32_t kSlotL3Count  = kSlots * (kSlotBytes >> 21); // 64 L3 tables
+constexpr uint32_t kSlotL3Count  = kSlots * (kSlotBytes >> 21); // 64 L3 tables (0x80000000..0x87ffffff)
+constexpr uint32_t kDpoIova      = kSlotBase + kSlots * kSlotBytes; // 0x88000000 (2 x 32 MiB halves)
+constexpr uint32_t kDpoHalfBytes = 32u << 20;
+constexpr uint32_t kDpoL3Count   = (2u * kDpoHalfBytes) >> 21; // 32 L3 tables (0x88000000..0x8bffffff)
+constexpr uint32_t kDpoPagesMax  = kDpoHalfBytes / 4096u;      // 8192 x 4 KiB pages per half
+constexpr uint32_t kDpoMaxWidth  = 2560u;                      // SM8845P single LM width (live.dts 0xa00)
 constexpr uint32_t kSplashL3Count = 22u; // 0xfc800000..0xff3fffff = 22 x 2 MiB
-constexpr uint32_t kTotalTables  = 3u + kSlotL3Count + kSplashL3Count; // 89 x 4 KiB pages
+constexpr uint32_t kTotalTables  = 3u + kSlotL3Count + kDpoL3Count + kSplashL3Count; // 121 x 4 KiB pages
+
+// DPU 13.0 DP-out block offsets (verified against capture/live.dts)
+constexpr uint32_t kDpoTopStatus = 0x001014u;
+constexpr uint32_t kDpoTopClear  = 0x001018u;
+constexpr uint32_t kDpoUnderBit  = 1u << 24;
+constexpr uint32_t kDpoCtl1Off   = 0x021000u;
+constexpr uint32_t kDpoVig0Off   = 0x02c000u;
+constexpr uint32_t kDpoDma0Off   = 0x098000u; // REC0 at +0x1000 = 0x099000
+constexpr uint32_t kDpoLm4Off    = 0x124000u;
+constexpr uint32_t kDpoIntf0Off  = 0x18e000u;
+constexpr uint32_t kDpoPipeIdx   = 0u;        // DMA_0 -> flush bit 11
+constexpr uint32_t kDpoLmIdx     = 4u;        // LM_4  -> flush bit 10, PP_4
+constexpr uint32_t kDpoFlushMask = (1u << 11) | (1u << 10) | (1u << 17) | (1u << 31);
+constexpr uint32_t kDpoJournalCap = 96u;
 
 // DSI 6G v2.10 register offsets
 constexpr uint32_t kDsiCtrl      = 0x004u;
@@ -963,6 +985,10 @@ int opd2515DpuUsbconCmd(const char *line) {
         launchWorker(kMaskUlpsTest);
         return 1;
     }
+    if (strcmp(arg, "dpout") == 0) {
+        dpoPrintStatus();
+        return 1;
+    }
     sm8845_usbcon_printf("\r\n[dpu] unknown subcommand; try 'dpu help'\r\n");
     return 1;
 }
@@ -1096,12 +1122,15 @@ bool opd2515_dpu_direct_start(void) {
     for (uint32_t k = 0; k < kSlotL3Count; ++k) {
         ptPage(1)[((kSlotBase >> 21) & 0x1ffu) + k] = (gDir.tablesPa + static_cast<uint64_t>(3u + k) * 4096u) | 3ULL;
     }
+    for (uint32_t k = 0; k < kDpoL3Count; ++k) {
+        ptPage(1)[((kDpoIova >> 21) & 0x1ffu) + k] = (gDir.tablesPa + static_cast<uint64_t>(3u + kSlotL3Count + k) * 4096u) | 3ULL;
+    }
     const uint32_t splashL2Base = (static_cast<uint32_t>(kSplashPhys) >> 21) & 0x1ffu;
     for (uint32_t k = 0; k < kSplashL3Count; ++k) {
-        ptPage(2)[splashL2Base + k] = (gDir.tablesPa + static_cast<uint64_t>(3u + kSlotL3Count + k) * 4096u) | 3ULL;
+        ptPage(2)[splashL2Base + k] = (gDir.tablesPa + static_cast<uint64_t>(3u + kSlotL3Count + kDpoL3Count + k) * 4096u) | 3ULL;
     }
     // Identity-map entire 43 MiB cont_splash_region (0xfc800000..0xff2fffff, incl. GOP FB & DSI pkt 0xff2ff000)
-    uint64_t *splashL3 = ptPage(3u + kSlotL3Count);
+    uint64_t *splashL3 = ptPage(3u + kSlotL3Count + kDpoL3Count);
     const uint32_t splashFirst = (static_cast<uint32_t>(kSplashPhys) >> 12) & 0x1ffu;
     for (uint64_t off = 0; off < kSplashSize; off += 4096ULL) {
         splashL3[splashFirst + (off >> 12)] = pteLeafRo(kSplashPhys + off);
@@ -1203,7 +1232,10 @@ bool opd2515_dpu_flushed(void) {
     return (mmioRd32(gDir.mdss, kCtl0FlushOff) & kFlushMask) == 0u;
 }
 
+void dpoEmergencyKill(bool quiet);
+
 void opd2515_dpu_direct_undo(void) {
+    dpoEmergencyKill(true);
     if (!gDir.live) return;
     gDir.live = false;
     __atomic_store_n(&native_ufs_dpu_state, 0u, __ATOMIC_RELEASE);
@@ -1279,6 +1311,467 @@ void opd2515_dpu_probe_init(void) {
     if (PE_parse_boot_argn("dpuprobe", &level, sizeof(level)) && level >= 1) {
         launchWorker(kMaskAll);
     }
+}
+
+// ===========================================================================
+// DPU 13.0 Second Display Pipeline for DP Alt-Mode (`CTL_1` / `DMA_0` / `LM_4` / `INTF_0`)
+// Uses CB3 `kDpoIova = 0x88000000` (2 x 32 MiB halves, zero SMR/S2CR writes).
+// ===========================================================================
+namespace {
+
+struct DpoState {
+    bool                 inited;
+    IOLock              *lock;
+    volatile uint32_t    wantMode;   // 0=off, 1=macOS desktop, 2=RAM 8-bar test pattern
+    volatile uint32_t    hwOn;
+    volatile uint32_t    killed;
+    bool                 plugged;
+    uint32_t             activeHalf;
+    uint32_t             seq;
+    uint32_t             failedSeq;
+    uint32_t             failedWant;
+    uint32_t             underCnt;
+    uint32_t             lastFrame;
+    uint32_t             jn;
+    uint32_t             jo[kDpoJournalCap];
+    uint32_t             jv[kDpoJournalCap];
+    IOBufferMemoryDescriptor *testBuf;
+    IOMemoryMap         *testMap;
+    uint64_t            *pages;      // kDpoPagesMax entries (allocated lazily on start)
+    Opd2515DpLink        curLink;
+    Opd2515DpLink        newLink;
+    void                *dispCtx;
+    opd2515_dpo_prep_t   dispPrep;
+    opd2515_dpo_plug_t   dispPlug;
+};
+
+static DpoState gDpo = {};
+
+__attribute__((noinline))
+uint32_t dpoMapHalf(uint32_t half, const uint64_t *pages, uint32_t count) {
+    if (!gDir.live || half > 1u || count > kDpoPagesMax) return 0u;
+    uint64_t *l3 = ptPage(3u + kSlotL3Count) + static_cast<size_t>(half) * kDpoPagesMax;
+    for (uint32_t i = 0u; i < kDpoPagesMax; ++i) {
+        l3[i] = (pages && i < count) ? pteLeafRo(pages[i]) : 0ULL;
+    }
+    cleanDcacheRange(l3, static_cast<size_t>(kDpoPagesMax) * sizeof(uint64_t));
+    cbTlbAll();
+    return kDpoIova + half * kDpoHalfBytes;
+}
+
+__attribute__((noinline))
+void dpoJournalWrite(uint32_t off, uint32_t val) {
+    const uint32_t was = mmioRd32(gDir.mdss, off);
+    uint32_t i = 0u;
+    for (; i < gDpo.jn && gDpo.jo[i] != off; ++i) {}
+    if (i == gDpo.jn) {
+        if (gDpo.jn >= kDpoJournalCap) {
+            sm8845_usbcon_printf("[dpout] journal full at +0x%05x\r\n", off);
+            return;
+        }
+        gDpo.jo[i] = off;
+        gDpo.jv[i] = was;
+        gDpo.jn++;
+    }
+    mmioWr32(gDir.mdss, off, val);
+}
+
+__attribute__((noinline))
+void dpoUndoJournal(bool quiet) {
+    const uint32_t n = gDpo.jn;
+    for (uint32_t i = gDpo.jn; i-- > 0u; ) {
+        mmioWr32(gDir.mdss, gDpo.jo[i], gDpo.jv[i]);
+    }
+    gDpo.jn = 0u;
+    mmioWr32(gDir.mdss, kDpoCtl1Off + 0x110u, 1u);
+    mmioWr32(gDir.mdss, kDpoCtl1Off + 0x018u, kDpoFlushMask);
+    if (!quiet) {
+        sm8845_usbcon_printf("[dpout] undo: %u regs restored, CTL_1 flushed\r\n", n);
+    }
+}
+
+__attribute__((noinline))
+bool dpoCheckBusy() {
+    for (uint32_t c = 0u; c < 6u; ++c) {
+        const uint32_t b     = 0x20000u + c * 0x1000u;
+        const uint32_t intf  = mmioRd32(gDir.mdss, b + 0xf4u);
+        const uint32_t layer = mmioRd32(gDir.mdss, b + 0x130u);
+        const uint32_t pipe  = mmioRd32(gDir.mdss, b + 0x12cu);
+        const uint32_t fetch = mmioRd32(gDir.mdss, b + 0xfcu);
+        if (intf == ~0u || (intf & 1u) || (layer & (1u << kDpoLmIdx)) ||
+            ((pipe | fetch) & (1u << kDpoPipeIdx)) ||
+            (c == 1u && (intf | layer | pipe | fetch) != 0u)) {
+            sm8845_usbcon_printf("[dpout] REFUSED: CTL%u busy (intf=0x%x layer=0x%x pipe=0x%x fetch=0x%x)\r\n",
+                                 c, intf, layer, pipe, fetch);
+            return true;
+        }
+    }
+    if (mmioRd32(gDir.mdss, kDpoIntf0Off) & 1u) {
+        sm8845_usbcon_printf("[dpout] REFUSED: INTF_0 already enabled\r\n");
+        return true;
+    }
+    return false;
+}
+
+__attribute__((noinline))
+void dpoFreeTestBuf() {
+    if (gDpo.testMap) { gDpo.testMap->release(); gDpo.testMap = nullptr; }
+    if (gDpo.testBuf) { gDpo.testBuf->release(); gDpo.testBuf = nullptr; }
+    if (gDir.live) (void)dpoMapHalf(0u, nullptr, 0u);
+}
+
+__attribute__((noinline))
+uint32_t dpoBuildColorBars(uint32_t w, uint32_t h) {
+    static constexpr uint32_t kBars[8] = {
+        0xffffffffu, 0xffffff00u, 0xff00ffffu, 0xff00ff00u,
+        0xffff00ffu, 0xffff0000u, 0xff0000ffu, 0xff000000u,
+    };
+    dpoFreeTestBuf();
+    const uint64_t bytes = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ULL;
+    if (bytes == 0ULL || bytes > kDpoHalfBytes || !gDpo.pages) return 0u;
+    gDpo.testBuf = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut, static_cast<vm_size_t>(bytes), PAGE_SIZE);
+    if (!gDpo.testBuf) return 0u;
+    gDpo.testMap = gDpo.testBuf->map();
+    if (!gDpo.testMap || !gDpo.testMap->getVirtualAddress() || gDpo.testMap->getLength() < bytes) {
+        dpoFreeTestBuf();
+        return 0u;
+    }
+    uint32_t *px = reinterpret_cast<uint32_t *>(gDpo.testMap->getVirtualAddress());
+    for (uint32_t y = 0u; y < h; ++y) {
+        for (uint32_t x = 0u; x < w; ++x) {
+            const uint32_t g = (w > 1u) ? (x * 255u / (w - 1u)) : 0u;
+            px[static_cast<uint64_t>(y) * w + x] =
+                (x < 8u || y < 8u || x >= w - 8u || y >= h - 8u) ? 0xffffffffu
+                : (y < (h * 3u) / 4u) ? kBars[(x * 8u) / w]
+                : (0xff000000u | (g << 16) | (g << 8) | g);
+        }
+    }
+    cleanDcacheRange(px, static_cast<size_t>(bytes));
+    uint32_t n = 0u;
+    for (IOByteCount off = 0u; off < bytes; ) {
+        IOByteCount segLen = 0u;
+        const addr64_t pa = gDpo.testMap->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+        if (!pa || (pa & 0xfffu) || !segLen) { dpoFreeTestBuf(); return 0u; }
+        for (IOByteCount at = 0u; at < segLen && off + at < bytes; at += 4096u) {
+            if (n >= kDpoPagesMax) { dpoFreeTestBuf(); return 0u; }
+            gDpo.pages[n++] = pa + at;
+        }
+        off += segLen;
+    }
+    return n;
+}
+
+__attribute__((noinline))
+bool dpoStartPipeLocked(uint32_t half, uint32_t pageCount) {
+    if (!gDir.live || !gDir.mdss || !gDpo.pages) {
+        sm8845_usbcon_printf("[dpout] REFUSED: CB3 direct scanout not live\r\n");
+        return false;
+    }
+    const Opd2515DpMode &m = gDpo.curLink.modes[gDpo.curLink.chosen];
+    const uint32_t w = m.hdisplay, h = m.vdisplay;
+    const uint32_t size = (h << 16) | w;
+    if (w == 0u || h == 0u || w > kDpoMaxWidth || m.interlaced ||
+        static_cast<uint64_t>(w) * h * 4ULL > kDpoHalfBytes ||
+        pageCount < (static_cast<uint64_t>(w) * h * 4ULL) / 4096ULL) {
+        sm8845_usbcon_printf("[dpout] REFUSED: invalid mode %ux%u pages=%u\r\n", w, h, pageCount);
+        return false;
+    }
+    if (dpoCheckBusy()) return false;
+
+    const uint32_t iova = dpoMapHalf(half, gDpo.pages, pageCount);
+    if (iova == 0u) return false;
+
+    const opd2515_dp::DpoIntfTiming t = opd2515_dp::computeDpoIntfTiming(
+        m.hdisplay, m.hfp, m.hsync, m.hbp,
+        m.vdisplay, m.vfp, m.vsync, m.vbp,
+        m.hsyncNeg, m.vsyncNeg, gDpo.curLink.wideBus != 0u);
+
+    const uint32_t sb = kDpoDma0Off, r0 = sb + 0x1000u, lm = kDpoLm4Off, c1 = kDpoCtl1Off, in = kDpoIntf0Off;
+
+    // 1. SSPP DMA_0 + REC0 (copy QoS & CDP from live VIG_0)
+    dpoJournalWrite(sb + 0x10u, 0u);
+    for (uint32_t q = 0x28u; q <= 0x38u; q += 4u) {
+        dpoJournalWrite(sb + q, mmioRd32(gDir.mdss, kDpoVig0Off + q));
+    }
+    dpoJournalWrite(r0 + 0x00u, 0x000236ffu); // XRGB8888
+    dpoJournalWrite(r0 + 0x04u, 0x03020001u); // BGRA unpack
+    dpoJournalWrite(r0 + 0x08u, 0x80000000u); // PE_OVERRIDE
+    dpoJournalWrite(r0 + 0x14u, size);
+    dpoJournalWrite(r0 + 0x18u, 0u);
+    dpoJournalWrite(r0 + 0x1cu, size);
+    dpoJournalWrite(r0 + 0x20u, 0u);
+    dpoJournalWrite(r0 + 0x24u, 0u);
+    dpoJournalWrite(r0 + 0x28u, 0u);
+    dpoJournalWrite(r0 + 0x40u, 0u);
+    dpoJournalWrite(r0 + 0x44u, 0u);
+    dpoJournalWrite(r0 + 0x4cu, iova);
+    dpoJournalWrite(r0 + 0x50u, 0u);
+    dpoJournalWrite(r0 + 0x54u, 0u);
+    dpoJournalWrite(r0 + 0x58u, 0u);
+    dpoJournalWrite(r0 + 0x5cu, w * 4u);
+    dpoJournalWrite(r0 + 0x60u, 0u);
+    dpoJournalWrite(r0 + 0x78u, mmioRd32(gDir.mdss, kVigRec0[0] + 0x78u)); // CDP_CNTL
+
+    // 2. LM_4: single stage 0 = DMA_0, opaque
+    dpoJournalWrite(lm + 0x00u, mmioRd32(gDir.mdss, lm) & ~(1u << 31));
+    dpoJournalWrite(lm + 0x04u, size);
+    dpoJournalWrite(lm + 0x14u, 0xc0c0u);
+    dpoJournalWrite(lm + 0x1cu, 0u);
+    dpoJournalWrite(lm + 0x20u, 0u);
+    dpoJournalWrite(lm + 0x40u, 0x100u);
+    dpoJournalWrite(lm + 0x44u, 0xc000u | kDpoPipeIdx);
+    dpoJournalWrite(lm + 0x48u, 0x03ff0000u);
+    for (uint32_t s = 1u; s <= 10u; ++s) {
+        if (mmioRd32(gDir.mdss, lm + 0x44u + s * 0x30u) != 0xc0c0u) {
+            dpoJournalWrite(lm + 0x44u + s * 0x30u, 0xc0c0u);
+        }
+    }
+
+    // 3. INTF_0 timing engine (still disabled) + PP_4 mux
+    dpoJournalWrite(in + 0x08u, t.hsync);
+    dpoJournalWrite(in + 0x0cu, t.vper);
+    dpoJournalWrite(in + 0x14u, t.vpw);
+    dpoJournalWrite(in + 0x3cu, t.dhctl);
+    dpoJournalWrite(in + 0x1cu, t.dvs);
+    dpoJournalWrite(in + 0x24u, t.dve);
+    dpoJournalWrite(in + 0x40u, t.dhctl);
+    dpoJournalWrite(in + 0x2cu, t.avs);
+    dpoJournalWrite(in + 0x34u, t.ave);
+    dpoJournalWrite(in + 0x44u, 0u);
+    dpoJournalWrite(in + 0x48u, 0xffu);
+    dpoJournalWrite(in + 0x4cu, 0u);
+    dpoJournalWrite(in + 0x50u, t.pol);
+    dpoJournalWrite(in + 0xa8u, 3u);
+    if (t.fetch) dpoJournalWrite(in + 0x170u, t.fetch);
+    dpoJournalWrite(in + 0x04u,
+                    (mmioRd32(gDir.mdss, in + 0x04u) & ~(1u << 31)) | (1u << 29) | (1u << 30) |
+                    (t.fetch ? (1u << 31) : 0u));
+    dpoJournalWrite(in + 0x90u, 0x213fu);
+    dpoJournalWrite(in + 0x60u, t.cfg2);
+    dpoJournalWrite(in + 0x64u, t.ddhctl);
+    dpoJournalWrite(in + 0x68u, 0u);
+    dpoJournalWrite(in + 0x25cu, (mmioRd32(gDir.mdss, in + 0x25cu) & ~0xfu) | kDpoLmIdx);
+
+    // 4. CTL_1 video mode (NO CTL_START on DPU 13.0!) + flush + enable INTF_0 + switch DP off TPG
+    dpoJournalWrite(c1 + 0x14u, 0xfu << 28);
+    dpoJournalWrite(c1 + 0xf4u, 1u);
+    dpoJournalWrite(c1 + 0xfcu, 1u << kDpoPipeIdx);
+    dpoJournalWrite(c1 + 0x12cu, 1u << kDpoPipeIdx);
+    dpoJournalWrite(c1 + 0x130u, 1u << kDpoLmIdx);
+    mmioWr32(gDir.mdss, c1 + 0x110u, 1u);
+    mmioWr32(gDir.mdss, c1 + 0x018u, kDpoFlushMask);
+
+    const uint32_t f0 = mmioRd32(gDir.mdss, in + 0xacu);
+    mmioWr32(gDir.mdss, in, 1u);
+    __atomic_store_n(&gDpo.hwOn, 1u, __ATOMIC_RELEASE);
+    gDpo.activeHalf = half;
+
+    opd2515_dp_stream(true);
+
+    uint32_t ms = 0u;
+    for (; ms < 100u && (mmioRd32(gDir.mdss, c1 + 0x018u) & kDpoFlushMask); ++ms) {
+        IOSleep(1);
+    }
+    const uint32_t f1  = mmioRd32(gDir.mdss, in + 0xacu);
+    const uint32_t fsr = (gDir.smmu && gDir.cbOff) ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
+    gDpo.lastFrame = f1;
+    sm8845_usbcon_printf("[dpout] START %ux%u@%u half=%u iova=0x%08x flush=0x%08x(%ums) fr=%u->%u top=0x%08x cb3_fsr=0x%08x\r\n",
+                         w, h, (m.vrefreshMhz + 500u) / 1000u, half, iova,
+                         mmioRd32(gDir.mdss, c1 + 0x018u), ms, f0, f1,
+                         mmioRd32(gDir.mdss, kDpoTopStatus), fsr);
+    return true;
+}
+
+__attribute__((noinline))
+bool dpoFlipHalfLocked(uint32_t half, uint32_t pageCount) {
+    if (!gDir.live || !gDir.mdss || !gDpo.pages) return false;
+    const uint32_t iova = dpoMapHalf(half, gDpo.pages, pageCount);
+    if (iova == 0u) return false;
+    const uint32_t dmaBit = 1u << 11;
+    dpoJournalWrite(kDpoDma0Off + 0x104cu, iova);
+    mmioWr32(gDir.mdss, kDpoCtl1Off + 0x018u, dmaBit);
+    uint32_t ms = 0u;
+    for (; ms < 100u && (mmioRd32(gDir.mdss, kDpoCtl1Off + 0x018u) & dmaBit); ++ms) {
+        IOSleep(1);
+    }
+    gDpo.activeHalf = half;
+    sm8845_usbcon_printf("[dpout] flip half=%u iova=0x%08x (%s in %ums)\r\n",
+                         half, iova, (mmioRd32(gDir.mdss, kDpoCtl1Off + 0x018u) & dmaBit) ? "pending" : "latched", ms);
+    return true;
+}
+
+__attribute__((noinline))
+void dpoOffLocked(bool quiet) {
+    if (__atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) == 0u) return;
+    __atomic_store_n(&gDpo.hwOn, 0u, __ATOMIC_RELEASE);
+    if (!gDir.mdss) return;
+    if (!quiet) opd2515_dp_stream(false);
+    const uint32_t f0 = mmioRd32(gDir.mdss, kDpoIntf0Off + 0xacu);
+    mmioWr32(gDir.mdss, kDpoIntf0Off, 0u);
+    for (uint32_t i = 0u; i < 60u && mmioRd32(gDir.mdss, kDpoIntf0Off + 0xacu) == f0; ++i) {
+        IODelay(1000);
+    }
+    dpoUndoJournal(quiet);
+    if (gDir.live) {
+        (void)dpoMapHalf(0u, nullptr, 0u);
+        (void)dpoMapHalf(1u, nullptr, 0u);
+    }
+}
+
+__attribute__((noinline))
+bool dpoActivateDesktopLocked(bool startPipe) {
+    if (!gDpo.dispPrep || !gDpo.dispPlug || !gDpo.pages) return false;
+    uint32_t count = 0u;
+    if (gDpo.dispPrep(gDpo.dispCtx, &gDpo.curLink, gDpo.pages, kDpoPagesMax, &count) != 0 || count == 0u) {
+        sm8845_usbcon_printf("[dpout] second display prep refused mode %u\r\n", gDpo.curLink.chosen);
+        return false;
+    }
+    const bool ok = startPipe ? dpoStartPipeLocked(1u, count) : dpoFlipHalfLocked(1u, count);
+    if (!ok) return false;
+    gDpo.dispPlug(gDpo.dispCtx, 1);
+    gDpo.plugged = true;
+    sm8845_usbcon_printf("[dpout] macOS second display hot-plug 1\r\n");
+    return true;
+}
+
+void dpoWatchThread(void *, wait_result_t) {
+    for (;;) {
+        IOSleep(100);
+        const bool haveLink = opd2515_dp_get_link(&gDpo.newLink);
+        const uint32_t want = __atomic_load_n(&gDpo.wantMode, __ATOMIC_ACQUIRE);
+        const bool linkValid = haveLink && gDpo.newLink.up && gDpo.newLink.nModes > 0u &&
+                               gDpo.newLink.nModes <= OPD2515_DP_LINK_MODES &&
+                               gDpo.newLink.chosen < gDpo.newLink.nModes;
+
+        IOLockLock(gDpo.lock);
+        if (__atomic_load_n(&gDpo.killed, __ATOMIC_ACQUIRE) != 0u) {
+            if (gDpo.plugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, 0); gDpo.plugged = false; }
+            dpoOffLocked(false);
+            dpoFreeTestBuf();
+            IOLockUnlock(gDpo.lock);
+            thread_terminate(current_thread());
+            return;
+        }
+
+        const bool hw = (__atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) != 0u);
+        if (hw && (want == 0u || !linkValid || gDpo.newLink.seq != gDpo.seq || !gDir.live)) {
+            if (gDpo.plugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, 0); gDpo.plugged = false; }
+            dpoOffLocked(false);
+            dpoFreeTestBuf();
+        }
+
+        const bool hwAfter = (__atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) != 0u);
+        if (want != 0u && linkValid && gDir.live) {
+            if (!hwAfter && (gDpo.newLink.seq != gDpo.failedSeq || want != gDpo.failedWant)) {
+                memcpy(&gDpo.curLink, &gDpo.newLink, sizeof(gDpo.curLink));
+                gDpo.seq = gDpo.curLink.seq;
+                bool ok = false;
+                if (want == 2u) {
+                    const Opd2515DpMode &m = gDpo.curLink.modes[gDpo.curLink.chosen];
+                    const uint32_t n = dpoBuildColorBars(m.hdisplay, m.vdisplay);
+                    ok = (n > 0u) && dpoStartPipeLocked(0u, n);
+                } else if (want == 1u && gDpo.dispPrep) {
+                    ok = dpoActivateDesktopLocked(true);
+                }
+                if (!ok && (want == 2u || gDpo.dispPrep != nullptr)) {
+                    dpoFreeTestBuf();
+                    gDpo.failedSeq = gDpo.seq;
+                    gDpo.failedWant = want;
+                }
+            } else if (hwAfter && want == 1u && gDpo.activeHalf == 0u && gDpo.dispPrep) {
+                // Seamless upgrade from S2b RAM color bars -> S3 macOS dual display
+                if (dpoActivateDesktopLocked(false)) {
+                    dpoFreeTestBuf();
+                } else {
+                    gDpo.failedSeq = gDpo.seq;
+                    gDpo.failedWant = want;
+                }
+            } else if (hwAfter && want == 2u && gDpo.activeHalf == 1u) {
+                // Downgrade from S3 macOS dual display -> S2b RAM color bars
+                if (gDpo.plugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, 0); gDpo.plugged = false; }
+                const Opd2515DpMode &m = gDpo.curLink.modes[gDpo.curLink.chosen];
+                const uint32_t n = dpoBuildColorBars(m.hdisplay, m.vdisplay);
+                if (n > 0u) (void)dpoFlipHalfLocked(0u, n);
+            }
+        }
+
+        // Clear any INTF_0 underrun status bit while running
+        if (__atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) != 0u && gDir.mdss) {
+            const uint32_t top = mmioRd32(gDir.mdss, kDpoTopStatus);
+            if (top & kDpoUnderBit) {
+                mmioWr32(gDir.mdss, kDpoTopClear, kDpoUnderBit);
+                gDpo.underCnt++;
+            }
+        }
+        IOLockUnlock(gDpo.lock);
+    }
+}
+
+} // namespace
+
+void dpoEmergencyKill(bool quiet) {
+    if (!gDpo.inited) return;
+    __atomic_store_n(&gDpo.killed, 1u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) != 0u && gDir.mdss) {
+        dpoOffLocked(quiet);
+    }
+}
+
+void dpoPrintStatus(void) {
+    if (!gDpo.inited) {
+        sm8845_usbcon_printf("\r\n[dpout] not started\r\n");
+        return;
+    }
+    const uint32_t hw = __atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE);
+    const uint32_t fr = (hw && gDir.mdss) ? mmioRd32(gDir.mdss, kDpoIntf0Off + 0xacu) : 0u;
+    const uint32_t ln = (hw && gDir.mdss) ? mmioRd32(gDir.mdss, kDpoIntf0Off + 0xb0u) : 0u;
+    const uint32_t fl = (hw && gDir.mdss) ? mmioRd32(gDir.mdss, kDpoCtl1Off + 0x018u) : 0u;
+    const uint32_t fsr = (gDir.smmu && gDir.cbOff) ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
+    sm8845_usbcon_printf("\r\n[dpout] want=%u hw=%u plugged=%u half=%u seq=%u fr=%u ln=%u ctl1_fl=0x%08x under=%u cb3_fsr=0x%08x reg=%u\r\n",
+                         __atomic_load_n(&gDpo.wantMode, __ATOMIC_ACQUIRE), hw, gDpo.plugged ? 1u : 0u,
+                         gDpo.activeHalf, gDpo.seq, fr, ln, fl, gDpo.underCnt, fsr,
+                         gDpo.dispPrep ? 1u : 0u);
+}
+
+uint32_t opd2515_dpout_max_width(void) {
+    return kDpoMaxWidth;
+}
+
+void opd2515_dpout_start(void) {
+    if (gDpo.inited) return;
+    gDpo.lock = IOLockAlloc();
+    gDpo.pages = static_cast<uint64_t *>(IOMallocData(static_cast<size_t>(kDpoPagesMax) * sizeof(uint64_t)));
+    if (!gDpo.lock || !gDpo.pages) return;
+    gDpo.inited = true;
+    thread_t th = nullptr;
+    if (kernel_thread_start(dpoWatchThread, nullptr, &th) == KERN_SUCCESS) {
+        thread_deallocate(th);
+    }
+}
+
+int opd2515_dpout_register(void *ctx, opd2515_dpo_prep_t prep, opd2515_dpo_plug_t plug) {
+    if (!gDpo.inited) opd2515_dpout_start();
+    if (!gDpo.inited || !gDpo.lock) return -1;
+    IOLockLock(gDpo.lock);
+    gDpo.dispCtx  = ctx;
+    gDpo.dispPrep = prep;
+    gDpo.dispPlug = plug;
+    IOLockUnlock(gDpo.lock);
+    return 0;
+}
+
+int opd2515_dpout_set_mode(uint32_t index) {
+    return opd2515_dp_set_mode(index);
+}
+
+void opd2515_dpout_set_want(uint32_t wantMode) {
+    if (wantMode > 2u) wantMode = 0u;
+    if (wantMode != 0u && !gDpo.inited) opd2515_dpout_start();
+    __atomic_store_n(&gDpo.wantMode, wantMode, __ATOMIC_RELEASE);
+}
+
+int opd2515_dpout_is_hw_on(void) {
+    return (__atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
 }
 
 } // extern "C"

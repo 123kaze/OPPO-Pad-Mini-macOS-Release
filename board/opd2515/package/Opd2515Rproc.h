@@ -84,6 +84,10 @@ int  opd2515_adsp_get_audio_dma(uint8_t **out_dma_va, uint64_t *out_dsp_addr, ui
 void opd2515_adsp_set_read_done_cb(void (*cb)(uint64_t addr, uint32_t bytes, uint32_t status));
 uint32_t opd2515_adsp_get_cb7_fsr(void);
 
+// A6.2 DisplayPort Audio (DISPLAY_PORT-RX-0) bridge on ADSP AudioReach
+void opd2515_rproc_dp_audio_allow(int allow);
+void opd2515_rproc_dp_audio_get_stats(uint32_t *out_state, uint64_t *out_sent, uint64_t *out_done, uint64_t *out_errs);
+
 #ifdef __cplusplus
 }
 #endif

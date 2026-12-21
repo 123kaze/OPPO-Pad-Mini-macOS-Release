@@ -379,6 +379,7 @@ nld_patches = [
         'extern "C" void native_legacy_retirement_observed(IOService *);',
         'extern "C" void native_legacy_retirement_observed(IOService *);\n'
         '#include "Opd2515DisplayProto.h"\n'
+        '#include "Opd2515Dp.h"\n'
         'extern "C" {\n'
         'extern volatile uint32_t opd2515_fb_cpu_fence_wait;\n'
         'extern volatile uint32_t opd2515_fb_noblank;\n'
@@ -401,6 +402,179 @@ nld_patches = [
         'extern uint32_t opd2515_disp_idle_pace_ns(uint64_t nowAbs);\n'
         'extern volatile uint32_t opd2515_ui_vrr_en;\n'
         '}',
+    ),
+    (
+        '    bool transferred=false;',
+        '''    bool transferred=false;
+    // A1.4 S3: USB-C DisplayPort external display instance (no initializers: zero-allocated by IOKit)
+    bool dpout,dpoutPlugged,dpoContainer;
+    const Opd2515DpLink *dpoL;
+    uint32_t dpoModes,dpoCurrent,dpoProduct;
+    uint8_t dpoIndex[OPD2515_DP_LINK_MODES];
+    char dpoName[14],dpoMfr[4];
+    bool scans() const {return primary || dpout;}
+    int scanVideo(PE_Video *video) const {
+        if(!dpout)return PE_current_console(video);
+        if(!video || !bootMapping)return 1;
+        uint32_t w=0,h=0;const_cast<NativeLegacyDisplay *>(this)->getDisplayDimensions(&w,&h);
+        if(!w || !h)return 1;
+        bzero(video,sizeof(*video));
+        video->v_baseAddr=bootMapping->getPhysicalAddress();
+        video->v_width=w;video->v_height=h;video->v_rowBytes=uint64_t(w)*4;video->v_depth=32;video->v_display=1;
+        return 0;
+    }
+    void dpoClean() {
+        if(dpout && bootMapping) {
+            flush_dcache64((addr64_t)bootMapping->getVirtualAddress(),(unsigned)bootMapping->getLength(),false);
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
+    }''',
+    ),
+    (
+        '    void stat(unsigned index) {native_legacy_swapstat[index]=native_legacy_swapstat[index]+1;}',
+        '    void stat(unsigned index) {if(dpout)return;native_legacy_swapstat[index]=native_legacy_swapstat[index]+1;}',
+    ),
+    (
+        '    void note(unsigned event,int slot,const OriginalLegacySwapRequest *request) {',
+        '    void note(unsigned event,int slot,const OriginalLegacySwapRequest *request) {\n        if(dpout)return;',
+    ),
+    (
+        '    void armVsync() {\n        if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;',
+        '    void armVsync() {\n        if(dpout && !dpoutPlugged)return;\n        if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;',
+    ),
+    (
+        '    void vsyncTick() {\n        vsyncArmed=false;\n        if(!vsyncTimer)return;',
+        '    void vsyncTick() {\n        vsyncArmed=false;\n        if(!vsyncTimer || (dpout && !dpoutPlugged))return;',
+    ),
+    (
+        '        native_legacy_vsync_observed(1,vsyncHz);',
+        '        if(!dpout)native_legacy_vsync_observed(1,vsyncHz);',
+    ),
+    (
+        '        vsyncTimer->wakeAtTime(vsyncNext);native_legacy_vsync_observed(0,vsyncHz);',
+        '        vsyncTimer->wakeAtTime(vsyncNext);if(!dpout)native_legacy_vsync_observed(0,vsyncHz);',
+    ),
+    (
+        '        if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}',
+        '        if(vsyncNext<=now){vsyncNext=now+vsyncInterval;if(!dpout)native_legacy_vsync_observed(3,vsyncHz);}',
+    ),
+    (
+        '        vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);',
+        '        vsyncHz=hz;vsyncTimer=timer;if(!dpout)native_legacy_vsync_observed(4,hz);',
+    ),
+    (
+        '        if(!vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}',
+        '        if(!vsyncWanted()){if(!dpout)native_legacy_vsync_observed(2,vsyncHz);return;}',
+    ),
+    (
+        '        unsigned hz=native_legacy_refresh_hz();\n'
+        '        if(!hz || hz>240 || !primary || !bootMapping || vsyncTimer)return;',
+        '        unsigned hz=dpout?60u:native_legacy_refresh_hz();\n'
+        '        if(!hz || hz>240 || !scans() || !bootMapping || vsyncTimer)return;',
+    ),
+    (
+        '        if(primary && bootMapping)announcePoweredByFirmware();',
+        '        if(scans() && bootMapping)announcePoweredByFirmware();',
+    ),
+    (
+        '        if(enabled!=1 || phase!=4 || !provider || !bootMapping || !primary) {',
+        '        if(enabled!=1 || phase!=4 || !provider || !bootMapping || !scans()) {',
+    ),
+    (
+        '        IOService::registerService(options);native_legacy_registration_observed(this);',
+        '        IOService::registerService(options);if(!dpout)native_legacy_registration_observed(this);',
+    ),
+    (
+        '        if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;',
+        '        if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;\n        if(dpout)return true;',
+    ),
+    (
+        '        if(enabled!=1 || !logicalPM || !bootMapping || !primary){stat(3);return;}',
+        '        if(enabled!=1 || !logicalPM || !bootMapping || !scans()){stat(3);return;}',
+    ),
+    (
+        '            if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||',
+        '            if(scanVideo(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||',
+    ),
+    (
+        '           PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||',
+        '           scanVideo(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||',
+    ),
+    (
+        '        if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {',
+        '        if(!dpout && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {',
+    ),
+    (
+        '        __asm__ volatile("dsb sy" ::: "memory");\n'
+        '        {uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}',
+        '        __asm__ volatile("dsb sy" ::: "memory");\n'
+        '        dpoClean();\n'
+        '        if(!dpout){uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}',
+    ),
+    (
+        '            __asm__ volatile("dsb sy" ::: "memory");\n'
+        '            {uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}',
+        '            __asm__ volatile("dsb sy" ::: "memory");\n'
+        '            dpoClean();\n'
+        '            if(!dpout){uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}',
+    ),
+    (
+        '        if(enabled==1 && logicalPM && primary && bootMapping && request) {',
+        '        if(enabled==1 && logicalPM && scans() && bootMapping && request) {',
+    ),
+    (
+        '    void handOffConsole() {\n        if(consoleReleased)return;',
+        '    void handOffConsole() {\n        if(dpout || consoleReleased)return;',
+    ),
+    (
+        '    IOReturn newUserClient(task_t task,void *security,UInt32 type,IOUserClient **client) override {\n'
+        '        native_legacy_client_enter(task,type);\n'
+        '        IOReturn status=IOMobileFramebufferLegacy::newUserClient(task,security,type,client);\n'
+        '        native_legacy_client_observed(status,status==kIOReturnSuccess && client?*client:nullptr);return status;\n'
+        '    }',
+        '    IOReturn newUserClient(task_t task,void *security,UInt32 type,IOUserClient **client) override {\n'
+        '        if(!dpout)native_legacy_client_enter(task,type);\n'
+        '        IOReturn status=IOMobileFramebufferLegacy::newUserClient(task,security,type,client);\n'
+        '        if(!dpout)native_legacy_client_observed(status,status==kIOReturnSuccess && client?*client:nullptr);return status;\n'
+        '    }',
+    ),
+    (
+        '    bool startHardware() override {\n'
+        '        unsigned enabled=0;\n'
+        '        PE_parse_boot_argn("offline-legacy-gop",&enabled,sizeof(enabled));\n'
+        '        if(enabled!=1)return false;',
+        '    bool startHardware() override {\n'
+        '        unsigned enabled=0;\n'
+        '        PE_parse_boot_argn("offline-legacy-gop",&enabled,sizeof(enabled));\n'
+        '        if(enabled!=1)return false;\n'
+        '        if(IOService *nub=getProvider()) {\n'
+        '            if(OSNumber *m=OSDynamicCast(OSNumber,nub->getProperty("opd2515-dpout"))) {\n'
+        '                if(m->unsigned32BitValue())return startDpOut();\n'
+        '            }\n'
+        '        }',
+    ),
+    (
+        '               !attributes->setObject("Chromaticity",chromaticity) || !attributes->setObject("DefaultColorSpaceIsSRGB",kOSBooleanFalse) ||',
+        '               !attributes->setObject("Chromaticity",chromaticity) || !attributes->setObject("DefaultColorSpaceIsSRGB",dpout?kOSBooleanTrue:kOSBooleanFalse) ||',
+    ),
+    (
+        '    static void containerID(uint8_t uuid[16]) {\n'
+        '        // FNV-1a of /chosen/unique-chip-id, then of the label; name-based (version 5 bits), RFC 4122 variant. The touch device makes it the\n'
+        '        // same way (NativeHidInput.cpp); without a chip id both use the label alone.\n'
+        '        uint64_t seed=0;\n'
+        '        if(IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane)) {\n'
+        '            OSData *id=OSDynamicCast(OSData,chosen->getProperty("unique-chip-id"));\n'
+        '            if(id && id->getLength()>=sizeof(seed))memcpy(&seed,id->getBytesNoCopy(),sizeof(seed));\n'
+        '            chosen->release();\n'
+        '        }\n'
+        '        static const char label[]="builtin-display-container";',
+        '    static void containerID(uint8_t uuid[16],const char *label="builtin-display-container") {\n'
+        '        uint64_t seed=0;\n'
+        '        if(IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane)) {\n'
+        '            OSData *id=OSDynamicCast(OSData,chosen->getProperty("unique-chip-id"));\n'
+        '            if(id && id->getLength()>=sizeof(seed))memcpy(&seed,id->getBytesNoCopy(),sizeof(seed));\n'
+        '            chosen->release();\n'
+        '        }',
     ),
     (
         '    void startVsync() {',
@@ -454,17 +628,17 @@ nld_patches = [
     ),
     (
         '        native_legacy_retirement_observed(this);',
-        '''        sleepRetiredUs=opd2515_buttons_is_sleep_paced()?nowUs():0;
-        native_legacy_retirement_observed(this);''',
+        '        sleepRetiredUs=(!dpout && opd2515_buttons_is_sleep_paced())?nowUs():0;\n'
+        '        if(!dpout)native_legacy_retirement_observed(this);',
     ),
     (
         '        if(!surface) {',
-        '''        if(surface && sleepFrameTimer && sleepRetiredUs) {
-            const auto waitUs=opd2515_disp::screenOffDelayUs(opd2515_buttons_is_sleep_paced(),sleepRetiredUs,nowUs());
-            if(waitUs && sleepFrameTimer->setTimeoutUS(opd2515_disp::screenOffTimerUs(waitUs))==kIOReturnSuccess)return;
-            sleepRetiredUs=0;
-        }
-        if(!surface) {''',
+        '        if(!dpout && surface && sleepFrameTimer && sleepRetiredUs) {\n'
+        '            const auto waitUs=opd2515_disp::screenOffDelayUs(opd2515_buttons_is_sleep_paced(),sleepRetiredUs,nowUs());\n'
+        '            if(waitUs && sleepFrameTimer->setTimeoutUS(opd2515_disp::screenOffTimerUs(waitUs))==kIOReturnSuccess)return;\n'
+        '            sleepRetiredUs=0;\n'
+        '        }\n'
+        '        if(!surface) {',
     ),
     (
         '    void startDirect() {\n'
@@ -572,7 +746,7 @@ nld_patches = [
         '                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {\n'
         '                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
         '            }',
-        '            if(__atomic_load_n(&opd2515_fb_noblank,__ATOMIC_ACQUIRE)) {\n'
+        '            if(!dpout && __atomic_load_n(&opd2515_fb_noblank,__ATOMIC_ACQUIRE)) {\n'
         '                opd2515_fb_blank_suppressed=opd2515_fb_blank_suppressed+1;\n'
         '                if(opd2515_fb_blank_suppressed<=8) {\n'
         '                    IOLog("OPD2515-FB: blank swap #%u suppressed (noblank=1)\\n",opd2515_fb_blank_suppressed);\n'
@@ -580,8 +754,8 @@ nld_patches = [
         '                opd2515_fb_notify_blank_suppressed();\n'
         '            } else if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
         '                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {\n'
-        '                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
-        '            }',
+        '                if(!dpout)native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+        '            } else { dpoClean(); }',
     ),
     (
         '        // Surfaces may be write-combined (iPadOS 27 display surfaces are): reading them uncached costs seconds per frame. Read through\n'
@@ -601,7 +775,7 @@ nld_patches = [
     (
         '            static int diffOff=-1;\n'
         '            if(diffOff<0){unsigned v=0;PE_parse_boot_argn("fb-diff",&v,sizeof v);diffOff=(v!=1);}',
-        '            const int diffOff=(__atomic_load_n(&opd2515_fb_diff_mode,__ATOMIC_ACQUIRE)==0)?1:0;',
+        '            const int diffOff=(dpout || __atomic_load_n(&opd2515_fb_diff_mode,__ATOMIC_ACQUIRE)==0)?1:0;',
     ),
     (
         '        if(phase1) {\n'
@@ -702,14 +876,14 @@ nld_patches = [
     ),
     (
         '        native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;',
-        '        if(!accepted && reason==3 && request) {\n'
+        '        if(!dpout && !accepted && reason==3 && request) {\n'
         '            uint32_t r0[4]={},r1[4]={};\n'
         '            memcpy(r0,bytes+kRequestRect0,sizeof(r0));memcpy(r1,bytes+kRequestRect1,sizeof(r1));\n'
         '            for(unsigned i=0;i<4;++i){native_legacy_rej_geom[i]=r0[i];native_legacy_rej_geom[4+i]=r1[i];}\n'
         '            native_legacy_rej_geom[8]=word(kRequestOptions);native_legacy_rej_geom[9]=word(kRequestOptions+4);\n'
         '            native_legacy_rej_geom[10]=word(kRequestOptions+8);native_legacy_rej_geom[11]=word(kRequestDims);native_legacy_rej_geom[12]=word(kRequestDims+4);\n'
         '        }\n'
-        '        native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;',
+        '        if(!dpout)native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;',
     ),
     # B2.1 + B2.2: BOE XN254 dynamic 60/90/120/144 Hz TimingElements + DCI-P3 D65 primaries + 124x186 mm physical size
     (
@@ -755,10 +929,12 @@ nld_patches = [
         '        uint32_t hTotal=width+160,vTotal=height+23;\n'
         '        auto word=[&](unsigned offset,uint32_t value){memcpy(timingData+offset,&value,4);};\n'
         '        OSObject *timing=nullptr;\n'
-        '        OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);\n'
+        '        // CRITICAL (macOS 27.3): dpout MUST use Colorimetry=0 (not 16) + IOMFBSupportsICC=false\n'
+        '        // so QuartzCore uses 8-bit BGRA instead of 10-bit b3a8 (which aborts SkyLight).\n'
+        '        OSObject *color=native_legacy_ioav_color(2,8,0,0,0,dpout?0u:16u,false,nullptr,nullptr,nullptr,nullptr);\n'
         '        OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);\n'
         '        OSDictionary *white=point(opd2515_disp::kD65WhiteX_Q16,opd2515_disp::kD65WhiteY_Q16),*transport=OSDictionary::withCapacity(2),*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(4);\n'
-        '        OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(opd2515_disp::kNumFpsModes),*timingColors=OSArray::withCapacity(1);\n'
+        '        OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(dpout?OPD2515_DP_LINK_MODES:opd2515_disp::kNumFpsModes),*timingColors=OSArray::withCapacity(1);\n'
         '        bool done=false;\n'
         '        do {\n'
         '            if(!color || !attributes || !product || !chromaticity || !white || !transport || !source || !scaling ||\n'
@@ -770,27 +946,73 @@ nld_patches = [
         '            ident(color,kDisplayColorID,(uint32_t)kDisplayColorID);\n'
         '            if(!colors->setObject(color) || !timingColors->setObject(color))break;\n'
         '            bool timingsOk=true;\n'
-        '            for(uint32_t m=0;m<opd2515_disp::kNumFpsModes;++m) {\n'
-        '                const auto &spec=opd2515_disp::kFpsModes[m];\n'
+        '            if(dpout && dpoL) {\n'
+        '                dpoModes=0;dpoCurrent=0;\n'
+        '                for(uint32_t i=0;i<dpoL->nModes && i<OPD2515_DP_LINK_MODES;++i) {\n'
+        '                    const Opd2515DpMode &m=dpoL->modes[i];\n'
+        '                    if(!dpoFits(m))continue;\n'
+        '                    memset(timingData,0,sizeof(timingData));\n'
+        '                    const uint32_t ht=uint32_t(m.hdisplay)+m.hfp+m.hsync+m.hbp;\n'
+        '                    const uint32_t vt=uint32_t(m.vdisplay)+m.vfp+m.vsync+m.vbp;\n'
+        '                    word(4,ht);word(8,m.hdisplay);word(12,m.hsync);word(16,m.hbp);word(20,m.hfp);word(28,1);\n'
+        '                    word(36,vt);word(40,m.vdisplay);word(44,m.vsync);word(48,m.vbp);word(52,m.vfp);\n'
+        '                    word(56,uint32_t((uint64_t(m.vrefreshMhz)<<16)/1000));word(68,m.pclkKhz*1000u);\n'
+        '                    OSObject *t=native_legacy_ioav_timing(timingData,2,4);\n'
+        '                    if(!t){timingsOk=false;break;}\n'
+        '                    const uint32_t k=dpoModes++;\n'
+        '                    dpoIndex[k]=uint8_t(i);\n'
+        '                    if(i==dpoL->chosen)dpoCurrent=k;\n'
+        '                    ident(t,kDpoTimingID+k,(i==dpoL->chosen)?3000u:(m.preferred?2500u:(2000u-k)));\n'
+        '                    native_legacy_ioav_timing_colors(t,timingColors);\n'
+        '                    const bool added=timings->setObject(t);\n'
+        '                    t->release();\n'
+        '                    if(!added){timingsOk=false;break;}\n'
+        '                }\n'
+        '                if(!dpoModes)timingsOk=false;\n'
+        '            } else if(dpout) {\n'
         '                memset(timingData,0,sizeof(timingData));\n'
         '                word(4,hTotal);word(8,width);word(12,32);word(16,80);word(20,48);word(28,1);\n'
-        '                word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,spec.hz<<16);\n'
-        '                word(68,(uint32_t)((uint64_t)hTotal*vTotal*spec.hz));\n'
+        '                word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,60u<<16);\n'
+        '                word(68,(uint32_t)((uint64_t)hTotal*vTotal*60u));\n'
         '                OSObject *t=native_legacy_ioav_timing(timingData,2,4);\n'
-        '                if(!t){timingsOk=false;break;}\n'
-        '                ident(t,spec.timingId,spec.score);\n'
-        '                native_legacy_ioav_timing_colors(t,timingColors);\n'
-        '                const bool added=timings->setObject(t);\n'
-        '                t->release();\n'
-        '                if(!added){timingsOk=false;break;}\n'
+        '                if(!t)timingsOk=false;\n'
+        '                else {\n'
+        '                    ident(t,kDpoTimingID,3000u);\n'
+        '                    native_legacy_ioav_timing_colors(t,timingColors);\n'
+        '                    if(!timings->setObject(t))timingsOk=false;\n'
+        '                    t->release();\n'
+        '                }\n'
+        '            } else {\n'
+        '                for(uint32_t m=0;m<opd2515_disp::kNumFpsModes;++m) {\n'
+        '                    const auto &spec=opd2515_disp::kFpsModes[m];\n'
+        '                    memset(timingData,0,sizeof(timingData));\n'
+        '                    word(4,hTotal);word(8,width);word(12,32);word(16,80);word(20,48);word(28,1);\n'
+        '                    word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,spec.hz<<16);\n'
+        '                    word(68,(uint32_t)((uint64_t)hTotal*vTotal*spec.hz));\n'
+        '                    OSObject *t=native_legacy_ioav_timing(timingData,2,4);\n'
+        '                    if(!t){timingsOk=false;break;}\n'
+        '                    ident(t,spec.timingId,spec.score);\n'
+        '                    native_legacy_ioav_timing_colors(t,timingColors);\n'
+        '                    const bool added=timings->setObject(t);\n'
+        '                    t->release();\n'
+        '                    if(!added){timingsOk=false;break;}\n'
+        '                }\n'
         '            }\n'
         '            if(!timingsOk)break;\n'
-        '            if(!putString(product,"ManufacturerID","BOE") || !putNumber(product,"ProductID",0x2515) || !putNumber(product,"SerialNumber",0) ||\n'
-        '               !putString(product,"ProductName","OPD2515 OLED P3"))break;\n'
-        '            if(!putPoint(chromaticity,"Red",opd2515_disp::kP3RedX_Q16,opd2515_disp::kP3RedY_Q16) ||\n'
-        '               !putPoint(chromaticity,"Green",opd2515_disp::kP3GreenX_Q16,opd2515_disp::kP3GreenY_Q16) ||\n'
-        '               !putPoint(chromaticity,"Blue",opd2515_disp::kP3BlueX_Q16,opd2515_disp::kP3BlueY_Q16) ||\n'
-        '               !putNumber(white,"Gamma",144179))break;',
+        '            if(dpout) {\n'
+        '                if(!putString(product,"ManufacturerID",dpoMfr[0]?dpoMfr:"UNX") ||\n'
+        '                   !putNumber(product,"ProductID",dpoMfr[0]?dpoProduct:0xd6u) || !putNumber(product,"SerialNumber",0) ||\n'
+        '                   !putString(product,"ProductName",dpoName[0]?dpoName:"OPD2515 DP-out"))break;\n'
+        '                if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||\n'
+        '                   !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;\n'
+        '            } else {\n'
+        '                if(!putString(product,"ManufacturerID","BOE") || !putNumber(product,"ProductID",0x2515) || !putNumber(product,"SerialNumber",0) ||\n'
+        '                   !putString(product,"ProductName","OPD2515 OLED P3"))break;\n'
+        '                if(!putPoint(chromaticity,"Red",opd2515_disp::kP3RedX_Q16,opd2515_disp::kP3RedY_Q16) ||\n'
+        '                   !putPoint(chromaticity,"Green",opd2515_disp::kP3GreenX_Q16,opd2515_disp::kP3GreenY_Q16) ||\n'
+        '                   !putPoint(chromaticity,"Blue",opd2515_disp::kP3BlueX_Q16,opd2515_disp::kP3BlueY_Q16) ||\n'
+        '                   !putNumber(white,"Gamma",144179))break;\n'
+        '            }',
     ),
     (
         '            uint32_t pitch=0;\n'
@@ -799,8 +1021,15 @@ nld_patches = [
         '                if(!putNumber(attributes,"MaxHorizontalImageSize",(width*254ULL/pitch+50)/100) ||\n'
         '                   !putNumber(attributes,"MaxVerticalImageSize",(height*254ULL/pitch+50)/100))break;\n'
         '            }',
-        '            if(!putNumber(attributes,"MaxHorizontalImageSize",opd2515_disp::kPanelWidthCm) ||\n'
-        '               !putNumber(attributes,"MaxVerticalImageSize",opd2515_disp::kPanelHeightCm))break;',
+        '            if(dpout && dpoL && dpoL->edidLen>=128 && dpoL->edid[21] && dpoL->edid[22]) {\n'
+        '                if(!putNumber(attributes,"MaxHorizontalImageSize",dpoL->edid[21]) ||\n'
+        '                   !putNumber(attributes,"MaxVerticalImageSize",dpoL->edid[22]))break;\n'
+        '            } else if(dpout) {\n'
+        '                uint32_t pitch=92;\n'
+        '                if(!putNumber(attributes,"MaxHorizontalImageSize",(width*254ULL/pitch+50)/100) ||\n'
+        '                   !putNumber(attributes,"MaxVerticalImageSize",(height*254ULL/pitch+50)/100))break;\n'
+        '            } else if(!putNumber(attributes,"MaxHorizontalImageSize",opd2515_disp::kPanelWidthCm) ||\n'
+        '                      !putNumber(attributes,"MaxVerticalImageSize",opd2515_disp::kPanelHeightCm))break;',
     ),
     (
         '        uint32_t widthMm=0,heightMm=0;\n'
@@ -838,7 +1067,7 @@ nld_patches = [
         '        d->kickSwapQueue();\n'
         '    }\n'
         '    bool idlePaceDefer() {\n'
-        '        if(!idlePaceTimer)return false;\n'
+        '        if(dpout || !idlePaceTimer)return false;\n'
         '        const uint64_t now=mach_absolute_time();\n'
         '        const uint32_t paceNs=opd2515_disp_idle_pace_ns(now);\n'
         '        if(paceNs==0u || lastIdlePaceAbs==0ULL || now<=lastIdlePaceAbs)return false;\n'
@@ -887,7 +1116,134 @@ nld_patches = [
         '        setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);\n'
         '        return kIOReturnSuccess;\n'
         '    }',
+        '    static constexpr uint64_t kDpoTimingID=2000;\n'
+        '    static bool dpoFits(const Opd2515DpMode &m) {\n'
+        '        return !m.interlaced && m.hdisplay>=640 && m.hdisplay<=opd2515_dpout_max_width() && m.vdisplay>=480 &&\n'
+        '               uint64_t(m.hdisplay)*m.vdisplay*4<=(32ull<<20) && m.vrefreshMhz>=23000 && m.vrefreshMhz<=121000 && m.pclkKhz;\n'
+        '    }\n'
+        '    static bool dpoEdidOk(const uint8_t *b){unsigned s=0;for(unsigned i=0;i<128;++i)s+=b[i];return (s&0xff)==0;}\n'
+        '    __attribute__((noinline)) bool startDpOut() {\n'
+        '        const uint32_t width=1280,height=720;\n'
+        '        const uint64_t bytes=uint64_t(width)*4*height;\n'
+        '        IOBufferMemoryDescriptor *ram=IOBufferMemoryDescriptor::withOptions(kIODirectionInOut,(vm_size_t)bytes,PAGE_SIZE);\n'
+        '        IOMemoryMap *map=ram?ram->map():nullptr;\n'
+        '        OSSafeReleaseNULL(ram);\n'
+        '        if(!map || !map->getVirtualAddress() || map->getLength()<bytes){OSSafeReleaseNULL(map);return false;}\n'
+        '        bzero(reinterpret_cast<void *>(map->getVirtualAddress()),(size_t)bytes);\n'
+        '        installBootDimensions(width,height);\n'
+        '        uint32_t w=0,h=0;getDisplayDimensions(&w,&h);\n'
+        '        if(w!=width || h!=height){OSSafeReleaseNULL(map);return false;}\n'
+        '        OSSafeReleaseNULL(bootMapping);bootMapping=map;primary=false;dpout=true;dpoutPlugged=false;\n'
+        '        if(!installDefaultSurface(width,height))return false;\n'
+        '        (void)publishDisplayAttributes(width,height);\n'
+        '        setProperty("IOMFBSupportsICC",false);\n'
+        '        setProperty("external",true);\n'
+        '        native_legacy_hotplug_notify(this,0);\n'
+        '        (void)opd2515_dpout_register(this,&dpoPrepCb,&dpoPlugCb);\n'
+        '        return true;\n'
+        '    }\n'
+        '    __attribute__((noinline)) void publishDpOutContainer(const Opd2515DpLink *l) {\n'
+        '        uint8_t u[16];containerID(u,"dpout-display-container");\n'
+        '        char text[37];\n'
+        '        snprintf(text,sizeof(text),"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",\n'
+        '                 u[0],u[1],u[2],u[3],u[4],u[5],u[6],u[7],u[8],u[9],u[10],u[11],u[12],u[13],u[14],u[15]);\n'
+        '        setProperty("IOMFBUUID",text);\n'
+        '        if(l && l->edidLen>=128 && dpoEdidOk(l->edid)) {\n'
+        '            const uint32_t len=(l->edidLen>=256 && l->edid[126] && dpoEdidOk(l->edid+128))?256u:128u;\n'
+        '            OSData *data=OSData::withBytes(l->edid,len);\n'
+        '            if(data){setProperty("NativeDisplayEDID",data);data->release();}\n'
+        '        }\n'
+        '        retain();\n'
+        '        thread_t thread=nullptr;\n'
+        '        if(kernel_thread_start(attachDisplayObject,this,&thread)==KERN_SUCCESS)thread_deallocate(thread);\n'
+        '        else release();\n'
+        '    }\n'
+        '    static int dpoPrepCb(void *ctx,const Opd2515DpLink *l,uint64_t *pages,uint32_t max,uint32_t *count) {\n'
+        '        return static_cast<NativeLegacyDisplay *>(ctx)->dpoPrep(l,pages,max,count);\n'
+        '    }\n'
+        '    static void dpoPlugCb(void *ctx,int on) {\n'
+        '        NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(ctx);\n'
+        '        IOWorkLoop *loop=self->getWorkLoop();\n'
+        '        if(!loop)return;\n'
+        '        loop->runAction([](OSObject *owner,void *connect,void *,void *,void *)->IOReturn {\n'
+        '            auto *d=static_cast<NativeLegacyDisplay *>(owner);\n'
+        '            d->dpoutPlugged=(connect!=nullptr);\n'
+        '            native_legacy_hotplug_notify(d,connect?1:0);\n'
+        '            if(connect)d->armVsync();\n'
+        '            return kIOReturnSuccess;\n'
+        '        },self,on?self:nullptr);\n'
+        '    }\n'
+        '    __attribute__((noinline)) int dpoPrep(const Opd2515DpLink *l,uint64_t *pages,uint32_t max,uint32_t *count) {\n'
+        '        *count=0;\n'
+        '        if(!l || l->chosen>=l->nModes || !dpoFits(l->modes[l->chosen]))return -1;\n'
+        '        const Opd2515DpMode &m=l->modes[l->chosen];\n'
+        '        const uint32_t width=m.hdisplay,height=m.vdisplay;\n'
+        '        const uint64_t bytes=uint64_t(width)*4*height;\n'
+        '        uint32_t w=0,h=0;getDisplayDimensions(&w,&h);\n'
+        '        if(w!=width || h!=height || !bootMapping || bootMapping->getLength()<bytes) {\n'
+        '            IOBufferMemoryDescriptor *ram=IOBufferMemoryDescriptor::withOptions(kIODirectionInOut,(vm_size_t)bytes,PAGE_SIZE);\n'
+        '            IOMemoryMap *map=ram?ram->map():nullptr;\n'
+        '            OSSafeReleaseNULL(ram);\n'
+        '            if(!map || !map->getVirtualAddress() || map->getLength()<bytes){OSSafeReleaseNULL(map);return -1;}\n'
+        '            bzero(reinterpret_cast<void *>(map->getVirtualAddress()),(size_t)bytes);\n'
+        '            flush_dcache64((addr64_t)map->getVirtualAddress(),(unsigned)bytes,false);\n'
+        '            struct Swap {IOMemoryMap *map;uint32_t w,h;} swap={map,width,height};\n'
+        '            IOWorkLoop *loop=getWorkLoop();\n'
+        '            auto action=[](OSObject *owner,void *arg,void *,void *,void *)->IOReturn {\n'
+        '                auto *d=static_cast<NativeLegacyDisplay *>(owner);\n'
+        '                auto *s=static_cast<Swap *>(arg);\n'
+        '                IOMemoryMap *old=d->bootMapping;\n'
+        '                d->bootMapping=s->map;d->installBootDimensions(s->w,s->h);d->shadowValid=false;\n'
+        '                s->map=old;\n'
+        '                return kIOReturnSuccess;\n'
+        '            };\n'
+        '            if(loop)loop->runAction(action,this,&swap);else action(this,&swap,nullptr,nullptr,nullptr);\n'
+        '            OSSafeReleaseNULL(swap.map);\n'
+        '        }\n'
+        '        if(l->edidLen>=128 && dpoEdidOk(l->edid)) {\n'
+        '            const uint16_t id=uint16_t(l->edid[8]<<8|l->edid[9]);\n'
+        '            dpoMfr[0]=char(\'@\'+((id>>10)&31));dpoMfr[1]=char(\'@\'+((id>>5)&31));dpoMfr[2]=char(\'@\'+(id&31));dpoMfr[3]=0;\n'
+        '            dpoProduct=uint32_t(l->edid[10]|l->edid[11]<<8);\n'
+        '            dpoName[0]=0;\n'
+        '            for(unsigned k=0;k<4;++k) {\n'
+        '                const uint8_t *x=l->edid+54+18*k;\n'
+        '                if(x[0] || x[1] || x[3]!=0xfc)continue;\n'
+        '                unsigned n=0;\n'
+        '                for(;n<13 && x[5+n]!=\'\\n\' && x[5+n]>=0x20 && x[5+n]<0x7f;++n)dpoName[n]=char(x[5+n]);\n'
+        '                while(n && dpoName[n-1]==\' \')--n;\n'
+        '                dpoName[n]=0;\n'
+        '            }\n'
+        '        }\n'
+        '        const unsigned mhz=(m.vrefreshMhz+500u)/1000u;\n'
+        '        if(mhz>=24u && mhz<=120u) {\n'
+        '            vsyncHz=mhz;\n'
+        '            nanoseconds_to_absolutetime(1000000000ull/mhz,&vsyncInterval);\n'
+        '        }\n'
+        '        dpoL=l;\n'
+        '        (void)publishDisplayAttributes(width,height);\n'
+        '        if(!dpoContainer){publishDpOutContainer(l);dpoContainer=true;}\n'
+        '        dpoL=nullptr;\n'
+        '        for(IOByteCount offset=0;offset<bytes;) {\n'
+        '            IOByteCount length=0;\n'
+        '            const addr64_t pa=bootMapping->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);\n'
+        '            if(!pa || (pa&0xfff) || !length)return -1;\n'
+        '            for(IOByteCount at=0;at<length && offset+at<bytes;at+=4096) {\n'
+        '                if(*count>=max)return -1;\n'
+        '                pages[(*count)++]=pa+at;\n'
+        '            }\n'
+        '            offset+=length;\n'
+        '        }\n'
+        '        return 0;\n'
+        '    }\n'
         '    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {\n'
+        '        if(dpout) {\n'
+        '            const uint32_t k=timingID-uint32_t(kDpoTimingID);\n'
+        '            if(colorID!=kDisplayColorID || timingID<kDpoTimingID || k>=dpoModes)return kIOReturnBadArgument;\n'
+        '            uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
+        '            setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);\n'
+        '            if(k!=dpoCurrent)(void)opd2515_dpout_set_mode(dpoIndex[k]);\n'
+        '            return kIOReturnSuccess;\n'
+        '        }\n'
         '        const auto *spec=opd2515_disp::findModeByTimingId(timingID);\n'
         '        if(colorID!=kDisplayColorID || !spec)return kIOReturnBadArgument;\n'
         '        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
@@ -1278,6 +1634,7 @@ rtc_src = KITS / 'Opd2515Rtc.cpp'
 fastchg_src = KITS / 'Opd2515FastChg.cpp'
 penchg_src = KITS / 'Opd2515PenChg.cpp'
 usb_src = KITS / 'Opd2515Usb.cpp'
+dp_src = KITS / 'Opd2515Dp.cpp'
 lpm_src = KITS / 'Opd2515Lpm.cpp'
 bootguard_src = KITS / 'Opd2515BootGuard.cpp'
 flash_src = KITS / 'Opd2515Flash.cpp'
@@ -1305,6 +1662,7 @@ board_tasks = [
     (compile_cpp, fastchg_src, BOARD_OUT / 'Opd2515FastChg.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, penchg_src, BOARD_OUT / 'Opd2515PenChg.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, usb_src, BOARD_OUT / 'Opd2515Usb.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, dp_src, BOARD_OUT / 'Opd2515Dp.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, lpm_src, BOARD_OUT / 'Opd2515Lpm.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, bootguard_src, BOARD_OUT / 'Opd2515BootGuard.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, flash_src, BOARD_OUT / 'Opd2515Flash.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
@@ -1905,6 +2263,7 @@ objects = [
     BOARD_OUT / 'Opd2515FastChg.o',
     BOARD_OUT / 'Opd2515PenChg.o',
     BOARD_OUT / 'Opd2515Usb.o',
+    BOARD_OUT / 'Opd2515Dp.o',
     BOARD_OUT / 'Opd2515Lpm.o',
     BOARD_OUT / 'Opd2515BootGuard.o',
     BOARD_OUT / 'Opd2515Flash.o',

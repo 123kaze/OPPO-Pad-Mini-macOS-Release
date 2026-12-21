@@ -16,11 +16,11 @@
 
 | 模块 | 当前状态 | 说明与规划 |
 |---|---|---|
-| **USB-C Host (xHCI) & DisplayPort 外接屏** | 🟡 USB-C OTG 已可一键启用 / 🚧 DP 外接屏规划中 | 对齐原厂 ColorOS 策略：冷启保持默认关闭（插电脑提供复合串口 + `en1` 高速直连网卡），在 **OPPO Pad 控制中心**（菜单栏弹窗或「电源与系统」设置页）一键开启 **USB-C OTG 连接** 即可外接键鼠、U 盘与扩展坞（支持无源 5V 反向供电、活动使用不限时、无外设闲置 10 分钟自动关闭，可选登录后自动启用与 USB 3.x 实验模式）；4K DP Alt-Mode 外接屏仍在后续规划中 |
+| **USB-C Host (xHCI)、DisplayPort 外接屏与有线音频** | ✅ 已完备 | 冷启默认保持 USB-C 串口 + `en1` 高速直连网卡；在 **OPPO Pad 控制中心** 开启 **USB-C OTG** 后即可即插即用支持：**有源 PD-IN 扩展坞边充边用 + USB-C DisplayPort Alt-Mode 原生外接双屏（扩展/镜像、正反插自适应、息屏唤醒恢复，默认 `dp_enable=4`）+ DP 外接屏音频（ADSP `DISPLAY_PORT-RX-0`）+ 原生 `AppleUSBAudio` Type-C 数字耳机/DAC + 无源扩展坞 5V 反向供电**，拔线干净回退单屏、内置扬声器与串口/`en1` |
 | **真深度休眠（`CL5/SS3` `< 800 mW`）与 DDR 动态调频** | 🟡 持续调优中 | `v0.2.5` 已默认开启 OLED 面板真休眠（`0x28/0x10` + 5-lane DSI ULPS，短时最低 `539 mW`）与锁屏节流；`v0.3.0` 已落盘 CPU/DDR 解耦调频（含 UFS 4.0 DDR QoS 护栏）、Wi-Fi STA PS 与 `CL5` 深睡底座，断充持续息屏已由早期 `2028 mW` 降至 **`1291–1550 mW`**；后续将继续推进完整 `s2idle/SS3` 压至 `< 800 mW` |
 | **SuperVOOC v5 & 第三方 USB-PD/PPS 快充** | ✅ 已完备 | `v0.2.0` 已打通原厂 **SuperVOOC v5 67W 快充**（`WAS4783` + 双并联 `SC8547D`，默认 `opd-fastchg=61`），`v0.2.5`（PR #14）已补齐**第三方标准 USB-PD PPS 双电荷泵直充 + Fixed 9V/12V 降压回退**，均带 USB Host/OTG fail-closed 互锁与 **80% 充电上限滞回护电池** |
 | **主动手写笔与磁吸无线笔充** | ✅ 已完备 | `v0.2.1` 已打通 **OPPO Pencil 3** 原生 Stylus HID（Goodix GT9966 压感/倾斜/手掌防误触 + 150 ms 笔优先 + 16× 亚像素 + 双模式单击镜像）与 **`MT5806@0x2b` 磁吸无线笔充**（100% 停充 / 80% 回充），配套 `OPDPenBridge-kit.tar.zst`（液态玻璃灵动岛 HUD + BLE 电量/双击侧键） |
-| **前后摄像头（13MP + 8MP）与闪光灯** | 🚧 待开始 | 计划后续先接入前置 8MP 视频会议与后置手电筒 |
+| **前后摄像头（13MP + 8MP）与后置手电筒** | ✅ 已完备 | `v0.4.0` 已打通后置 4 档手电筒（`PM8550` SPMI + 五重安全护栏）与前置 8MP（`SC820CS`）/后置 13MP（`SC1320CS`）原生 `CMIOExtension` 30 fps 视频流（QuickTime / Chrome WebRTC 实测通过，配套 `OPDCamera-kit.tar.zst`） |
 | **原生 AirPods 深度弹窗 / 企业级 802.1X Wi-Fi** | 🚧 持续完善 | 通用蓝牙耳机（A2DP AAC + HFP 16 kHz mSBC 通话麦）已完备；WPA2/WPA3-Personal 与 Tier-1「所有人」AirDrop 已完备 |
 
 > 注：经实机设备树与拆机核验，OPPO Pad Mini 硬件本体**不配备**振动马达、蜂窝基带、TF 卡槽、指纹传感器或 NFC，因此不在适配范围内。

@@ -31,6 +31,7 @@ extern "C" {
 #include "Opd2515Rproc.h"
 #include "Opd2515Sensors.h"
 #include "Opd2515Usb.h"
+#include "Opd2515Dp.h"
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiAwdlBridge.h"
 
@@ -133,6 +134,7 @@ static char                    gKlogChunk[OPD_KLOG_SLICE_BYTES] = {};
 static char                    gBuildInfoBuf[384] = {};
 static char                    gBootGuardBuf[256] = {};
 static char                    gFlashStatusBuf[256] = {};
+static char                    gDpStatusBuf[384] = {};
 static char                    gBootSourceCached[16] = {};
 
 static struct sysctl_oid_list  gOpd2515Children = SLIST_HEAD_INITIALIZER(gOpd2515Children);
@@ -160,6 +162,8 @@ static struct sysctl_oid       gOidBootGuardConfirm = {};
 static struct sysctl_oid       gOidTorchLevel = {};
 static struct sysctl_oid       gOidTorchMa = {};
 static struct sysctl_oid       gOidTorchStatus = {};
+static struct sysctl_oid       gOidDpEnable = {};
+static struct sysctl_oid       gOidDpStatus = {};
 
 static uint64_t hwmonNowMs() {
     uint64_t abstime = mach_absolute_time();
@@ -903,6 +907,26 @@ static int sysctlTorchStatus(struct sysctl_oid *, void *, int, struct sysctl_req
     return err;
 }
 
+static int sysctlDpEnable(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_dp_get_enable_mode());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 4) return EINVAL;
+        if (opd2515_dp_set_enable_mode(static_cast<int>(val)) != 0) return EIO;
+    }
+    return err;
+}
+
+static int sysctlDpStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (!gHwMonLock) return ENXIO;
+    IOLockLock(gHwMonLock);
+    memset(gDpStatusBuf, 0, sizeof(gDpStatusBuf));
+    opd2515_dp_format_status(gDpStatusBuf, static_cast<uint32_t>(sizeof(gDpStatusBuf)));
+    int err = SYSCTL_OUT(req, gDpStatusBuf, strlen(gDpStatusBuf) + 1u);
+    IOLockUnlock(gHwMonLock);
+    return err;
+}
+
 static void registerSysctls() {
     if (gSysctlRegistered) return;
     gSysctlRegistered = true;
@@ -966,6 +990,8 @@ static void registerSysctls() {
     regChild(&gOidTorchLevel,  "torch_level",  kRwInt,    sysctlTorchLevel,  "I", "PM8550 rear torch brightness level (0=off, 1..4 = 50..250mA)");
     regChild(&gOidTorchMa,     "torch_ma",     kRwInt,    sysctlTorchMa,     "I", "PM8550 rear torch current in mA (0=off, 10..250mA)");
     regChild(&gOidTorchStatus, "torch_status", kRoString, sysctlTorchStatus, "A", "PM8550 rear flash/torch live status and safety counters");
+    regChild(&gOidDpEnable,    "dp_enable",    kRwInt,    sysctlDpEnable,    "I", "USB-C DisplayPort Alt-Mode hot-toggle (0=off, 1=S1, 2=S2a TPG, 3=S2b DPU bars, 4=S3 macOS)");
+    regChild(&gOidDpStatus,    "dp_status",    kRoString, sysctlDpStatus,    "A", "USB-C DisplayPort Alt-Mode PAN, WAS4783 SBU, DPCD, and EDID status");
 }
 
 static void registerBuiltins() {

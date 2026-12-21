@@ -36,11 +36,14 @@ extern "C" {
 #define AR_MOD_I2S_SINK 0x0700100Au
 #define AR_MOD_MFC 0x07001015u
 #define AR_MOD_CODEC_DMA_SOURCE 0x07001024u
+#define AR_MOD_DP_SINK 0x07001069u
 
 #define AR_SG_PLAY 0x4001u
 #define AR_SG_SPEAKER 0x4005u
 #define AR_SG_CAPTURE 0x4003u
 #define AR_SG_MIC 0x4007u
+#define AR_SG_DP_FE 0x400Bu
+#define AR_SG_DP_BE 0x4010u
 #define AR_IID_PLAY_SHMEM 0x6001u
 #define AR_IID_PLAY_DEC 0x6002u
 #define AR_IID_PLAY_CNV 0x6003u
@@ -50,6 +53,10 @@ extern "C" {
 #define AR_IID_CAP_CNV 0x6022u
 #define AR_IID_CAP_ENC 0x6023u
 #define AR_IID_CAP_SHMEM 0x6024u
+#define AR_IID_DP_SHMEM 0x60A0u
+#define AR_IID_DP_DEC 0x60A1u
+#define AR_IID_DP_CNV 0x60A2u
+#define AR_IID_DP_SINK 0x60B1u
 
 typedef struct {
     uint32_t rate;           /* Hz */
@@ -65,6 +72,14 @@ uint32_t ar_config_speaker_device_sd(uint8_t *out, uint32_t capacity, uint32_t p
 uint32_t ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
 uint32_t ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
 uint32_t ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
+/* DisplayPort RX 0 playback graphs (A6.2): BE SG 0x4010 (DISPLAY_PORT_SINK 0x60B1) + FE SG 0x400B (WR_SHMEM 0x60A0). */
+uint32_t ar_open_dp_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+uint32_t ar_config_dp_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f,
+                             uint32_t channel_alloc, uint32_t mst_idx, uint32_t dptx_idx);
+uint32_t ar_open_dp_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+uint32_t ar_config_dp_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
+uint32_t ar_config_dp_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
+uint32_t ar_write_dp(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes);
 uint32_t ar_open_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
 /* channel_mask: codec DMA channels in use (bit 0 first channel). */
 uint32_t ar_config_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f, uint32_t channel_mask);

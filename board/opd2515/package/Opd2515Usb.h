@@ -27,6 +27,8 @@ void opd2515_usb_init(void);
 // Interlock queries for Opd2515FastChg & Opd2515Battery.
 int opd2515_usb_is_host_active(void);
 int opd2515_usb_is_own_bus(void);
+int opd2515_usb_is_ufp_or_dp_active(void);
+int opd2515_usb_is_ss_host_active(void);
 
 // BATTMGR (owner=0x800a) notification & SOCCP reply hooks called by Opd2515Battery.cpp.
 void opd2515_usb_on_battmgr_notif(uint32_t code);

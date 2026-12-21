@@ -33,6 +33,7 @@ extern "C" void opd2515_ethernet_probe(void);
 extern "C" void opd2515_gpu_probe(void);
 extern "C" void opd2515_touch_probe(void);
 extern "C" void opd2515_dpu_probe_init(void);
+extern "C" void opd2515_dpout_start(void);
 extern "C" void opd2515_backlight_attach(IOService *);
 extern "C" void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
 extern "C" volatile uint32_t native_legacy_scan_return[3];
@@ -69,6 +70,8 @@ static IOService *activeGOPPresenter;
 static IOService *activeGOPNub;
 static IOService *gpuHandoffPresenter;
 static IOService *activeLegacyDisplay;
+static IOService *activeDpOutDisplay;
+static IOService *activeDpOutNub;
 static IORegistryEntry *unitScaleChosen;
 static bool unitScaleAdded;
 static bool unitRotationAdded;
@@ -1273,6 +1276,52 @@ void native_legacy_display_late_probe(void) {
                         opd2515_backlight_attach(display);
                         OSSafeReleaseNULL(displayTreeParent);
                         native_legacy_display_checkpoint();
+                        // Spawn unplugged second NativeLegacyDisplay for USB-C DisplayPort Alt-Mode (A1.4 S3).
+                        // Stays completely unplugged until `dp_enable=4` brings up a live DP monitor + DPU INTF_0.
+                        opd2515_dpout_start();
+                        {
+                            IOService *dpDisp = native_legacy_display_allocate();
+                            IOService *dpNub = new IOService;
+                            IOService *dpParent = IOService::getResourceService();
+                            IORegistryEntry *dpDtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+                            bool dpNubAtt = false, dpNubStart = false, dpDtAtt = false, dpAtt = false, dpStart = false;
+                            if (dpDisp && dpDisp->init() && dpNub && dpParent && dpNub->init()) {
+                                dpNub->setName("NativeDpOutFramebuffer");
+                                dpNub->setProperty("opd2515-dpout", 1ULL, 32);
+                                const uint32_t dpDpi = 92u;
+                                if (OSData *pitch = OSData::withBytes(&dpDpi, sizeof(dpDpi))) {
+                                    dpNub->setProperty("dot-pitch", pitch);
+                                    pitch->release();
+                                }
+                                dpNubAtt = dpNub->attach(dpParent);
+                                if (dpNubAtt) dpNubStart = dpNub->start(dpParent);
+                                if (dpNubStart && dpDtParent) {
+                                    const char dtype[] = "display-subsystem";
+                                    OSData *dtData = OSData::withBytes(dtype, sizeof(dtype));
+                                    if (dtData && dpNub->setProperty("device_type", dtData)) {
+                                        dpNub->setName("dpout-display", gIODTPlane);
+                                        dpDtAtt = dpNub->attachToParent(dpDtParent, gIODTPlane);
+                                    }
+                                    OSSafeReleaseNULL(dtData);
+                                }
+                                if (dpNubStart && dpDtAtt) {
+                                    SInt32 dpScore = 0;
+                                    if (dpDisp->probe(dpNub, &dpScore) == dpDisp && (dpAtt = dpDisp->attach(dpNub))) {
+                                        dpStart = dpDisp->start(dpNub);
+                                    }
+                                }
+                            }
+                            if (dpStart) {
+                                activeDpOutDisplay = dpDisp;
+                                activeDpOutNub = dpNub;
+                                IOLog("OPD2515-DPOUT: second NativeLegacyDisplay started (unplugged, /arm-io/dpout-display)\n");
+                            } else {
+                                if (dpDtAtt && dpDtParent) dpNub->detachFromParent(dpDtParent, gIODTPlane);
+                                IOLog("OPD2515-DPOUT: second display not started (nub=%u dt=%u att=%u)\n",
+                                      dpNubStart ? 1u : 0u, dpDtAtt ? 1u : 0u, dpAtt ? 1u : 0u);
+                            }
+                            OSSafeReleaseNULL(dpDtParent);
+                        }
                         return;
                     }
                 }

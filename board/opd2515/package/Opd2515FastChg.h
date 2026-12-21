@@ -19,6 +19,13 @@ int opd2515_fastchg_handle_s6_cmd(const char *arg);
 // Synchronous emergency restore called on reboot/shutdown/panic.
 void opd2515_fastchg_emergency_restore(void);
 
+// Shared mutex-protected WAS4783@0x42 I2C arbiter (TLMM GPIO 52/53).
+// FastChg exclusively owns 0x04/0x05 mask 0x98 (USB/VOOC D+/D-);
+// DisplayPort AUX exclusively owns 0x04/0x05 mask 0x60 (SBU1/SBU2, OPD2515 0x6548 flipped).
+int opd2515_was4783_read_regs(uint8_t *r00, uint8_t *r04, uint8_t *r05,
+                              uint8_t *r06, uint8_t *r07);
+int opd2515_was4783_set_dp_aux(int enable, int reverseOrient, uint8_t *outSt1);
+
 // Bridge hooks exposed by Opd2515Battery.cpp (SOCCP PMIC_RTR_SOCCP_APPS).
 int  opd2515_battery_soccp_get_ro(uint32_t prop);
 int  opd2515_battery_soccp_set(uint32_t prop, int32_t val);

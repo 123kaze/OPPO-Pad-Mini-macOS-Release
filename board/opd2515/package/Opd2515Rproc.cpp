@@ -44,6 +44,7 @@ extern "C" {
 #include "Opd2515HwMon.h"
 #include "Opd2515Sensors.h"
 #include "Opd2515Usb.h"
+#include "Opd2515Dp.h"
 #include "Opd2515Lpm.h"
 #include "Opd2515WifiDiagProto.h"
 
@@ -57,6 +58,8 @@ void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void opd2515_thermal_power_init(void);
 void opd2515_boot_guard_init(void);
 void opd2515_audio_set_sink(void (*fn)(const int16_t *frames, uint32_t count));
+void opd2515_audio_set_dp_sink(void (*fn)(const int16_t *frames, uint32_t count));
+int  opd2515_audio_dp_is_running(void);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router);
 }
@@ -271,6 +274,9 @@ enum CmdKind : uint32_t {
     kCmdQmpSend     = 28,
     kCmdWpssRestart = 29,
     kCmdWpssSocWake = 30,
+    kCmdDpAudioStatus = 31,
+    kCmdDpAudioBeep   = 32,
+    kCmdDpAudioStop   = 33,
 };
 constexpr uint32_t kCmdRingCap   = 16u;
 IOSimpleLock *gCmdLock           = nullptr;
@@ -1571,14 +1577,17 @@ constexpr uint64_t kAudioIova      = 0x20000000ULL; // Above live.dts audio_cnss
 constexpr uint64_t kAudioSidTag    = 1ULL;          // live.dts qcom,msm-audio-ion: (0x1001 & 0x0f) = 1
 constexpr uint64_t kAudioDspAddr   = kAudioIova | (kAudioSidTag << 32);
 constexpr uint32_t kAudioCbar      = (1u << 16) | (0xfu << 12) | (3u << 8); // 0x1f300: Stage-1, WB, NSH
-constexpr uint32_t kAudioSlots     = 16u;
+constexpr uint32_t kAudioSlots     = 24u;           // 0..7 Speaker (32 KiB), 8..15 Mic (32 KiB), 16..23 DP Audio (32 KiB)
 constexpr uint32_t kAudioPlaySlots = 8u;            // First 32 KiB (0x0000..0x7fff) for speaker; 0x8000..0xffff exclusive to mic capture
+constexpr uint32_t kDpAudioSlot0   = 16u;           // 0x10000..0x17fff exclusive to DISPLAY_PORT_RX_0
+constexpr uint32_t kDpAudioSlots   = 8u;
 constexpr uint32_t kAudioSlotStride = 4096u;
-constexpr uint32_t kAudioBufSize   = kAudioSlots * kAudioSlotStride; // 64 KiB
+constexpr uint32_t kAudioBufSize   = kAudioSlots * kAudioSlotStride; // 96 KiB
 constexpr uint32_t kAudioPeriodFr  = 480u;          // 10 ms @ 48 kHz (= 2 x 240-frame IOAudio2Device period)
 constexpr uint32_t kAudioPeriodB   = kAudioPeriodFr * 4u; // 1920 B (stereo 16-bit)
 constexpr uint32_t kAudioInFlight  = 4u;            // 40 ms queued at ADSP
 constexpr uint32_t kAudioPort      = 0x2002u;
+constexpr uint32_t kDpAudioPort    = 0x2004u;
 constexpr uint32_t kPcmRingFrames  = 32768u;        // power-of-2 SPSC ring (~682 ms)
 constexpr uint32_t kPcmRingMask    = kPcmRingFrames - 1u;
 
@@ -1640,6 +1649,40 @@ struct AudioPipeState {
     volatile uint64_t sinkOverruns = 0;
 };
 AudioPipeState gAud;
+
+// A6.2 Independent DisplayPort Audio (DISPLAY_PORT-RX-0) state on ADSP AudioReach
+struct DpAudioPipeState {
+    volatile uint32_t allowed = 0;   // 1 while DP link audio engine is ON
+    volatile uint32_t state = 0;     // 0=closed, 1=opening, 2=playing, 3=closing, 4=failed
+    bool beOpen = false, beStarted = false;
+    bool feOpen = false, feStarted = false;
+    uint8_t slotBusy[kDpAudioSlots] = {};
+    uint32_t nextSlot = 0;
+    uint32_t inFlight = 0;
+    uint64_t writesSent = 0;
+    uint64_t writesDone = 0;
+    uint64_t writeErrs = 0;
+    uint64_t nonZeroPeriods = 0;
+    uint64_t idleStartMs = 0;
+    volatile uint32_t beepFramesLeft = 0;
+    uint32_t beepTotalFrames = 0;
+    uint32_t beepPhase = 0;
+    int16_t *pcmRing = nullptr;
+    volatile uint32_t ringWr = 0;
+    volatile uint32_t ringRd = 0;
+    volatile uint64_t sinkCalls = 0;
+    volatile uint64_t sinkFrames = 0;
+    volatile uint64_t sinkOverruns = 0;
+    uint8_t pkt[GPR_MAX_PACKET] = {};
+};
+DpAudioPipeState gDpAud;
+volatile uint32_t gDpAudArgMs = 1500u;
+
+static inline uint64_t rprocNowMs() {
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ULL;
+}
 
 // Quarter-wave 440 Hz @ 48 kHz sine table (11 cycles per 1200 samples; period index 0..300)
 static const int16_t kQuarterSine[301] = {
@@ -1706,6 +1749,26 @@ void opd2515AudioSink(const int16_t *frames, uint32_t count) {
     __atomic_store_n(&gAud.ringWr, wr + count, __ATOMIC_RELEASE);
 }
 
+// Lock-free SPSC callback invoked every 5 ms by DisplayPort IOAudio2Device
+void opd2515DpAudioSink(const int16_t *frames, uint32_t count) {
+    if (!frames || !count || !gDpAud.pcmRing) return;
+    __atomic_fetch_add(&gDpAud.sinkCalls, 1ULL, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gDpAud.sinkFrames, static_cast<uint64_t>(count), __ATOMIC_RELAXED);
+    uint32_t wr = __atomic_load_n(&gDpAud.ringWr, __ATOMIC_RELAXED);
+    uint32_t rd = __atomic_load_n(&gDpAud.ringRd, __ATOMIC_ACQUIRE);
+    uint32_t freeFr = kPcmRingFrames - (wr - rd);
+    if (count > freeFr) {
+        __atomic_fetch_add(&gDpAud.sinkOverruns, 1ULL, __ATOMIC_RELAXED);
+        count = freeFr;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t idx = (wr + i) & kPcmRingMask;
+        gDpAud.pcmRing[idx * 2u + 0u] = frames[i * 2u + 0u];
+        gDpAud.pcmRing[idx * 2u + 1u] = frames[i * 2u + 1u];
+    }
+    __atomic_store_n(&gDpAud.ringWr, wr + count, __ATOMIC_RELEASE);
+}
+
 void gprStateCb(void *, int up) {
     gGprUp = (up != 0);
 }
@@ -1718,6 +1781,16 @@ void gprRecvCb(void *, const uint8_t *data, uint32_t len) {
     int ak = ar_parse(data, len, &ans);
     if (ak == ArWriteDone) {
         uint32_t slot = ans.token & 0xffu;
+        if (slot >= kDpAudioSlot0 && slot < kDpAudioSlot0 + kDpAudioSlots) {
+            uint32_t di = slot - kDpAudioSlot0;
+            if (gDpAud.slotBusy[di]) {
+                gDpAud.slotBusy[di] = 0;
+                if (gDpAud.inFlight > 0) gDpAud.inFlight--;
+            }
+            gDpAud.writesDone++;
+            if (ans.status != 0u) gDpAud.writeErrs++;
+            return;
+        }
         if (slot < kAudioSlots && gAud.slotBusy[slot]) {
             gAud.slotBusy[slot] = 0;
             if (gAud.inFlight > 0) gAud.inFlight--;
@@ -2288,6 +2361,235 @@ void runAudioStatus() {
         (unsigned long long)__atomic_load_n(&gAud.sinkFrames, __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(&gAud.sinkOverruns, __ATOMIC_RELAXED),
         wr - rd, __atomic_load_n(&gAud.beepFramesLeft, __ATOMIC_ACQUIRE));
+}
+
+// ---- A6.2 DisplayPort Audio (DISPLAY_PORT-RX-0) Graph Lifecycle on ADSP (no PRM clocks!) ----
+__attribute__((noinline))
+void dpAudioCloseGraphs(const char *why) {
+    if (!gDpAud.feOpen && !gDpAud.feStarted && !gDpAud.beOpen && !gDpAud.beStarted) {
+        __atomic_store_n(&gDpAud.state, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_store_n(&gDpAud.state, 3u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDpAud.beepFramesLeft, 0u, __ATOMIC_RELEASE);
+    if (gGprChan && gGprUp) {
+        if (gDpAud.feStarted) {
+            uint32_t n = ar_graph_command(gDpAud.pkt, sizeof(gDpAud.pkt), kDpAudioPort, ++gAud.nextTok, AR_OP_GRAPH_STOP, AR_SG_DP_FE);
+            (void)sendArSync(gDpAud.pkt, n, "DP_GRAPH_STOP(fe)");
+            gDpAud.feStarted = false;
+        }
+        if (gDpAud.feOpen) {
+            uint32_t n = ar_graph_command(gDpAud.pkt, sizeof(gDpAud.pkt), kDpAudioPort, ++gAud.nextTok, AR_OP_GRAPH_CLOSE, AR_SG_DP_FE);
+            (void)sendArSync(gDpAud.pkt, n, "DP_GRAPH_CLOSE(fe)");
+            gDpAud.feOpen = false;
+        }
+        if (gDpAud.beStarted) {
+            uint32_t n = ar_graph_command(gDpAud.pkt, sizeof(gDpAud.pkt), kDpAudioPort, ++gAud.nextTok, AR_OP_GRAPH_STOP, AR_SG_DP_BE);
+            (void)sendArSync(gDpAud.pkt, n, "DP_GRAPH_STOP(be)");
+            gDpAud.beStarted = false;
+        }
+        if (gDpAud.beOpen) {
+            uint32_t n = ar_graph_command(gDpAud.pkt, sizeof(gDpAud.pkt), kDpAudioPort, ++gAud.nextTok, AR_OP_GRAPH_CLOSE, AR_SG_DP_BE);
+            (void)sendArSync(gDpAud.pkt, n, "DP_GRAPH_CLOSE(be)");
+            gDpAud.beOpen = false;
+        }
+    }
+    bzero(gDpAud.slotBusy, sizeof(gDpAud.slotBusy));
+    gDpAud.inFlight = 0u;
+    gDpAud.idleStartMs = 0ULL;
+    __atomic_store_n(&gDpAud.state, 0u, __ATOMIC_RELEASE);
+    sm8845_usbcon_printf("[rproc] DP audio graphs CLOSED (%s): sent=%llu done=%llu errs=%llu nonZero=%llu\r\n",
+                         why ? why : "-",
+                         (unsigned long long)gDpAud.writesSent, (unsigned long long)gDpAud.writesDone,
+                         (unsigned long long)gDpAud.writeErrs, (unsigned long long)gDpAud.nonZeroPeriods);
+}
+
+__attribute__((noinline))
+bool dpAudioOpenGraphs() {
+    if (gDpAud.feStarted && gDpAud.beStarted) return true;
+    if (!gEdges[OPD_EDGE_ADSP].glinkStarted || !gGprUp) return false;
+    if (!gDpAud.pcmRing) {
+        gDpAud.pcmRing = static_cast<int16_t *>(IOMallocData(kPcmRingFrames * 4u));
+        if (!gDpAud.pcmRing) return false;
+        bzero(gDpAud.pcmRing, kPcmRingFrames * 4u);
+    }
+    if (!gAud.smmuLive && !audioSmmuUp()) return false;
+    if (!gAud.mapHandle) {
+        ArAnswer mapAns = {};
+        uint32_t mn = ar_map(gDpAud.pkt, sizeof(gDpAud.pkt), kAudioPort, ++gAud.nextTok, kAudioDspAddr, kAudioBufSize);
+        if (!sendArSync(gDpAud.pkt, mn, "DP_MEM_MAP(96KiB)", &mapAns) || !mapAns.handle) return false;
+        gAud.mapHandle = mapAns.handle;
+    }
+
+    __atomic_store_n(&gDpAud.state, 1u, __ATOMIC_RELEASE);
+    const ArFormat fmt = { 48000u, 16u, 2u };
+    // 1. Back-end SG 0x4010: DISPLAY_PORT_SINK (0x07001069 @ 0x60B1) — NO PRM clock needed!
+    uint32_t n = ar_open_dp_device(gDpAud.pkt, sizeof(gDpAud.pkt), kDpAudioPort, ++gAud.nextTok);
+    if (!sendArSync(gDpAud.pkt, n, "DP_GRAPH_OPEN(be)")) goto fail;
+    gDpAud.beOpen = true;
+    n = ar_config_dp_device(gDpAud.pkt, sizeof(gDpAud.pkt), kDpAudioPort, ++gAud.nextTok, &fmt, 0u, 0u, 0u);
+    if (!sendArSync(gDpAud.pkt, n, "DP_SET_CFG(be_dp_rx0)")) goto fail;
+    n = ar_graph_command(gDpAud.pkt, sizeof(gDpAud.pkt), kDpAudioPort, ++gAud.nextTok, AR_OP_GRAPH_PREPARE, AR_SG_DP_BE);
+    if (!sendArSync(gDpAud.pkt, n, "DP_GRAPH_PREPARE(be)")) goto fail;
+    n = ar_graph_command(gDpAud.pkt, sizeof(gDpAud.pkt), kDpAudioPort, ++gAud.nextTok, AR_OP_GRAPH_START, AR_SG_DP_BE);
+    if (!sendArSync(gDpAud.pkt, n, "DP_GRAPH_START(be)")) goto fail;
+    gDpAud.beStarted = true;
+
+    // 2. Front-end SG 0x400B: WR_SHMEM(0x60A0) -> DEC(0x60A1) -> CNV(0x60A2) -> DP_SINK(0x60B1)
+    n = ar_open_dp_stream(gDpAud.pkt, sizeof(gDpAud.pkt), kDpAudioPort, ++gAud.nextTok);
+    if (!sendArSync(gDpAud.pkt, n, "DP_GRAPH_OPEN(fe->be)")) goto fail;
+    gDpAud.feOpen = true;
+    n = ar_config_dp_stream(gDpAud.pkt, sizeof(gDpAud.pkt), kDpAudioPort, ++gAud.nextTok, &fmt);
+    if (!sendArSync(gDpAud.pkt, n, "DP_SET_CFG(fe_dec_cnv)")) goto fail;
+    n = ar_config_dp_shmem(gDpAud.pkt, sizeof(gDpAud.pkt), kDpAudioPort, ++gAud.nextTok, &fmt);
+    if (!sendArSync(gDpAud.pkt, n, "DP_SET_CFG(fe_shmem)")) goto fail;
+    n = ar_graph_command(gDpAud.pkt, sizeof(gDpAud.pkt), kDpAudioPort, ++gAud.nextTok, AR_OP_GRAPH_PREPARE, AR_SG_DP_FE);
+    if (!sendArSync(gDpAud.pkt, n, "DP_GRAPH_PREPARE(fe)")) goto fail;
+    n = ar_graph_command(gDpAud.pkt, sizeof(gDpAud.pkt), kDpAudioPort, ++gAud.nextTok, AR_OP_GRAPH_START, AR_SG_DP_FE);
+    if (!sendArSync(gDpAud.pkt, n, "DP_GRAPH_START(fe)")) goto fail;
+    gDpAud.feStarted = true;
+
+    bzero(gDpAud.slotBusy, sizeof(gDpAud.slotBusy));
+    gDpAud.nextSlot = 0u;
+    gDpAud.inFlight = 0u;
+    gDpAud.idleStartMs = 0ULL;
+    __atomic_store_n(&gDpAud.ringRd, __atomic_load_n(&gDpAud.ringWr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    __atomic_store_n(&gDpAud.state, 2u, __ATOMIC_RELEASE);
+    sm8845_usbcon_printf("[rproc] DP audio DISPLAY_PORT-RX-0 LIVE! (map=0x%x slots=%u..%u)\r\n",
+                         gAud.mapHandle, kDpAudioSlot0, kDpAudioSlot0 + kDpAudioSlots - 1u);
+    return true;
+
+fail:
+    sm8845_usbcon_printf("[rproc] DP audio DISPLAY_PORT-RX-0 open FAILED; rolling back\r\n");
+    dpAudioCloseGraphs("open-fail");
+    __atomic_store_n(&gDpAud.state, 4u, __ATOMIC_RELEASE);
+    return false;
+}
+
+__attribute__((noinline))
+void dpAudioTick() {
+    const bool allowed = (__atomic_load_n(&gDpAud.allowed, __ATOMIC_ACQUIRE) != 0u);
+    const bool beepOn  = (__atomic_load_n(&gDpAud.beepFramesLeft, __ATOMIC_ACQUIRE) > 0u);
+    const bool devRun  = (opd2515_audio_dp_is_running() != 0);
+
+    if (!allowed) {
+        if (gDpAud.feOpen || gDpAud.beOpen) {
+            dpAudioCloseGraphs("disallowed");
+        } else if (__atomic_load_n(&gDpAud.state, __ATOMIC_ACQUIRE) != 0u) {
+            __atomic_store_n(&gDpAud.state, 0u, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+
+    const bool wantPlay = devRun || beepOn;
+    if (!wantPlay) {
+        if (gDpAud.feStarted || gDpAud.beStarted) {
+            const uint64_t now = rprocNowMs();
+            if (gDpAud.idleStartMs == 0ULL) gDpAud.idleStartMs = now;
+            else if (now - gDpAud.idleStartMs >= 1500ULL) dpAudioCloseGraphs("idle");
+        }
+        return;
+    }
+    gDpAud.idleStartMs = 0ULL;
+    if (!gDpAud.feStarted) {
+        if (__atomic_load_n(&gDpAud.state, __ATOMIC_ACQUIRE) == 4u && !beepOn) return;
+        if (!dpAudioOpenGraphs()) return;
+    }
+    if (!gAud.mapHandle || !gGprChan || !gGprUp || !gAud.dmaVa) return;
+
+    while (gDpAud.inFlight < kAudioInFlight) {
+        const uint32_t di = gDpAud.nextSlot;
+        if (gDpAud.slotBusy[di]) break;
+        const uint32_t slot = kDpAudioSlot0 + di;
+        int16_t *dst = reinterpret_cast<int16_t *>(gAud.dmaVa + slot * kAudioSlotStride);
+        bool anyNonZero = false;
+
+        uint32_t beepLeft = __atomic_load_n(&gDpAud.beepFramesLeft, __ATOMIC_ACQUIRE);
+        if (beepLeft > 0u) {
+            uint32_t n = beepLeft < kAudioPeriodFr ? beepLeft : kAudioPeriodFr;
+            uint32_t doneBefore = gDpAud.beepTotalFrames - beepLeft;
+            for (uint32_t i = 0u; i < n; ++i) {
+                int32_t amp = 3277; // -20 dBFS 440 Hz stereo sine
+                uint32_t pos = doneBefore + i;
+                uint32_t rem = gDpAud.beepTotalFrames - 1u - pos;
+                if (pos < 480u) amp = (amp * static_cast<int32_t>(pos)) / 480;
+                if (rem < 480u) amp = (amp * static_cast<int32_t>(rem)) / 480;
+                int16_t s = evalSine440(gDpAud.beepPhase++, amp);
+                dst[i * 2u + 0u] = s;
+                dst[i * 2u + 1u] = s;
+            }
+            if (n < kAudioPeriodFr) bzero(dst + n * 2u, (kAudioPeriodFr - n) * 4u);
+            __atomic_store_n(&gDpAud.beepFramesLeft, beepLeft - n, __ATOMIC_RELEASE);
+            anyNonZero = true;
+        } else if (gDpAud.pcmRing) {
+            uint32_t wr = __atomic_load_n(&gDpAud.ringWr, __ATOMIC_ACQUIRE);
+            uint32_t rd = __atomic_load_n(&gDpAud.ringRd, __ATOMIC_RELAXED);
+            uint32_t avail = wr - rd;
+            uint32_t n = avail < kAudioPeriodFr ? avail : kAudioPeriodFr;
+            for (uint32_t i = 0u; i < n; ++i) {
+                uint32_t idx = (rd + i) & kPcmRingMask;
+                int16_t l = gDpAud.pcmRing[idx * 2u + 0u];
+                int16_t r = gDpAud.pcmRing[idx * 2u + 1u];
+                dst[i * 2u + 0u] = l;
+                dst[i * 2u + 1u] = r;
+                if (l | r) anyNonZero = true;
+            }
+            if (n < kAudioPeriodFr) bzero(dst + n * 2u, (kAudioPeriodFr - n) * 4u);
+            __atomic_store_n(&gDpAud.ringRd, rd + n, __ATOMIC_RELEASE);
+        } else {
+            bzero(dst, kAudioPeriodB);
+        }
+
+        if (anyNonZero) gDpAud.nonZeroPeriods++;
+        cleanDcache(dst, kAudioPeriodB);
+        uint32_t pktLen = ar_write_dp(gDpAud.pkt, sizeof(gDpAud.pkt), kDpAudioPort,
+                                      slot | (kAudioPeriodB << 16),
+                                      kAudioDspAddr + static_cast<uint64_t>(slot) * kAudioSlotStride,
+                                      gAud.mapHandle, kAudioPeriodB);
+        if (!pktLen || opd2515_glink_send(gGprChan, gDpAud.pkt, pktLen) != 0) break;
+        gDpAud.slotBusy[di] = 1u;
+        gDpAud.inFlight++;
+        gDpAud.writesSent++;
+        gDpAud.nextSlot = (di + 1u) % kDpAudioSlots;
+    }
+    pumpEdgeSends(gEdges[OPD_EDGE_ADSP]);
+}
+
+__attribute__((noinline))
+void runDpAudioStatus() {
+    uint32_t wr = __atomic_load_n(&gDpAud.ringWr, __ATOMIC_ACQUIRE);
+    uint32_t rd = __atomic_load_n(&gDpAud.ringRd, __ATOMIC_ACQUIRE);
+    sm8845_usbcon_printf(
+        "\r\n[rproc] dpaudio: allow=%u st=%u fe=%u/%u be=%u/%u inFlight=%u sent=%llu done=%llu errs=%llu nonZero=%llu\r\n"
+        "[rproc] dpaudio: sinkCalls=%llu sinkFrames=%llu overruns=%llu ringFill=%u beepLeft=%u devRun=%u\r\n",
+        __atomic_load_n(&gDpAud.allowed, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gDpAud.state, __ATOMIC_ACQUIRE),
+        gDpAud.feOpen ? 1u : 0u, gDpAud.feStarted ? 1u : 0u,
+        gDpAud.beOpen ? 1u : 0u, gDpAud.beStarted ? 1u : 0u,
+        gDpAud.inFlight, (unsigned long long)gDpAud.writesSent, (unsigned long long)gDpAud.writesDone,
+        (unsigned long long)gDpAud.writeErrs, (unsigned long long)gDpAud.nonZeroPeriods,
+        (unsigned long long)__atomic_load_n(&gDpAud.sinkCalls, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&gDpAud.sinkFrames, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&gDpAud.sinkOverruns, __ATOMIC_RELAXED),
+        wr - rd, __atomic_load_n(&gDpAud.beepFramesLeft, __ATOMIC_ACQUIRE),
+        opd2515_audio_dp_is_running());
+}
+
+__attribute__((noinline))
+void runDpAudioBeepCmd() {
+    uint32_t ms = __atomic_load_n(&gDpAudArgMs, __ATOMIC_ACQUIRE);
+    if (ms < 100u) ms = 100u;
+    if (ms > 5000u) ms = 5000u;
+    if (!__atomic_load_n(&gDpAud.allowed, __ATOMIC_ACQUIRE)) {
+        sm8845_usbcon_printf("[rproc] dpaudio beep refused: DP audio engine not active\r\n");
+        return;
+    }
+    uint32_t fr = ms * 48u;
+    gDpAud.beepTotalFrames = fr;
+    gDpAud.beepPhase = 0u;
+    __atomic_store_n(&gDpAud.beepFramesLeft, fr, __ATOMIC_RELEASE);
+    sm8845_usbcon_printf("[rproc] dpaudio beep: 440Hz -20dBFS for %u ms (%u frames) on DISPLAY_PORT-RX-0\r\n", ms, fr);
+    dpAudioTick();
 }
 
 void runAudioGraphProbe() {
@@ -3109,12 +3411,16 @@ void rprocThread(void *, wait_result_t) {
             break;
         }
         case kCmdTzLog:       runTzLogReadOnly(); break;
+        case kCmdDpAudioStatus: runDpAudioStatus(); break;
+        case kCmdDpAudioStop:   dpAudioCloseGraphs("cmd-stop"); break;
+        case kCmdDpAudioBeep:   runDpAudioBeepCmd(); break;
         default: break;
         }
 
         if (__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE)) {
             audioPumpTick();
         }
+        dpAudioTick();
 
         bool hasQueuedCmd = false;
         if (gCmdLock) {
@@ -3124,13 +3430,18 @@ void rprocThread(void *, wait_result_t) {
         }
         bool pending = false;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= (gClients[i].count != 0);
-        uint32_t waitMs = hasQueuedCmd ? 0u : (__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) ? 5u : (pending ? 200u : 5000u));
+        const bool dpFast = (__atomic_load_n(&gDpAud.state, __ATOMIC_ACQUIRE) == 2u) ||
+                            (__atomic_load_n(&gDpAud.allowed, __ATOMIC_ACQUIRE) && opd2515_audio_dp_is_running());
+        uint32_t waitMs = hasQueuedCmd ? 0u
+                        : ((__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) || dpFast) ? 5u
+                        : (pending ? 200u : 5000u));
         uint32_t bits = waitEvents(waitMs);
         if (pending) bits |= kEvSend;
         if (bits) serviceEvents(bits);
         if (__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE)) {
             audioPumpTick();
         }
+        dpAudioTick();
     }
 }
 
@@ -3269,6 +3580,18 @@ int cmdRproc(const char *line) {
     } else if (strncmp(arg, "tfa rst ", 8) == 0) {
         __atomic_store_n(&gTfaArgVal, (arg[8] == '1') ? 1u : 0u, __ATOMIC_RELEASE);
         cmd = kCmdTfaRst;
+    } else if (strcmp(arg, "dpaudio") == 0 || strcmp(arg, "dpaudio status") == 0) {
+        cmd = kCmdDpAudioStatus;
+    } else if (strcmp(arg, "dpaudio stop") == 0) {
+        cmd = kCmdDpAudioStop;
+    } else if (strcmp(arg, "dpaudio beep") == 0 || strncmp(arg, "dpaudio beep ", 13) == 0) {
+        uint32_t ms = 1500u;
+        if (arg[12] == ' ') {
+            const char *p = arg + 13;
+            (void)parseDecTok(&p, &ms);
+        }
+        __atomic_store_n(&gDpAudArgMs, ms, __ATOMIC_RELEASE);
+        cmd = kCmdDpAudioBeep;
     } else if (strcmp(arg, "tzlog") == 0) {
         cmd = kCmdTzLog;
     } else {
@@ -3869,6 +4192,37 @@ extern "C" uint32_t opd2515_adsp_get_cb7_fsr(void) {
     return mmioRd32(gAud.smmu.va, gAud.cbOff + 0x58u);
 }
 
+extern "C" void opd2515_rproc_dp_audio_allow(int allow) {
+    if (allow) {
+        if (!gDpAud.pcmRing) {
+            gDpAud.pcmRing = static_cast<int16_t *>(IOMallocData(kPcmRingFrames * 4u));
+            if (gDpAud.pcmRing) bzero(gDpAud.pcmRing, kPcmRingFrames * 4u);
+        }
+        opd2515_audio_set_dp_sink(opd2515DpAudioSink);
+        __atomic_store_n(&gDpAud.state, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDpAud.allowed, 1u, __ATOMIC_RELEASE);
+        wakeWorker(kEvCmd);
+    } else {
+        __atomic_store_n(&gDpAud.allowed, 0u, __ATOMIC_RELEASE);
+        opd2515_audio_set_dp_sink(nullptr);
+        wakeWorker(kEvCmd);
+        // Wait synchronously up to 2.5s so ADSP DP graphs close cleanly BEFORE DP audio engine turns off
+        for (uint32_t ms = 0u; ms < 2500u; ms += 10u) {
+            const uint32_t st = __atomic_load_n(&gDpAud.state, __ATOMIC_ACQUIRE);
+            if (st == 0u || st == 4u) break;
+            IOSleep(10);
+        }
+    }
+}
+
+extern "C" void opd2515_rproc_dp_audio_get_stats(uint32_t *out_state, uint64_t *out_sent,
+                                                 uint64_t *out_done, uint64_t *out_errs) {
+    if (out_state) *out_state = __atomic_load_n(&gDpAud.state, __ATOMIC_ACQUIRE);
+    if (out_sent)  *out_sent  = gDpAud.writesSent;
+    if (out_done)  *out_done  = gDpAud.writesDone;
+    if (out_errs)  *out_errs  = gDpAud.writeErrs;
+}
+
 extern "C" void opd2515_rproc_init(void) {
     static bool sStarted = false;
     if (sStarted) return;
@@ -3887,6 +4241,7 @@ extern "C" void opd2515_rproc_init(void) {
     opd2515_sensors_init();
     opd2515_hwmon_init();
     opd2515_usb_init();
+    opd2515_dp_init();
     opd2515_lpm_init();
     opd2515_boot_guard_init();
     thread_t th = nullptr;

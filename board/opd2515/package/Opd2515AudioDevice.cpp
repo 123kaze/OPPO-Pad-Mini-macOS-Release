@@ -39,6 +39,9 @@ void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void opd2515_audio_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515AudioDevice.cpp");
 void opd2515_audio_init(void);
 void opd2515_audio_set_sink(void (*fn)(const int16_t *frames, uint32_t count));
+void opd2515_audio_set_dp_sink(void (*fn)(const int16_t *frames, uint32_t count));
+void opd2515_audio_dp_set_present(int present, const char *name);
+int  opd2515_audio_dp_is_running(void);
 void opd2515_audio_push_mic(const int16_t *samples, uint32_t count);
 }
 
@@ -55,11 +58,14 @@ enum : uint32_t {
     kStreamID         = 1u,
     kSafetyOffset     = 2u * kPeriodFrames,
     kLatency          = kPeriodFrames,
+    kDpLatency        = 2u * kPeriodFrames,
     kTransportBuiltIn = 0x626c746eu,  // 'bltn'
+    kTransportDp      = 0x64707274u,  // 'dprt'
     kFormatLinearPCM  = 0x6c70636du,  // 'lpcm'
     kFlagsS16         = 0x4u | 0x8u,  // signed integer, packed, little endian
     kTerminalSpeaker  = 0x73706b72u,  // 'spkr'
     kTerminalMic      = 0x6d696372u,  // 'micr'
+    kTerminalDp       = 0x64707274u,  // 'dprt'
     kStatusType       = 0u,
     kStreamMemory     = 0x10000000u,
     kSilence          = 8u,
@@ -81,6 +87,7 @@ const IOOptionBits kShared = static_cast<IOOptionBits>(kIODirectionInOut) |
 
 typedef void (*AudioSinkFn)(const int16_t *frames, uint32_t count);
 AudioSinkFn volatile gAudioSink = nullptr;
+AudioSinkFn volatile gDpAudioSink = nullptr;
 
 // Lock-free SPSC ring feeding captured WCD9378 mono 16-bit samples into built-in "Mic" IOAudio2Device
 int16_t  gMicPcmRing[kMicRingCap];
@@ -98,6 +105,18 @@ volatile uint64_t gSelectors  = 0;
 volatile uint64_t gBadSel     = 0;
 volatile uint64_t gMaps       = 0;
 uint32_t          gVolLogs    = 0;
+
+// A6.2 DisplayPort audio device telemetry & hotplug control
+volatile uint32_t gDpClients  = 0;
+volatile uint32_t gDpRunning  = 0;
+volatile uint64_t gDpStarts   = 0;
+volatile uint64_t gDpPeriods  = 0;
+volatile uint64_t gDpSound    = 0;
+volatile uint64_t gDpLate     = 0;
+volatile uint32_t gDpWantPlug = 0;
+volatile uint32_t gDpHasPlug  = 0;
+volatile uint32_t gDpPlugSeq  = 0;
+char              gDpWantName[32] = "DisplayPort";
 
 void setNumber(OSDictionary *d, const char *key, uint64_t value, unsigned bits = 32) {
     if (OSNumber *n = OSNumber::withNumber(value, bits)) {
@@ -242,8 +261,12 @@ public:
     IOLock *ownLock = nullptr;
     thread_t engine = nullptr;
     bool isInput = false;
+    bool isDp = false;
+    bool gone = false;
     bool running = false;
     bool stopping = false;
+    uint32_t dpPlug = 0;
+    char dpName[32] = {};
     uint64_t startTime = 0;
     uint32_t seed = 0;
     int32_t hogOwner = -1;
@@ -254,13 +277,14 @@ public:
     bool volMute = false;
 
     uint32_t channels() const { return isInput ? kMicChannels : kChannels; }
-    bool initDevice(bool input);
+    bool initDevice(bool input, bool dp = false);
     void free() override;
     bool start(IOService *provider) override;
     EngineStatus *status() { return static_cast<EngineStatus *>(statusMemory->getBytesNoCopy()); }
     IOMemoryDescriptor *memory(uint32_t type);
     IOReturn startIO();
     IOReturn stopIO();
+    void forceStop();
     IOReturn own(bool &mine, bool startReq);
     OSArray *controls();
     IOReturn setControl(uint32_t id, uint64_t raw);
@@ -295,10 +319,16 @@ OSDefineMetaClassAndStructors(Opd2515AudioUserClient, IOUserClient)
 
 static Opd2515AudioDevice *gSpeakerDev = nullptr;
 static Opd2515AudioDevice *gMicDev = nullptr;
+static Opd2515AudioDevice *gDpDev = nullptr;
+static IOService *gDpNub = nullptr;
 
-bool Opd2515AudioDevice::initDevice(bool input) {
+bool Opd2515AudioDevice::initDevice(bool input, bool dp) {
     if (!super::init(nullptr)) return false;
     isInput = input;
+    isDp = dp && !input;
+    gone = false;
+    dpPlug = 0;
+    strlcpy(dpName, "DisplayPort", sizeof(dpName));
     hogOwner = -1;
     volRaw = 48u;
     volMute = false;
@@ -334,13 +364,15 @@ OSArray *Opd2515AudioDevice::controls() {
 }
 
 void Opd2515AudioDevice::publish(IORegistryEntry *e) {
-    e->setProperty("device UID", isInput ? "Mic" : "Speaker");
-    e->setProperty("device name", isInput ? "OPPO Pad Mini Microphone" : "OPPO Pad Mini Speakers");
-    e->setProperty("device manufacturer", "Apple Inc.");
-    e->setProperty("model UID", isInput ? "Mic" : "Speaker");
-    setNumber(e, "transport type", kTransportBuiltIn);
-    setNumber(e, "clock domain", 1u);
-    setNumber(e, "output latency", kLatency);
+    const char *uid = isDp ? "DisplayPort-0" : (isInput ? "Mic" : "Speaker");
+    const char *nm  = isDp ? dpName : (isInput ? "OPPO Pad Mini Microphone" : "OPPO Pad Mini Speakers");
+    e->setProperty("device UID", uid);
+    e->setProperty("device name", nm);
+    e->setProperty("device manufacturer", isDp ? "OPD2515" : "Apple Inc.");
+    e->setProperty("model UID", isDp ? "OPD2515-DisplayPort" : uid);
+    setNumber(e, "transport type", isDp ? kTransportDp : kTransportBuiltIn);
+    setNumber(e, "clock domain", isDp ? 2u : 1u);
+    setNumber(e, "output latency", isDp ? kDpLatency : kLatency);
     setNumber(e, "input latency", kLatency);
     setNumber(e, "output safety offset", kSafetyOffset);
     setNumber(e, "input safety offset", kSafetyOffset);
@@ -353,7 +385,7 @@ void Opd2515AudioDevice::publish(IORegistryEntry *e) {
     e->setProperty("supports client description", kOSBooleanFalse);
     e->setProperty("wants output trap", kOSBooleanFalse);
     e->setProperty("wants input trap", kOSBooleanFalse);
-    if (OSArray *a = makeStreams(channels(), isInput ? kTerminalMic : kTerminalSpeaker)) {
+    if (OSArray *a = makeStreams(channels(), isDp ? kTerminalDp : (isInput ? kTerminalMic : kTerminalSpeaker))) {
         e->setProperty(isInput ? "input streams" : "output streams", a);
         a->release();
     }
@@ -416,8 +448,20 @@ IOMemoryDescriptor *Opd2515AudioDevice::memory(uint32_t type) {
     return nullptr;
 }
 
+void Opd2515AudioDevice::forceStop() {
+    IOLockLock(ownLock);
+    gone = true;
+    owners.users = 0;
+    stopIO();
+    IOLockUnlock(ownLock);
+}
+
 IOReturn Opd2515AudioDevice::startIO() {
     IOLockLock(lock);
+    if (gone) {
+        IOLockUnlock(lock);
+        return kIOReturnNotAttached;
+    }
     if (!running) {
         while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);
         bzero(ring->getBytesNoCopy(), ring->getLength());
@@ -436,8 +480,15 @@ IOReturn Opd2515AudioDevice::startIO() {
         } else {
             running = false;
         }
-        gRunning = running ? 1u : 0u;
-        gStarts = gStarts + 1u;
+        if (isDp) {
+            __atomic_store_n(&gDpRunning, running ? 1u : 0u, __ATOMIC_RELEASE);
+            gDpStarts = gDpStarts + 1u;
+            sm8845_usbcon_printf("[audio] DP IO STARTED (plug=%u '%s' vol=%u/64%s)\r\n",
+                                 dpPlug, dpName, volRaw, volMute ? " MUTED" : "");
+        } else {
+            gRunning = running ? 1u : 0u;
+            gStarts = gStarts + 1u;
+        }
     }
     const bool ok = running;
     IOLockUnlock(lock);
@@ -451,7 +502,15 @@ IOReturn Opd2515AudioDevice::stopIO() {
         stopping = true;
         while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);
         setProperty("is running", kOSBooleanFalse);
-        gRunning = 0u;
+        if (isDp) {
+            __atomic_store_n(&gDpRunning, 0u, __ATOMIC_RELEASE);
+            sm8845_usbcon_printf("[audio] DP IO STOPPED%s (plug=%u periods=%llu sound=%llu)\r\n",
+                                 gone ? " (unplugged)" : "", dpPlug,
+                                 static_cast<unsigned long long>(gDpPeriods),
+                                 static_cast<unsigned long long>(gDpSound));
+        } else {
+            gRunning = 0u;
+        }
     }
     IOLockUnlock(lock);
     return kIOReturnSuccess;
@@ -473,7 +532,8 @@ void Opd2515AudioDevice::run() {
 
         const uint64_t deadline = startTime + framesToAbs(done + kPeriodFrames);
         if (mach_absolute_time() > deadline + framesToAbs(kPeriodFrames)) {
-            gLate = gLate + 1u;
+            if (isDp) gDpLate = gDpLate + 1u;
+            else      gLate = gLate + 1u;
         } else {
             clock_delay_until(deadline);
         }
@@ -491,6 +551,18 @@ void Opd2515AudioDevice::run() {
             __atomic_store_n(&gMicRd, rd + take, __ATOMIC_RELEASE);
             gMicPopped = gMicPopped + take;
             gMicPeriods = gMicPeriods + 1u;
+        } else if (isDp) {
+            iceaud::apply(at, kPeriodFrames, slew, volWant, done);
+            bool sound = false;
+            for (uint32_t i = 0; i < kPeriodFrames * kChannels && !sound; ++i) {
+                sound = (at[i] > static_cast<int16_t>(kSilence)) || (at[i] < -static_cast<int16_t>(kSilence));
+            }
+            if (AudioSinkFn sink = __atomic_load_n(&gDpAudioSink, __ATOMIC_ACQUIRE)) {
+                sink(at, kPeriodFrames);
+            }
+            bzero(at, kPeriodFrames * 2u * kChannels);
+            if (sound) gDpSound = gDpSound + 1u;
+            gDpPeriods = gDpPeriods + 1u;
         } else {
             iceaud::apply(at, kPeriodFrames, slew, volWant, done);
             bool sound = false;
@@ -531,7 +603,8 @@ bool Opd2515AudioUserClient::start(IOService *provider) {
     setProperty(kIOUserClientDefaultLockingSetPropertiesKey, kOSBooleanTrue);
     setProperty(kIOUserClientDefaultLockingSingleThreadExternalMethodKey, kOSBooleanTrue);
     device->publish(this);
-    gClients = gClients + 1u;
+    if (device->isDp) gDpClients = gDpClients + 1u;
+    else              gClients = gClients + 1u;
     return true;
 }
 
@@ -552,7 +625,11 @@ IOReturn Opd2515AudioUserClient::clientClose() {
 }
 
 void Opd2515AudioUserClient::stop(IOService *provider) {
-    if (gClients > 0) gClients = gClients - 1u;
+    if (device && device->isDp) {
+        if (gDpClients > 0) gDpClients = gDpClients - 1u;
+    } else if (gClients > 0) {
+        gClients = gClients - 1u;
+    }
     super::stop(provider);
 }
 
@@ -583,6 +660,7 @@ IOReturn Opd2515AudioUserClient::externalMethod(uint32_t selector, IOExternalMet
     gSelectors = gSelectors + 1u;
     switch (selector) {
     case 0: case 10: {
+        if (device->gone) return kIOReturnNotAttached;
         IOReturn r = device->own(startedIO, true);
         if (selector == 10 && a->scalarOutputCount >= 1) {
             a->scalarOutput[0] = 0;
@@ -668,7 +746,8 @@ int cmdAudio(const char *line) {
         return 0;
     }
     sm8845_usbcon_printf("\r\n[audio] stage=%d clients=%u running=%u starts=%llu periods=%llu sound=%llu late=%llu sel=%llu(bad=%llu) maps=%llu vol=%u/64 mute=%u\r\n"
-                         "[audio] mic: published=%u periods=%llu pushed=%llu popped=%llu\r\n",
+                         "[audio] mic: published=%u periods=%llu pushed=%llu popped=%llu\r\n"
+                         "[audio] dp:  published=%u plug=%u clients=%u running=%u starts=%llu periods=%llu sound=%llu late=%llu name='%s'\r\n",
                          gStage, gClients, gRunning,
                          static_cast<unsigned long long>(gStarts), static_cast<unsigned long long>(gPeriods),
                          static_cast<unsigned long long>(gSound), static_cast<unsigned long long>(gLate),
@@ -679,8 +758,99 @@ int cmdAudio(const char *line) {
                          gMicDev ? 1u : 0u,
                          static_cast<unsigned long long>(gMicPeriods),
                          static_cast<unsigned long long>(gMicPushed),
-                         static_cast<unsigned long long>(gMicPopped));
+                         static_cast<unsigned long long>(gMicPopped),
+                         gDpDev ? 1u : 0u,
+                         __atomic_load_n(&gDpHasPlug, __ATOMIC_ACQUIRE),
+                         gDpClients, __atomic_load_n(&gDpRunning, __ATOMIC_ACQUIRE),
+                         static_cast<unsigned long long>(gDpStarts),
+                         static_cast<unsigned long long>(gDpPeriods),
+                         static_cast<unsigned long long>(gDpSound),
+                         static_cast<unsigned long long>(gDpLate),
+                         gDpDev ? gDpDev->dpName : "-");
     return 1;
+}
+
+__attribute__((noinline))
+bool publishDpAudio(uint32_t plug, const char *name) {
+    IOService *resources = IOService::getResourceService();
+    IOService *nub = resources ? OSTypeAlloc(IOService) : nullptr;
+    if (!nub || !nub->init()) {
+        OSSafeReleaseNULL(nub);
+        return false;
+    }
+    nub->setName("opd2515-audio-dp");
+    nub->setProperty("built-in", kOSBooleanFalse);
+    if (!nub->attach(resources)) {
+        nub->release();
+        return false;
+    }
+    nub->registerService();
+    Opd2515AudioDevice *dev = new Opd2515AudioDevice;
+    bool ok = dev && dev->initDevice(false, true);
+    if (ok) {
+        dev->dpPlug = plug;
+        strlcpy(dev->dpName, (name && name[0]) ? name : "DisplayPort", sizeof(dev->dpName));
+        ok = dev->attach(nub) && dev->start(nub);
+    }
+    if (!ok) {
+        if (dev) {
+            if (dev->getProvider()) dev->detach(nub);
+            dev->release();
+        }
+        nub->terminate();
+        nub->release();
+        return false;
+    }
+    gDpDev = dev;
+    gDpNub = nub;
+    sm8845_usbcon_printf("[audio] DP IOAudio2Device \"%s\" PUBLISHED (UID DisplayPort-0, plug=%u, transport='dprt', 48kHz 2ch 16-bit)\r\n",
+                         dev->dpName, plug);
+    return true;
+}
+
+__attribute__((noinline))
+void unpublishDpAudio(const char *why) {
+    Opd2515AudioDevice *d = gDpDev;
+    IOService *nub = gDpNub;
+    if (!d) return;
+    const bool wasRun = d->running;
+    d->forceStop();
+    gDpDev = nullptr;
+    gDpNub = nullptr;
+    if (nub) nub->terminate();
+    sm8845_usbcon_printf("[audio] DP IOAudio2Device \"%s\" UNPUBLISHED (%s, plug=%u, wasRun=%u, clients=%u)\r\n",
+                         d->dpName, why ? why : "-", d->dpPlug, wasRun ? 1u : 0u, gDpClients);
+    d->release();
+    if (nub) nub->release();
+}
+
+void dpAudioHotplugWorker(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "opd2515-dpaud");
+    uint32_t failedPlug = 0u;
+    for (;;) {
+        IOSleep(80);
+        if (gStage != 4) continue;
+        const uint32_t want = __atomic_load_n(&gDpWantPlug, __ATOMIC_ACQUIRE);
+        if (gDpDev && want != gDpDev->dpPlug) {
+            unpublishDpAudio(want == 0u ? "dp-unplug" : "dp-replug");
+        }
+        if (!gDpDev && want == 0u) {
+            failedPlug = 0u;
+        }
+        if (!gDpDev && want != 0u && want != failedPlug) {
+            char nm[32];
+            memcpy(nm, gDpWantName, sizeof(nm));
+            nm[sizeof(nm) - 1u] = '\0';
+            if (!publishDpAudio(want, nm)) {
+                failedPlug = want;
+                sm8845_usbcon_printf("[audio] DP IOAudio2Device publish FAILED (plug=%u)\r\n", want);
+            }
+        }
+        const uint32_t has = gDpDev ? gDpDev->dpPlug : 0u;
+        if (__atomic_load_n(&gDpHasPlug, __ATOMIC_RELAXED) != has) {
+            __atomic_store_n(&gDpHasPlug, has, __ATOMIC_RELEASE);
+        }
+    }
 }
 
 void audioAttachWorker(void *, wait_result_t) {
@@ -742,12 +912,39 @@ void audioAttachWorker(void *, wait_result_t) {
 
     gStage = 4;
     sm8845_usbcon_printf("[audio] Built-in IOAudio2Device \"Speaker\" PUBLISHED (48kHz 2ch 16-bit, vol/mute controls ON)\r\n");
+    thread_t dpTh = nullptr;
+    if (kernel_thread_start(dpAudioHotplugWorker, nullptr, &dpTh) == KERN_SUCCESS) {
+        thread_deallocate(dpTh);
+    }
 }
 
 } // namespace
 
 extern "C" void opd2515_audio_set_sink(void (*fn)(const int16_t *frames, uint32_t count)) {
     __atomic_store_n(&gAudioSink, fn, __ATOMIC_RELEASE);
+}
+
+extern "C" void opd2515_audio_set_dp_sink(void (*fn)(const int16_t *frames, uint32_t count)) {
+    __atomic_store_n(&gDpAudioSink, fn, __ATOMIC_RELEASE);
+}
+
+extern "C" void opd2515_audio_dp_set_present(int present, const char *name) {
+    if (present) {
+        strlcpy(gDpWantName, (name && name[0]) ? name : "DisplayPort", sizeof(gDpWantName));
+        uint32_t seq = __atomic_add_fetch(&gDpPlugSeq, 1u, __ATOMIC_ACQ_REL);
+        if (seq == 0u) seq = __atomic_add_fetch(&gDpPlugSeq, 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&gDpWantPlug, seq, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&gDpWantPlug, 0u, __ATOMIC_RELEASE);
+        // Wait synchronously up to 2s so coreaudiod IO stops & device terminates BEFORE DP link off
+        for (uint32_t ms = 0u; ms < 2000u && __atomic_load_n(&gDpHasPlug, __ATOMIC_ACQUIRE) != 0u; ms += 20u) {
+            IOSleep(20);
+        }
+    }
+}
+
+extern "C" int opd2515_audio_dp_is_running(void) {
+    return __atomic_load_n(&gDpRunning, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
 }
 
 extern "C" void opd2515_audio_push_mic(const int16_t *samples, uint32_t count) {

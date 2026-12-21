@@ -26,10 +26,12 @@
 
 #include "Opd2515PowerProto.h"
 #include "Opd2515FastChgProto.h"
+#include "Opd2515DpProto.h"
 
 extern "C" {
 #include "Opd2515FastChg.h"
 #include "Opd2515Usb.h"
+#include "Opd2515Dp.h"
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
@@ -265,6 +267,7 @@ constexpr uint32_t kTraceCap = 8192u;
 struct FastChgState {
     IOLock *lock = nullptr;
     IOLock *soccpLock = nullptr;
+    IOLock *wasLock = nullptr;
     IOSimpleLock *logLock = nullptr;
     bool inited = false;
     bool resetHooked = false;
@@ -486,27 +489,53 @@ bool sendPpsReqSync(uint32_t mv, uint32_t ma) {
     return false;
 }
 
-// ---- Low-level WAS4783 & SC8547D helpers (aligned with oplus_chg_v2.ko) ----
+// ---- Low-level WAS4783 & SC8547D helpers (aligned with oplus_chg_v2.ko & oplus_typec_switch_i2c.ko) ----
+// Shared mutex-protected bit-masked RMW: FastChg exclusively owns 0x04/0x05 mask 0x98,
+// preserving DP AUX SBU bits [6:5] (mask 0x60) at all times.
 __attribute__((noinline))
 bool was4783SetFastChg(bool toFastChg) {
+    if (gFc.wasLock) IOLockLock(gFc.wasLock);
     BbI2cBus bus;
-    if (!bus.begin(kGpioSwSda, kGpioSwScl, 2500u)) { bus.end(); return false; }
-    uint8_t st0 = 0u;
-    if (bus.readReg8(kI2cAddrWas4783, kWasRegSwStatus0, &st0) != 0) { bus.end(); return false; }
-    if (decodeWas4783Route(st0) == kWasRouteAudio) { bus.end(); return false; }
-    const uint8_t sel = toFastChg ? kWasSelFastChg : kWasSelUsb;
-    const bool ok = (bus.writeReg8(kI2cAddrWas4783, kWasRegSwSelect, sel) == 0) &&
-                    (bus.writeReg8(kI2cAddrWas4783, kWasRegSwEnable, kWasEnDefault) == 0);
+    if (!bus.begin(kGpioSwSda, kGpioSwScl, 2500u)) {
+        bus.end();
+        if (gFc.wasLock) IOLockUnlock(gFc.wasLock);
+        return false;
+    }
+    uint8_t st0 = 0u, cur04 = kWasEnDefault, cur05 = kWasSelUsb;
+    if (bus.readReg8(kI2cAddrWas4783, kWasRegSwStatus0, &st0) != 0 ||
+        bus.readReg8(kI2cAddrWas4783, kWasRegSwEnable, &cur04) != 0 ||
+        bus.readReg8(kI2cAddrWas4783, kWasRegSwSelect, &cur05) != 0) {
+        bus.end();
+        if (gFc.wasLock) IOLockUnlock(gFc.wasLock);
+        return false;
+    }
+    if (decodeWas4783Route(st0) == kWasRouteAudio) {
+        bus.end();
+        if (gFc.wasLock) IOLockUnlock(gFc.wasLock);
+        return false;
+    }
+    uint8_t new04 = 0u, new05 = 0u;
+    opd2515_dp::planWas4783FastChg(cur04, cur05, toFastChg, &new04, &new05);
+    const bool ok = (bus.writeReg8(kI2cAddrWas4783, kWasRegSwSelect, new05) == 0) &&
+                    (bus.writeReg8(kI2cAddrWas4783, kWasRegSwEnable, new04) == 0);
     if (ok && toFastChg) IOSleep(10);
     uint8_t rb = 0u;
     if (ok) (void)bus.readReg8(kI2cAddrWas4783, kWasRegSwStatus0, &rb);
     bus.end();
+    if (gFc.wasLock) IOLockUnlock(gFc.wasLock);
     const uint8_t want = toFastChg ? 0x0fu : 0x05u;
     if (ok && (rb & 0x0fu) == want) {
         gFc.wasSwitched = toFastChg;
         return true;
     }
     return false;
+}
+
+static inline bool isFastChgBlockedByUsbOrDp() {
+    return (opd2515_usb_is_host_active() != 0) ||
+           (opd2515_usb_is_own_bus() != 0) ||
+           (opd2515_usb_is_ufp_or_dp_active() != 0) ||
+           (opd2515_dp_is_active() != 0);
 }
 
 __attribute__((noinline))
@@ -1120,7 +1149,7 @@ void ppsUpdateSlaveCp(uint32_t masterIbusMa) {
 
 __attribute__((noinline))
 void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
-    if (!sel.hasPps || opd2515_usb_is_host_active() || opd2515_usb_is_own_bus()) return;
+    if (!sel.hasPps || isFastChgBlockedByUsbOrDp()) return;
     __atomic_store_n(&gFc.activeMode, kFcModePps, __ATOMIC_RELEASE);
     __atomic_store_n(&gFc.sessionActive, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gFc.hwTouched, 1u, __ATOMIC_RELEASE);
@@ -1496,7 +1525,7 @@ void svoocWorkerEntry(void *, wait_result_t) {
 
         Opd2515BatteryTelemetry t = {};
         opd2515_battery_get_telemetry(&t);
-        if (t.up && t.usbOnline && !opd2515_usb_is_host_active() && !opd2515_usb_is_own_bus()) {
+        if (t.up && t.usbOnline && !isFastChgBlockedByUsbOrDp()) {
             int32_t effTemp = t.batCentiC;
             const bool tOk = readEffectiveBatTemp(t, false, &effTemp);
             const bool screenOn = (opd2515_buttons_is_screen_off() == 0);
@@ -1545,7 +1574,7 @@ void svoocWorkerEntry(void *, wait_result_t) {
                     runPpsSession(static_cast<uint8_t>(arm), gFc.pdSel);
                     // After PPS exits (handoff/temp/limit/fault), immediately apply Fixed PD buck
                     opd2515_battery_get_telemetry(&t);
-                    if (t.up && t.usbOnline && !opd2515_usb_is_host_active() && !opd2515_usb_is_own_bus()) {
+                    if (t.up && t.usbOnline && !isFastChgBlockedByUsbOrDp()) {
                         const bool tOk2 = readEffectiveBatTemp(t, false, &effTemp);
                         applyFixedPdBuck(t, tOk2, effTemp, opd2515_buttons_is_screen_off() == 0,
                                          opd2515_battery_get_chg_limit_paused() != 0u,
@@ -1985,8 +2014,8 @@ void setFixedPdSafe(uint32_t mv) {
     const bool ok8 = fetchSoccpPropRo(kPropChgSubType, &p8);
     const uint32_t ctype = mapChargerType(ok7 ? static_cast<uint32_t>(p7) : 0u,
                                           ok8 ? static_cast<uint32_t>(p8) : 0u);
-    if (opd2515_usb_is_host_active() || opd2515_usb_is_own_bus()) {
-        sm8845_usbcon_printf("[chg] pd: REFUSED while USB host/own-bus active\r\n");
+    if (isFastChgBlockedByUsbOrDp()) {
+        sm8845_usbcon_printf("[chg] pd: REFUSED while USB host/own-bus/UFP/DP active\r\n");
         return;
     }
     if (mv > 5000u && !isConfirmedWallCharger(ok7, ctype)) {
@@ -2049,6 +2078,7 @@ extern "C" void opd2515_fastchg_init(void) {
     gFc.inited = true;
     gFc.lock = IOLockAlloc();
     gFc.soccpLock = IOLockAlloc();
+    gFc.wasLock = IOLockAlloc();
     gFc.logLock = IOSimpleLockAlloc();
     if (!gFc.resetHooked) {
         sm8845_usbcon_register_reset_hook(fastChgResetHook);
@@ -2115,8 +2145,13 @@ extern "C" void opd2515_fastchg_emergency_restore(void) {
         }
         bus.end();
         if (bus.begin(kGpioSwSda, kGpioSwScl, 2500u)) {
-            (void)bus.writeReg8(kI2cAddrWas4783, kWasRegSwSelect, kWasSelUsb);
-            (void)bus.writeReg8(kI2cAddrWas4783, kWasRegSwEnable, kWasEnDefault);
+            uint8_t c04 = kWasEnDefault, c05 = kWasSelUsb, n04 = kWasEnDefault, n05 = kWasSelUsb;
+            if (bus.readReg8(kI2cAddrWas4783, kWasRegSwEnable, &c04) == 0 &&
+                bus.readReg8(kI2cAddrWas4783, kWasRegSwSelect, &c05) == 0) {
+                opd2515_dp::planWas4783FastChg(c04, c05, false, &n04, &n05);
+            }
+            (void)bus.writeReg8(kI2cAddrWas4783, kWasRegSwSelect, n05);
+            (void)bus.writeReg8(kI2cAddrWas4783, kWasRegSwEnable, n04);
         }
         bus.end();
     }
@@ -2127,6 +2162,67 @@ extern "C" void opd2515_fastchg_emergency_restore(void) {
         (void)opd2515_battery_soccp_set(kPropCpWorkStart, 0);
         (void)opd2515_battery_soccp_set(kPropIclOrSusp, -1);
     }
+}
+
+extern "C" __attribute__((noinline))
+int opd2515_was4783_read_regs(uint8_t *r00, uint8_t *r04, uint8_t *r05,
+                              uint8_t *r06, uint8_t *r07) {
+    opd2515_fastchg_init();
+    if (gFc.wasLock) IOLockLock(gFc.wasLock);
+    BbI2cBus bus;
+    int rc = -1;
+    if (bus.begin(kGpioSwSda, kGpioSwScl, 2500u)) {
+        uint8_t v00 = 0, v04 = 0, v05 = 0, v06 = 0, v07 = 0;
+        rc = bus.readReg8(kI2cAddrWas4783, 0x00u, &v00) |
+             bus.readReg8(kI2cAddrWas4783, kWasRegSwEnable, &v04) |
+             bus.readReg8(kI2cAddrWas4783, kWasRegSwSelect, &v05) |
+             bus.readReg8(kI2cAddrWas4783, kWasRegSwStatus0, &v06) |
+             bus.readReg8(kI2cAddrWas4783, 0x07u, &v07);
+        if (r00) *r00 = v00;
+        if (r04) *r04 = v04;
+        if (r05) *r05 = v05;
+        if (r06) *r06 = v06;
+        if (r07) *r07 = v07;
+    }
+    bus.end();
+    if (gFc.wasLock) IOLockUnlock(gFc.wasLock);
+    return rc;
+}
+
+extern "C" __attribute__((noinline))
+int opd2515_was4783_set_dp_aux(int enable, int reverseOrient, uint8_t *outSt1) {
+    opd2515_fastchg_init();
+    if (gFc.wasLock) IOLockLock(gFc.wasLock);
+    BbI2cBus bus;
+    int rc = -1;
+    uint8_t st1 = 0u;
+    if (bus.begin(kGpioSwSda, kGpioSwScl, 2500u)) {
+        uint8_t c04 = 0u, c05 = 0u;
+        if (bus.readReg8(kI2cAddrWas4783, kWasRegSwEnable, &c04) == 0 &&
+            bus.readReg8(kI2cAddrWas4783, kWasRegSwSelect, &c05) == 0) {
+            const opd2515_dp::Was4783Plan plan =
+                opd2515_dp::planWas4783DpAux(c04, c05, enable != 0, reverseOrient != 0);
+            rc = 0;
+            if (plan.changed) {
+                // Break-before-make ONLY on SBU bits [6:5] — NEVER drops USB 2.0 D+/D- bits [4:3]!
+                rc |= bus.writeReg8(kI2cAddrWas4783, kWasRegSwEnable, plan.breakEn);
+                rc |= bus.writeReg8(kI2cAddrWas4783, kWasRegSwSelect, plan.targetSel);
+                IODelay(55);
+                rc |= bus.writeReg8(kI2cAddrWas4783, kWasRegSwEnable, plan.targetEn);
+                IOSleep(2);
+            }
+            if (rc == 0) {
+                rc = bus.readReg8(kI2cAddrWas4783, 0x07u, &st1);
+                if (rc == 0 && enable != 0 && !opd2515_dp::isWas4783AuxStatusValid(st1)) {
+                    rc = -5; // -EIO: SBU switch did not close onto AUX1/2
+                }
+            }
+        }
+    }
+    bus.end();
+    if (gFc.wasLock) IOLockUnlock(gFc.wasLock);
+    if (outSt1) *outSt1 = st1;
+    return rc;
 }
 
 extern "C" int opd2515_fastchg_handle_s6_cmd(const char *arg) {

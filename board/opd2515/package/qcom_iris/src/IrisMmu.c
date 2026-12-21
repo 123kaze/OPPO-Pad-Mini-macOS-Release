@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 #include "QcomIrisMmu.h"
 #include <string.h>
 #ifdef KERNEL

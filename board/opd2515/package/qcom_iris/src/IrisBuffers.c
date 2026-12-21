@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* The session view the pinned calculator reads, and the iris_utils.c / iris_buffer.c helpers it calls: iris_get_buffer_size is the
  * mainline function with its format size helpers (NV12, QC08C, decoder and encoder bitstream). */
 #include "iris_instance.h"

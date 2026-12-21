@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* Qualcomm signed firmware images (.mbn, an ELF32 or ELF64 whose program headers carry the segment types in p_flags) as the peripheral
  * authentication service takes them: the metadata handed to the secure world (the ELF and program headers followed by the hash
  * segment), the extent of the loadable segments and where each one goes in the carveout. Pure parsing over a read callback: no

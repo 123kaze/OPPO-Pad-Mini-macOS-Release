@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copyright (c) 2026, UniXNU contributors. All rights reserved.
+# Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
 """Build OPD2515 Stage 3 core drivers against the macOS 27.3 (26C5035r) arm64e ABI:
   1. GopFramebuffer (NativeLegacyDisplay + NativeGOPPresenter + LegacyDisplayProbe)
   2. AppleKeyStoreState (NativeKeyStoreEvents + KeyStoreProbe)

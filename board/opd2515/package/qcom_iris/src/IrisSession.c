@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 #include "QcomIrisSession.h"
 #include "iris_hfi_gen1_defines.h"   /* HFI_RATE_CONTROL_OFF / _CQ, which iris_set_layer_type compares against */
 

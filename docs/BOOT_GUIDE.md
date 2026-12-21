@@ -61,39 +61,36 @@ sudo apt update && sudo apt install -y zstd android-tools-fastboot python3
 
 ---
 
-## 三、第 2 步：校验并解压启动镜像
+## 三、第 2 步：构建并引导本地启动镜像
 
-本仓库将 `184 MiB` 完整启动镜像以 `zstd -19` 无损压缩至 `44.8 MiB`（`releases/opd2515-macos-27.3-boot.img.zst`）。
+> **合规说明**：本仓库不再分发预编译 `boot.img.zst`。请先按 **[docs/BUILD_FROM_SOURCE.md](BUILD_FROM_SOURCE.md)** 在本地构建生成 `out/opd2515-stage6b.img`（也可通过 `--image` 指定已有本地镜像路径）。
 
-### 推荐：直接使用一键脚本（自动完成 SHA-256 校验 + 解压 + Fastboot 探活 + 内存启动）
+### 推荐：直接使用一键脚本（自动完成校验 + Fastboot 探活 + 内存启动）
 
 ```bash
-# 仅解压并核验校验和（不连接设备）
-bash scripts/boot_macos.sh --decompress-only
+# 仅校验镜像与设备就绪态（不执行引导）
+bash scripts/boot_macos.sh --dry-run
 
 # 【仅全新装机第一次启动】初始化 306 GiB 持久化 SHNGDATA Data 卷（切勿日常重复使用！）
 bash scripts/boot_macos.sh --init-data
 
 # 【日常每次启动】设备进入 GBL Fastboot 后，直接执行纯内存启动（保留全部 Data 数据）
 bash scripts/boot_macos.sh
-# （12+256 GB 机型加上同一份自定义种子：bash scripts/boot_macos.sh --seed ./data-128g.dbr.zst）
+# （也可显式指定镜像路径：bash scripts/boot_macos.sh --image /path/to/boot.img）
 ```
 
 ### 手动分步命令
 
 ```bash
-# 1. 校验压缩包 SHA-256
-shasum -a 256 -c releases/SHA256SUMS.txt --ignore-missing
+# 1. 校验仓库内开源 EFI 与随行套件 SHA-256
+(cd releases && shasum -a 256 -c SHA256SUMS.txt)
 
-# 2. 无损解压为 184 MiB 启动镜像
-zstd -d releases/opd2515-macos-27.3-boot.img.zst -o releases/opd2515-macos-27.3-boot.img
-
-# 3. 确认处于 GBL Fastboot 且设备在线（避免命令死等）
+# 2. 确认处于 GBL Fastboot 且设备在线（避免命令死等）
 fastboot devices
 fastboot getvar product   # 应返回 canoe
 
-# 4. 纯内存临时启动（严禁使用 fastboot flash！）
-fastboot boot releases/opd2515-macos-27.3-boot.img
+# 3. 纯内存临时启动本地构建的镜像（严禁使用 fastboot flash！）
+fastboot boot out/opd2515-stage6b.img
 ```
 
 发送完 184 MiB 镜像后（USB 3.x 约需 4–6 秒），平板会自动由 `UniXNU.efi → DarwinBoot → XNU` 引导进入原生 macOS 27.3！

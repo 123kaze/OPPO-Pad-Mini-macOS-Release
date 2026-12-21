@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* The iris decoder as a stateful V4L2 decoder device, for the VideoToolbox host: sessions, the handful of ioctls a decoder client
  * uses (64-bit Linux layouts and numbers) and the dequeued buffers and events through a sink, as iris_vidc.c, iris_vdec.c and
  * iris_vb2.c give them to user space. Buffers are the client's memory (USERPTR): a queued buffer is mapped for the VPU from its

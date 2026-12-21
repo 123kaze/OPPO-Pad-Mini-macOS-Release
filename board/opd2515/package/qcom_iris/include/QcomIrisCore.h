@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* The iris core: iris_core.c (init, deinit, the wait for the system's answer), iris_hfi_common.c (core init messages, the threaded
  * interrupt, runtime suspend and resume), iris_hfi_queue.c's command write, iris_hfi_gen2_response.c's dispatch (system, session,
  * debug queue, watchdog and system errors) and iris_probe.c's system error recovery. Platform work (power domains, clocks, firmware

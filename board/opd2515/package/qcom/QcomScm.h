@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* Secure channel manager calls of the peripheral authentication service (PAS) in the SMCCC convention: the function id (standard call,
  * SMC64, SiP owner, service 2) and the argument-type word in x1. The SMC itself lives in the kernel glue; these encoders are what the
  * host tests check. */

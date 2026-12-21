@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 #include "QcomIrisSystem.h"
 
 /* qcom_ubwc_cfg_data ubwc_4_0_hbb16 (SM8550) through the ubwc.h helpers */

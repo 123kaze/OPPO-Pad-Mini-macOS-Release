@@ -55,14 +55,12 @@ shasum -a 256 backup-dualboot/* > backup-dualboot/SHA256SUMS.txt
 
 ## 三、第 2 步：在电脑端一键解包双系统 ESP 文件树
 
-本仓库提供了零依赖脚本 `scripts/extract_esp_kit.py`，可直接从 `opd2515-macos-27.3-boot.img` 中拆出全部双系统所需文件：
+本仓库提供了零依赖脚本 `scripts/extract_esp_kit.py`，可直接从你本地构建的 `out/opd2515-stage6b.img` 中拆出全部双系统所需文件：
 
 ```bash
-# 1. 确保已解压启动镜像
-bash scripts/boot_macos.sh --decompress-only
-
+# 1. 先按 docs/BUILD_FROM_SOURCE.md 在本地构建 out/opd2515-stage6b.img
 # 2. 提取 UniXNU.efi 与 FAT32 payload-ramdisk.fat32.img（如已安装 mtools 会自动展开 ::/EFI）
-python3 scripts/extract_esp_kit.py releases/opd2515-macos-27.3-boot.img --out esp-stage
+python3 scripts/extract_esp_kit.py out/opd2515-stage6b.img --out esp-stage
 ```
 
 若未安装 `mtools`，在 macOS 宿主机可直接挂载 `esp-stage/payload-ramdisk.fat32.img`：

@@ -4,7 +4,7 @@
 > 本次 `v0.4.0` 的 `kernel.macho.vroot`（`51a95d311f3d`）与 `scratch-data.img`（`adc71c25f5f3`）与所有旧版（`v0.1.0`–`v0.3.2`）**逐字节一致**；`DarwinBoot.efi`（`5f0c2ef9…`）也与 `v0.3.0`–`v0.3.2` 完全一致。你**不需要**重建 `16.395 GiB` macOS 根盘，**不需要**清空 `SHNGDATA` 个人数据卷（无论 512 GB 的 `306 GiB` 还是 **256 GB 的 `96/128 GiB` 自定义种子**），也**不需要**重提外置固件或改写 `BOOTENTRIES` / GPT / `sde88`。  
 > **本次 `v0.4.0` 重点变化（必须同步更新全部 5 个内核组件！）**：`v0.4.0` 同时更新了 `kernel.macho`、`kernel.macho.adt`（117 px 原生圆角与菜单栏 fixups）、**`kernel.macho.gpuaddon`**（`AdrenoMetal` `IOSurfaceGetSeed` 防闪烁 + 照片 `BGR10_XR` 回退）与 **`kernel.macho.trustcache`**（含 `OPDCamera` 双摄静态信任模块与新版 `NativeAdrenoMetal` 签名）。升级 `p17 unixnu_esp` 时**务必同步替换全部 5 个 `kernel-*.macho*` 文件**（切勿只替换 `kernel.macho`！）。  
 > **双槽位 Boot Guard & FDT-less 兜底（推荐同步更新 `UniXNU.efi`）**：`v0.4.0` 更新了 `releases/efi/UniXNU.efi`（`115,712 B`，SHA-256 `45c277c7…`），在无 FDT 的 BDS 引导路径下也可正常驱动 PMK8550 `sdam@7100@0xb8` 双槽位自动回退。不更新旧版 `UniXNU.efi` 仍可正常启动，但推荐按步骤 B.3–B.4 一并更新。  
-> **原生双槽 OTA 升级入口（`v0.4.0` 起开启）**：升至 `v0.4.0` 并更新新版 `OPDTouchControl.app` 后，后续新版本可直接在 macOS 桌面 **「OPPO Pad 控制中心 → 系统更新」** 或终端 `opd-updater` 一键在线/离线双槽安全升级，无需再切回 Android 挂载分区！
+> **原生双槽离线升级入口（`v0.4.0` 起开启）**：升至 `v0.4.0` 并更新新版 `OPDTouchControl.app` 后，后续在本地编译出新的 `boot.img`（或 `.img.zst`）时，可直接拷贝/AirDrop 到平板并拖入 **「OPPO Pad 控制中心 → 系统更新」**（或使用终端 `opd-updater`）完成 `p17` 双槽试飞与 `BootGuard` 自动回退保护，无需再切回 Android 挂载分区！（为遵守开源与版权合规要求，GitHub Releases 不再分发预编译内核镜像与在线内核 `.opdpkg`，内核镜像由用户按 [docs/BUILD_FROM_SOURCE.md](BUILD_FROM_SOURCE.md) 在本地构建。）
 
 ---
 
@@ -35,17 +35,20 @@
 
 ---
 
-## 二、第 0 步：更新仓库并校验新镜像（所有用户必做）
+## 二、第 0 步：更新仓库并在本地构建新镜像（所有用户必做）
 
 ```bash
 cd OPPO-Pad-Mini-macOS-Release
 git pull --ff-only origin main
 
-# 仅解压并核验 SHA-256（0 写盘）
-bash scripts/boot_macos.sh --decompress-only
+# 校验仓库内开源 EFI 与随行套件 SHA-256
+(cd releases && shasum -a 256 -c SHA256SUMS.txt)
+
+# 按 docs/BUILD_FROM_SOURCE.md 在本地增量编译新版启动镜像（输出 out/opd2515-stage6b.img）
+bash scripts/build_and_audit.sh
 ```
 
-核对解压后 `releases/opd2515-macos-27.3-boot.img` 的 SHA-256 与 `releases/SHA256SUMS.txt` 一致（`ccc108e981d5eee840f2a73f1a8be195220492f0f65eca1a8fb88c82d25a0934`）。
+> 本地构建完成后，可将 `out/opd2515-stage6b.img` 直接用于下方 RAM 试跑、`prepare_esp_upgrade.py` 或拖入 `OPDTouchControl → 系统更新` 离线双槽升级。
 
 ---
 
@@ -112,7 +115,7 @@ shasum -a 256 esp-backup/unixnu_esp-backup.img esp-backup/unixnu.toml.orig > esp
 ```bash
 # 推荐顺带加上 --set-ui-scale 4 与 --enable-boot-guard：
 # 为竖屏 1680x2520 补齐 `[ui] scale = 4` 并开启双槽位 Boot Guard 自动回退配置
-python3 scripts/prepare_esp_upgrade.py releases/opd2515-macos-27.3-boot.img \
+python3 scripts/prepare_esp_upgrade.py out/opd2515-stage6b.img \
   --slot next \
   --existing-toml esp-backup/unixnu.toml.orig \
   --set-ui-scale 4 \
@@ -205,7 +208,7 @@ adb shell su -c '
 '
 adb pull /data/local/tmp/unixnu.toml.next esp-backup/
 
-python3 scripts/prepare_esp_upgrade.py releases/opd2515-macos-27.3-boot.img \
+python3 scripts/prepare_esp_upgrade.py out/opd2515-stage6b.img \
   --slot stable --promote-stable \
   --existing-toml esp-backup/unixnu.toml.next \
   --out esp-stage/stable

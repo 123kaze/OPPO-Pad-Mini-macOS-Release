@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* The VPU's translating domain on the apps SMMU: one live ArmSmmu4K table (TTBR0, 32-bit input) whose device addresses come from
  * QcomIrisIova, and the sorted list of every mapped range that each live update is given. As the iris driver's dma_map and
  * dma_alloc do through the IOMMU DMA layer, a buffer of scattered pages becomes one contiguous device range, mapped and unmapped in

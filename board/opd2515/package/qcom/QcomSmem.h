@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* Qualcomm shared memory (SMEM): the partition table at the end of the region, the private partitions two processors share, and the
  * items in them (uncached ones growing up from the partition header, cached ones down from its end). Every access is an aligned 32-bit
  * one, so the code works on a device mapping. Allocation must run with the hardware mutex held (the caller takes it); nothing here

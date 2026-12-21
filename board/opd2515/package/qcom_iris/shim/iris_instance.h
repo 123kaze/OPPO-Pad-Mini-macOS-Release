@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* The part of the mainline iris instance the pinned buffer calculator (iris_vpu_buffer.c) reads: the session's formats, codec,
  * domain, crop, firmware capabilities and buffer counts, and the platform's pipes and limits. Field names and enum values follow
  * iris_instance.h, iris_core.h, iris_buffer.h, iris_platform_common.h and the V4L2 uapi headers of the pinned Linux release. */

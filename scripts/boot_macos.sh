@@ -2,27 +2,25 @@
 # OPPO Pad Mini (OPD2515) — Zero-Write Memory-Only macOS 27.3 Fastboot Launcher
 #
 # Safety guarantees:
-#   - Verifies SHA-256 of both compressed (.zst) and decompressed (.img) images.
+#   - Boots a locally built boot.img (default: out/opd2515-stage6b.img or --image FILE).
 #   - Probes `fastboot devices` & `fastboot getvar product == canoe` before sending anything.
 #   - Strictly runs `fastboot boot` (RAM-only). NEVER flashes/erases any partition!
-#   - Optional `--seed <file.dbr[.zst]>` swaps the built-in 306 GiB scratch-data.img
-#     in a temporary copy (e.g. 96 GiB / 128 GiB seed for 256 GB models).
-#   - Optional `--image <file.img>` boots a custom uncompressed boot.img directly.
+#   - Optional `--seed <file.dbr[.zst]>` swaps the scratch-data.img seed in a temporary
+#     copy (e.g. 96 GiB / 128 GiB seed for 256 GB models).
+#   - Optional `--image <file.img[.zst]>` boots a specific local boot image directly.
 #   - Optional `--init-data` creates a temporary patched copy with `data-reset=1` for
 #     FIRST-TIME initialization of a blank SHNGDATA persistent volume on p16 unixnu.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ZST_IMG="${REPO_DIR}/releases/opd2515-macos-27.3-boot.img.zst"
-RAW_IMG="${REPO_DIR}/releases/opd2515-macos-27.3-boot.img"
-SUMS_FILE="${REPO_DIR}/releases/SHA256SUMS.txt"
+DEFAULT_LOCAL_IMG="${REPO_DIR}/out/opd2515-stage6b.img"
+CUSTOM_IMAGE=""
 
 DECOMPRESS_ONLY=0
 DRY_RUN=0
 INIT_DATA=0
 ASSUME_YES=0
 CUSTOM_SEED=""
-CUSTOM_IMAGE=""
 LOG_CAPTURE=0
 LOG_FILE=""
 
@@ -31,13 +29,13 @@ usage() {
 Usage: bash scripts/boot_macos.sh [options]
 
 Options:
-  --decompress-only   Only decompress & verify SHA-256 (do not invoke fastboot)
+  --image FILE        Path to a locally built boot.img (or .img.zst).
+                      Default: out/opd2515-stage6b.img (built via docs/BUILD_FROM_SOURCE.md).
+  --decompress-only   Only verify/decompress the target image (do not invoke fastboot)
   --dry-run           Verify image & fastboot readiness without booting
   --seed FILE         Use a custom DBRDISK1 Data seed (.dbr or .dbr.zst, e.g. 96 GiB
                       or 128 GiB for 256 GB models) by patching a temporary copy of
-                      the verified release boot image. Never modifies the release image.
-  --image FILE        Boot a custom uncompressed boot.img directly (skips SHA256SUMS.txt
-                      check of the default release image; cannot combine with --seed).
+                      the local boot image. Never modifies the source image.
   --init-data         FIRST-TIME ONLY: append `data-reset=1` in a temporary boot image copy
                       to initialize (or wipe & recreate) the SHNGDATA persistent Data
                       volume on p16 unixnu. Never use on normal daily boots!
@@ -72,11 +70,6 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ -n "$CUSTOM_SEED" && -n "$CUSTOM_IMAGE" ]]; then
-    echo "ERROR: --seed and --image cannot be used together" >&2
-    exit 2
-fi
-
 sha256_file() {
     if command -v shasum >/dev/null 2>&1; then
         shasum -a 256 "$1" | awk '{print $1}'
@@ -85,55 +78,6 @@ sha256_file() {
     fi
 }
 
-if [[ -n "$CUSTOM_IMAGE" ]]; then
-    if [[ ! -f "$CUSTOM_IMAGE" ]]; then
-        echo "ERROR: Custom boot image not found: $CUSTOM_IMAGE" >&2
-        exit 1
-    fi
-    echo "[1/4] Using custom boot image (skipping default SHA256SUMS.txt check)..."
-    echo "  file:   $CUSTOM_IMAGE ($(wc -c < "$CUSTOM_IMAGE" | tr -d ' ') bytes)"
-    echo "  sha256: $(sha256_file "$CUSTOM_IMAGE")"
-    BASE_IMG="$CUSTOM_IMAGE"
-else
-    if [[ ! -f "$ZST_IMG" ]]; then
-        echo "ERROR: Missing release archive: $ZST_IMG" >&2
-        exit 1
-    fi
-
-    echo "[1/4] Verifying compressed archive SHA-256..."
-    EXPECTED_ZST=$(awk '$2 == "opd2515-macos-27.3-boot.img.zst" {print $1}' "$SUMS_FILE")
-    ACTUAL_ZST=$(sha256_file "$ZST_IMG")
-    if [[ -n "$EXPECTED_ZST" && "$ACTUAL_ZST" != "$EXPECTED_ZST" ]]; then
-        echo "ERROR: SHA-256 mismatch for $ZST_IMG" >&2
-        echo "  expected: $EXPECTED_ZST" >&2
-        echo "  actual:   $ACTUAL_ZST" >&2
-        exit 1
-    fi
-    echo "  OK: $ACTUAL_ZST"
-
-    EXPECTED_RAW=$(awk '/opd2515-macos-27\.3-boot\.img$/ && /^#/ {print $2}' "$SUMS_FILE")
-    if [[ ! -f "$RAW_IMG" ]] || [[ -n "$EXPECTED_RAW" && "$(sha256_file "$RAW_IMG")" != "$EXPECTED_RAW" ]]; then
-        if ! command -v zstd >/dev/null 2>&1; then
-            echo "ERROR: zstd is required. Install via: brew install zstd (macOS) or apt install zstd (Linux)" >&2
-            exit 1
-        fi
-        echo "[2/4] Decompressing $ZST_IMG -> $RAW_IMG..."
-        zstd -d -f "$ZST_IMG" -o "$RAW_IMG"
-    fi
-
-    echo "[2/4] Verifying uncompressed boot image SHA-256..."
-    ACTUAL_RAW=$(sha256_file "$RAW_IMG")
-    if [[ -n "$EXPECTED_RAW" && "$ACTUAL_RAW" != "$EXPECTED_RAW" ]]; then
-        echo "ERROR: Uncompressed image SHA-256 mismatch!" >&2
-        echo "  expected: $EXPECTED_RAW" >&2
-        echo "  actual:   $ACTUAL_RAW" >&2
-        exit 1
-    fi
-    echo "  OK: $ACTUAL_RAW ($(wc -c < "$RAW_IMG" | tr -d ' ') bytes)"
-    BASE_IMG="$RAW_IMG"
-fi
-
-BOOT_IMG="$BASE_IMG"
 TMP_DIR=""
 cleanup() {
     if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
@@ -141,6 +85,37 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
+
+TARGET_IMG="${CUSTOM_IMAGE:-$DEFAULT_LOCAL_IMG}"
+if [[ ! -f "$TARGET_IMG" ]]; then
+    echo "ERROR: Local boot image not found: $TARGET_IMG" >&2
+    echo "  Prebuilt kernel/boot images are no longer distributed in Git/Releases." >&2
+    echo "  Build your own local boot image first (docs/BUILD_FROM_SOURCE.md):" >&2
+    echo "    bash scripts/setup_build.sh" >&2
+    echo "    bash scripts/extract_vendor_fw.sh --for-build" >&2
+    echo "    bash scripts/build_and_audit.sh" >&2
+    echo "  Or pass an existing local image via: bash scripts/boot_macos.sh --image /path/to/boot.img" >&2
+    exit 1
+fi
+
+if [[ "$TARGET_IMG" == *.zst ]]; then
+    if ! command -v zstd >/dev/null 2>&1; then
+        echo "ERROR: zstd is required to decompress $TARGET_IMG" >&2
+        exit 1
+    fi
+    TMP_DIR="$(mktemp -d)"
+    BASE_IMG="${TMP_DIR}/boot.img"
+    echo "[1/4] Decompressing local boot image $TARGET_IMG..."
+    zstd -d -f "$TARGET_IMG" -o "$BASE_IMG"
+else
+    BASE_IMG="$TARGET_IMG"
+fi
+
+echo "[1/4] Verifying local boot image..."
+echo "  file:   $BASE_IMG ($(wc -c < "$BASE_IMG" | tr -d ' ') bytes)"
+echo "  sha256: $(sha256_file "$BASE_IMG")"
+
+BOOT_IMG="$BASE_IMG"
 
 SEED_LABEL="306 GiB"
 if [[ -n "$CUSTOM_SEED" ]]; then
@@ -189,7 +164,9 @@ if [[ "$INIT_DATA" -eq 1 ]]; then
 fi
 
 if [[ "$INIT_DATA" -eq 1 || -n "$CUSTOM_SEED" ]]; then
-    TMP_DIR="$(mktemp -d)"
+    if [[ -z "$TMP_DIR" ]]; then
+        TMP_DIR="$(mktemp -d)"
+    fi
     BOOT_IMG="${TMP_DIR}/opd2515-macos-27.3-boot-patched.img"
     PATCH_ARGS=()
     if [[ -n "$CUSTOM_SEED" ]]; then

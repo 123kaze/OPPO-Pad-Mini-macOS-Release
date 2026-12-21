@@ -1,24 +1,49 @@
-# Third-Party Licenses & Attribution Notice
+# Attribution, License Boundaries & Third-Party Notice
 
-This repository contains original board support, drivers, patches, scripts,
-tests, and companion tools for bringing up macOS 27.3 (`26C5035r`) on OPPO Pad
-Mini (`OPD2515` / `SM8845P`).
+This project brings up native macOS 27.3 (`26C5035r`) on the OPPO Pad Mini
+(`OPD2515` / `SM8845P`). It builds directly upon the foundational architecture,
+bootloader chain, drivers, and kits created by the **[UniXNU](https://github.com/UniXNU/UniXNU)**
+project and its contributors — without UniXNU, this port would not exist.
 
-## Repository Components
+Complete verbatim copyright notices and full license texts for every upstream
+and third-party component are provided in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
+and [`LICENSES/`](LICENSES/).
 
-| Path | License | Notes |
+## Repository License Breakdown
+
+| Path | License | Attribution & Notes |
 |---|---|---|
-| `board/`, `tools/`, `tests/`, `scripts/`, `docs/` (default) | `BSD-2-Clause-Patent` | See `LICENSE` and per-file `SPDX-License-Identifier` headers. |
-| `board/opd2515/package/qcom/` | `BSD-2-Clause-Patent` | Qualcomm IPC/RPMh/GLINK/SMEM/MDT/AudioReach/GPR helpers; portions adapted from `UniXNU`, `UniXNU-sheng`, and `UniXNU-iceland`. |
-| `board/opd2515/package/qcom_iris/` | `GPL-2.0-only` (25 files) / `BSD-2-Clause-Patent` (`QcomIrisColor.h`) | Derived from the Linux kernel Qualcomm Iris (`drivers/media/platform/qcom/iris`) driver. Full `GPL-2.0-only` text is in `LICENSES/GPL-2.0-only.txt`. |
-| `board/opd2515/scripts/*-26C5035r.json` | Metadata only | Public vtable/PAC slot offset tables referencing `26C5035r` `kernelcache` addresses (contains no Apple executable code or assets). |
-| `board/opd2515/configs/*.pins` | Metadata only | SHA-256 checksums and byte sizes for vendor firmware extracted by the user from their own `OPD2515` device. |
+| Repository default (`board/`, `tools/`, `tests/`, `scripts/`, `docs/`) | `BSD-2-Clause-Patent` | See [`LICENSE`](LICENSE) and per-file `SPDX-License-Identifier` headers. |
+| `board/opd2515/package/qcom/` | `BSD-2-Clause-Patent` | Qualcomm IPC/RPMh/GLINK/SMEM/MDT/AudioReach/GPR/GENI/FAT helpers; adapted from `UniXNU` / `UniXNU-sheng` (`Copyright (c) 2026, UniXNU contributors. All rights reserved.`). |
+| `board/opd2515/package/qcom_iris/kernel/VtHost.cpp`, `VtParavirt.cpp`, `VtWire.h` | `BSD-2-Clause-Patent` | VideoToolbox paravirtualization host/guest transport adapted from `UniXNU` / `UniXNU-sheng` (`Copyright (c) 2026, UniXNU contributors. All rights reserved.`). |
+| `board/opd2515/package/qcom_iris/include/QcomIrisColor.h` | `BSD-2-Clause-Patent` | Color-space metadata helper written for OPD2515. |
+| `board/opd2515/package/qcom_iris/` (25 remaining files under `include/`, `src/`, `shim/`, `deps/linux/`, `kernel/IrisMedia.{cpp,h}`) | `GPL-2.0-only` | Derived from `UniXNU/QcomIris` and Linux `drivers/media/platform/qcom/iris`. Full text in [`LICENSES/GPL-2.0-only.txt`](LICENSES/GPL-2.0-only.txt) and `board/opd2515/package/qcom_iris/LICENSE`. **Source-only — see GPL-2.0-only policy below.** |
+| `board/opd2515/package/Opd2515AgxAccelerator.cpp`, `Opd2515AudioDevice.cpp`, `Opd2515AudioVolume.h`, `OriginalUsbXhciABI.h` | `BSD-2-Clause-Patent` | Portions adapted from `UniXNU`, `UniXNU-sheng`, and `UniXNU-iceland`. |
+| `board/opd2515/package/Opd2515KeyStoreState.h` | `BSD-2-Clause-Patent` | Adapted from `UniXNU/AppleKeyStoreState` (`Copyright (c) 2026, NativeKeyStoreEvents contributors. All rights reserved.`). |
+| `board/opd2515/patches/xnu/` | `APSL-2.0` | Patches to Apple Open Source `xnu` (full text in [`LICENSES/APSL-2.0.txt`](LICENSES/APSL-2.0.txt)). |
+| `board/opd2515/scripts/*-26C5035r.json`, `board/opd2515/configs/*.pins` | Metadata only | Public ABI offset tables and SHA-256 firmware verification pins (contain no executable code or firmware blobs). |
+| `releases/efi/{UniXNU.efi,DarwinBoot.efi}` | `BSD-2-Clause-Patent` / `BSD-2-Clause` | Open-source UEFI binaries compiled from `UniXNU`, `DarwinBoot`, `UniXNURamDiskDxe`, and `TianoCore EDK2`. Accompanied by `releases/efi/LICENSE`, `releases/LICENSE`, and `releases/THIRD_PARTY_NOTICES.md`. |
+| `releases/companion/*.tar.zst` | `BSD-2-Clause-Patent` | Original open-source companion tools (`OPDTouchControl`, `OPDCamera`, `OPDUnlock`, `OPDPenBridge`, `opd-hw-check`) built from `tools/tablet/`. |
 
-## Upstream Projects Fetched at Build Time
+## Key Upstream Copyright Notices (Summary)
 
-`scripts/setup_build.sh` and `UniXNU` fetch upstream repositories into the
-gitignored `work/` directory, each governed by its own license:
+Full verbatim notices and license texts are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md):
 
-- **UniXNU** (`https://github.com/UniXNU/UniXNU`) and its submodules (`DarwinBoot`, `AdrenoMetal`, `ArmCpu`, `ArmDTPlatform`, `GopFramebuffer`, `VerifiedRoot`, `XnuPrelink`, etc.)
-- **Apple Open Source** (`xnu`, `IOStorageFamily`, `IOHIDFamily`, `corecrypto-2023`, `libdispatch`, `libplatform`, `libpthread`, `AvailabilityVersions`) — Apple Public Source License (APSL) / respective licenses
-- **TianoCore EDK2** — BSD-2-Clause-Patent
+- **BSD-2-Clause-Patent**: `UniXNU` / `UniXNU-sheng` / `RamBlock` / `XnuPrelink` (`Copyright (c) 2026, UniXNU contributors. All rights reserved.`), `DarwinBoot` (`Copyright (c) 2026, DarwinBoot contributors. All rights reserved.`), `ArmCpu` (`Copyright (c) 2026, ArmCpu contributors. All rights reserved.`), `ArmVirtPlatform` / `ArmDTPlatform` / `GopFramebuffer` / `SoftwareAES` / `AdrenoFirmware` (`Copyright (c) 2026, ArmVirtPlatform contributors. All rights reserved.`), `QcomGeniSpi` (`Copyright (c) 2026, NativeGeniSpi contributors. All rights reserved.`), `AppleKeyStoreState` (`Copyright (c) 2026, NativeKeyStoreEvents contributors. All rights reserved.`), `VerifiedRoot` (`Copyright (c) 2026, VerifiedRoot contributors. All rights reserved.`), `UniXNU-iceland` (`Copyright (c) 2026, UniXNU-iceland contributors. All rights reserved.`), and `TianoCore EDK2`.
+- **MIT**: `AdrenoMetal` (`Copyright (c) 2026 NativeMetal contributors`), `Adreno740` (`Copyright (c) 2026 NativeAdreno contributors`), `ArmSmmu4K` (`Copyright (c) 2026 ArmSmmu4K contributors`), `AdrenoPM4` (`Copyright (c) 2026 AdrenoPM4 contributors`), `AirNir` (`Copyright (c) 2026 AirNir contributors`).
+- **BSD-2-Clause**: `UniXNURamDiskDxe` (multi-author notice, see `THIRD_PARTY_NOTICES.md`), `ShengUfs` (`Copyright (c) 2026, blu-sharky`), `QcomBaseband` (`Copyright (c) 2026, Trogdor-ipadOS contributors`).
+- **GPL-2.0-only**: `UniXNU/QcomIris` & Linux `drivers/media/platform/qcom/iris` (Qualcomm Innovation Center, Inc. / Linux kernel contributors / UniXNU contributors).
+- **Other Build-Time Upstreams**: `metal2vulkan` (`GPL-2.0-or-later OR LGPL-3.0-or-later`), `gbl_root_canoe` (`GPL-3.0-only`), Apple Open Source `xnu`/`IOStorageFamily`/`IOHIDFamily` (`APSL-2.0`), `libdispatch`/`libplatform` (`Apache-2.0`), Apple `corecrypto` (Apple Internal Use License — non-redistributable, fetched locally at build time only).
+
+## Strict No-Proprietary-Binary & GPL-2.0-only Distribution Policy
+
+1. **No Proprietary Firmware or Apple OS Binaries**: This repository and its GitHub Releases do **not** distribute prebuilt `boot.img`, `kernel.macho`, `.opdpkg`, `.trustcache`, `.gpuaddon`, APFS `Data` seeds (`*.dbr`), Qualcomm/OPPO proprietary firmware blobs (`gen80900_*`, `bdwlan.elf`, `regdb.bin`, `vpu40_1v.mbn`, `sensors_registry.bin`), or Apple `26C5035r` IPSW binaries. Users extract firmware from their own device (`scripts/extract_vendor_fw.sh --for-build`), obtain Apple software directly from Apple, and build boot images locally (`docs/BUILD_FROM_SOURCE.md`).
+2. **`GPL-2.0-only` (`qcom_iris`) Source-Only Policy**: Because `board/opd2515/package/qcom_iris/` contains 25 `GPL-2.0-only` files and `APSL-2.0` / closed-source Apple kernelcache kexts are incompatible with `GPL-2.0-only` upon binary redistribution, this project distributes `qcom_iris` **in source form only** (matching upstream `UniXNU/QcomIris`) and distributes **no** prelinked kernel images. Locally built kernel images combining `qcom_iris` with XNU / Apple kernelcache are strictly for personal use on the builder's own hardware and **must not** be redistributed.
+
+## Independent Project & Trademark Notice
+
+- This is an independent community hardware bring-up and research project. It is **not** affiliated with, endorsed by, or sponsored by Apple Inc., OPPO Mobile Telecommunications Corp., Qualcomm Technologies, Inc., or the upstream UniXNU project (any binaries or releases published here are solely the responsibility of this repository's maintainers).
+- macOS, iPadOS, AirDrop, Retina, and Liquid Glass are trademarks of Apple Inc.
+- OPPO and OPPO Pad are trademarks of Guangdong OPPO Mobile Telecommunications Corp.
+- Snapdragon and Adreno are trademarks of Qualcomm Technologies, Inc.
+- All software, tools, and instructions are provided "AS IS" without warranty of any kind.

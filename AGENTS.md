@@ -8,7 +8,7 @@
 
 1. **绝不盲刷底层分区**：
    - **严禁**对 `boot_a`、`boot_b`、`abl_*`、`xbl_*`、`efisp`（`sde88`）、`persist`、`userdata` 执行 `fastboot flash`、`fastboot erase` 或 `fastboot format`。
-   - 联机体验启动**只允许**使用纯内存临时启动：`fastboot boot releases/opd2515-macos-27.3-boot.img`（推荐通过 `bash scripts/boot_macos.sh` 执行）。
+   - 联机体验启动**只允许**使用纯内存临时启动：`fastboot boot out/opd2515-stage6b.img`（由用户按 `docs/BUILD_FROM_SOURCE.md` 本地源码构建，推荐通过 `bash scripts/boot_macos.sh` 或 `--image` 执行）。
 2. **绝不向非适配机型强行引导**：
    - 本镜像**仅实机验证适配 OPPO Pad Mini（`OPD2515` / `OP6548L1`，高通 SM8845P `canoe`，12 GB / 512 GB，BOE XN254 8.8" OLED）**。
    - 体检若发现 `ro.product.model`/`ro.product.device` 非 `OPD2515`/`OP6548L1`，或 `fastboot getvar product` 非 `canoe`，**必须立即中止操作**并向用户预警，禁止强行继续。
@@ -46,7 +46,7 @@
    bash scripts/check_prereqs.sh
    ```
    - 若缺少 `zstd` 或 `fastboot`，引导用户安装（macOS: `brew install zstd android-platform-tools`；Ubuntu/Debian: `sudo apt install zstd android-tools-fastboot`）。
-   - 若尚未检测到 GBL Fastboot 设备，先执行 `bash scripts/boot_macos.sh --decompress-only` 预解压并校验 SHA-256，同时清晰指导用户分步进入 GBL Fastboot：**① 关机；② 先按住「音量上键（Vol+）」再按「电源键」开机，看到 `Entering Boot Menu` 立刻松手等 3 秒；③ 音量键选中 `Enter Fastboot` 按电源键确认；④ 屏幕显示 `FASTBOOT MODE` 后插上 USB-C 线**（严禁使用 `adb reboot bootloader` 进入原厂 Android Fastboot）。
+   - 若尚未本地构建启动镜像，请引导用户先按 `docs/BUILD_FROM_SOURCE.md` 运行 `setup_build.sh` + `extract_vendor_fw.sh --for-build` + `build_and_audit.sh` 生成 `out/opd2515-stage6b.img`（本仓库不分发预编译 `boot.img`）；若已有本地构建镜像，可执行 `bash scripts/boot_macos.sh --dry-run` 校验，同时清晰指导用户分步进入 GBL Fastboot：**① 关机；② 先按住「音量上键（Vol+）」再按「电源键」开机，看到 `Entering Boot Menu` 立刻松手等 3 秒；③ 音量键选中 `Enter Fastboot` 按电源键确认；④ 屏幕显示 `FASTBOOT MODE` 后插上 USB-C 线**（严禁使用 `adb reboot bootloader` 进入原厂 Android Fastboot）。
 2. **确认就绪并纯内存启动**：
    - 用户确认进入 GBL Fastboot 后，再次运行 `bash scripts/check_prereqs.sh` 确认 `Fastboot product = canoe` 且 `FAIL: 0`。
    - 执行：
@@ -63,7 +63,7 @@
 
 1. 完整通读 [docs/DUALBOOT_GUIDE.md](docs/DUALBOOT_GUIDE.md) 与 [docs/FAQ_AND_RECOVERY.md](docs/FAQ_AND_RECOVERY.md)。
 2. 运行 `bash scripts/check_prereqs.sh` 核验当前设备为 `OPD2515`、已解锁、具备 Root 且 `p16 unixnu` 已就绪。
-3. 执行只读备份（导出 `sda-gpt-primary.bin`、`sda-gpt-backup.bin`、`efisp-sde88.bin`、`BOOTENTRIES.orig` 并校验 SHA-256），同时运行 `python3 scripts/extract_esp_kit.py releases/opd2515-macos-27.3-boot.img --out esp-stage` 在本地准备好双内核 ESP 文件树。
+3. 执行只读备份（导出 `sda-gpt-primary.bin`、`sda-gpt-backup.bin`、`efisp-sde88.bin`、`BOOTENTRIES.orig` 并校验 SHA-256），同时运行 `python3 scripts/extract_esp_kit.py out/opd2515-stage6b.img --out esp-stage` 在本地准备好双内核 ESP 文件树。
 4. **向用户展示精确分区规划与 1 分钟回滚方案，获得用户明确同意后**，再按 `docs/DUALBOOT_GUIDE.md` 创建 `0700` FAT32 `p17 unixnu_esp`、拷贝 `/EFI/`、追加 `/mnt/vendor/persist/efisp/BOOTENTRIES` 并验证重启。
 
 ### 模式 C：从旧版（`v0.1.0`–`v0.3.1`）安全升级至新版（`v0.3.2`）

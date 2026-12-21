@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* The audio DSP's graph manager (APM) commands for the sheng speaker and microphone paths, as GPR packets. Two graphs per direction:
  * a device graph that owns the hardware endpoint and a stream graph that owns the shared memory endpoint; the stream graph's open
  * carries the connection into the device graph. Instance numbers follow the board topology (device subgraph 0x4005 for the secondary

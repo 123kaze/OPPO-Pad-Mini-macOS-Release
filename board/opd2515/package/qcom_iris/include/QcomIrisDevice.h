@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* What the board gives the iris driver's kernel side: the core with its lock, memory the VPU can address, and the session plumbing.
  * On sheng it is package/VideoProbe.cpp. Every call except QcomIrisDeviceReady and the lock itself is made with the lock held. */
 #ifndef QCOM_IRIS_DEVICE_H

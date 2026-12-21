@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* OPD2515 (SM8845P alor / Iris 4 1-pipe / vpu40_1v) VPU register sequences verified against
  * stock msm_video.ko (iris4_ops + alor_reg_preset_table) and Boot #106 hardware bring-up. */
 #include "QcomIrisVpu.h"

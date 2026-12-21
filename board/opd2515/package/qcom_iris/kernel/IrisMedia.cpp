@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* The iris decoder as a stateful V4L2 decoder device (IrisMedia.h). One table of sessions under the device's lock
  * (QcomIrisDeviceLock, the core's), which every session call needs. The firmware's callbacks arrive with that lock held, so they
  * only note what happened in a ring; the event thread hands the ring's entries to the sink with no lock held, which lets the sink

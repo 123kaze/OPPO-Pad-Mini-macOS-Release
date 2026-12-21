@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* The kernel types and helpers the pinned iris buffer calculator uses, for both the XNU build and the host tests. */
 #ifndef QCOM_IRIS_SHIM_LINUX_TYPES_H
 #define QCOM_IRIS_SHIM_LINUX_TYPES_H

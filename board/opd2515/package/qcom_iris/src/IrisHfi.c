@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 #include "QcomIrisHfi.h"
 
 _Static_assert(sizeof(struct qcom_iris_queue_header) == 56, "iris_hfi_queue_header");

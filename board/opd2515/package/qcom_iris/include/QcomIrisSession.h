@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* One iris HFI gen 2 session (decoder or encoder) on SM8550: the mainline session sequences of iris_hfi_gen2_command.c and
  * iris_hfi_gen2_response.c, the instance states of iris_state.c, the decoder and encoder flows of iris_vdec.c, iris_venc.c and
  * iris_common.c, and the SM8550 capability tables with their setters (iris_hfi_gen2.c, iris_ctrls.c). The session owns its internal

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, UniXNU contributors. All rights reserved.
+// Copyright (c) 2026, UniXNU-iceland contributors. All rights reserved.
 //
 // iceland audio (AUD2, 30 Nov 2026): the pure parts of IcelandAudio's stream ownership (A-1a) and of its volume control
 // (A-1b, icesnd_volctl=1), kept apart from the IOKit code so the host test (build/runs/aud2/hosttest/t-audvol.cpp)

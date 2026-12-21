@@ -47,17 +47,17 @@
 
 本仓库内置面向 AI 助手的安全规范 **[AGENTS.md](AGENTS.md)**（只读体检先行、严禁盲刷关键分区与 `EF00` 误设、自动核验 SHA-256 与机型）。用 **Claude Code / Codex / Cursor / Antigravity / T3 Code** 打开本仓库，直接发送以下任意一句话即可自动执行：
 
-- **① 全新从零装机（0→1，构建 16.4 GiB 根盘 + 提取本机固件 + 首次 `--init-data`）**：
-  > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/FIRST_TIME_INSTALL.md`，先运行 `scripts/check_prereqs.sh` 只读体检我这台 OPPO Pad Mini (`OPD2515`) 还缺少哪些前置条件，用 `scripts/build_shngroot.py` 和 `scripts/extract_vendor_fw.sh` 带我一步步补齐（涉及写盘的步骤必须先备份并征得我明确确认），就绪后完成首次 `--init-data` 引导并部署外置固件与随行套件。
+- **① 全新从零装机（0→1，本地源码构建镜像 + 构建 16.4 GiB 根盘 + 提取本机固件 + 首次 `--init-data`）**：
+  > 请严格阅读并遵守本仓库的 `AGENTS.md`、`docs/BUILD_FROM_SOURCE.md` 与 `docs/FIRST_TIME_INSTALL.md`，先运行 `scripts/check_prereqs.sh` 只读体检我这台 OPPO Pad Mini (`OPD2515`) 还缺少哪些前置条件，用 `scripts/setup_build.sh`、`scripts/extract_vendor_fw.sh --for-build`、`scripts/build_and_audit.sh` 本地构建 `out/opd2515-stage6b.img`，再配合 `scripts/build_shngroot.py` 带我一步步补齐（涉及写盘的步骤必须先备份并征得我明确确认），就绪后完成首次 `--init-data` 引导并部署外置固件与随行套件。
 
 - **② 日常零写盘纯内存启动**：
-  > 请严格阅读并遵守本仓库的 `AGENTS.md`，先运行 `scripts/check_prereqs.sh` 只读检查环境与 GBL (`canoe`) 状态，全部就绪后用 `scripts/boot_macos.sh` 纯内存零写盘启动原生 macOS 27.3。
+  > 请严格阅读并遵守本仓库的 `AGENTS.md`，先运行 `scripts/check_prereqs.sh` 只读检查环境与 GBL (`canoe`) 状态，全部就绪后用 `scripts/boot_macos.sh`（默认引导本地构建的 `out/opd2515-stage6b.img`，或通过 `--image` 指定）纯内存零写盘启动原生 macOS 27.3。
 
 - **③ 部署脱离电脑线无损双系统**：
   > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/DUALBOOT_GUIDE.md`，先做只读体检和 GPT/`efisp` 完整备份，展示变更清单与 1 分钟回滚方案并经我明确确认后，再部署 `0700` FAT32 双系统引导。
 
-- **④ 从 `v0.1.0`–`v0.3.2` 无损升级至 `v0.4.0`（保留全部个人数据，512 GB / 256 GB 通用）**：
-  > 请严格阅读并遵守本仓库的 `AGENTS.md` 与 `docs/UPGRADE_GUIDE.md`，绝不要使用 `--init-data`。先校验解压 `v0.4.0` 镜像并完成纯内存试跑；若已部署 `p17 unixnu_esp`，先备份并用 `scripts/prepare_esp_upgrade.py --existing-toml ... --set-ui-scale 4 --enable-boot-guard` 将全部 5 个内核组件（含新版 `.gpuaddon` 与 `.trustcache`）写入 `next` 槽位（推荐同步更新新版 `UniXNU.efi` 以启用 FDT-less Boot Guard 自动回退；从 `v0.2.5` 及更早版本升级时**务必同步更新 `EFI/UniXNU/Drivers/DarwinBoot.efi` 与 `unixnu.toml` 启动参数**，保持 `stable` 不动），经我确认后再写入升格；最后更新随行套件（推荐更新 `OPDTouchControl.app` 启用系统更新/手电筒，按需安装 `OPDCamera-kit.tar.zst` 启用前后双摄）。
+- **④ 从旧版无损升级至新版（保留全部个人数据，512 GB / 256 GB 通用）**：
+  > 请严格阅读并遵守本仓库的 `AGENTS.md`、`docs/BUILD_FROM_SOURCE.md` 与 `docs/UPGRADE_GUIDE.md`，绝不要使用 `--init-data`。先在本地从源码编译新版 `out/opd2515-stage6b.img` 并完成纯内存试跑；若已部署 `p17 unixnu_esp`，先备份并用 `scripts/prepare_esp_upgrade.py out/opd2515-stage6b.img --existing-toml ... --set-ui-scale 4 --enable-boot-guard`（或在 macOS 桌面直接拖入本地 `boot.img` 至 `OPDTouchControl → 系统更新`）写入 `next` 槽位（推荐同步更新 `releases/efi/UniXNU.efi` 以启用 FDT-less Boot Guard 自动回退，保持 `stable` 不动），经我确认后再写入升格；最后更新开源随行套件（`OPDTouchControl.app`、`OPDCamera-kit.tar.zst` 等）。
 
 - **⑤ 一键采集脱敏诊断包排查问题（100% 只读）**：
   > 请严格遵守 `AGENTS.md`（仅只读，绝不写盘）。运行 `python3 scripts/collect_logs.py` 自动探测平板状态并生成脱敏诊断包 `opd2515-diag-*.zip`（或阅读我提供的桌面导出包中的 `SUMMARY.md`、`hardware.json`、`sysctls.txt` 与 `klog-current.log`），给出最可能的根因和最小安全排查步骤。
@@ -184,23 +184,24 @@
 
 ---
 
-## 仓库发布物清单
+## 仓库发布物清单（100% 开源合规）
 
-所有二进制发布件均附带 SHA-256 校验（[releases/SHA256SUMS.txt](releases/SHA256SUMS.txt)）：
+> **开源与版权合规说明**：本仓库与 GitHub Releases **严禁分发**包含 Apple `26C5035r` 闭源 kext/trustcache/corecrypto/Data 种子、高通/OPPO 专有固件（`gen80900_*`、`bdwlan.elf`、`regdb.bin`、`vpu40_1v.mbn`、`sensors_registry.bin`）或链接 `GPL-2.0-only`（`qcom_iris`）的预编译内核镜像（`boot.img.zst` / `kernel.macho` / `.opdpkg` / `data-*.dbr`）。请按 **[docs/BUILD_FROM_SOURCE.md](docs/BUILD_FROM_SOURCE.md)** 使用你本机提取的固件与 Apple 官方 IPSW 在本地构建 `out/opd2515-stage6b.img`。
+
+本仓库 `releases/` 仅保留纯开源 EFI 引导器与本仓原创开源随行套件，均随附完整许可证与第三方版权声明（[`releases/LICENSE`](releases/LICENSE)、[`releases/THIRD_PARTY_NOTICES.md`](releases/THIRD_PARTY_NOTICES.md)、[`releases/efi/LICENSE`](releases/efi/LICENSE)）及 SHA-256 校验（[releases/SHA256SUMS.txt](releases/SHA256SUMS.txt)）：
 
 | 路径 | 体积 | 说明 |
 |---|---:|---|
-| [`releases/opd2515-macos-27.3-boot.img.zst`](releases/opd2515-macos-27.3-boot.img.zst) | ~45 MiB | **完整 Header v0 RAMDisk 启动镜像（`v0.4.0`，解压 `184 MiB`）**：含前后双摄/手电筒驱动、OTA p17 写租约、117 px 圆角/菜单栏、照片修复、`AdrenoMetal` 补丁与全部更新 |
-| [`releases/efi/UniXNU.efi`](releases/efi/UniXNU.efi) / [`DarwinBoot.efi`](releases/efi/DarwinBoot.efi) / [`unixnu.toml.template`](releases/efi/unixnu.toml.template) | 113K / 60K / 1.7K | 脱线双系统 EFI 套件（`v0.4.0` `UniXNU.efi` 补齐 FDT-less Boot Guard 兜底；`unixnu.toml.template` 含 `[ui] scale = 4`；`DarwinBoot.efi` 与 `v0.3.0` 一致） |
-| [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 2.95 MiB | **v0.4.0** 纯 AppKit Liquid Glass 控制中心 + **系统更新 OTA（内嵌 `opd-updater`）** + **手电筒开关** + USB-C OTG + 首次引导 + 6 ControlWidget + 硬件监控 + 虚拟键盘 |
-| [`releases/companion/OPDCamera-kit.tar.zst`](releases/companion/OPDCamera-kit.tar.zst) | 30 KiB | **v0.4.0 新增** 原生 macOS 27.3 `CMIOExtension` 前后双摄插件（免 `sudo` 用户域 `install.sh`，已匹配 `v0.4.0` 静态信任缓存） |
-| `opd2515-v0.4.0.opdpkg` + `manifest.json[.sig]`（GitHub Release Assets） | 48 MiB | **v0.4.0 新增** Ed25519 签名在线/离线双槽 OTA 更新包（支持 `OPDTouchControl` 系统更新页签或 `opd-updater` 直接安装） |
+| [`releases/efi/UniXNU.efi`](releases/efi/UniXNU.efi) / [`DarwinBoot.efi`](releases/efi/DarwinBoot.efi) / [`unixnu.toml.template`](releases/efi/unixnu.toml.template) | 113K / 60K / 1.7K | 纯开源 UEFI 引导套件（`BSD-2-Clause-Patent` / `BSD-2-Clause`，详见 [`releases/efi/LICENSE`](releases/efi/LICENSE)；`UniXNU.efi` 含 FDT-less Boot Guard 兜底；`unixnu.toml.template` 含 `[ui] scale = 4`） |
+| [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | 2.95 MiB | **v0.4.0** 纯 AppKit Liquid Glass 控制中心 + **双槽 OTA 离线更新（支持直接拖入本地构建的 `boot.img` / `.img.zst`）** + **手电筒开关** + USB-C OTG + 首次引导 + 6 ControlWidget + 硬件监控 + 虚拟键盘 |
+| [`releases/companion/OPDCamera-kit.tar.zst`](releases/companion/OPDCamera-kit.tar.zst) | 30 KiB | 原生 macOS 27.3 `CMIOExtension` 前后双摄插件（免 `sudo` 用户域 `install.sh`） |
 | [`releases/companion/OPDUnlock-kit.tar.zst`](releases/companion/OPDUnlock-kit.tar.zst) | 203 KiB | 8.8 寸大按钮 Liquid Glass PIN & 3×3 手势锁屏解锁插件（含 `#+=` 符号层与 1 秒恢复脚本） |
-| [`releases/companion/OPDPenBridge-kit.tar.zst`](releases/companion/OPDPenBridge-kit.tar.zst) | 1.3 MiB | **v0.3.1** OPPO Pencil 3 随行套件：全新 Liquid Glass 图标、液态玻璃灵动岛 HUD、BLE 电量/磁吸态与双击侧键桥接 |
+| [`releases/companion/OPDPenBridge-kit.tar.zst`](releases/companion/OPDPenBridge-kit.tar.zst) | 1.3 MiB | OPPO Pencil 3 随行套件：Liquid Glass 图标、液态玻璃灵动岛 HUD、BLE 电量/磁吸态与双击侧键桥接 |
 | [`releases/companion/opd-hw-check.tar.zst`](releases/companion/opd-hw-check.tar.zst) | 7.3 KiB | 零依赖硬件体检终端 CLI（`opd-hw-check --doctor` / `--json`） |
-| `OPDInputMethod.app.tar.zst`（GitHub Release Assets） | 40.4 MiB | **v0.3.1** 自包含 `InputMethodKit` + `librime` + `rime-ice` 雾凇拼音中文输入法（含 Liquid Glass 图标） |
-| [`scripts/check_prereqs.sh`](scripts/check_prereqs.sh) · [`boot_macos.sh`](scripts/boot_macos.sh) | — | 100% 只读前置体检脚本；一键校验解压并纯内存 `fastboot boot`（首次建盘支持 `--init-data`） |
-| [`scripts/build_shngroot.py`](scripts/build_shngroot.py) · [`extract_vendor_fw.sh`](scripts/extract_vendor_fw.sh) | — | 0→1 装机工具：从 Apple 官方 `26C5035r` IPSW 构建校验 `SHNGROOT v2`；从本机 Android 提取视频/传感器固件 |
+| [`tools/tablet/OPDInputMethod/`](tools/tablet/OPDInputMethod/) | 源码 | 可选 Rime 中文输入法构建脚本（用户可在本地配合 Homebrew `librime` 与 `rime-ice` 自行编译） |
+| [`scripts/setup_build.sh`](scripts/setup_build.sh) · [`build_and_audit.sh`](scripts/build_and_audit.sh) | — | 一键拉取 `UniXNU` Fork 并在本地构建、打包与四重门禁审计 `out/opd2515-stage6b.img` |
+| [`scripts/check_prereqs.sh`](scripts/check_prereqs.sh) · [`boot_macos.sh`](scripts/boot_macos.sh) | — | 100% 只读前置体检脚本；一键校验并纯内存 `fastboot boot` 本地构建的启动镜像（首次建盘支持 `--init-data`） |
+| [`scripts/build_shngroot.py`](scripts/build_shngroot.py) · [`extract_vendor_fw.sh`](scripts/extract_vendor_fw.sh) | — | 0→1 装机工具：从 Apple 官方 `26C5035r` IPSW 构建校验 `SHNGROOT v2`；从本机 Android 提取构建期与运行期固件 |
 | [`scripts/extract_esp_kit.py`](scripts/extract_esp_kit.py) · [`prepare_esp_upgrade.py`](scripts/prepare_esp_upgrade.py) | — | 脱线双系统 EFI 拆包与双槽位 ESP 宿主机 0 写盘安全升级准备脚本 |
 | [`scripts/collect_logs.py`](scripts/collect_logs.py) · [`usb_console.py`](scripts/usb_console.py) · [`AGENTS.md`](AGENTS.md) | — | 一键多通道脱敏诊断包采集工具、USB-C 串口调试终端、AI Agent 安全操作规范 |
 
@@ -218,9 +219,9 @@
 | **屏幕面板** | BOE XN254 8.8" `1680×2520 @ 60–144 Hz` OLED | 144Hz 切频、DCI-P3 与 DSI PHY v7.2 ULPS 针对该面板实测签收 |
 | **实机基线固件** | `OPD2515_16.0.8.310(CN01)` | **官方 ColorOS 助手支持直接降级回退的版本**（实机正是由 ColorOS 17 降级至此版本完成 BL 解锁、GBL 部署与永久 KernelSU Root，详见 [降级解锁与 Root 教程](docs/UNLOCK_AND_ROOT_GUIDE.md)） |
 
-> **重要须知：单靠 `184 MiB` 启动镜像无法直接开机！**  
-> 本仓库发布的 `opd2515-macos-27.3-boot.img`（`184 MiB`）仅包含引导器、XNU 内核、硬件驱动、Turnip GPU 插件与空白 `306 GiB` Data 稀疏种子，**不含 Apple 版权所有的 `16.395 GiB` macOS 27.3 操作系统本体**。  
-> **首次在全新 OPPO Pad Mini 上安装，必须先按 [docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md) 完成 0→1 前置准备**（解锁 Root → 部署 GBL → 划出 `328 GiB` `p16 unixnu` → 用 `scripts/build_shngroot.py` 从 Apple 官方 `26C5035r` IPSW 构建并写入 `16.395 GiB SHNGROOT v2` → 用 `scripts/extract_vendor_fw.sh` 提取本机视频/传感器固件 → 首次运行一次 `bash scripts/boot_macos.sh --init-data` 初始化 `306 GiB SHNGDATA`）。
+> **重要须知：本仓库不分发预编译内核镜像，需先在本地构建！**  
+> 本仓库不分发任何包含 Apple `26C5035r` 闭源二进制或高通/OPPO 私有固件的预编译 `boot.img` / `kernel.macho`。  
+> **首次在全新 OPPO Pad Mini 上安装，请先按 [docs/BUILD_FROM_SOURCE.md](docs/BUILD_FROM_SOURCE.md) 在本地构建 `out/opd2515-stage6b.img`，再按 [docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md) 完成 0→1 前置准备**（解锁 Root → 部署 GBL → 划出 `328 GiB` `p16 unixnu` → 用 `scripts/build_shngroot.py` 从 Apple 官方 `26C5035r` IPSW 构建并写入 `16.395 GiB SHNGROOT v2` → 用 `scripts/extract_vendor_fw.sh --for-build` 提取本机固件 → 首次运行一次 `bash scripts/boot_macos.sh --init-data` 初始化 `SHNGDATA`）。
 
 ### 2. 引导前置条件清单
 
@@ -319,5 +320,8 @@ bash scripts/boot_macos.sh
    - 任何涉及调整 LUN0 GPT 分区表的脱线双系统部署，均存在因断电、命令输错或扇区边界误判引发 Android `userdata` 或 macOS `Data` 卷数据丢失的风险；操作前**必须**把重要个人数据及原始 GPT/`efisp` 备份到外部电脑。
 4. **研究型移植系统稳定性与硬件边界提醒**：
    - 本项目属于社区底层硬件移植，不提供商业级稳定性承诺；尽管已通过长时间压测与 `smmu_err=0` 验收，极端场景下仍可能偶发重启、应用兼容差异或耗电偏高（DP AltMode 视频输出、完整 SS3 深度休眠、摄像头与 USB-C Host 仍在演进中，长时间高负载请注意机身散热与电量，切勿作为唯一主力数据盘）。
-5. **知识产权与免责声明**：
-   - 本仓库为独立技术研究与个人极客分享，与 **Apple Inc.**、**OPPO** 及 **Qualcomm** 均无任何官方关联、授权或背书。所有脚本、文档与引导件均按“现状（AS IS）”提供，不对任何直接或间接的设备损坏、数据丢失或收益损失承担责任。
+5. **知识产权、开源许可与致谢**：
+   - **特别致谢 [UniXNU](https://github.com/UniXNU/UniXNU)**：本项目的引导链（`UniXNU.efi`、`DarwinBoot.efi`）、`XnuPrelink`、图形栈（`AdrenoMetal` / `Adreno740` / `ArmSmmu4K` / `AdrenoPM4` / `AirNir`）及众多核心基础组件均深深建立在 **[UniXNU](https://github.com/UniXNU/UniXNU)** 及 `UniXNU-sheng`、`UniXNU-iceland` 等社区贡献者的卓越工作之上——**没有 UniXNU，就没有本项目**。
+   - 本仓库默认采用 **`BSD-2-Clause-Patent`**（完整原文、原版权行、专利授权条款与标准 `DISCLAIMER` 见 [`LICENSE`](LICENSE)）；全部第三方开源组件版权声明与完整许可证文本（含 `BSD-2-Clause-Patent`、`MIT`、`BSD-2-Clause`、`GPL-2.0-only`、`APSL-2.0`、`GPL-3.0-only`）见 [`NOTICE`](NOTICE)、[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 与 [`LICENSES/`](LICENSES/)。
+   - `board/opd2515/package/qcom_iris/` 下源自 `UniXNU/QcomIris` / Linux `iris` 的 25 个文件采用 **`GPL-2.0-only`**，仅以源码形式提供、仅供用户本地个人构建使用，**禁止公开再分发链接后的组合内核镜像**。
+   - 本仓库为独立社区研究项目，与 **Apple Inc.**、**OPPO**、**Qualcomm** 及上游 **UniXNU** 均无任何官方关联、授权或背书。所有脚本、文档与引导件均按“现状（AS IS）”提供，不对任何直接或间接的设备损坏、数据丢失或收益损失承担责任。

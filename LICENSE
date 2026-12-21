@@ -1,34 +1,52 @@
-BSD-2-Clause-Patent License (Default — Scripts, Docs, Board/Drivers & Companion Tools)
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
 
-Copyright (c) 2026 OPPO Pad Mini (OPD2515) Native macOS Port Contributors
-
-Unless otherwise indicated by an SPDX-License-Identifier header or noted in
-NOTICE, files in this repository are licensed under BSD-2-Clause-Patent:
-
-  - `board/opd2515/package/qcom_iris/` contains 25 files derived from the Linux
-    kernel Qualcomm Iris video driver, licensed under `GPL-2.0-only` (full text
-    in `LICENSES/GPL-2.0-only.txt`). Check each file's SPDX header for exact terms.
-  - Upstream sources fetched at build time (UniXNU, XNU/IOKit/corecrypto, EDK2,
-    AdrenoMetal, etc.) remain under their respective upstream licenses.
-  - Proprietary Qualcomm/OPPO firmware blobs and Apple OS binaries are NOT
-    distributed in `board/`, `tools/`, `tests/`, or `scripts/`. See `NOTICE`.
+SPDX-License-Identifier: BSD-2-Clause-Patent
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are met:
 
 1. Redistributions of source code must retain the above copyright notice,
    this list of conditions and the following disclaimer.
+
 2. Redistributions in binary form must reproduce the above copyright notice,
    this list of conditions and the following disclaimer in the documentation
    and/or other materials provided with the distribution.
 
-DISCLAIMER & TRADEMARK NOTICE:
-- This is an independent community hardware bring-up and research project.
-  It is NOT affiliated with, endorsed by, or sponsored by Apple Inc., OPPO
-  Mobile Telecommunications Corp., or Qualcomm Technologies, Inc.
-- macOS, iPadOS, AirDrop, Retina, and Liquid Glass are trademarks of Apple Inc.
-- OPPO and OPPO Pad are trademarks of Guangdong OPPO Mobile Telecommunications Corp.
-- Snapdragon and Adreno are trademarks of Qualcomm Technologies, Inc.
-- All tools and boot instructions are provided "AS IS", WITHOUT WARRANTY OF
-  ANY KIND. You assume full responsibility for backing up your device before
-  unlocking the bootloader or modifying partitions.
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.

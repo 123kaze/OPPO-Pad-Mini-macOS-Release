@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, UniXNU-iceland contributors. All rights reserved.
+// Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
 /*
  * AGXAccelerator: macOS 27's Metal accelerator for the Pad's Adreno 840 (S11 g6a; plan D21: our A840 hardware half under
  * UniXNU's OS contract). macOS only (XNU_TARGET_OS_OSX); the iPadOS path keeps RedwoodGPU's IOAcceleratorES naming.

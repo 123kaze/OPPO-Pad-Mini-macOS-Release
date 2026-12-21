@@ -1,8 +1,7 @@
 # 从零安装与 100% 可复现前置教程（全新 OPD2515 -> 原生 macOS 27.3）
 
-> **先读清最重要的一点**：本仓库发布的 `opd2515-macos-27.3-boot.img`（`184 MiB`，压缩后 `44.8 MiB`）**只是引导器（`UniXNU.efi` + `DarwinBoot.efi`）+ XNU 内核与全部 OPD2515 驱动 + Turnip Metal 插件 + 空白 `306 GiB` Data 稀疏种子**，**不包含** Apple 版权所有的 **`16.395 GiB` macOS 27.3 操作系统本体**。
->
-> 如果你刚拿到一台干净的 OPPO Pad Mini，直接执行 `fastboot boot` 无法进入桌面。请严格按本文 **7 步流程**完成一次前置准备（全程使用本仓库提供的自动化脚本与哈希强校验），之后即可稳定复现与展示图 100% 一致的满血原生 macOS 27.3 体验。
+> **先读清最重要的一点**：为遵守开源许可证与版权合规要求，本仓库**不分发**预编译 `boot.img` / `kernel.macho` / `trustcache` / `Data` 种子，也**不分发**任何高通/OPPO 私有固件或 Apple 系统二进制。  
+> 请先按 **[docs/BUILD_FROM_SOURCE.md](BUILD_FROM_SOURCE.md)** 在 Apple Silicon Mac 上结合本机提取的固件（`scripts/extract_vendor_fw.sh --for-build`）与 Apple 官方 `26C5035r` IPSW 本地构建 `out/opd2515-stage6b.img`，再按本文流程完成 0→1 装机。
 
 > [!CAUTION]
 > **动手前必读：重要数据备份与存储空间划拨预警（512 GB / 256 GB 双容量对照）**
@@ -123,7 +122,7 @@ shasum -a 256 backup-gpt-orig/* > backup-gpt-orig/SHA256SUMS.txt
 本仓库提供了零第三方依赖的一键构建校验脚本 `scripts/build_shngroot.py`：
 - 直接对接 Apple 官方 CDN 的 **`UniversalMac_27.3_26C5035r_Restore.ipsw`**（支持 HTTP Range 并发分段提取，**无需手动下载整个完整 IPSW**；如你已有本地 IPSW 文件，也可通过 `--ipsw /path/to/file.ipsw` 指定）；
 - 自动提取 `OS`（`13.50 GiB`）、`Cryptex1,SystemOS`（`2.72 GiB`）、`Cryptex1,AppOS`（`52 MiB`），同时生成每个 4 KiB 块的 SHA-256 校验表（`OS.vroot` / `SystemOS.vroot` / `App.vroot`）；
-- **强制逐项比对 SHA-256**：与 `releases/opd2515-macos-27.3-boot.img` 内置的 `kernel.macho.vroot` 6 项哈希（3 个镜像 + 3 个 `.vroot` 表）**100% 匹配才算通过**，从根本上杜绝版本不对或镜像损坏。
+- **强制逐项比对 SHA-256**：与本地构建的 `out/opd2515-stage6b.img` 内置 `kernel.macho.vroot` 6 项哈希（3 个镜像 + 3 个 `.vroot` 表）**100% 匹配才算通过**，从根本上杜绝版本不对或镜像损坏。
 
 ### 4.1 安装依赖（仅 macOS 解密 AEA 需要 `ipsw` CLI）
 
@@ -173,12 +172,14 @@ adb exec-out "su -c 'dd if=/dev/block/by-name/unixnu bs=4096 count=1 2>/dev/null
 为了保证 Iris 4 视频硬解与 ADSP 重力传感器/自动旋转 100% 正常工作（并保留你这台平板原厂的 IMU 校准参数），在原厂 Android（Root ADB）下运行一条只读命令：
 
 ```bash
-bash scripts/extract_vendor_fw.sh
+# 提取运行期固件（vpu40_1v.mbn + sensors_registry.bin）以及构建期所需的 5 个本机固件（gen80900_* + bdwlan.elf + regdb.bin）
+bash scripts/extract_vendor_fw.sh --for-build
 ```
 
-脚本会在本地生成 `vendor-fw-out/` 目录（不入仓），包含两份属于你本机设备的文件：
-- `vendor-fw-out/vpu40_1v.mbn`（约 `2.48 MiB`）— Iris 4 硬件视频解码固件
-- `vendor-fw-out/sensors_registry.bin`（约 `620 KiB`）— ADSP 传感器注册表与本机 IMU 校准包
+脚本会在本地生成不入仓的 `vendor-fw-out/` 与 `inputs/` 目录，包含属于你本机设备的文件：
+- `vendor-fw-out/vpu40_1v.mbn`（约 `2.48 MiB`）— Iris 4 硬件视频解码固件（运行期外置）
+- `vendor-fw-out/sensors_registry.bin`（约 `620 KiB`）— ADSP 传感器注册表与本机 IMU 校准包（运行期外置）
+- `inputs/gpu-firmware/{gen80900_gmu.bin,gen80900_sqe.fw,gen80900_zap.mbn}` 与 `inputs/wifi-bdf/{bdwlan.elf,regdb.bin}` — 本地源码构建 `out/opd2515-stage6b.img` 所需的本机固件（通过 `board/opd2515/configs/*.pins` 校验 SHA-256）
 
 ---
 
@@ -289,12 +290,7 @@ unixnu_min = 20 GiB (前部 SHNGROOT 护栏)
 
 ### A.2 获取或生成小容量种子（无需重编内核）
 
-- **方式一（直接下载预置种子，推荐）**：从 GitHub Release Assets 下载与目标档位对应的 **`data-128g.dbr.zst`** 或 **`data-96g.dbr.zst`**（各约 `9.0 MiB`），无需手动解压。
-- **方式二（macOS 自定义任意 `3..1024 GiB` 容量）**：从 GitHub Release Assets 下载 **`data-ram2g.dbr.zst`**（`2 GiB` 基础种子；**注意 APFS 只能扩容不能缩小，不能从 `306 GiB` 种子反向缩小**），在 macOS 上运行：
-  ```bash
-  python3 scripts/grow_data_seed.py --gib 150 data-ram2g.dbr.zst data-150g.dbr
-  ```
-  脚本会自动保留并校验内核所需的固定 APFS Data 卷 UUID（`5D3CFD95-EC1B-400C-9CB9-58D9ADC72197`），无需 `sudo` 与完整 `UniXNU` 源码。
+- **在 macOS 上本地生成任意 `3..1024 GiB` 容量种子**：使用 `work/UniXNU/scripts/make-data-seed.py`（或基于本地生成的 `2 GiB` 基础种子配合 `python3 scripts/grow_data_seed.py --gib 128 base.dbr data-128g.dbr`）在本地生成；脚本会自动保留并校验内核所需的固定 APFS Data 卷 UUID（`5D3CFD95-EC1B-400C-9CB9-58D9ADC72197`）。
 
 ### A.3 256 GB 机型体检、首次初始化与日常启动
 
@@ -312,7 +308,7 @@ unixnu_min = 20 GiB (前部 SHNGROOT 护栏)
    ```bash
    bash scripts/boot_macos.sh --seed ./data-128g.dbr.zst
    ```
-   （如需生成一份独立固化好的 `.img` 文件，也可直接运行 `python3 scripts/patch_bootimg_args.py releases/opd2515-macos-27.3-boot.img ./boot-128g.img --replace-seed ./data-128g.dbr.zst`，随后用 `bash scripts/boot_macos.sh --image ./boot-128g.img` 启动。）
+   （如需生成一份独立固化好的 `.img` 文件，也可直接运行 `python3 scripts/patch_bootimg_args.py out/opd2515-stage6b.img ./boot-128g.img --replace-seed ./data-128g.dbr.zst`，随后用 `bash scripts/boot_macos.sh --image ./boot-128g.img` 启动。）
 5. **脱线双系统（`p17 unixnu_esp`）**：将解压后的自定义 `.dbr` 覆盖复制到 `p17` 的 `/EFI/UniXNU/Payloads/scratch-data.img`。后续使用 `scripts/prepare_esp_upgrade.py` 升级内核时**不会覆盖** `scratch-data.img`，可安心升级。
 
 ### A.4 8 GB 运存（`8 GB + 256 GB`）说明

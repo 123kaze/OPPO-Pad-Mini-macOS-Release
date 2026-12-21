@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* The iris VPU 3 wrapper registers (iris_vpu_common.c, iris_vpu3x.c, iris_vpu_register_defines.h): preset and interrupt mask at
  * power-on, the UC region and firmware boot, the host-to-firmware doorbell, interrupt clear and watchdog, and the register halves of
  * the hardware and controller power-off. Clocks and power domains are the caller's (Sm8550VideoCc). Register access through

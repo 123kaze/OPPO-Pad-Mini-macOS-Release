@@ -846,6 +846,27 @@ def gate_c_host_unit_test(
             )
         )
 
+    lic_test = ROOT / "tests/test_license_compliance.py"
+    if lic_test.is_file():
+        lic_watched = [
+            ROOT / "LICENSE",
+            ROOT / "NOTICE",
+            ROOT / "THIRD_PARTY_NOTICES.md",
+            ROOT / "releases/SHA256SUMS.txt",
+            ROOT / "releases/LICENSE",
+            ROOT / "releases/THIRD_PARTY_NOTICES.md",
+            ROOT / "releases/efi/LICENSE",
+            ROOT / "board/opd2515/package/qcom_iris/LICENSE",
+            *sorted((ROOT / "LICENSES").glob("*.txt")),
+        ]
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_license_compliance",
+                lic_test,
+                lic_watched,
+            )
+        )
+
     if include_workspace_tests and WORKSPACE_ROOT != ROOT:
         ws_lease = WORKSPACE_ROOT / "tests/test_device_lease.py"
         if ws_lease.is_file():

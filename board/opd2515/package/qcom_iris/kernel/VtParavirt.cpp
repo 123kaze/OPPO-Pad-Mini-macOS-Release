@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, UniXNU contributors. All rights reserved.
 //
 // VideoToolbox's paravirtualized codecs, as Apple's virtual machines offer them: the guest half of the channel. VideoToolbox in
 // iPadOS 27 carries a whole paravirtualized decoder, encoder, JPEG session and motion estimation processor

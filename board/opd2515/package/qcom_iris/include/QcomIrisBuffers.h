@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* Buffer sizes and counts of an iris (VPU 3) session, from the pinned mainline calculator (iris_vpu_buffer.c, VPU 3 entry points
  * iris_vpu_buf_size and iris_vpu_buf_count) and the format sizes of iris_buffer.c. */
 #ifndef QCOM_IRIS_BUFFERS_H

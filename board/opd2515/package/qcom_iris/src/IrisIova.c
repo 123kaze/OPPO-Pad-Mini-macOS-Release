@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 #include "QcomIrisIova.h"
 
 static uint64_t round_page(uint64_t bytes) {return (bytes + 4095) & ~(uint64_t)4095;}

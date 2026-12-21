@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copyright (c) 2026, UniXNU contributors. All rights reserved.
+# Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
 """Create a 2 GiB volatile sparse macOS APFS Data seed (data.dbr) for OPD2515 Stage 3 bring-up.
 
 Why 2 GiB (0x80000000):

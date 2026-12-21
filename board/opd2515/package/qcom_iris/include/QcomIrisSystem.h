@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* The core-level HFI gen 2 messages (iris_hfi_gen2_packet.c sys_init, image version, inter-frame power collapse, power-collapse prep)
  * with the SM8550 UBWC 4.0 configuration (highest bank bit 16), and the system half of iris_hfi_gen2_response.c. */
 #ifndef QCOM_IRIS_SYSTEM_H

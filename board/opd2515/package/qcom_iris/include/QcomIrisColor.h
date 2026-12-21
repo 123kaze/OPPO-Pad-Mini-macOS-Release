@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved. */
 /* Zero-kernel-dependency Iris 4 HFI_PROP_SIGNAL_COLOR_INFO <-> V4L2 <-> ISO/MP4 colr(nclx) <-> Apple IOSurface color codec.
  * Shared by:
  *   - board/opd2515/package/qcom_iris/kernel/IrisMedia.cpp

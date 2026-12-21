@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* HFI gen 2 of the iris VPU: the shared queues (iris_hfi_queue.h/.c), packet headers (iris_hfi_gen2_packet.h/.c) and the enums of
  * iris_hfi_common.h. Command and property ids come from the pinned iris_hfi_gen2_defines.h. Pure C over memory the caller owns: the
  * same code runs in the kernel and in the host tests. */

@@ -66,24 +66,12 @@ bash scripts/extract_vendor_fw.sh --for-build
 
 > 若修改了 `board/opd2515/configs/opd2515_macos_defconfig` 或 `board.toml` 的配置片段，需重新执行一次 `./unixnu defconfig`。
 
-### 第 4 步：准备 `runtime/` 负载（两条路径）
+### 第 4 步：本地从零生成 `runtime/` 负载（全部来自本机源码与 Apple 官方 IPSW）
 
-`work/UniXNU/unixnu.local.toml` 需要以下 3 个文件位于 `work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime/`：
-- `opd2515-gpu-addon.bin`（`NativeAdrenoMetal` + `BlueTool`）
-- `opd2515-owner-trust-gpu.bundle`（签名 trustcache）
-- `data-306g.dbr`（306 GiB 稀疏 Data 卷初始化种子）
-
-#### 路径 A：仅重编内核（推荐）
-直接从本仓库已发布的 `releases/opd2515-macos-27.3-boot.img.zst` 解包挂载 FAT32 `payload.img`，复制其中的 `gpuaddon`、`trustcache`、`scratch-data.img` 到上述 `runtime/` 目录并按需重命名（或修改 `work/UniXNU/unixnu.local.toml` 指向对应路径）：
-
-```bash
-bash scripts/boot_macos.sh --decompress-only
-python3 scripts/extract_esp_kit.py releases/opd2515-macos-27.3-boot.img --out esp-stage
-```
-
-#### 路径 B：全量从零构建
-- `data-306g.dbr`：参考 `board/opd2515/scripts/make-opd2515-ram-data-seed.py`（或 `scripts/grow_data_seed.py`）与 `UniXNU` 的 `make-macos-data-seed.py` 生成。
-- `opd2515-gpu-addon.bin` & `opd2515-owner-trust-gpu.bundle`：直接使用已包含 OPD2515 改动的 `work/UniXNU/drivers/AdrenoMetal`（`GuangYiDing/AdrenoMetal` `opd2515` 分支）按 `UniXNU` 文档构建 `NativeAdrenoMetal`；`BlueTool` 源码与 entitlements 位于 `board/opd2515/tools/{BlueTool.c,BlueTool.entitlements.plist}`；预编译着色器清单位于 `board/opd2515/configs/NativeAdrenoMetal.primelist`。
+`work/UniXNU/unixnu.local.toml` 需要以下 3 个文件位于 `work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime/`（由用户在本地从源码与自己合法获取的 Apple `26C5035r` IPSW 构建，**本仓库不分发这些预编译产物**）：
+- `opd2515-gpu-addon.bin`（`NativeAdrenoMetal` + `BlueTool`）：使用 `work/UniXNU/drivers/AdrenoMetal`（`GuangYiDing/AdrenoMetal` `opd2515` 分支）按 `UniXNU` 文档构建 `NativeAdrenoMetal`；`BlueTool` 源码与 entitlements 位于 `board/opd2515/tools/{BlueTool.c,BlueTool.entitlements.plist}`；预编译着色器清单位于 `board/opd2515/configs/NativeAdrenoMetal.primelist`。
+- `opd2515-owner-trust-gpu.bundle`：基于 Apple `26C5035r` IPSW 原厂 trustcache 与本地自建插件签名生成（参见 `work/UniXNU/scripts/make-owner-trust-bundle.py`）。
+- `data-306g.dbr`（或自定义容量 `96`/`128` GiB 种子）：通过 `work/UniXNU/scripts/make-data-seed.py`、`board/opd2515/scripts/make-opd2515-ram-data-seed.py` 与 `scripts/grow_data_seed.py` 基于本地 IPSW OS 卷生成。
 
 ### 第 5 步：编译、打包与四重门禁审计
 
@@ -132,4 +120,4 @@ clang -arch arm64e -O2 tools/tablet/opd-hw-check.c -o out/opd-hw-check
 
 - **Xcode 更新后 XNU 增量编译报 SDK 路径错误**：删除 `work/UniXNU/out/opd2515/.../tree/build/xnu/ios-obj` 缓存或重新运行 `(cd work/UniXNU && ./unixnu defconfig)`。
 - **GBL 0 按键重启 Fork（可选）**：[GuangYiDing/gbl_root_canoe](https://github.com/GuangYiDing/gbl_root_canoe)（`opd2515` 分支，可通过 `bash scripts/setup_build.sh --with-gbl` 检出），基于 `SuperTurtleDev/gbl_root_canoe@74ed59f` 集成 `0x3d` 一键进 GBL Fastboot、`0x3e` 一次性切回原厂 Android 与链式启动 USB 恢复。
-- **许可证说明**：本仓库默认采用 `BSD-2-Clause-Patent`；`board/opd2515/package/qcom_iris/` 下源自 Linux kernel Iris 驱动的 25 个文件采用 `GPL-2.0-only`。详见根目录 `LICENSE`、`NOTICE` 与 `LICENSES/GPL-2.0-only.txt`。
+- **许可证与禁止再分发组合内核说明**：本仓库默认采用 `BSD-2-Clause-Patent`；`board/opd2515/package/qcom_iris/` 下源自 `UniXNU/QcomIris` / Linux kernel Iris 驱动的 25 个文件采用 `GPL-2.0-only`。由于本地构建生成的 `kernel.macho` / `boot.img` 同时包含用户本地提取的私有固件、Apple `26C5035r` 闭源 kext 与 `GPL-2.0-only` 组件，**本地构建产物仅供个人在自有设备上使用，严禁公开再分发**。详见根目录 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md` 与 `LICENSES/`。

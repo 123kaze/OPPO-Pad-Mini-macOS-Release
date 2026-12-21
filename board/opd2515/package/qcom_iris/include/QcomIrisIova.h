@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* The VPU's device address space: first-fit allocation of 4 KiB-aligned ranges inside the window the firmware may address. The iris
  * platform data limits DMA to dma_mask 0xe0000000 - 1, and the content-protection layout (tz_cp_config_vpu3) reserves [0, 0x25800000)
  * for the firmware's secure and non-pixel regions, so allocations come from [0x25800000, 0xe0000000). Not thread safe. */

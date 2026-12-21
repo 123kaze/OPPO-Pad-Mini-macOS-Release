@@ -117,12 +117,18 @@ fi
 
 if [[ -f "${REPO_DIR}/releases/SHA256SUMS.txt" ]]; then
     if (cd "${REPO_DIR}/releases" && shasum -a 256 -c SHA256SUMS.txt >/dev/null 2>&1 || sha256sum -c SHA256SUMS.txt >/dev/null 2>&1); then
-        ok "releases/ 所有镜像与组件包 SHA-256 校验 100% 通过"
+        ok "releases/ 开源 EFI、随行套件与许可证清单 SHA-256 校验 100% 通过"
     else
         fail "releases/SHA256SUMS.txt 校验失败，请重新拉取仓库或检查文件完整性"
     fi
 else
     fail "缺少 releases/SHA256SUMS.txt"
+fi
+
+if [[ -f "${REPO_DIR}/out/opd2515-stage6b.img" ]]; then
+    ok "检测到本地构建启动镜像: out/opd2515-stage6b.img"
+else
+    info "未检测到本地构建的 out/opd2515-stage6b.img（如尚未本地编译，请按 docs/BUILD_FROM_SOURCE.md 构建，或使用 boot_macos.sh --image 指定已有本地镜像）"
 fi
 
 if [[ -n "$SEED_FILE" ]]; then

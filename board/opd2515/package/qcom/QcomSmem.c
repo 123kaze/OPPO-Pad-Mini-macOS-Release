@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 #include "QcomSmem.h"
 
 #define TOC_MAGIC 0x434f5424u   /* "$TOC" */

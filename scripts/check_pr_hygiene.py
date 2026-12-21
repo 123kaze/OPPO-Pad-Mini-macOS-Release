@@ -50,16 +50,27 @@ FORBIDDEN_EXTENSIONS = {
     ".ipsw",
     ".dmg",
     ".pkg",
+    ".opdpkg",
     ".macho",
+    ".trustcache",
+    ".gpuaddon",
     ".mbn",
     ".dtb",
     ".bin",
     ".elf",
+    ".fw",
     ".ko",
     ".img",
     ".raw",
     ".dbr",
 }
+
+FORBIDDEN_RELEASE_PATTERNS = (
+    re.compile(r"(^|/)[^/]*boot\.img(\.zst)?$", re.IGNORECASE),
+    re.compile(r"(^|/)[^/]*kernel\.macho(\.[^/]+)?$", re.IGNORECASE),
+    re.compile(r"\.(opdpkg|dbr\.zst|img\.zst|trustcache|gpuaddon)$", re.IGNORECASE),
+    re.compile(r"(^|/)OPDInputMethod\.app\.tar\.zst$", re.IGNORECASE),
+)
 
 LEGACY_PATCH_DIRS = (
     "board/opd2515/patches/unixnu/",
@@ -326,8 +337,15 @@ def main() -> int:
             ext = Path(norm).suffix.lower()
             if ext in FORBIDDEN_EXTENSIONS:
                 errors.append(f"Forbidden binary/proprietary file extension: `{norm}`")
-            elif ext == ".zst" and not norm.startswith("releases/"):
-                errors.append(f"Compressed `.zst` artifact outside `releases/` is forbidden: `{norm}`")
+            elif any(pat.search(norm) for pat in FORBIDDEN_RELEASE_PATTERNS):
+                errors.append(
+                    f"Forbidden prebuilt kernel/boot/seed/proprietary archive: `{norm}` "
+                    "(only open-source EFI & original companion kits may live under `releases/`)"
+                )
+            elif ext == ".zst" and not norm.startswith("releases/companion/"):
+                errors.append(
+                    f"Compressed `.zst` artifact outside `releases/companion/` is forbidden: `{norm}`"
+                )
 
             # 2. File size check
             sz = _blob_size(repo, args.head, norm)

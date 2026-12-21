@@ -279,7 +279,9 @@ mkdir -p ksu-output
 4. **平台限制或官方服务端动态调整**
    - ColorOS 助手目前仅提供 Windows 64 位客户端（无 macOS 版）。若在 Windows 上排除上述 1–3 点后依然无包，可能是服务端针对你当前的具体小版本未开放回退列表。
 
-### Q2：如何排查 ColorOS 助手降级失败原因，或获取官方降级包 CDN 直链？
+### Q2：如何排查 ColorOS 助手降级失败原因，或获取官方降级包 / 全量包 CDN 直链？
+
+#### 方式 A：通过 ColorOS 助手本地明文日志排查并提取官方降级 CDN 直链（无需抓包）
 
 ColorOS 助手默认开启明文运行日志，**无需抓包或绕过 HTTPS 证书校验**即可直接查看服务端真实返回与官方 CDN 直链：
 
@@ -298,5 +300,17 @@ ColorOS 助手默认开启明文运行日志，**无需抓包或绕过 HTTPS 证
      ```
 3. **提取官方降级包 CDN 直链与本地缓存包**：
    - 当助手成功查到降级包时，上述日志的 `resp` JSON（`downgradeVoList`）及 `[secure-download][register]` 记录中会直接打印官方 `*.allawnfs.com` 域名下的 **`downloadUrl`** 与 **`fileMd5`**（`OPD2515_16.0.8.310(CN01)` 对应 `OPD2515_11.A.32_0320_202606152300`，官方包体大小 **`9,288,049,464` 字节**）。
-   - **注意**：部分 `allawnfs.com` 签发链接带有 30 分钟时效或需请求头鉴权，直接浏览器打开可能返回 `403`；若需保留离线包备份，可在 ColorOS 助手下载完成、尚未清理时直接从其配置目录（`WebDataDir`）拷贝已校验的 `.ozip`/`.zip` 包，并务必核对字节数与 MD5/SHA-256。
-   - 若只想查询当前线上最新官方全量 OTA 包（非历史降级包），可使用开源工具（如 `R0rt1z2/realme-ota`、`nirupha/oplus-ota` 或 `OTA-Pulse`），配合 `OPD2515` + `ro.build.oplus_nv_id=10010111` + `CN` 查询官方 `component-ota` 接口。
+   - **注意**：部分 `allawnfs.com` 签发链接带有 30 分钟时效或需请求头鉴权（`strUserID`/`strGuid`/`strTs`），直接浏览器打开可能返回 `403`；若需保留离线包备份，可在 ColorOS 助手下载完成、尚未清理时直接从其配置目录（`WebDataDir`）拷贝已校验的 `.ozip`/`.zip` 包，并务必核对字节数与 MD5/SHA-256。
+
+#### 方式 B：不经过 ColorOS 助手，走 OPlus 通用 OTA 接口查询官方 CDN 直链
+
+如果你手头没有 Windows 电脑（无法运行 ColorOS 助手），或想直接查询 OPlus 官方 `component-ota` 接口获取全量包 CDN 直链，可使用开源查询工具：
+- **常用开源工具**：`R0rt1z2/realme-ota`、`nirupha/oplus-ota`、`RemuruSama/OTA-Pulse`
+- **`OPD2515` 实机查询真值参数**：
+  - **机型（Model）**：`OPD2515`
+  - **区域 NV ID（`ro.build.oplus_nv_id`）**：`10010111`
+  - **地区标识（`ro.vendor.oplus.regionmark`）**：`CN`
+  - **目标基线 OTA 版本（`ro.build.version.ota`）**：`OPD2515_11.A.32_0320_202606152300`（显示版本 `OPD2515_16.0.8.310(CN01)`，官方包大小 **`9,288,049,464` 字节**）
+- **局限说明**：
+  - OPlus 通用 `component-ota` 接口通常**只签发当前线上最新 OTA 整包**；**历史旧版 / 跨大版本降级包**一般只通过官方降级专用接口 `https://downgrade.coloros.com/downgrade/query-v3` 下发（即方式 A）。
+  - 如果需要 `16.0.8.310(CN01)` 离线降级包，除非已通过方式 A 拿到有效静态链接或缓存包，否则使用社区转存包时**务必核对包体精确字节数（`9,288,049,464` B）及官方 MD5/SHA-256 校验值**后再进行后续操作。

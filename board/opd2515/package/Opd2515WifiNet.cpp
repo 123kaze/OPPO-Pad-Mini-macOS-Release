@@ -1140,6 +1140,7 @@ extern "C" void opd2515_wifi_net_attach(void) {
             }
             opd2515_wifi_awdl_start(primaryMac);
         }
+        opd2515_ethernet_publish_ready();
         IOLockLock(gNet.ioctlLock);
         postDriverAvailable(true);
         IOLockUnlock(gNet.ioctlLock);

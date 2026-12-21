@@ -165,6 +165,12 @@ text_fixups = [
   "MenuBarAgent,448e74,0190661e,01f0671e",
   "MenuBarAgent,448e9c,0290761e,02f0771e",
   "dyld_shared_cache_arm64e.03,263f27c,0090661e,00f0671e",
+  # Sharing.framework -[SFDevice updateWithRPIdentity:] (26C5035r dyld_shared_cache_arm64e.07 +0x62c9ff8):
+  # Patch ONLY the `tbz w0, #0, +0x2c` (60010036 -> nop 1f2003d5) guard inside `case 2 (SameAccountDevice)`
+  # so cryptographically verified same-account BLE peers set DF 0x08 <MyiCloud> -> SF 0x80000 <Owner>
+  # when Apple IDS returns 6001 (ServerRegistrationUnsupported), without altering SFDeviceIsVirtualMachine()
+  # globally (preserving real WPNearby BLE).
+  "dyld_shared_cache_arm64e.07,62c9ff8,60010036,1f2003d5",
 ]
 # Stage 3: ~10.32 GiB RAM, 8-core SMP, GopFramebuffer (CPU scanout), AppleKeyStoreState, SoftwareAES,
 # owner-verified RO UFS root windows (wr=0), 2 GiB volatile sparse Data RAM disk, apfs_boot_util shim,

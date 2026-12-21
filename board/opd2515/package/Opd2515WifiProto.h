@@ -144,6 +144,7 @@ constexpr uint32_t kWmiEvtVdevStartResp       = 0x00005001u;
 constexpr uint32_t kWmiEvtVdevStopped         = 0x00005002u;
 constexpr uint32_t kWmiEvtVdevInstallKeyComp  = 0x00005003u;
 constexpr uint32_t kWmiEvtVdevTsfReport       = 0x00005005u; // extract_vdev_tsf_report_event_tlv @ 0xfeea0 (TLV 0x018b)
+constexpr uint32_t kWmiEvtVdevDeleteResp      = 0x00005006u; // extract_vdev_delete_resp_tlv @ 0x103ca8 & wpss 0xc03e5bf0 (TLV 0x01c2)
 constexpr uint32_t kWmiEvtPeerStaKickout      = 0x00006001u; // wma_peer_sta_kickout_event_handler @ 0x389d90
 constexpr uint32_t kWmiEvtPeerAssocConf       = 0x00006006u; // TLV 0x01b2: +0x10 status
 constexpr uint32_t kWmiEvtPeerDeleteResp      = 0x00006007u; // TLV 0x01c3: +0x10 status
@@ -1249,6 +1250,35 @@ inline uint32_t buildWmiDbglogCfgCmd(uint8_t out[0x50], uint32_t cfgId, uint32_t
         }
     }
     return 0x50u;
+}
+
+// ---- WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID (0x7009, wpss_seg06.elf @ 0xc039776c..0xc0397798) ----
+// TLV 0x0282 (len=0x10): +0x04 = desc_id, +0x08 = tx_status (0=OK), +0x0c = pdev_id.
+struct WmiOffchanDataTxComp {
+    bool     valid;
+    uint32_t descId;
+    uint32_t status;
+    uint32_t pdevId;
+};
+
+inline WmiOffchanDataTxComp parseWmiOffchanDataTxComp(const uint8_t *tlvs, uint32_t tlvLen) {
+    WmiOffchanDataTxComp r = {};
+    if (!tlvs || tlvLen < 0x0cu) return r;
+    r.descId = rdLe32(tlvs + 0x04u);
+    r.status = rdLe32(tlvs + 0x08u);
+    r.pdevId = (tlvLen >= 0x10u) ? rdLe32(tlvs + 0x0cu) : 0u;
+    r.valid  = true;
+    return r;
+}
+
+// AWDL data TX path selector:
+//   txMode == 0 (auto): use WMI_OFFCHAN_DATA_TX (0x7009) on cross-channel MCC, TCL Bank 1 RAW on same-channel.
+//   txMode == 1: force WMI_OFFCHAN_DATA_TX (0x7009).
+//   txMode == 2: force TCL Bank 1 RAW.
+inline bool awdlSelectDataTxOffchan(uint32_t txMode, bool crossChan) {
+    if (txMode == 1u) return true;
+    if (txMode == 2u) return false;
+    return crossChan;
 }
 
 } // namespace opd2515_wmi

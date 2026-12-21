@@ -116,6 +116,11 @@ IOLock *awdlEventPipeLock() {
     return lock;
 }
 
+bool wifiBackendDeferred() {
+    unsigned rproc = 0;
+    return PE_parse_boot_argn("rproc", &rproc, sizeof(rproc)) && rproc != 0u;
+}
+
 void deriveBoardMac(uint8_t out[6]) {
     uint64_t seed = 0;
     if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
@@ -592,6 +597,15 @@ class Opd2515Ethernet : public IOEthernetController {
 public:
     bool fIsAwdl = false;
     bool fEnabled = false;
+    bool fPublished = false;
+
+    void publishService() {
+        if (__atomic_exchange_n(&fPublished, true, __ATOMIC_ACQ_REL)) return;
+        if (fInterface) fInterface->registerService();
+        registerService();
+        sm8845_usbcon_printf("[net] %s published to IORegistry (backend ready)\r\n",
+                             fIsAwdl ? "awdl0" : "en0");
+    }
 
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
@@ -759,15 +773,20 @@ bool Opd2515Ethernet::start(IOService *provider) {
         fInterface->setProperty("IO80211InterfaceRole", "Infrastructure");
     }
     fInterface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd,wifip2pd,rapportd");
-    fInterface->registerService();
+    const bool deferred = wifiBackendDeferred();
+    if (!deferred) {
+        fInterface->registerService();
+    }
 
     if (!fIsAwdl) {
         __atomic_store_n(&gEthController, this, __ATOMIC_RELEASE);
         sm8845_usbcon_register_cmd(opd2515NetUsbconCmd);
-        IOLog("OPD2515-Net: built-in Wi-Fi en0 registered (MAC %02x:%02x:%02x:%02x:%02x:%02x)\n",
+        IOLog("OPD2515-Net: built-in Wi-Fi en0 %s (MAC %02x:%02x:%02x:%02x:%02x:%02x)\n",
+              deferred ? "prepared (deferred until WCN7750 ready)" : "registered",
               fAddress[0], fAddress[1], fAddress[2], fAddress[3], fAddress[4], fAddress[5]);
     } else {
-        IOLog("OPD2515-Net: virtual P2P awdl0 registered (MAC %02x:%02x:%02x:%02x:%02x:%02x)\n",
+        IOLog("OPD2515-Net: virtual P2P awdl0 %s (MAC %02x:%02x:%02x:%02x:%02x:%02x)\n",
+              deferred ? "prepared (deferred until WCN7750 ready)" : "registered",
               fAddress[0], fAddress[1], fAddress[2], fAddress[3], fAddress[4], fAddress[5]);
     }
     return true;
@@ -802,6 +821,7 @@ void ethernetWorker(void *, wait_result_t) {
     Opd2515Ethernet *controller = OSTypeAlloc(Opd2515Ethernet);
     IOService *parent = IOService::getResourceService();
     bool attached = false;
+    const bool deferred = wifiBackendDeferred();
     if (!controller || !controller->init(nullptr) || !parent) {
         opd2515_ethernet_state = -4;
     } else if (!(attached = controller->attach(parent))) {
@@ -809,7 +829,10 @@ void ethernetWorker(void *, wait_result_t) {
     } else if (!controller->start(parent)) {
         opd2515_ethernet_state = -6;
     } else {
-        controller->registerService();
+        if (!deferred) {
+            __atomic_store_n(&controller->fPublished, true, __ATOMIC_RELEASE);
+            controller->registerService();
+        }
         controller->retain();
         opd2515_ethernet_state = 1;
     }
@@ -823,7 +846,10 @@ void ethernetWorker(void *, wait_result_t) {
             bool awdlAttached = false;
             if (awdlCtrl) awdlCtrl->fIsAwdl = true;
             if (awdlCtrl && awdlCtrl->init(nullptr) && (awdlAttached = awdlCtrl->attach(parent)) && awdlCtrl->start(parent)) {
-                awdlCtrl->registerService();
+                if (!deferred) {
+                    __atomic_store_n(&awdlCtrl->fPublished, true, __ATOMIC_RELEASE);
+                    awdlCtrl->registerService();
+                }
                 awdlCtrl->retain();
                 __atomic_store_n(&gAwdlController, awdlCtrl, __ATOMIC_RELEASE);
                 gAwdlEnabled = true;
@@ -884,11 +910,25 @@ extern "C" bool opd2515_ethernet_awdl_attach(int (*output)(void *mbuf),
     Opd2515Ethernet *c = __atomic_load_n(&gAwdlController, __ATOMIC_ACQUIRE);
     if (!c || !output) return false;
     gAwdlLink = false;
-    gAwdlRequest = request;
-    gAwdlKernelRequest = kernelRequest;
-    gAwdlOutput = output;
+    __atomic_store_n(&gAwdlRequest, request, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAwdlKernelRequest, kernelRequest, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAwdlOutput, output, __ATOMIC_RELEASE);
     if (c->fEnabled) c->updateLink(false);
     return true;
+}
+
+extern "C" void opd2515_ethernet_publish_ready(void) {
+    // Publish en0 & awdl0 only after both WCN7750 backends are attached so wifip2pd's
+    // IOServiceAddMatchingNotification ("IOServiceMatched") never hits kIOReturnNotReady/ENXIO
+    // and permanently transitions into "because there is no Wi-Fi" on cold boot.
+    Opd2515Ethernet *eth = __atomic_load_n(&gEthController, __ATOMIC_ACQUIRE);
+    Opd2515Ethernet *awdl = __atomic_load_n(&gAwdlController, __ATOMIC_ACQUIRE);
+    if (eth && __atomic_load_n(&gWifiKernelRequest, __ATOMIC_ACQUIRE)) {
+        eth->publishService();
+    }
+    if (awdl && __atomic_load_n(&gAwdlKernelRequest, __ATOMIC_ACQUIRE)) {
+        awdl->publishService();
+    }
 }
 
 extern "C" void opd2515_ethernet_awdl_link(bool up) {

@@ -378,7 +378,10 @@ void test_ble_multiadv_vsc_translation() {
     //    MUST bracket 0x2005 with 0x200C(0) .. 0x200C(1) so WCN7750 never returns 0x0C Command Disallowed!
     uint8_t scanOn[6] = { 0x01, 0x0c, 0x20, 0x02, 0x01, 0x01 };
     assert(opd_bt_process_host_pkt(&e, scanOn, sizeof(scanOn), 300u, EmitLog::emit, &host));
-    assert(e.host_le_scan_on == 1u && e.host_le_scan_dup == 1u);
+    assert(e.host_le_scan_on == 1u && e.host_le_scan_dup == 1u && e.host_cmd_inflight_cnt == 1u);
+    uint8_t scanOnCc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x0c, 0x20, 0x00 };
+    opd_bt_process_chip_pkt(&e, scanOnCc, sizeof(scanOnCc), 301u, EmitLog::emit, &host);
+    assert(e.hw_le_scan_on == 1u && e.host_cmd_inflight_cnt == 0u);
 
     uint8_t crAddr[11] = { 0x01, 0x48, 0xfd, 0x07, 0x01, 0x33, 0x1e, 0x03, 0x44, 0x55, 0x66 };
     host.pkts.clear();
@@ -693,6 +696,106 @@ void test_sco_enh_translation_and_tag28() {
     assert(!e.sco_fc_pending && host.pkts.empty());
 }
 
+void test_hci_scan_serialization_bug3() {
+    OpdBtEngine e;
+    opd_bt_engine_init(&e);
+    EmitLog host;
+
+    // 1. Concurrent Multi-Adv rotation + host 0x200C(0) -> 0x200B (exact Bug #3 race):
+    //    Host turns scan ON and chip ACKs -> hw_le_scan_on=1
+    uint8_t scanOn[6] = { 0x01, 0x0c, 0x20, 0x02, 0x01, 0x01 };
+    assert(opd_bt_process_host_pkt(&e, scanOn, sizeof(scanOn), 100u, EmitLog::emit, &host));
+    assert(e.host_cmd_inflight_cnt == 1u && e.hw_le_scan_on == 0u);
+    uint8_t scanCc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x0c, 0x20, 0x00 };
+    opd_bt_process_chip_pkt(&e, scanCc, sizeof(scanCc), 101u, EmitLog::emit, &host);
+    assert(e.hw_le_scan_on == 1u && e.host_cmd_inflight_cnt == 0u);
+
+    // Multi-Adv queues [0x200C(0), 0x2005, 0x200C(1), 0x2006, 0x2008, 0x200A]
+    uint8_t cr1[11] = { 0x01, 0x48, 0xfd, 0x07, 0x01, 0x11, 0x22, 0x33, 0x44, 0x55, 0xc1 };
+    assert(!opd_bt_process_host_pkt(&e, cr1, sizeof(cr1), 102u, EmitLog::emit, &host));
+    uint8_t en1[6] = { 0x01, 0x4d, 0xfd, 0x02, 1u, 1u };
+    assert(!opd_bt_process_host_pkt(&e, en1, sizeof(en1), 103u, EmitLog::emit, &host));
+    opd_bt_engine_tick(&e, 105u, EmitLog::emit, &host);
+
+    // Pop 0x200C(0) -> madv_scan_paused=1; chip ACKs -> hw_le_scan_on=0, madv_scan_paused still 1
+    uint8_t cmd[OPD_BT_CHIP_Q_PKT_MAX] = {};
+    uint32_t clen = 0u;
+    assert(opd_bt_pop_chip_cmd(&e, 106u, cmd, &clen));
+    assert(opd_bt_rd16(cmd + 1u) == 0x200cu && cmd[4] == 0x00u && e.madv_scan_paused == 1u);
+    opd_bt_process_chip_pkt(&e, scanCc, sizeof(scanCc), 107u, EmitLog::emit, &host);
+    assert(e.hw_le_scan_on == 0u && e.madv_scan_paused == 1u);
+
+    // Pop 0x2005 and ACK
+    assert(opd_bt_pop_chip_cmd(&e, 108u, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x2005u);
+    uint8_t addrCc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x05, 0x20, 0x00 };
+    opd_bt_process_chip_pkt(&e, addrCc, sizeof(addrCc), 109u, EmitLog::emit, &host);
+
+    // Now suppose host sends 0x200C(0) while internal 0x200C(1) is still queued in chip_q:
+    // MUST purge queued 0x200C(1), locally ACK 0x200C(0) (since hw_le_scan_on==0), and clear madv_scan_paused!
+    host.pkts.clear();
+    uint8_t scanOff[6] = { 0x01, 0x0c, 0x20, 0x02, 0x00, 0x00 };
+    assert(!opd_bt_process_host_pkt(&e, scanOff, sizeof(scanOff), 110u, EmitLog::emit, &host));
+    assert(host.pkts.size() == 1u && opd_bt_rd16(host.pkts[0].data() + 4u) == 0x200cu && host.pkts[0][6] == 0x00u);
+    assert(e.host_le_scan_on == 0u && e.hw_le_scan_on == 0u && e.madv_scan_paused == 0u && e.host_cmd_inflight_cnt == 0u);
+
+    // Next popped internal command MUST be 0x2006 (NOT stale 0x200C(1)!), and host 0x200B blocks internal pop while inflight
+    uint8_t scanParam[11] = { 0x01, 0x0b, 0x20, 0x07, 0x01, 0x40, 0x00, 0x30, 0x00, 0x01, 0x00 };
+    assert(opd_bt_process_host_pkt(&e, scanParam, sizeof(scanParam), 111u, EmitLog::emit, &host));
+    assert(e.host_cmd_inflight_cnt == 1u);
+    assert(!opd_bt_pop_chip_cmd(&e, 112u, cmd, &clen)); // blocked while host 0x200B inflight!
+    uint8_t paramCc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x0b, 0x20, 0x00 };
+    opd_bt_process_chip_pkt(&e, paramCc, sizeof(paramCc), 113u, EmitLog::emit, &host);
+    assert(e.host_cmd_inflight_cnt == 0u);
+    assert(opd_bt_pop_chip_cmd(&e, 114u, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x2006u);
+
+    // 2. 0x0F Command Status (incl. rewritten 0x043D -> 0x0428) decrements host_cmd_inflight_cnt
+    opd_bt_engine_clear_links(&e);
+    uint8_t ssc[21] = { 0x01, 0x28, 0x04, 17u };
+    assert(opd_bt_process_host_pkt(&e, ssc, sizeof(ssc), 200u, EmitLog::emit, &host));
+    assert(e.host_cmd_inflight_cnt == 1u);
+    e.sco_enh_pending = true;
+    uint8_t cs[7] = { 0x04, 0x0f, 0x04, 0x00, 0x01, 0x3d, 0x04 };
+    opd_bt_process_chip_pkt(&e, cs, sizeof(cs), 201u, EmitLog::emit, &host);
+    assert(e.host_cmd_inflight_cnt == 0u);
+
+    // 3. Pipelined host 0x200C(1) + 0x200C(0): second 0x200C(0) MUST be forwarded (NOT locally acked!)
+    //    because host_scan_q_cnt == 1 (first 0x200C(1) is still in flight on the chip)!
+    opd_bt_engine_clear_links(&e);
+    assert(opd_bt_process_host_pkt(&e, scanOn, sizeof(scanOn), 300u, EmitLog::emit, &host));
+    assert(e.host_scan_q_cnt == 1u && e.hw_le_scan_on == 0u);
+    assert(opd_bt_process_host_pkt(&e, scanOff, sizeof(scanOff), 301u, EmitLog::emit, &host));
+    assert(e.host_scan_q_cnt == 2u && e.host_cmd_inflight_cnt == 2u);
+    // First CC completes 0x200C(1) -> hw_le_scan_on=1; second CC completes 0x200C(0) -> hw_le_scan_on=0
+    opd_bt_process_chip_pkt(&e, scanCc, sizeof(scanCc), 302u, EmitLog::emit, &host);
+    assert(e.hw_le_scan_on == 1u && e.host_scan_q_cnt == 1u && e.host_cmd_inflight_cnt == 1u);
+    opd_bt_process_chip_pkt(&e, scanCc, sizeof(scanCc), 303u, EmitLog::emit, &host);
+    assert(e.hw_le_scan_on == 0u && e.host_scan_q_cnt == 0u && e.host_cmd_inflight_cnt == 0u);
+
+    // 4. Redundant host 0x200C(0) when hw_le_scan_on == 0 & no scan inflight -> locally acked
+    host.pkts.clear();
+    assert(!opd_bt_process_host_pkt(&e, scanOff, sizeof(scanOff), 305u, EmitLog::emit, &host));
+    assert(host.pkts.size() == 1u && host.pkts[0][6] == 0x00u && e.host_cmd_inflight_cnt == 0u);
+
+    // 5. Internal 0x0C2F queued via chip_q clears intern_inflight_op on CC without wedging
+    uint8_t fcCmd[5] = { 0x01, 0x2f, 0x0c, 0x01, 0x01 };
+    assert(opd_bt_push_chip_cmd(&e, fcCmd, sizeof(fcCmd)));
+    assert(opd_bt_pop_chip_cmd(&e, 400u, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x0c2fu);
+    assert(e.intern_inflight_op == 0x0c2fu);
+    host.pkts.clear();
+    uint8_t fcCc2[7] = { 0x04, 0x0e, 0x04, 0x01, 0x2f, 0x0c, 0x00 };
+    opd_bt_process_chip_pkt(&e, fcCc2, sizeof(fcCc2), 401u, EmitLog::emit, &host);
+    assert(e.intern_inflight_op == 0u && host.pkts.empty());
+
+    // 6. Internal 0x2005 CC failure invalidates hw_rand_addr_valid so next rotation retries
+    e.hw_rand_addr_valid = 1u;
+    uint8_t randCmd[10] = { 0x01, 0x05, 0x20, 0x06, 1, 2, 3, 4, 5, 6 };
+    assert(opd_bt_push_chip_cmd(&e, randCmd, sizeof(randCmd)));
+    assert(opd_bt_pop_chip_cmd(&e, 500u, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x2005u);
+    uint8_t addrFailCc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x05, 0x20, 0x0c };
+    opd_bt_process_chip_pkt(&e, addrFailCc, sizeof(addrFailCc), 501u, EmitLog::emit, &host);
+    assert(e.hw_rand_addr_valid == 0u && e.intern_inflight_op == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -706,6 +809,7 @@ int main() {
     test_tx_guard_self_heal();
     test_sco_hfp_telemetry();
     test_sco_enh_translation_and_tag28();
-    std::printf("PASS: real-source Mac host BT suite (Orne NVM + QCA IBS + H4 4400B + macOS 27.3 HCI shims + lerdy + lesec + BLE MultiAdv + TxGuard + HFP/SCO 0x043D) 100%% GREEN!\n");
+    test_hci_scan_serialization_bug3();
+    std::printf("PASS: real-source Mac host BT suite (Orne NVM + QCA IBS + H4 4400B + macOS 27.3 HCI shims + lerdy + lesec + BLE MultiAdv + Bug#3 Scan Serialization + TxGuard + HFP/SCO 0x043D) 100%% GREEN!\n");
     return 0;
 }

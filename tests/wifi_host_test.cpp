@@ -80,6 +80,9 @@ static void testCeHtcWmiWire() {
     assert(buildHtcSetupCompleteEx(htcBody, false) == 12u);
     assert(opd2515_wmi::rdLe16(htcBody) == kHtcMsgSetupCompleteEx);
 
+    // 2b. Verify WMI_VDEV_DELETE_RESP_EVENTID (wpss 0xc03e5bf0 & ko extract_vdev_delete_resp_tlv)
+    static_assert(kWmiEvtVdevDeleteResp == 0x00005006u, "WMI_VDEV_DELETE_RESP_EVENTID must be 0x5006");
+
     // 3. WMI_INIT_CMDID (rx_decap_mode = 2 Ethernet)
     uint8_t buf[1024] = {};
     HostMemChunk ch = { 7u, 0xb0400000ULL, 4096u };
@@ -1399,6 +1402,23 @@ static void testWifiDiagAndVrmAgg() {
         assert(rdLe32(dbg + 0x00u) == 0x00be0008u && rdLe32(dbg + 0x04u) == 5u && rdLe32(dbg + 0x08u) == 0u);
         assert(rdLe32(dbg + 0x0cu) == 0x00100040u && rdLe32(dbg + 0x10u) == 0xffffffffu && rdLe32(dbg + 0x14u) == 0x1fu);
         assert(rdLe32(dbg + 0x18u) == 0u && rdLe32(dbg + 0x4cu) == 0u);
+    }
+    // WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID (0x7009) + AWDL txmode selector (Bug #4)
+    {
+        uint8_t ev[0x10u] = {};
+        wrLe32(ev + 0x00u, makeTlvHdr(0x0282u, 0x0cu));
+        wrLe32(ev + 0x04u, 0x4000u | (7u << 5) | 19u);
+        wrLe32(ev + 0x08u, 0u);
+        wrLe32(ev + 0x0cu, 1u);
+        WmiOffchanDataTxComp oc = parseWmiOffchanDataTxComp(ev, sizeof(ev));
+        assert(oc.valid && oc.descId == (0x4000u | (7u << 5) | 19u) && (oc.descId & 31u) == 19u);
+        assert(oc.status == 0u && oc.pdevId == 1u);
+        assert(!parseWmiOffchanDataTxComp(ev, 8u).valid);
+
+        assert(awdlSelectDataTxOffchan(0u, true));   // auto + MCC -> OFFCHAN 0x7009
+        assert(!awdlSelectDataTxOffchan(0u, false)); // auto + same-ch -> TCL RAW
+        assert(awdlSelectDataTxOffchan(1u, false));  // force OFFCHAN
+        assert(!awdlSelectDataTxOffchan(2u, true));  // force TCL
     }
 }
 

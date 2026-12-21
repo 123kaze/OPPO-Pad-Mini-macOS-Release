@@ -745,8 +745,15 @@ typedef struct {
     uint8_t           chip_q_tail;
     uint8_t           chip_q_count;
     uint8_t           hw_adv_on;
+    uint8_t           hw_le_scan_on;
     uint8_t           host_le_scan_on;
     uint8_t           host_le_scan_dup;
+    uint8_t           intern_pending_scan_en;
+    uint8_t           host_scan_q_bits;
+    uint8_t           host_scan_q_cnt;
+    uint8_t           madv_scan_paused;
+    uint8_t           host_cmd_inflight_cnt;
+    uint32_t          host_cmd_inflight_ms;
     uint8_t           hw_rand_addr_valid;
     uint8_t           hw_rand_addr[6];
     uint8_t           madv_dirty;
@@ -786,12 +793,20 @@ static inline void opd_bt_engine_clear_links(OpdBtEngine *e) {
     e->chip_q_tail = 0u;
     e->chip_q_count = 0u;
     e->hw_adv_on = 0u;
+    e->hw_le_scan_on = 0u;
     e->host_le_scan_on = 0u;
     e->host_le_scan_dup = 0u;
+    e->intern_pending_scan_en = 0u;
+    e->host_scan_q_bits = 0u;
+    e->host_scan_q_cnt = 0u;
+    e->madv_scan_paused = 0u;
+    e->host_cmd_inflight_cnt = 0u;
+    e->host_cmd_inflight_ms = 0u;
     e->hw_rand_addr_valid = 0u;
     memset(e->hw_rand_addr, 0, sizeof(e->hw_rand_addr));
     e->madv_dirty = 0u;
     e->intern_inflight_op = 0u;
+    e->intern_inflight_ms = 0u;
     e->sco_conn_hdl = 0xffffu;
     e->sco_wbs_hint = false;
     e->sco_enh_pending = false;
@@ -1100,19 +1115,86 @@ static inline bool opd_bt_push_chip_cmd(OpdBtEngine *e, const uint8_t *pkt, uint
     return true;
 }
 
+static inline void opd_bt_chip_q_purge_scan_on(OpdBtEngine *e) {
+    if (!e) return;
+    uint8_t kept = 0u;
+    uint8_t write_idx = e->chip_q_head;
+    for (uint8_t i = 0u; i < e->chip_q_count; ++i) {
+        uint8_t read_idx = (uint8_t)((e->chip_q_head + i) % OPD_BT_CHIP_Q_MAX);
+        OpdBtChipCmdSlot *s = &e->chip_q[read_idx];
+        bool is_scan_on = (s->len >= 5u && s->pkt[0] == 0x01u &&
+                           opd_bt_rd16(s->pkt + 1u) == 0x200cu && s->pkt[4] != 0u);
+        if (!is_scan_on) {
+            if (write_idx != read_idx) {
+                e->chip_q[write_idx] = *s;
+            }
+            write_idx = (uint8_t)((write_idx + 1u) % OPD_BT_CHIP_Q_MAX);
+            kept++;
+        }
+    }
+    e->chip_q_count = kept;
+    e->chip_q_tail = write_idx;
+    if (!(e->intern_inflight_op == 0x200cu && e->intern_pending_scan_en != 0u)) {
+        e->madv_scan_paused = 0u;
+    }
+}
+
 static inline bool opd_bt_pop_chip_cmd(OpdBtEngine *e, uint32_t now_ms, uint8_t *out, uint32_t *out_len) {
-    if (!e || !out || !out_len || e->chip_q_count == 0u) return false;
-    /* Keep at most 1 internal command in flight so host HCI credits never collide (500ms safety timeout) */
-    if (e->intern_inflight_op != 0u && (uint32_t)(now_ms - e->intern_inflight_ms) < 500u) return false;
-    OpdBtChipCmdSlot *s = &e->chip_q[e->chip_q_head];
-    memcpy(out, s->pkt, s->len);
-    *out_len = s->len;
-    e->intern_inflight_op = opd_bt_rd16(s->pkt + 1u);
-    e->intern_inflight_ms = now_ms;
-    e->chip_q_head = (uint8_t)((e->chip_q_head + 1u) % OPD_BT_CHIP_Q_MAX);
-    e->chip_q_count--;
-    e->madv_tx_cmds++;
-    return true;
+    if (!e || !out || !out_len) return false;
+    /* Expire stale inflight trackers after 500ms safety timeout */
+    if (e->host_cmd_inflight_cnt > 0u && (uint32_t)(now_ms - e->host_cmd_inflight_ms) >= 500u) {
+        e->host_cmd_inflight_cnt = 0u;
+    }
+    if (e->intern_inflight_op != 0u && (uint32_t)(now_ms - e->intern_inflight_ms) >= 500u) {
+        e->intern_inflight_op = 0u;
+        e->madv_scan_paused = 0u;
+    }
+    if (e->chip_q_count == 0u) {
+        if (e->intern_inflight_op == 0u) e->madv_scan_paused = 0u;
+        return false;
+    }
+    /* Keep strict serialization: never interleave internal cmds with in-flight host or internal cmds */
+    if (e->host_cmd_inflight_cnt > 0u || e->intern_inflight_op != 0u) return false;
+
+    while (e->chip_q_count > 0u) {
+        OpdBtChipCmdSlot *s = &e->chip_q[e->chip_q_head];
+        uint16_t op = (s->len >= 4u && s->pkt[0] == 0x01u) ? opd_bt_rd16(s->pkt + 1u) : 0u;
+        bool drop = false;
+        if (op == 0x200cu && s->len >= 5u) {
+            if (s->pkt[4] != 0u && e->host_le_scan_on == 0u) {
+                /* Host stopped LE scan while internal resume was queued -> never re-enable scan behind host's back */
+                e->madv_scan_paused = 0u;
+                drop = true;
+            } else if (s->pkt[4] == 0u && e->hw_le_scan_on == 0u) {
+                /* Chip scan is already OFF -> drop redundant internal pause */
+                drop = true;
+            }
+        } else if (op == 0x2005u && e->hw_le_scan_on != 0u) {
+            /* Never send 0x2005 while HW scan is ON (returns 0x0C): drop & retry cleanly on next tick */
+            e->hw_rand_addr_valid = 0u;
+            e->madv_dirty = 1u;
+            drop = true;
+        }
+        if (drop) {
+            e->chip_q_head = (uint8_t)((e->chip_q_head + 1u) % OPD_BT_CHIP_Q_MAX);
+            e->chip_q_count--;
+            continue;
+        }
+        memcpy(out, s->pkt, s->len);
+        *out_len = s->len;
+        e->intern_inflight_op = op;
+        e->intern_inflight_ms = now_ms;
+        if (op == 0x200cu && s->len >= 5u) {
+            e->intern_pending_scan_en = (s->pkt[4] != 0u) ? 1u : 0u;
+            if (s->pkt[4] == 0u) e->madv_scan_paused = 1u;
+        }
+        e->chip_q_head = (uint8_t)((e->chip_q_head + 1u) % OPD_BT_CHIP_Q_MAX);
+        e->chip_q_count--;
+        e->madv_tx_cmds++;
+        return true;
+    }
+    if (e->intern_inflight_op == 0u) e->madv_scan_paused = 0u;
+    return false;
 }
 
 static inline void opd_bt_madv_program_slot(OpdBtEngine *e, int slot_idx) {
@@ -1127,9 +1209,10 @@ static inline void opd_bt_madv_program_slot(OpdBtEngine *e, int slot_idx) {
 
     /* 1. LE_Set_Random_Address (0x2005) only if instance provided a random address that differs
      * from chip's current random address. Per BT Core 5.4 §7.8.4, 0x2005 fails with 0x0C
-     * (Command Disallowed) while LE scanning is enabled — pause/resume scan around 0x2005! */
+     * (Command Disallowed) while LE scanning is enabled — pause/resume scan around 0x2005
+     * based on actual chip hw_le_scan_on state! */
     if (s->has_addr && (!e->hw_rand_addr_valid || memcmp(e->hw_rand_addr, s->addr, 6u) != 0)) {
-        if (e->host_le_scan_on) {
+        if (e->hw_le_scan_on) {
             const uint8_t scan_off[6] = { 0x01u, 0x0cu, 0x20u, 0x02u, 0x00u, 0x00u };
             (void)opd_bt_push_chip_cmd(e, scan_off, sizeof(scan_off));
         }
@@ -1138,7 +1221,7 @@ static inline void opd_bt_madv_program_slot(OpdBtEngine *e, int slot_idx) {
         (void)opd_bt_push_chip_cmd(e, cmd, sizeof(cmd));
         memcpy(e->hw_rand_addr, s->addr, 6u);
         e->hw_rand_addr_valid = 1u;
-        if (e->host_le_scan_on) {
+        if (e->hw_le_scan_on) {
             const uint8_t scan_on[6] = { 0x01u, 0x0cu, 0x20u, 0x02u, 0x01u, e->host_le_scan_dup };
             (void)opd_bt_push_chip_cmd(e, scan_on, sizeof(scan_on));
         }
@@ -1183,7 +1266,7 @@ static inline void opd_bt_madv_program_slot(OpdBtEngine *e, int slot_idx) {
 }
 
 static inline void opd_bt_madv_tick(OpdBtEngine *e, uint32_t now_ms) {
-    if (!e || e->chip_q_count > 0u) return;
+    if (!e || e->chip_q_count > 0u || e->host_cmd_inflight_cnt > 0u || e->intern_inflight_op != 0u) return;
     if (e->madv_disabled) {
         if (e->hw_adv_on) opd_bt_madv_program_slot(e, -1);
         return;
@@ -1381,8 +1464,27 @@ static inline bool opd_bt_process_host_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
         }
         /* 5. Track host LE scan / adv / random address state & HFP/SCO control commands */
         if (op == 0x200cu && n >= 6u) {
-            e->host_le_scan_on  = (p[4] != 0u) ? 1u : 0u;
+            uint8_t want_on = (p[4] != 0u) ? 1u : 0u;
+            e->host_le_scan_on  = want_on;
             e->host_le_scan_dup = p[5];
+            if (want_on == 0u) {
+                opd_bt_chip_q_purge_scan_on(e);
+                if (e->hw_le_scan_on == 0u && e->host_scan_q_cnt == 0u &&
+                    !(e->intern_inflight_op == 0x200cu && e->intern_pending_scan_en != 0u)) {
+                    e->madv_scan_paused = 0u;
+                    const uint8_t cc[7] = { 0x04u, 0x0eu, 0x04u, 0x01u, 0x0cu, 0x20u, 0x00u };
+                    e->vsc_local++;
+                    if (emit_to_host) emit_to_host(ctx, cc, (uint32_t)sizeof(cc));
+                    return false;
+                }
+            }
+            if (e->host_scan_q_cnt < 8u) {
+                if (want_on) e->host_scan_q_bits |= (uint8_t)(1u << e->host_scan_q_cnt);
+                else         e->host_scan_q_bits &= (uint8_t)~(1u << e->host_scan_q_cnt);
+                e->host_scan_q_cnt++;
+            }
+        } else if (op == 0x200bu) {
+            opd_bt_chip_q_purge_scan_on(e);
         } else if (op == 0x200au && n >= 5u) {
             e->hw_adv_on = (p[4] != 0u) ? 1u : 0u;
         } else if (op == 0x2005u && n >= 10u) {
@@ -1399,6 +1501,8 @@ static inline bool opd_bt_process_host_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
                 e->sco_last_voice_setting = opd_bt_rd16(p + 16u);
             }
         }
+        if (e->host_cmd_inflight_cnt < 255u) e->host_cmd_inflight_cnt++;
+        e->host_cmd_inflight_ms = now_ms;
         return true;
     }
     if (p[0] == 0x02u && n >= 5u) {
@@ -1503,12 +1607,29 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
             }
             if (e->intern_inflight_op != 0u && op == e->intern_inflight_op) {
                 e->intern_inflight_op = 0u;
+                if (op == 0x200cu) {
+                    if (st == 0x00u) e->hw_le_scan_on = e->intern_pending_scan_en;
+                    if (e->intern_pending_scan_en != 0u || st != 0x00u) {
+                        e->madv_scan_paused = 0u;
+                    }
+                } else if (op == 0x2005u && st != 0x00u) {
+                    e->hw_rand_addr_valid = 0u;
+                }
                 if (st == 0x00u) e->madv_cc_ok++;
                 else {
                     e->madv_cc_err++;
                     opd_bt_record_chip_err(e, op, st, false);
                 }
                 return;
+            }
+            if (op != 0u && e->host_cmd_inflight_cnt > 0u) {
+                e->host_cmd_inflight_cnt--;
+            }
+            if (op == 0x200cu && e->host_scan_q_cnt > 0u) {
+                uint8_t en = e->host_scan_q_bits & 1u;
+                e->host_scan_q_bits >>= 1u;
+                e->host_scan_q_cnt--;
+                if (st == 0x00u) e->hw_le_scan_on = en;
             }
             if (op == 0x0c03u && st == 0u) {
                 opd_bt_engine_clear_links(e);
@@ -1548,6 +1669,9 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
             /* Command Status (0x0F): rewrite translated 0x043D CS back to 0x0428 for bluetoothd */
             uint8_t st = p[3];
             uint16_t op = opd_bt_rd16(p + 5u);
+            if (op != 0u && e->host_cmd_inflight_cnt > 0u) {
+                e->host_cmd_inflight_cnt--;
+            }
             if ((op == 0x200du || op == 0x2043u) && st != 0x00u) {
                 e->le_conn_creating = false;
             }

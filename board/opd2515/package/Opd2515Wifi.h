@@ -93,6 +93,7 @@ bool  opd2515_ethernet_wifi_attach(int (*output)(void *mbuf),
 void  opd2515_ethernet_wifi_link(bool up);
 void  opd2515_ethernet_wifi_speed(uint64_t bps);
 void *opd2515_ethernet_ifnet(void);
+void  opd2515_ethernet_publish_ready(void);
 
 // Implemented in Opd2515WifiNet.cpp:
 void opd2515_wifi_net_attach(void);

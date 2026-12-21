@@ -490,6 +490,12 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             self.assertIn((o_word >> 13) & 0xFF, (0x34, 0xB4))
             self.assertEqual((r_word >> 13) & 0xFF, ((o_word >> 13) & 0xFF) + 0x0B)
         self.assertIn(("dyld_shared_cache_arm64e.03", 0x263F27C), parsed)
+        # Sharing.framework -[SFDevice updateWithRPIdentity:] case 2 (SameAccountDevice) DF 0x08 <MyiCloud> fixup
+        self.assertIn(("dyld_shared_cache_arm64e.07", 0x62C9FF8), parsed)
+        self.assertEqual(
+            parsed[("dyld_shared_cache_arm64e.07", 0x62C9FF8)],
+            (bytes.fromhex("60010036"), bytes.fromhex("1f2003d5")),
+        )
 
 
 if __name__ == "__main__":

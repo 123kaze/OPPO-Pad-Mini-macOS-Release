@@ -182,6 +182,17 @@ static uint32_t rx_free_space(void) {
     return free_sp;
 }
 
+static bool tx_peek_first(uint8_t *out) {
+    bool has = false;
+    lck_mtx_lock(gBtLock);
+    if (gTxLen > 0u) {
+        if (out) *out = gTxBuf[gTxHead];
+        has = true;
+    }
+    lck_mtx_unlock(gBtLock);
+    return has;
+}
+
 static uint32_t tx_pop(uint8_t *out, uint32_t maxn) {
     lck_mtx_lock(gBtLock);
     uint32_t n = gTxLen < maxn ? gTxLen : maxn;
@@ -1054,20 +1065,13 @@ static void pump_tx_host_pkt(const uint8_t *p, uint32_t n) {
 __attribute__((noinline))
 static void bt_worker_send_sco_fc(int fcVal) {
     uint8_t fcCmd[5] = { 0x01u, 0x2fu, 0x0cu, 0x01u, fcVal ? 1u : 0u };
-    if (gIbs.on) {
-        if (!opd_bt_ibs_wake(&gIbs, &kPumpIbsOps, NULL)) {
-            sm8845_usbcon_printf("[bt] IBS: no WAKE_ACK to 3 wakes -> IBS OFF for boot\r\n");
-        }
-    }
-    gEngine.sco_fc_pending = true;
-    bool ok = se_tx(fcCmd, (uint32_t)sizeof(fcCmd));
+    /* Route via serialized chip_q without sco_fc_pending so intern_inflight_op absorbs CC cleanly */
+    bool ok = opd_bt_push_chip_cmd(&gEngine, fcCmd, (uint32_t)sizeof(fcCmd));
     if (ok) {
         gEngine.sco_flow_ctrl_en = fcVal ? 1u : 0u;
-    } else {
-        gEngine.sco_fc_pending = false;
     }
-    sm8845_usbcon_printf("[bt] sent 0x0C2F Write_SCO_Flow_Control=%u -> %s\r\n",
-                         fcVal ? 1u : 0u, ok ? "tx-ok" : "tx-fail");
+    sm8845_usbcon_printf("[bt] queued 0x0C2F Write_SCO_Flow_Control=%u -> %s\r\n",
+                         fcVal ? 1u : 0u, ok ? "q-ok" : "q-full");
 }
 
 static void pump_on_host_pkt(void *ctx, uint8_t *p, uint32_t n) {
@@ -1571,12 +1575,12 @@ static struct sysctl_oid gOidQbtFirmware = {
 };
 
 /* ---- Background worker & H4 pump thread ---- */
-static void bt_worker_sleep_ms(uint32_t ms) {
+static void bt_worker_sleep_ms(uint32_t ms, bool hostTxPaused) {
     struct timespec ts;
     ts.tv_sec = (long)(ms / 1000u);
     ts.tv_nsec = (long)((ms % 1000u) * 1000000u);
     lck_mtx_lock(gBtLock);
-    if (gTxLen == 0u && !gBootReq && !gStopReq && !gResetReq && !gNvmDumpReq &&
+    if ((gTxLen == 0u || hostTxPaused) && !gBootReq && !gStopReq && !gResetReq && !gNvmDumpReq &&
         !gScanReq && gScoFcReq < 0 && !gFreshClient && !gTxGuard.recover_pending) {
         (void)msleep(&gWorkerWake, gBtLock, PZERO, "opd2515-bt-w", &ts);
     }
@@ -1704,16 +1708,73 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
                 rfrHeld = true;
             }
 
-            /* 2. Drain /dev/cu.BLTH TX FIFO -> host H4 parser -> UART TX */
-            if (!opd_bt_txguard_should_skip_tx(&gTxGuard)) {
-                uint32_t txn = tx_pop(tmp, (uint32_t)sizeof(tmp));
-                if (txn) {
-                    for (uint32_t i = 0; i < txn; ++i) {
-                        opd_bt_host_feed_byte(&gHostFramer, tmp[i], pump_on_host_pkt, NULL);
-                        if (opd_bt_txguard_should_skip_tx(&gTxGuard)) break;
+            /* 2. Serialize internal Multi-Adv/scan-pause transaction against host 0x01 HCI commands
+             * without stalling 0x02 ACL / 0x03 SCO or bleeding into a following 0x01 command. */
+            bool deferHostCmd = (gEngine.intern_inflight_op != 0u || gEngine.madv_scan_paused != 0u);
+            bool hostTxPaused = false;
+            bool poppedInternal = false;
+            if (deferHostCmd && !opd_bt_txguard_should_skip_tx(&gTxGuard)) {
+                uint8_t madvCmd[OPD_BT_CHIP_Q_PKT_MAX];
+                uint32_t madvLen = 0u;
+                if (opd_bt_pop_chip_cmd(&gEngine, now, madvCmd, &madvLen)) {
+                    if (gIbs.on) {
+                        if (!opd_bt_ibs_wake(&gIbs, &kPumpIbsOps, NULL)) {
+                            sm8845_usbcon_printf("[bt] IBS: no WAKE_ACK to 3 wakes -> IBS OFF for boot\r\n");
+                        }
                     }
+                    (void)se_tx(madvCmd, madvLen);
                     gLastActivityMs = now;
                     busy = true;
+                    poppedInternal = true;
+                }
+                deferHostCmd = (gEngine.intern_inflight_op != 0u || gEngine.madv_scan_paused != 0u);
+            }
+
+            /* 2b. Drain /dev/cu.BLTH TX FIFO -> host H4 parser -> UART TX */
+            if (!opd_bt_txguard_should_skip_tx(&gTxGuard)) {
+                if (deferHostCmd) {
+                    uint32_t budget = 256u;
+                    while (budget > 0u && !opd_bt_txguard_should_skip_tx(&gTxGuard)) {
+                        if (gHostFramer.len > 0u && gHostFramer.buf[0] == 0x01u) {
+                            hostTxPaused = true;
+                            break;
+                        }
+                        if (gHostFramer.len == 0u && gHostFramer.skip == 0u) {
+                            uint8_t b0 = 0u;
+                            if (!tx_peek_first(&b0)) break;
+                            if (b0 == 0x01u) {
+                                hostTxPaused = true;
+                                break;
+                            }
+                        }
+                        uint32_t take = 1u;
+                        if (gHostFramer.skip > 0u) {
+                            take = (gHostFramer.skip < budget) ? gHostFramer.skip : budget;
+                        } else if (gHostFramer.len > 0u && gHostFramer.need > gHostFramer.len) {
+                            uint32_t rem = gHostFramer.need - gHostFramer.len;
+                            take = (rem < budget) ? rem : budget;
+                        }
+                        if (take > (uint32_t)sizeof(tmp)) take = (uint32_t)sizeof(tmp);
+                        uint32_t got = tx_pop(tmp, take);
+                        if (got == 0u) break;
+                        for (uint32_t i = 0; i < got; ++i) {
+                            opd_bt_host_feed_byte(&gHostFramer, tmp[i], pump_on_host_pkt, NULL);
+                            if (opd_bt_txguard_should_skip_tx(&gTxGuard)) break;
+                        }
+                        budget -= got;
+                        gLastActivityMs = now;
+                        busy = true;
+                    }
+                } else {
+                    uint32_t txn = tx_pop(tmp, (uint32_t)sizeof(tmp));
+                    if (txn) {
+                        for (uint32_t i = 0; i < txn; ++i) {
+                            opd_bt_host_feed_byte(&gHostFramer, tmp[i], pump_on_host_pkt, NULL);
+                            if (opd_bt_txguard_should_skip_tx(&gTxGuard)) break;
+                        }
+                        gLastActivityMs = now;
+                        busy = true;
+                    }
                 }
             }
 
@@ -1727,35 +1788,39 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
                     busy = true;
                 }
                 opd_bt_engine_tick(&gEngine, now, rx_push_cb, NULL);
-                uint8_t madvCmd[OPD_BT_CHIP_Q_PKT_MAX];
-                uint32_t madvLen = 0u;
-                if (opd_bt_pop_chip_cmd(&gEngine, now, madvCmd, &madvLen)) {
-                    if (gIbs.on) {
-                        if (!opd_bt_ibs_wake(&gIbs, &kPumpIbsOps, NULL)) {
-                            sm8845_usbcon_printf("[bt] IBS: no WAKE_ACK to 3 wakes -> IBS OFF for boot\r\n");
+                if (!poppedInternal) {
+                    uint8_t madvCmd[OPD_BT_CHIP_Q_PKT_MAX];
+                    uint32_t madvLen = 0u;
+                    if (opd_bt_pop_chip_cmd(&gEngine, now, madvCmd, &madvLen)) {
+                        if (gIbs.on) {
+                            if (!opd_bt_ibs_wake(&gIbs, &kPumpIbsOps, NULL)) {
+                                sm8845_usbcon_printf("[bt] IBS: no WAKE_ACK to 3 wakes -> IBS OFF for boot\r\n");
+                            }
                         }
+                        (void)se_tx(madvCmd, madvLen);
+                        gLastActivityMs = now;
+                        busy = true;
                     }
-                    (void)se_tx(madvCmd, madvLen);
-                    gLastActivityMs = now;
-                    busy = true;
                 }
                 opd_bt_ibs_tick(&gIbs, &kPumpIbsOps, NULL);
             }
 
+            deferHostCmd = (gEngine.intern_inflight_op != 0u || gEngine.madv_scan_paused != 0u);
             if (!busy) {
                 uint32_t waitMs = 5u;
-                if (rfrHeld) waitMs = 2u;
+                if (hostTxPaused || deferHostCmd) waitMs = 1u;
+                else if (rfrHeld) waitMs = 2u;
                 else if (gDevOpen && (uint32_t)(now - gLastActivityMs) < 50u) waitMs = 1u;
                 else if (opd_bt_lerdy_waiting(&gEngine) || opd_bt_lesec_waiting(&gEngine)) waitMs = 10u;
                 else if (!gDevOpen || (gIbs.on && gIbs.tx == 0u && gIbs.rx == 0u)) waitMs = 15u;
-                if (opd2515_lpm_is_sleeping() && !rfrHeld &&
+                if (opd2515_lpm_is_sleeping() && !rfrHeld && !hostTxPaused && !deferHostCmd &&
                     !opd_bt_lerdy_waiting(&gEngine) && !opd_bt_lesec_waiting(&gEngine)) {
                     waitMs = 100u;
                 }
-                bt_worker_sleep_ms(waitMs);
+                bt_worker_sleep_ms(waitMs, hostTxPaused);
             }
         } else {
-            bt_worker_sleep_ms(100u);
+            bt_worker_sleep_ms(100u, false);
         }
     }
 }
@@ -1869,9 +1934,11 @@ static int cmd_bt(const char *line) {
         for (uint32_t i = 0; i < OPD_BT_MULTI_ADV_MAX; ++i) {
             if (gEngine.madv[i].used && gEngine.madv[i].enabled) madvEn++;
         }
-        sm8845_usbcon_printf("[bt] ble_madv: enSlots=%u hwOn=%u q=%u inflight=0x%04x tx=%u ccOk=%u ccErr=%u\r\n",
+        sm8845_usbcon_printf("[bt] ble_madv: enSlots=%u hwOn=%u q=%u inflight=0x%04x tx=%u ccOk=%u ccErr=%u hwScan=%u hostScan=%u madvP=%u hInfl=%u\r\n",
                              madvEn, gEngine.hw_adv_on, gEngine.chip_q_count, gEngine.intern_inflight_op,
-                             gEngine.madv_tx_cmds, gEngine.madv_cc_ok, gEngine.madv_cc_err);
+                             gEngine.madv_tx_cmds, gEngine.madv_cc_ok, gEngine.madv_cc_err,
+                             gEngine.hw_le_scan_on, gEngine.host_le_scan_on,
+                             gEngine.madv_scan_paused, gEngine.host_cmd_inflight_cnt);
         return 1;
     } else if (strcmp(arg, "trace") == 0) {
         gTraceMode = gTraceMode ? 0u : 1u;

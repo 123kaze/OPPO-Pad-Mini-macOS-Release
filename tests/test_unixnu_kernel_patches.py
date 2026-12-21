@@ -162,6 +162,11 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "sm8845_ufs_esp_write_blocks",
                 "OPD_UFS_ESP_MAX_LEASE_S",
             ],
+            "0040-opd2515-necp-standalone-signing-identifier.patch": [
+                "NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER",
+                "kernel_policy->cond_signing_identifier != NULL",
+                "cs_identity_get",
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")

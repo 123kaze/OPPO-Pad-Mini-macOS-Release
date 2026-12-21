@@ -67,10 +67,12 @@
 #include <os/cpp_util.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <vm/memory_types.h>
+#include "Opd2515AgxBoHold.h"
 
 #if defined(XNU_TARGET_OS_OSX)
 
@@ -83,6 +85,7 @@ static uint32_t hakios_icequiet(uint32_t family) { (void)family; return 0; }
 extern "C" void opd2515_agx_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515AgxAccelerator.cpp");
 extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
 extern "C" void pmap_set_cache_attributes(ppnum_t pn, unsigned int cacheattr);
+extern "C" kern_return_t iokit_physical_descriptor_close_notify(IOMemoryDescriptor * md, void (*handler)(void *), void * context);
 
 /* the contract's names (piano 613a209 docs/drivers/gpu-userspace.md:158-165, gpu.md:43-45) */
 static const char kAGXClassName[] = "AGXAccelerator";
@@ -1025,6 +1028,7 @@ struct AGXBo {
 	uint64_t from;                  /* an import's first byte in `memory` */
 	IOMemoryDescriptor * memory;    /* prepared (wired) */
 	IOMemoryDescriptor * view;      /* the CPU view (made at the first BoCpuMap) */
+	AgxBoHoldNode * hold;           /* heap backing-lifetime hold for AGXBoView (never inline; no client back-ptr) */
 	uint32_t leases;                /* BoCpuMap's not given back */
 	uint32_t fence;                 /* the last submission that named it */
 	bool imported, read_only;
@@ -1060,12 +1064,120 @@ agx_bo_view_event(AGXBo * bo)
 	bo->wc_event = mach_absolute_time();
 }
 
+/*
+ * Deferred backing-page retirement for AGXBoView physical descriptors (iokit_physical_descriptor_close_notify):
+ * keeps `bo->memory` wired and alive until BOTH the BO slot has released it AND XNU's device_close has confirmed
+ * zero user mappings, mach_vm_remap aliases, mach_memory_entry copies, or corpse vm_map_entries remain.
+ */
+static IOSimpleLock * agx_retire_lock;
+static thread_call_t agx_retire_call;
+static uint64_t agx_retire_grace_abs;
+static AgxBoRetireQueue agx_retire_q;
+
+static void
+agx_bo_hold_free_memory(AgxBoHoldNode * hold)
+{
+	IOMemoryDescriptor * memory = (IOMemoryDescriptor *)hold->memory;
+	const uint64_t bytes = hold->bytes;
+	const bool owned = hold->owned;
+	const bool cc = hold->cc;
+
+	IODelete(hold, AgxBoHoldNode, 1);
+	if (owned && agx_wc_explicit() && !cc) {
+		IOBufferMemoryDescriptor * b = OSDynamicCast(IOBufferMemoryDescriptor, memory);
+
+		(void)agx_bo_attr(memory, round_page_64(bytes), VM_WIMG_USE_DEFAULT, false);
+		if (b != NULL && b->getBytesNoCopy() != NULL) {
+			agx_push(b->getBytesNoCopy(), (size_t)round_page_64(bytes));   /* (no line of it outlives it) */
+		} else {
+			agx_clean_range(memory, 0, round_page_64(bytes), true);
+		}
+	}
+	memory->complete();
+	memory->release();
+}
+
+static void
+agx_bo_retire_drain(thread_call_param_t p0, thread_call_param_t p1)
+{
+#pragma unused(p0, p1)
+	AgxBoHoldNode * ready = NULL;
+	uint64_t rearm_deadline = 0;
+
+	IOSimpleLockLock(agx_retire_lock);
+	const bool need_rearm = agx_bo_retire_partition_locked(
+	    &agx_retire_q, mach_absolute_time(), &ready, &rearm_deadline);
+	IOSimpleLockUnlock(agx_retire_lock);
+
+	if (need_rearm) {
+		(void)thread_call_enter_delayed(agx_retire_call, rearm_deadline);
+	}
+	while (ready != NULL) {
+		AgxBoHoldNode * next = ready->next;
+		ready->next = NULL;
+		agx_bo_hold_free_memory(ready);
+		ready = next;
+	}
+}
+
+static bool
+agx_bo_retire_ensure(void)
+{
+	if (agx_retire_grace_abs == 0) {
+		uint64_t g = 0;
+		nanoseconds_to_absolutetime(10000000ULL, &g); /* 10 ms grace for !cc device_vm memory_object_destroy */
+		__atomic_store_n(&agx_retire_grace_abs, g ? g : 1ULL, __ATOMIC_RELEASE);
+	}
+	if (__atomic_load_n(&agx_retire_lock, __ATOMIC_ACQUIRE) == NULL) {
+		IOSimpleLock * lk = IOSimpleLockAlloc();
+		if (lk == NULL) {
+			return false;
+		}
+		if (!OSCompareAndSwapPtr(NULL, lk, (void * volatile *)&agx_retire_lock)) {
+			IOSimpleLockFree(lk);
+		}
+	}
+	if (__atomic_load_n(&agx_retire_call, __ATOMIC_ACQUIRE) == NULL) {
+		thread_call_t tc = thread_call_allocate(agx_bo_retire_drain, NULL);
+		if (tc == NULL) {
+			return false;
+		}
+		if (!OSCompareAndSwapPtr(NULL, tc, (void * volatile *)&agx_retire_call)) {
+			(void)thread_call_free(tc);
+		}
+	}
+	return agx_retire_lock != NULL && agx_retire_call != NULL;
+}
+
+static void
+agx_bo_view_closed(void * ctx)
+{
+	AgxBoHoldNode * hold = (AgxBoHoldNode *)ctx;
+	if (hold == NULL) {
+		return;
+	}
+	if (!agx_bo_hold_drop_view(hold)) {
+		return; /* BO still owns it; releaseBo() will free synchronously */
+	}
+	uint64_t deadline = 0;
+	const uint64_t now = mach_absolute_time();
+	const uint64_t grace = __atomic_load_n(&agx_retire_grace_abs, __ATOMIC_ACQUIRE);
+
+	IOSimpleLockLock(agx_retire_lock);
+	const bool need_arm = agx_bo_retire_enqueue_locked(&agx_retire_q, hold, now, grace, &deadline);
+	IOSimpleLockUnlock(agx_retire_lock);
+
+	if (need_arm) {
+		(void)thread_call_enter_delayed(agx_retire_call, deadline);
+	}
+}
+
 /* The CPU view of an owned buffer: its physical pages, write-combined by the view's own pager, whatever a mapping asks. */
 class AGXBoView : public IOGeneralMemoryDescriptor
 {
 	OSDeclareDefaultStructors(AGXBoView);
 public:
-	static AGXBoView * make(IOMemoryDescriptor * backing, uint64_t bytes, bool cached = false);
+	static AGXBoView * make(IOMemoryDescriptor * backing, uint64_t bytes, bool cached, bool owned, AgxBoHoldNode ** outHold);
 	virtual IOMemoryMap * makeMapping(IOMemoryDescriptor * owner, task_t intoTask, IOVirtualAddress atAddress,
 	    IOOptionBits options, IOByteCount offset, IOByteCount length) APPLE_KEXT_OVERRIDE;
 	bool cached_;                   /* CHX (G2): the view of an IO-coherent BO: every mapping copyback (AGXBo::cc) */
@@ -1074,13 +1186,20 @@ public:
 OSDefineMetaClassAndStructors(AGXBoView, IOGeneralMemoryDescriptor);
 
 AGXBoView *
-AGXBoView::make(IOMemoryDescriptor * backing, uint64_t bytes, bool cached)
+AGXBoView::make(IOMemoryDescriptor * backing, uint64_t bytes, bool cached, bool owned, AgxBoHoldNode ** outHold)
 {
 	uint32_t count = 0, cap = (uint32_t)(bytes / PAGE_SIZE) + 1;
 	IOAddressRange * ranges = IONewData(IOAddressRange, cap);
 	AGXBoView * view = NULL;
+	AgxBoHoldNode * hold = NULL;
 
-	if (ranges == NULL) {
+	if (outHold != NULL) {
+		*outHold = NULL;
+	}
+	if (ranges == NULL || outHold == NULL || !agx_bo_retire_ensure()) {
+		if (ranges != NULL) {
+			IODeleteData(ranges, IOAddressRange, cap);
+		}
 		return NULL;
 	}
 	for (uint64_t off = 0; off < bytes; off += PAGE_SIZE) {
@@ -1099,7 +1218,8 @@ AGXBoView::make(IOMemoryDescriptor * backing, uint64_t bytes, bool cached)
 			count++;
 		}
 	}
-	view = count != 0 ? new AGXBoView : NULL;
+	hold = count != 0 ? IONewZero(AgxBoHoldNode, 1) : NULL;
+	view = hold != NULL ? new AGXBoView : NULL;
 	/* (the cache mode of a physical descriptor is its pager's, kIOMemoryBufferCacheMask: IOMemoryDescriptor.cpp:796-807) */
 	if (view != NULL && !view->initWithOptions(ranges, count, 0, NULL, (IOOptionBits)kIODirectionInOut |
 	    (IOOptionBits)kIOMemoryTypePhysical64 | ((IOOptionBits)(cached ? kIOCopybackCache : kIOWriteCombineCache) <<
@@ -1109,8 +1229,21 @@ AGXBoView::make(IOMemoryDescriptor * backing, uint64_t bytes, bool cached)
 	}
 	if (view != NULL) {
 		view->cached_ = cached;
+		agx_bo_hold_init(hold, backing, bytes, owned, cached);
+		if (iokit_physical_descriptor_close_notify(view, agx_bo_view_closed, hold) != KERN_SUCCESS) {
+			__atomic_add_fetch(&agx_retire_q.init_fail, 1, __ATOMIC_RELAXED);
+			view->release();
+			view = NULL;
+		}
+	}
+	if (view == NULL && hold != NULL) {
+		IODelete(hold, AgxBoHoldNode, 1);
+		hold = NULL;
 	}
 	IODeleteData(ranges, IOAddressRange, cap);
+	if (view != NULL) {
+		*outHold = hold;
+	}
 	return view;
 }
 
@@ -1275,7 +1408,7 @@ class AGXDeviceUserClient : public IOUserClient
 	AGXBo * slot(void);
 	void unmapAll(bool wait);
 	bool shut(void);
-	bool releaseBo(IOMemoryDescriptor * memory, IOMemoryDescriptor * view, uint64_t bytes, bool owned, bool cc = false);
+	bool releaseBo(IOMemoryDescriptor * memory, IOMemoryDescriptor * view, AgxBoHoldNode * hold, uint64_t bytes, bool owned, bool cc = false);
 	void dropViews(IOMemoryDescriptor * memory);
 	uint64_t maxBytes(void);
 	int pid_;                       /* gains1 (P6): the opening process, for the memory telemetry's per-client row */
@@ -1583,9 +1716,22 @@ AGXDeviceUserClient::usbconDump(void)
 		return;
 	}
 	uint32_t total = 0, busy = 0;
-	sm8845_usbcon_printf("\r\n[agx] nolock=%u impclean=%u impinval=%u rtnc=%u\r\n",
+	uint64_t bhSync = __atomic_load_n(&agx_retire_q.sync_freed, __ATOMIC_RELAXED);
+	uint64_t bhDef = 0, bhRet = 0, bhPend = 0, bhRearm = 0;
+	uint64_t bhFail = __atomic_load_n(&agx_retire_q.init_fail, __ATOMIC_RELAXED);
+	if (agx_retire_lock != NULL) {
+		IOSimpleLockLock(agx_retire_lock);
+		bhDef   = agx_retire_q.deferred;
+		bhRet   = agx_retire_q.retired;
+		bhPend  = agx_retire_q.pending;
+		bhRearm = agx_retire_q.rearmed;
+		IOSimpleLockUnlock(agx_retire_lock);
+	}
+	sm8845_usbcon_printf("\r\n[agx] nolock=%u impclean=%u impinval=%u rtnc=%u boHold=sync:%llu,def:%llu,ret:%llu,pend:%llu,rearm:%llu,fail:%llu\r\n",
 	    agx_nolock() ? 1u : 0u, agx_impclean() ? 1u : 0u, agx_impinval() ? 1u : 0u,
-	    __atomic_load_n(&gAgxRtNc, __ATOMIC_ACQUIRE));
+	    __atomic_load_n(&gAgxRtNc, __ATOMIC_ACQUIRE),
+	    (unsigned long long)bhSync, (unsigned long long)bhDef, (unsigned long long)bhRet,
+	    (unsigned long long)bhPend, (unsigned long long)bhRearm, (unsigned long long)bhFail);
 	IOLockLock(agx_clients_lock);
 	for (AGXDeviceUserClient * c = agx_clients; c != NULL; c = c->link_) {
 		total++;
@@ -1900,26 +2046,23 @@ AGXDeviceUserClient::dropViews(IOMemoryDescriptor * memory)
 
 /*
  * A buffer's memory given back (never with lock_ held; the GPU no longer maps it): its CPU view's mappings in this
- * connection taken down first. If a mapping of the view is still alive elsewhere (a reference the view holds for each
- * IOMemoryMap), the pages are kept for good rather than freed under a PTE (Adreno740 NativeAdrenoPublish.cpp:388-395).
- * An owned buffer's pages then get the default attribute back while still wired (c0e3199 NativeAdrenoMemory.cpp:244-249),
- * their lines are cleaned and invalidated through the now cacheable kernel mapping, and only then are they unwired and
- * released (:258-268).
+ * connection are taken down first. For an AGXBoView (hold != NULL), backing pages stay wired until BOTH this BO slot
+ * releases its hold reference AND XNU's iokit_physical_descriptor_close_notify (device_close) confirms zero user
+ * mappings, mach_vm_remap aliases, memory entries, or corpse vm_map_entries remain (preventing pmap_assert_free).
  */
 bool
-AGXDeviceUserClient::releaseBo(IOMemoryDescriptor * memory, IOMemoryDescriptor * view, uint64_t bytes, bool owned, bool cc)
+AGXDeviceUserClient::releaseBo(IOMemoryDescriptor * memory, IOMemoryDescriptor * view, AgxBoHoldNode * hold, uint64_t bytes, bool owned, bool cc)
 {
 	if (view != NULL) {
 		dropViews(view);
-		if (view != memory && view->getRetainCount() > 1) {
-			static volatile SInt32 kept;    /* PUD-G3 (pudding 7a9ecefe): a client can make this one in a loop */
-
-			if (opd2515_gpu_say_nth((uint32_t)OSIncrementAtomic(&kept) + 1)) {
-				IOLog("agx: %s: a CPU view of %llu bytes is still mapped: its pages are kept\n", name_, bytes);
-			}
-			return false;
-		}
 		view->release();
+	}
+	if (hold != NULL) {
+		if (agx_bo_hold_drop_bo(hold)) {
+			__atomic_add_fetch(&agx_retire_q.sync_freed, 1, __ATOMIC_RELAXED);
+			agx_bo_hold_free_memory(hold);
+		}
+		return true;
 	}
 	if (owned && agx_wc_explicit() && !cc) {
 		IOBufferMemoryDescriptor * b = OSDynamicCast(IOBufferMemoryDescriptor, memory);
@@ -1975,6 +2118,7 @@ AGXDeviceUserClient::unmapAll(bool wait)
 				    "(icegpu_tlbkeep)\n", name_, bos_[i].handle, bos_[i].bytes, bos_[i].iova);
 				bos_[i].memory = NULL;
 				bos_[i].view = NULL;
+				bos_[i].hold = NULL;
 			}
 			bos_[i].iova = 0;
 		}
@@ -1986,6 +2130,7 @@ AGXDeviceUserClient::unmapAll(bool wait)
 		for (uint32_t i = 0; i < cap_; i++) {
 			bos_[i].memory = NULL;  /* (leaked on purpose: wired, still in the GPU's tables) */
 			bos_[i].view = NULL;
+			bos_[i].hold = NULL;
 			bos_[i].handle = 0;
 		}
 		count_ = 0;
@@ -2033,7 +2178,7 @@ AGXDeviceUserClient::shut(void)
 	}
 	IOLockUnlock(lock_);
 	for (uint32_t i = 0; i < n; i++) {
-		(void)releaseBo(gone[i].memory, gone[i].view, gone[i].bytes, !gone[i].imported, gone[i].cc);
+		(void)releaseBo(gone[i].memory, gone[i].view, gone[i].hold, gone[i].bytes, !gone[i].imported, gone[i].cc);
 	}
 	if (gone != NULL) {
 		IODelete(gone, AGXBo, cap);
@@ -2391,7 +2536,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		}
 		IOLockUnlock(lock_);
 		if (bo == NULL) {
-			(void)releaseBo(md, NULL, a->bytes, true, cc && agx_wc_explicit());
+			(void)releaseBo(md, NULL, NULL, a->bytes, true, cc && agx_wc_explicit());
 			return closed_ || stopped_ ? kIOReturnNotReady : kIOReturnNoMemory;
 		}
 		return kIOReturnSuccess;
@@ -2494,6 +2639,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 	/* the rest: the connection's own objects, under its lock */
 	IOMemoryDescriptor * drop = NULL;
 	IOMemoryDescriptor * freed = NULL, * freedView = NULL;
+	AgxBoHoldNode * freedHold = NULL;
 	uint64_t freedBytes = 0;
 	bool freedOwned = false;
 	bool freedCc = false;
@@ -2802,6 +2948,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			}
 			freed = bo->memory;
 			freedView = bo->view;
+			freedHold = bo->hold;
 			freedBytes = bo->bytes;
 			freedOwned = !bo->imported;
 			freedCc = bo->cc;
@@ -2819,10 +2966,11 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			r = kIOReturnNoResources;
 		} else {
 			if (bo->view == NULL && agx_wc_explicit()) {
-				bo->view = AGXBoView::make(bo->memory, round_page_64(bo->bytes), bo->cc);
+				bo->view = AGXBoView::make(bo->memory, round_page_64(bo->bytes), bo->cc, !bo->imported, &bo->hold);
 			} else if (bo->view == NULL) {
 				bo->memory->retain();   /* iceagx_wc=0: g6b-1's view, the buffer's own descriptor (a reference of its own) */
 				bo->view = bo->memory;
+				bo->hold = NULL;
 			}
 			if (bo->view == NULL) {
 				r = kIOReturnNoMemory;
@@ -3085,7 +3233,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		drop->release();
 	}
 	if (freed != NULL) {
-		(void)releaseBo(freed, freedView, freedBytes, freedOwned, freedCc);
+		(void)releaseBo(freed, freedView, freedHold, freedBytes, freedOwned, freedCc);
 	}
 	return r;
 }

@@ -1,6 +1,6 @@
-# Print current pid/comm and a 16-frame kernel backtrace in sm8845_usbcon_early_panic()
+# Print current pid/comm and a 32-frame kernel backtrace in sm8845_usbcon_early_panic()
 # before DebuggerTrapWithState/PE_halt_restart resets the SoC, and include user VA +
-# nested flag in pmap_assert_free() panic string for unambiguous root-cause attribution.
+# nested/same-pmap flags in pmap_assert_free() panic string for unambiguous attribution.
 diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
 --- a/bsd/dev/sm8845_usbcon.c
 +++ b/bsd/dev/sm8845_usbcon.c
@@ -20,7 +20,7 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  	if (os_atomic_xchg(&seen, 1, acq_rel) != 0) {
  		return;
  	}
-@@ -2416,13 +2419,45 @@
+@@ -2416,13 +2419,59 @@
  	} else {
  		strlcpy(msg, fmt ? fmt : "(null)", sizeof(msg));
  	}
@@ -34,37 +34,51 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  	}
 +	{
 +		uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
-+		int pos = snprintf(line, sizeof(line), "=== EARLY BT:");
-+		for (int i = 0; i < 16 && pos > 0 && (size_t)pos + 24 < sizeof(line); i++) {
-+			if (fp < VM_MIN_KERNEL_ADDRESS || (fp & 7u) != 0 ||
-+			    kvtophys(fp) == 0 || kvtophys(fp + sizeof(uintptr_t)) == 0) {
++		for (int chunk = 0; chunk < 2; chunk++) {
++			int pos = snprintf(line, sizeof(line), chunk == 0 ? "=== EARLY BT:" : "=== EARLY BT2:");
++			int frames = 0;
++			for (int i = 0; i < 16 && pos > 0 && (size_t)pos + 24 < sizeof(line); i++) {
++				if (fp < VM_MIN_KERNEL_ADDRESS || (fp & 7u) != 0 ||
++				    kvtophys(fp) == 0 || kvtophys(fp + sizeof(uintptr_t)) == 0) {
++					fp = 0;
++					break;
++				}
++				uintptr_t next_fp = *(const uintptr_t *)fp;
++				uintptr_t lr = *(const uintptr_t *)(fp + sizeof(uintptr_t));
++				unsigned long addr = (unsigned long)VM_KERNEL_STRIP_PTR(lr);
++				if (addr == 0) {
++					fp = 0;
++					break;
++				}
++				int n = snprintf(line + pos, sizeof(line) - (size_t)pos, " 0x%lx", addr);
++				if (n <= 0) {
++					fp = 0;
++					break;
++				}
++				pos += n;
++				frames++;
++				if (next_fp <= fp || (next_fp - fp) > 0x10000ULL) {
++					fp = 0;
++					break;
++				}
++				fp = next_fp;
++			}
++			if (frames == 0) {
 +				break;
 +			}
-+			uintptr_t next_fp = *(const uintptr_t *)fp;
-+			uintptr_t lr = *(const uintptr_t *)(fp + sizeof(uintptr_t));
-+			unsigned long addr = (unsigned long)VM_KERNEL_STRIP_PTR(lr);
-+			if (addr == 0) {
++			snprintf(line + pos, sizeof(line) - (size_t)pos, " ===\r\n");
++			for (const char *p = line; *p; p++) {
++				console_write_unbuffered(*p);
++			}
++			if (fp == 0) {
 +				break;
 +			}
-+			int n = snprintf(line + pos, sizeof(line) - (size_t)pos, " 0x%lx", addr);
-+			if (n <= 0) {
-+				break;
-+			}
-+			pos += n;
-+			if (next_fp <= fp || (next_fp - fp) > 0x10000ULL) {
-+				break;
-+			}
-+			fp = next_fp;
-+		}
-+		snprintf(line + pos, sizeof(line) - (size_t)pos, " ===\r\n");
-+		for (const char *p = line; *p; p++) {
-+			console_write_unbuffered(*p);
 +		}
 +	}
  	if (u.state == S_RUN) {
  		uint64_t t0 = now_us();
 -		while (now_us() - t0 < 150000ULL && ring_pending() > 0) {
-+		while (now_us() - t0 < 250000ULL && ring_pending() > 0) {
++		while (now_us() - t0 < 300000ULL && ring_pending() > 0) {
  			__asm__ volatile ("yield" ::: "memory");
  		}
  	}
@@ -77,10 +91,10 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  		panic("%s: Found at least one mapping to 0x%llx. First PTEP (%p) is a "
 -		    "%s CPU mapping (pmap: %p) pte 0x%llx pai %u",
 -		    __func__, (uint64_t)pa, first_ptep, type, pmap, (unsigned long long)*first_ptep, pai);
-+		    "%s CPU mapping (pmap: %p) va 0x%llx nested %d pte 0x%llx pai %u",
++		    "%s CPU mapping (pmap: %p) va 0x%llx nested %d same %d pte 0x%llx pai %u",
 +		    __func__, (uint64_t)pa, first_ptep, type, pmap,
 +		    (unsigned long long)ptep_get_va(first_ptep), pmap_is_nested(pmap) ? 1 : 0,
-+		    (unsigned long long)*first_ptep, pai);
++		    pmap == current_pmap() ? 1 : 0, (unsigned long long)*first_ptep, pai);
  	}
  }
  #endif /* MACH_ASSERT */

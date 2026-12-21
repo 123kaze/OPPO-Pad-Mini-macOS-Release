@@ -2246,22 +2246,51 @@ bt_c_src = KITS / 'Opd2515Bluetooth.c'
 battery_src = KITS / 'Opd2515Battery.cpp'
 thermal_power_src = KITS / 'Opd2515ThermalPower.cpp'
 hwmon_src = KITS / 'Opd2515HwMon.cpp'
-try:
-    _repo_dir = Path(__file__).resolve().parents[3]
-    OPD_BUILD_SHA = subprocess.check_output(
-        ['git', '-C', str(_repo_dir), 'rev-parse', '--short=8', 'HEAD'],
-        stderr=subprocess.DEVNULL, text=True, timeout=5
-    ).strip() or 'unknown'
+def _detect_opd_build_identity():
+    env_sha = os.environ.get('OPD_BUILD_SHA', '').strip()
+    env_rel = os.environ.get('OPD_BUILD_RELEASE', '').strip()
+    # KITS (tree/kits/opd2515) is a symlink into <release-repo>/board/opd2515/package,
+    # whereas __file__ is copied into work/UniXNU/out/.../tree/scripts/ (which belongs
+    # to work/UniXNU, lacking release tags and reporting UniXNU's SHA instead).
+    candidates = []
     try:
-        OPD_BUILD_RELEASE = os.environ.get('OPD_BUILD_RELEASE') or subprocess.check_output(
-            ['git', '-C', str(_repo_dir), 'describe', '--tags', '--abbrev=0'],
-            stderr=subprocess.DEVNULL, text=True, timeout=5
-        ).strip() or 'v0.2.3'
-    except Exception:
-        OPD_BUILD_RELEASE = os.environ.get('OPD_BUILD_RELEASE') or 'v0.2.3'
-except Exception:
-    OPD_BUILD_SHA = 'unknown'
-    OPD_BUILD_RELEASE = 'v0.2.3'
+        kits_real = KITS.resolve()
+        if len(kits_real.parents) >= 3:
+            candidates.append(kits_real.parents[2])
+    except OSError:
+        pass
+    try:
+        candidates.append(Path(__file__).resolve().parents[3])
+    except IndexError:
+        pass
+
+    sha_val = env_sha
+    rel_val = env_rel
+    for repo_dir in candidates:
+        if not (repo_dir / '.git').exists():
+            continue
+        if not sha_val:
+            try:
+                sha_val = subprocess.check_output(
+                    ['git', '-C', str(repo_dir), 'rev-parse', '--short=8', 'HEAD'],
+                    stderr=subprocess.DEVNULL, text=True, timeout=5
+                ).strip()
+            except Exception:
+                pass
+        if not rel_val:
+            try:
+                rel_val = subprocess.check_output(
+                    ['git', '-C', str(repo_dir), 'describe', '--tags', '--abbrev=0'],
+                    stderr=subprocess.DEVNULL, text=True, timeout=5
+                ).strip()
+            except Exception:
+                pass
+        if sha_val and rel_val:
+            break
+    return sha_val or 'unknown', rel_val or 'v0.5.0'
+
+
+OPD_BUILD_SHA, OPD_BUILD_RELEASE = _detect_opd_build_identity()
 vfs_fw_src = KITS / 'Opd2515VfsFw.c'
 video_probe_src = KITS / 'Opd2515VideoProbe.cpp'
 sensors_src = KITS / 'Opd2515Sensors.cpp'

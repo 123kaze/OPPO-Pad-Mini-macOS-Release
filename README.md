@@ -32,13 +32,13 @@
 > **不是远程桌面、VNC 或模拟器。**  
 > 这是直接裸金属运行在高通 **骁龙 8 Gen 5（SM8845P / 8 核 Oryon）+ Adreno 829 Metal GPU + 306 GiB UFS 4.0** 上的**原生 ARM64e macOS 27.3（Golden Gate `26C5035r`）**——支持 **60/90/120/144Hz OLED 真高刷与原生亮度滑块**、**原生 AirDrop**、**AV1 10-bit 硬解**、**SuperVOOC 67W + 第三方 USB-PD PPS 快充**、**OPPO Pencil 3 主动笔**、**类 iPadOS 触控/软键盘/自动旋屏/锁屏套件**，以及**脱线无损 Android ↔ macOS 双系统**。
 
-[更新日志](CHANGELOG.md) · [AI 一句话引导](#ai-agent-一句话自动引导启动) · [降级解锁与 Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [新增用户从零装机 (0→1)](docs/FIRST_TIME_INSTALL.md) · [存量用户安全升级](docs/UPGRADE_GUIDE.md) · [从源码构建](docs/BUILD_FROM_SOURCE.md) · [日常启动](docs/BOOT_GUIDE.md) · [无损双系统](docs/DUALBOOT_GUIDE.md) · [风险说明](#风险说明与免责声明) · [校验清单](releases/SHA256SUMS.txt)
+[更新日志 (v0.5.0)](CHANGELOG.md) · [AI 一句话引导](#ai-agent-一句话自动引导启动) · [降级解锁与 Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [新增用户从零装机 (0→1)](docs/FIRST_TIME_INSTALL.md) · [存量用户安全升级 (→v0.5.0)](docs/UPGRADE_GUIDE.md) · [从源码构建](docs/BUILD_FROM_SOURCE.md) · [日常启动](docs/BOOT_GUIDE.md) · [无损双系统](docs/DUALBOOT_GUIDE.md) · [风险说明](#风险说明与免责声明) · [校验清单](releases/SHA256SUMS.txt)
 
 </div>
 
 ---
 
-> **最新进展（`main` / 下一版本预览）**：新增 **USB-C DisplayPort Alt-Mode 原生外接双屏 + DP/USB-C 数字音频 + 有源 PD 扩展坞边充边用**、**虚拟键盘 K1–K5 呼出与打字延迟全面根治**、**100% 开源合规双槽 OTA v2.0（支持纯开源极速更新与免电脑平板本机增量编译）**，以及全新 `scripts/prepare_runtime_inputs.py`（存量用户 3 秒复用现有 `p17` 免编 Mesa/Rust）。  
+> **最新版本 [`v0.5.0`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.5.0)**：新增 **USB-C DisplayPort Alt-Mode 原生外接双屏 + DP/USB-C 数字音频（`AppleUSBAudio`）+ 有源 PD 扩展坞边充边用**、**虚拟键盘 K1–K5 呼出与打字延迟全面根治**、**100% 开源合规整改与双槽 OTA v2.0（支持纯开源极速更新与免电脑平板本机增量编译）**，以及全新 `scripts/prepare_runtime_inputs.py`（存量用户 3 秒复用现有 `p17` 免编 Mesa/Rust）。  
 > 完整版本历史见 **[CHANGELOG.md](CHANGELOG.md)** · 全新用户请看 **[docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md)** · 存量用户（`v0.1.0`–`v0.4.0`）100% 无损升级请看 **[docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)**。
 
 ---

@@ -5,7 +5,7 @@
 
 ---
 
-## `[Unreleased]`（下一版本待发布 · 相对 `v0.4.0` 新增）
+## [`v0.5.0`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.5.0)（当前最新）
 
 - **USB-C DisplayPort Alt-Mode 原生外接双屏、有源 PD 扩展坞与 DP/USB-C 数字音频（A1.3 / A1.4 / A6.1 / A6.2）**（`c177278` / `387e4f2` / `86ad1cd` + `UniXNU@ec9c337`）：
   - **外接双屏（A1.4）与 DP 音频（A6.2）**：完整打通 QMP DP PHY / DPU DP Controller / AUX 通道，支持 USB-C 直连外接显示器或扩展坞原生双屏输出及 DP 数字音频回传；

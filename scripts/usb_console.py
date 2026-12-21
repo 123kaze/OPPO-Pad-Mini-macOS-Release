@@ -22,6 +22,15 @@ import tty
 from pathlib import Path
 from typing import Iterable
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    from device_lease import DeviceLease, LeaseBusyError, LeaseStrengthError, EXIT_BUSY
+except ImportError:
+    DeviceLease = None  # type: ignore[assignment]
+    LeaseBusyError = RuntimeError  # type: ignore[assignment]
+    LeaseStrengthError = RuntimeError  # type: ignore[assignment]
+    EXIT_BUSY = 75
+
 
 # ASCII -> (HID modifier byte, HID usage byte) for US ANSI keyboard.
 _SHIFT = 0x02
@@ -670,6 +679,8 @@ def main() -> None:
     ap.add_argument("--interactive", "-i", action="store_true", help="Interactive console mode (type usbcon commands while streaming logs)")
     ap.add_argument("--kbd", action="store_true", help="Live Mac keyboard passthrough into OPD2515 macOS HID keyboard (Ctrl+] q to quit)")
     ap.add_argument("--log", type=Path, default=None, help="Save captured bytes to this file")
+    ap.add_argument("--lease-wait", type=float, default=float(os.environ.get("OPD_LEASE_WAIT_SEC", "180")), help="Max seconds to wait in device lease FIFO queue (default 180)")
+    ap.add_argument("--no-lease", action="store_true", help="Emergency bypass of device lease lock (same as OPD_LEASE_BYPASS=1)")
     args = ap.parse_args()
 
     parsed = ProbeScript()
@@ -687,89 +698,111 @@ def main() -> None:
     always_steps = list(parsed.always_steps)
     effective_summary_regex = args.summary_regex if args.summary_regex is not None else parsed.summary_regex
 
-    deadline = time.monotonic() + args.wait
-    port = None
-    while True:
-        port = find_port(args.port)
-        if port:
-            break
-        if time.monotonic() >= deadline:
-            raise SystemExit(f"TIMEOUT: no /dev/cu.usbmodem* port appeared within {args.wait:.1f}s")
-        time.sleep(0.2)
+    lease_ctx = None
+    if DeviceLease is not None and not args.no_lease:
+        eff_ttl = max(120.0, args.wait + (args.seconds if args.seconds > 0 else 300.0) + 60.0)
+        lease_ctx = DeviceLease(
+            mode="exclusive-ui",
+            owner=os.environ.get("OPD_LEASE_OWNER") or f"usb_console:pid={os.getpid()}",
+            wait_sec=args.lease_wait,
+            ttl_sec=eff_ttl,
+        )
+        try:
+            lease_ctx.__enter__()
+        except LeaseBusyError as exc:
+            print(str(exc), file=sys.stderr, flush=True)
+            raise SystemExit(EXIT_BUSY)
+        except LeaseStrengthError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+            raise SystemExit(2)
 
-    print(f"=== Connected to {port} ===", file=sys.stderr, flush=True)
-    fd = open_serial(port)
-    log_f = None
-    if args.log:
-        args.log.parent.mkdir(parents=True, exist_ok=True)
-        log_f = args.log.open("wb")
-
-    start = time.monotonic()
-    sent = False
-    total = 0
-    probe_result: ProbeResult | None = None
     try:
-        if args.kbd:
-            if args.send:
-                for line in args.send:
-                    os.write(fd, (line + "\n").encode("utf-8"))
-                    time.sleep(0.1)
-            total = run_kbd_passthrough(fd, log_f, port)
-        elif probe_steps or on_fail_steps or always_steps:
-            probe_result = run_probe_session(
-                fd,
-                log_f,
-                probe_steps,
-                args.tail,
-                effective_summary_regex,
-                fail_regexes=fail_regexes,
-                on_fail_steps=on_fail_steps,
-                always_steps=always_steps,
-                summary_out=args.summary_out,
-            )
-            total = probe_result.total_bytes
-        else:
-            watch_fds = [fd, sys.stdin.fileno()] if args.interactive else [fd]
-            while True:
-                now = time.monotonic()
-                if not sent and args.send and (now - start) >= 0.5:
+        deadline = time.monotonic() + args.wait
+        port = None
+        while True:
+            port = find_port(args.port)
+            if port:
+                break
+            if time.monotonic() >= deadline:
+                raise SystemExit(f"TIMEOUT: no /dev/cu.usbmodem* port appeared within {args.wait:.1f}s")
+            time.sleep(0.2)
+
+        print(f"=== Connected to {port} ===", file=sys.stderr, flush=True)
+        fd = open_serial(port)
+        log_f = None
+        if args.log:
+            args.log.parent.mkdir(parents=True, exist_ok=True)
+            log_f = args.log.open("wb")
+
+        start = time.monotonic()
+        sent = False
+        total = 0
+        probe_result: ProbeResult | None = None
+        try:
+            if args.kbd:
+                if args.send:
                     for line in args.send:
                         os.write(fd, (line + "\n").encode("utf-8"))
                         time.sleep(0.1)
-                    sent = True
-                if not args.interactive and args.seconds > 0 and (now - start) >= args.seconds:
-                    break
-                timeout = 0.2 if (args.interactive or args.seconds <= 0) else min(0.2, max(0.01, args.seconds - (now - start)))
-                r, _, _ = select.select(watch_fds, [], [], timeout)
-                if fd in r:
-                    try:
-                        data = os.read(fd, 4096)
-                    except OSError:
-                        print("\n=== USB port disconnected ===", file=sys.stderr, flush=True)
+                total = run_kbd_passthrough(fd, log_f, port)
+            elif probe_steps or on_fail_steps or always_steps:
+                probe_result = run_probe_session(
+                    fd,
+                    log_f,
+                    probe_steps,
+                    args.tail,
+                    effective_summary_regex,
+                    fail_regexes=fail_regexes,
+                    on_fail_steps=on_fail_steps,
+                    always_steps=always_steps,
+                    summary_out=args.summary_out,
+                )
+                total = probe_result.total_bytes
+            else:
+                watch_fds = [fd, sys.stdin.fileno()] if args.interactive else [fd]
+                while True:
+                    now = time.monotonic()
+                    if not sent and args.send and (now - start) >= 0.5:
+                        for line in args.send:
+                            os.write(fd, (line + "\n").encode("utf-8"))
+                            time.sleep(0.1)
+                        sent = True
+                    if not args.interactive and args.seconds > 0 and (now - start) >= args.seconds:
                         break
-                    if not data:
-                        time.sleep(0.05)
-                        continue
-                    total += len(data)
-                    sys.stdout.buffer.write(data)
-                    sys.stdout.buffer.flush()
-                    if log_f:
-                        log_f.write(data)
-                        log_f.flush()
-                if args.interactive and sys.stdin.fileno() in r:
-                    line = sys.stdin.readline()
-                    if not line:
-                        break
-                    os.write(fd, line.encode("utf-8"))
-    except KeyboardInterrupt:
-        pass
+                    timeout = 0.2 if (args.interactive or args.seconds <= 0) else min(0.2, max(0.01, args.seconds - (now - start)))
+                    r, _, _ = select.select(watch_fds, [], [], timeout)
+                    if fd in r:
+                        try:
+                            data = os.read(fd, 4096)
+                        except OSError:
+                            print("\n=== USB port disconnected ===", file=sys.stderr, flush=True)
+                            break
+                        if not data:
+                            time.sleep(0.05)
+                            continue
+                        total += len(data)
+                        sys.stdout.buffer.write(data)
+                        sys.stdout.buffer.flush()
+                        if log_f:
+                            log_f.write(data)
+                            log_f.flush()
+                    if args.interactive and sys.stdin.fileno() in r:
+                        line = sys.stdin.readline()
+                        if not line:
+                            break
+                        os.write(fd, line.encode("utf-8"))
+        except KeyboardInterrupt:
+            pass
+        finally:
+            os.close(fd)
+            if log_f:
+                log_f.close()
+        print(f"\n=== Captured {total} bytes from {port} ===", file=sys.stderr, flush=True)
+        if args.strict_exit and probe_result is not None and probe_result.failed:
+            raise SystemExit(4)
     finally:
-        os.close(fd)
-        if log_f:
-            log_f.close()
-    print(f"\n=== Captured {total} bytes from {port} ===", file=sys.stderr, flush=True)
-    if args.strict_exit and probe_result is not None and probe_result.failed:
-        raise SystemExit(4)
+        if lease_ctx is not None:
+            lease_ctx.__exit__(None, None, None)
 
 
 if __name__ == "__main__":

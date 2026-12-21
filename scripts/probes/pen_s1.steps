@@ -1,0 +1,14 @@
+# A4.3 MT5806 (default ON via opd-penchg=1) + A4.2 GT9966 pen uplink probe
+@fail-regex PANIC|SMMU FAULT|Kernel Panic|Sync Abort
+@summary-regex \[penchg\]|\[touch-pen\]|\[touch\] penstat|smmu
+
+sleep:6
+
+# 1. Verify MT5806 auto-started cleanly at boot (or wait for ready)
+exec:s6 pen status::\[penchg\] en=1 init=1 id=0x5806 fw=0x20006::10
+
+# 2. Enable GT9966 pen mode (votes C11A_E0=1 + 0xA4 01 + 0x6A 02) & capture uplink TLV
+exec:touch pen on::\[touch-pen\] pen ON::8
+assert:\[touch-pen\] UPLINK #1::8
+sleep:1
+exec:touch penstat::\[touch\] penstat::5

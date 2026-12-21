@@ -1,0 +1,20 @@
+# A1.2/A1.3 USB-C Host (xHCI) unattended loopback probe:
+# Enters Host mode for 8 s (USB-C serial pauses cleanly), starts AppleUSBXHCI on CB2 identity SMMU,
+# then automatically returns to Device mode and replays the buffered ring-log with results.
+@fail-regex crash reason|Asserted in|PANIC|panic\(cpu|SError
+@summary-regex \[usb\]|\[bat\]|SMR\[2\]|PORTSC|PANIC
+
+# Wait for SOCCP PMIC-GLINK channel up
+wait:\[usb\] pmic-glink state=UP::45
+
+# Quick sanity on A1.1 + repeater fclk register
+exec:usb rptr::ppid=0x7fd::8
+exec:usb smmu::SMR\[2\]=0x80000040::8
+exec:usb ucsi init::started OPM state machine::6
+sleep:1.5
+exec:usb status::partner=::6
+
+# Trigger unattended 8-second Host mode session (serial disconnects, then auto-returns)
+exec:usb host enter 8::serial console pausing::6
+
+assert:\[usb\] ucsi-r: valid=1 ver=0x0210::2

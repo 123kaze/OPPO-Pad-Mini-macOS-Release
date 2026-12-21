@@ -1,0 +1,41 @@
+# Dual-Slot Boot Guard (sdam@7100@0xb8) + 0x3e Android Reboot Live Probe (Boot #1)
+@fail-regex PANIC|panic\(cpu|Asserted in|\[boot-guard\] REFUSED
+@summary-regex \[usbcon\]   sdam@71|\[boot-guard\]|\[rtc\]|\[sys\] health|\[ws\]|PANIC
+
+# Wait for hwmon + early desktop boot so bgMonitorThread completes its 8s delay and sees WindowServer
+wait:\[hwmon\] ready::45
+sleep:16
+
+# 1. Verify 0x3e Android one-shot byte planning in reboot status (RO)
+exec:reboot status::sdam@7148 \(restart\)::8
+assert:sdam@7144 \(size\):.*val=0x04::3
+assert:gbl=0x7a android=0x7c abl=0x04::3
+
+# 2. Pure Read-Only First check of sdam@7100@0xb8..0xbb before any write
+exec:bootguard status::\[boot-guard\] sdam=::8
+assert:\[boot-guard\] sdam=1 sz=0x04 wr=1 state=empty.*wdog=0.*raw=0x00000000::3
+
+# 3. Verify WindowServer is live
+exec:ws status::WindowServer_pid=::8
+assert:WindowServer_pid=[1-9][0-9]*::3
+
+# 4. Live PMIC SDAM write / readback / confirm / clean-reset round-trip
+exec:bootguard arm next 1::armed next pending=1 fails=1::8
+exec:bootguard status::\[boot-guard\] sdam=::8
+assert:state=valid slot=next pending=1 fails=1 tripped=0::3
+exec:bootguard confirm::confirmed healthy \(serial::8
+exec:bootguard status::\[boot-guard\] sdam=::8
+assert:state=valid slot=next pending=0 fails=0 tripped=0::3
+exec:bootguard reset::sdam@71b8 cleared -> 0x00000000::8
+exec:bootguard status::\[boot-guard\] sdam=::8
+assert:state=empty.*raw=0x00000000::3
+
+# 5. Verify RTC cell@bc non-interference & full system SMMU health
+exec:rtc status::\[rtc\] wall=::8
+exec:sys health::\[sys\] health:.*smmu_err=0::10
+assert:fault_mask=0x0 smmu_err=0::3
+
+@on-fail
+exec?:bootguard status::\[boot-guard\] sdam=::6
+exec?:reboot status::sdam@7148::6
+exec?:sys health::\[sys\] health::6

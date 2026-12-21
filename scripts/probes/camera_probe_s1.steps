@@ -1,0 +1,27 @@
+# A5.2 Front 8MP (SC820CS) & Rear 13MP (SC1320CS) Read-Only Sensor ID + CAMCC Probe
+@fail-regex PANIC|panic\(cpu|SMMU_FAULT
+@summary-regex \[cam\]|\[flash\]|smmu_err=|PANIC
+
+wait:\[hwmon\]|\[s7\]|loginwindow|\[wifi\]::40
+
+# 1. Pure read-only status & camcc signature survey
+exec:cam status::\[cam\] ready::10
+exec:cam cc::\[cam\] camcc::12
+
+# 2. Front 8MP SC820CS (0x3107 == 0xd154) power-up -> RO chip ID -> power-down
+exec:cam probe front::\[cam\] probe front:.*chipId=0xd154.*OK::12
+
+# 3. Rear 13MP SC1320CS (0x3107 == 0xc658) power-up -> RO chip ID -> power-down
+exec:cam probe rear::\[cam\] probe rear:.*chipId=0xc658.*OK::12
+
+# 4. Verify rails powered back down to 0 and zero SMMU errors
+exec:cam status::\[cam\] ready.*pwr=0::10
+exec:sys snap::smmu_err=0::10
+
+@on-fail
+exec?:cam off::\[cam\]::6
+exec?:cam status::\[cam\]::6
+exec?:sys snap::smmu_err=::10
+
+@always
+exec?:cam off::\[cam\]::6

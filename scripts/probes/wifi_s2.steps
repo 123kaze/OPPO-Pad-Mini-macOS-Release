@@ -1,0 +1,24 @@
+# Wi-Fi S2 (Scan + DP/en0 readiness & datapath verification) declarative probe contract
+@fail-regex crash reason|Asserted in|PANIC|panic\(cpu
+@summary-regex \[wifi\]|\[wifi-net\]|OPD2515-Net:|\[rproc\] wpss crash|PANIC
+
+# Wait for WCN7750 VDEV 0 and macOS en0 attachment
+wait:\[wifi\] WMI VDEV 0 created::45
+wait:\[wifi-net\] attached WCN7750|OPD2515-Net: built-in Wi-Fi en0::20
+
+# Baseline status + 2.4 GHz / 5 GHz scans + DP ring check
+exec:s6 wifi status::\[wifi\] state=::10
+exec:s6 wifi scan 2437::=== WCN7750 Scan Table::18
+exec:s6 wifi scan 5180::=== WCN7750 Scan Table::18
+exec?:s6 wifi dp dump::\[wifi\].*(?:DP|REO|WBM|TCL|SRNG)::8
+exec:s6 wifi status::\[wifi\] state=::10
+
+# S2 acceptance: DP + HTT up and non-zero APs visible
+assert:\[wifi\] state=[1-9].*dp=1.*htt=1.*aps=[1-9][0-9]*::4
+
+@on-fail
+exec?:s6 wifi stats::PDEV_RX:|no 0x1d004 reply::8
+exec?:s6 wifi diag 4::armed diag dump|WMI DIAG_EVENT::6
+sleep:1.5
+exec?:s6 wifi status::\[wifi\] state=::8
+exec?:s6 wifi step smem::SMEM|CB78 FSR|crash reason::10

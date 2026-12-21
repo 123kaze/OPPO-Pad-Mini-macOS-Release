@@ -1,0 +1,14 @@
+# L4 Declarative Probe: Touch 120Hz Pacing, Palm/Gesture Engine & Keyboard HID Wakeup Latency
+@fail-regex PANIC|panic\(cpu|watchdog timeout|WATCHDOG STALL|EMERGENCY OVERTEMP|CORE SMMU FAULT
+@fail-regex SMMU.*ERR|FSR=0x[1-9a-f][0-9a-f]*[^0]0$
+@summary-regex \[touch\]|\[hid\]|\[kbd\]|\[gesture\]|\[s6\]|\[sys\] snap:|dt_us|kbdWake|palm|perf|mode=
+
+wait:\[touch\] (ready|started|probe|HID)::30
+exec:touch status::mode=(touch|trackpad)::10
+exec?:touch perf::\[touch\]::10
+exec?:touch hbp::\[touch\] hbp::10
+exec:touch gesture::\[gesture\] cfg:.*::10
+exec:sys snap::\[sys\] snap:.*smmu_err=0::10
+@on-fail
+exec?:touch status::\[hid\]::6
+exec?:sys snap::\[sys\]::6

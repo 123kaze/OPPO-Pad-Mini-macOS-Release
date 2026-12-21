@@ -84,6 +84,9 @@ LEGACY_PATCH_DIRS = (
 
 HIGH_RISK_PATHS = (
     ".github/workflows/",
+    ".agents/skills/",
+    "AGENTS.md",
+    "CONTRIBUTING.md",
     "scripts/preflight_audit.py",
     "scripts/check_pr_hygiene.py",
     "scripts/setup_build.sh",
@@ -111,6 +114,23 @@ RE_ADB_BOOTLOADER = re.compile(r"\badb\s+reboot\s+bootloader\b")
 RE_RESERVED_MEM = re.compile(
     r"\b(owned_memory_outside_reserved|owned_memory_excluded_ranges)\b|0x(?:D4800000|FC800000|D48D9000)\b",
     re.IGNORECASE,
+)
+RE_PERSONAL_HOST_PATH = re.compile(r"/Users/(?!macos\b|Shared\b|runner\b)[A-Za-z0-9_.-]+/")
+RE_PRIVATE_LAN_IP = re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b")
+MAX_KERNEL_ARGS_BYTES = 1020
+
+VALID_STEP_PREFIXES = (
+    "@fail-regex ",
+    "@summary-regex ",
+    "@on-fail",
+    "@always",
+    "wait:",
+    "wait?:",
+    "assert:",
+    "exec:",
+    "exec?:",
+    "send:",
+    "sleep:",
 )
 
 MAX_NORMAL_BYTES = 1 * 1024 * 1024  # 1 MiB
@@ -290,6 +310,58 @@ def _check_shell_syntax(path: str, data: bytes) -> str | None:
     return None
 
 
+def _check_probe_steps_syntax(path: str, data: bytes) -> list[str]:
+    errs: list[str] = []
+    text = data.decode("utf-8", errors="replace")
+    non_empty = 0
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        non_empty += 1
+        if not any(line.startswith(p) for p in VALID_STEP_PREFIXES):
+            errs.append(f"{path}:{lineno}: unrecognized probe directive `{line[:60]}`")
+            continue
+        if (line.startswith("exec:") or line.startswith("exec?:")) and ":::" in line:
+            errs.append(
+                f"{path}:{lineno}: `:::` breaks `exec:<cmd>::<regex>::<sec>` parsing "
+                "(do not end the regex with `:`)"
+            )
+    if non_empty == 0:
+        errs.append(f"{path}: probe script contains no executable steps")
+    return errs
+
+
+def _check_board_toml_kernel_args(path: str, data: bytes) -> str | None:
+    try:
+        import tomllib  # Python 3.11+
+        parsed = tomllib.loads(data.decode("utf-8", errors="strict"))
+    except Exception:
+        return None
+    # Locate kernel_args list anywhere in top-level or nested sections
+    def _find_kargs(obj: object) -> list[str] | None:
+        if isinstance(obj, dict):
+            if "kernel_args" in obj and isinstance(obj["kernel_args"], list):
+                return [str(x) for x in obj["kernel_args"]]
+            for v in obj.values():
+                found = _find_kargs(v)
+                if found is not None:
+                    return found
+        return None
+
+    kargs = _find_kargs(parsed)
+    if not kargs:
+        return None
+    joined = " ".join(kargs)
+    nbytes = len(joined.encode("utf-8"))
+    if nbytes >= MAX_KERNEL_ARGS_BYTES:
+        return (
+            f"{path}: joined `kernel_args` length is {nbytes} B (>= {MAX_KERNEL_ARGS_BYTES} B limit; "
+            "DarwinBoot CommandLine[1024] aborts with EFI_BAD_BUFFER_SIZE at >= 1023 B — see docs/LESSONS_LEARNED.md L-18)"
+        )
+    return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="OPD2515 PR hygiene, redline, and syntax checker")
     ap.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent, help="Git repository root")
@@ -400,8 +472,18 @@ def main() -> int:
                     warnings.append(
                         f"`{norm}:{lineno}`: touches reserved UEFI/splash memory boundary — verify manually."
                     )
+                if RE_PERSONAL_HOST_PATH.search(line):
+                    errors.append(
+                        f"`{norm}:{lineno}`: personal host path `/Users/<name>/` detected "
+                        "(redact to a placeholder or relative path; tablet `/Users/macos/` is allowed)."
+                    )
+                if RE_PRIVATE_LAN_IP.search(line):
+                    warnings.append(
+                        f"`{norm}:{lineno}`: private LAN IP `192.168.x.x` detected — "
+                        "replace with `<pad-ip>` or RFC 5737 `192.0.2.x` if this is a personal address."
+                    )
 
-        # 5. Syntax checks (read-only, never executes code)
+        # 5. Syntax & structural checks (read-only, never executes code)
         ext = Path(norm).suffix.lower()
         if ext == ".py":
             data = _blob_bytes(repo, args.head, norm)
@@ -413,6 +495,16 @@ def main() -> int:
             data = _blob_bytes(repo, args.head, norm)
             if data is not None:
                 err = _check_shell_syntax(norm, data)
+                if err:
+                    errors.append(err)
+        elif norm.startswith("scripts/probes/") and ext == ".steps":
+            data = _blob_bytes(repo, args.head, norm)
+            if data is not None:
+                errors.extend(_check_probe_steps_syntax(norm, data))
+        elif norm == "board/opd2515/board.toml":
+            data = _blob_bytes(repo, args.head, norm)
+            if data is not None:
+                err = _check_board_toml_kernel_args(norm, data)
                 if err:
                     errors.append(err)
 

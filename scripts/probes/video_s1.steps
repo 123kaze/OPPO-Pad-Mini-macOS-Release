@@ -1,0 +1,16 @@
+# Stage 7D.5 S1 Iris 4 (alor / vpu40_1v) Full Bring-Up Probe (RO -> PAS9 -> HFI INIT -> Off)
+@fail-regex PANIC|panic\(cpu|watchdog timeout|WATCHDOG STALL|EMERGENCY OVERTEMP|CORE SMMU FAULT
+@summary-regex \[video\]|\[s7\]|\[sys\] snap:
+
+# Wait for rootfs/Data volume to mount (AGX/WindowServer means Data volume is live!)
+wait:agx: started on NativeAdrenoGpuPublished::90
+sleep:5.0
+exec:video ro::\[video\] RO FW:.*OK::10
+exec:video boot::\[video\] S1 RESULT:.*::20
+exec:video status::\[video\] status:.*::6
+exec:video off::\[video\] OFF complete::15
+exec:sys snap::\[sys\] snap:.*smmu_err=0::8
+@on-fail
+exec?:video status::\[video\]::6
+exec?:video dbg::\[video\]::6
+exec?:sys snap::\[sys\]::6

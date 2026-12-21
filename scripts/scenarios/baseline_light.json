@@ -1,0 +1,15 @@
+{
+  "name": "baseline_light",
+  "description": "Lightweight desktop idle baseline (30s steady-state thermals, power, C4 residency, kernel_task, and 200ms sys trace)",
+  "phases": [
+    {
+      "name": "idle_light",
+      "type": "idle",
+      "duration_s": 30,
+      "fb_perf": true,
+      "sys_trace_ms": 200,
+      "shot": true,
+      "shot_scale": 3
+    }
+  ]
+}

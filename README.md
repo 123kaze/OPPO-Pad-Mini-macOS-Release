@@ -315,6 +315,14 @@ bash scripts/boot_macos.sh
 
 ---
 
+## 参与贡献与公开工程工作流（Contributors & AI Agents）
+
+欢迎提交 Bug 修复、驱动改进、随行套件优化与测试！为保证 PR 质量，**所有贡献者（含 AI 编程助手）均须遵守本仓公开的工程工作流与门禁**：
+- **强制规范与避坑**：[CONTRIBUTING.md](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md) · [docs/DEV_WORKFLOW.md](docs/DEV_WORKFLOW.md) · [docs/HARDWARE_REFERENCE.md](docs/HARDWARE_REFERENCE.md) · [docs/LESSONS_LEARNED.md](docs/LESSONS_LEARNED.md)
+- **内置 Agent Skills（`.agents/skills/`）**：[`opd2515-rca`](.agents/skills/opd2515-rca/SKILL.md)（E0–E3 证据门禁与 Skeptic 审稿）· [`opd2515-pad-gui`](.agents/skills/opd2515-pad-gui/SKILL.md)（自动化 GUI 与读屏验收）· [`opd2515-fast-bringup`](.agents/skills/opd2515-fast-bringup/SKILL.md)（0 按键探针闭环与本地缓存逆向）
+
+---
+
 ## 风险说明与免责声明
 
 在下载、引导或部署双系统之前，请务必完整阅读并充分评估以下风险，**确认接受并自行承担全部后果后再行操作**：

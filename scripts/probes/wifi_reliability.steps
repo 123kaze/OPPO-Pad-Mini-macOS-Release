@@ -1,0 +1,22 @@
+# Wi-Fi P0+P1 reliability & black-box diagnostic boot probe contract
+@fail-regex crash reason|Asserted in|PANIC|panic\(cpu|RPMh .*done=0|ERROR: Wi-Fi (FW_INIT_DONE|CAL=7|WLAN_MAC)|WARNING: en0 MAC != WMI MAC|refusing to attach
+@summary-regex \[wifi\]|\[wifi-net\]|\[rproc\] RPMh VRM (S2D_E0|S4D_E0|S4F_E0)|\[rproc\] RPMh .*done=|\[s6\] (ERROR|WARNING|Wi-Fi MISSION|Wi-Fi post-)|\[sys\] health:|PANIC
+
+# 1. Wait for full WCN7750 bring-up and macOS en0 attach
+wait:\[wifi\] WMI VDEV 0 created::55
+wait:\[wifi-net\] attached WCN7750::20
+
+# 2. Wait for airportd auto-join & Link UP (or 4-way complete)
+wait:\[wifi-net\] link UP posted to en0::75
+
+# 3. Query status (includes [wifi] diag: black-box summary) and sys health
+exec:s6 wifi status::\[wifi\] diag: v=1::10
+assert:\[wifi\] diag: v=1 st=6 .*att=1 .*wmiSt=0 wake=0 .*match=1 dp=1 htt=1 srng=1 vdev=1 .*rpmhD0=0 qmi=0/0/0 ce=0/0 ::5
+exec?:sys health::\[sys\] health:.*smmu_err=::10
+assert:\[sys\] health:.*smmu_err=0::5
+
+@on-fail
+exec?:s6 wifi status::\[wifi\] diag: v=1::8
+exec?:s6 wifi dp dump::\[wifi\].*(?:DP|REO|WBM|TCL|SRNG)::8
+exec?:s6 wifi awdl status::awdl::6
+exec?:s6 wifi step smem::SMEM|CB78 FSR|crash reason::10

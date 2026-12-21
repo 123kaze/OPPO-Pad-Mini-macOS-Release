@@ -315,6 +315,14 @@ For exact partition boundaries, the critical **`0700` GPT type rule** (never `EF
 
 ---
 
+## Contributing & Open Engineering Workflow (Contributors & AI Agents)
+
+PRs for bug fixes, driver work, companion apps, and tests are welcome! To keep PR quality high, **all contributors (human and AI-assisted) must follow our open engineering workflow and gates**:
+- **Mandatory Rules & References**: [CONTRIBUTING.md](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md) · [docs/DEV_WORKFLOW.md](docs/DEV_WORKFLOW.md) · [docs/HARDWARE_REFERENCE.md](docs/HARDWARE_REFERENCE.md) · [docs/LESSONS_LEARNED.md](docs/LESSONS_LEARNED.md)
+- **Built-in Agent Skills (`.agents/skills/`)**: [`opd2515-rca`](.agents/skills/opd2515-rca/SKILL.md) (E0–E3 evidence gate & Skeptic review) · [`opd2515-pad-gui`](.agents/skills/opd2515-pad-gui/SKILL.md) (autonomous GUI & screenshot verification) · [`opd2515-fast-bringup`](.agents/skills/opd2515-fast-bringup/SKILL.md) (0-button probe loops & local-cache RE)
+
+---
+
 ## Risk Warning and Disclaimer
 
 Please read and understand all risks below before downloading, booting, or modifying partitions. **You proceed entirely at your own risk**:

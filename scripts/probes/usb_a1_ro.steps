@@ -1,0 +1,35 @@
+# A1.1 USB-C / UCSI 2.1 / AltMode / SMMU CB2 strictly read-only probe contract
+@fail-regex crash reason|Asserted in|PANIC|panic\(cpu|SError
+@summary-regex \[usb\]|\[bat\]|SMR\[2\]|UCSI|PANIC
+
+# Wait for SOCCP PMIC-GLINK channel up (delivered via Opd2515Battery owner mux)
+wait:\[usb\] pmic-glink state=UP::45
+
+# 1. Read-only hardware dumps (GDSC, DWC3/xHCI, QSCRATCH, SMMU CB2, eUSB2 repeater, PHYs)
+exec:usb regs::\[usb\] qs\x3a::8
+exec:usb smmu::\[usb\] smmu: SMR\[|no SMR matches::8
+exec:usb rptr::\[usb\] rptr\x3a::8
+exec:usb phy::\[usb\] ssphy\x3a::8
+
+# 2. Strictly read-only UCSI GET (12 B READ_REQ) + status dump
+exec:usb ucsi::\[usb\] ucsi: sent RO READ_REQ::6
+sleep:0.5
+exec:usb status::\[usb\] alt\x3a::6
+
+# 3. Enable AltMode PAN observation (read-only to hardware; GLINK PAN_EN only)
+exec:usb altmode en::\[usb\] alt:  sent PAN_EN::6
+sleep:0.5
+exec:usb altmode::\[usb\] alt\x3a::6
+
+# 4. Run UCSI 2.1 OPM init (GLINK messages to owner 0x800b only) and read live connector status
+exec:usb ucsi init::\[usb\] ucsi: started OPM state machine::6
+sleep:2.0
+exec:usb status::\[usb\] alt\x3a::6
+
+# Acceptance: DWC3/xHCI live, SMMU SMR[2] matched or inspected, UCSI read reply received (ver 0x0210)
+assert:\[usb\] dwc3: GSNPSID=0x::2
+assert:\[usb\] smmu: SMR\[2\]=0x80000040::2
+assert:\[usb\] ucsi-r: valid=1 ver=0x0210::2
+
+@on-fail
+exec?:usb status::\[usb\] alt\x3a::6

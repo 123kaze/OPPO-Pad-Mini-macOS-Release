@@ -1,0 +1,18 @@
+# Low-FPS / 120Hz fluidity boot verification probe (Wave 1+)
+@fail-regex PANIC|panic\(cpu|watchdog timeout|EMERGENCY OVERTEMP|CORE SMMU FAULT
+@summary-regex \[gpu\]|\[agx\]|\[fb\]|\[sys\]|\[freq\]|\[thermal\]|\[s7\]|PANIC|watchdog
+
+# Wait for early kernel/WindowServer bring-up without stalling if early boot lines scrolled before serial attach
+sleep:22.0
+
+exec:gpu status::\[gpu\] rptr=.*dwake=::10
+exec:gpu agx::\[agx\] END::10
+exec:fb stats::\[fb\] direct:.*f8ms=::10
+exec:sys snap::\[sys\] snap:.*smmu_err=0::10
+exec:fb snap 4::\[fb-snap\] END::16
+
+@on-fail
+send:status
+exec?:gpu status::\[gpu\]::6
+exec?:fb stats::\[fb\]::6
+exec?:sys snap::\[sys\]::6

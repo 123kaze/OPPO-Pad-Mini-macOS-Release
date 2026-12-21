@@ -1,0 +1,36 @@
+# Declarative Serial Boot Probe: UniXNU Kernel P0/P1 Regression Gate
+# Verifies boot completion, 0028 proactive swap watermark, core subsystems
+# (GPU/VPU/UFS/Touch/Wi-Fi/BT/Audio/Battery), zero hash mismatches, and smmu_err=0.
+
+@fail-regex PANIC|panic\(cpu|watchdog timeout|WATCHDOG STALL|EMERGENCY OVERTEMP|CORE SMMU FAULT
+@fail-regex apfs_announce_hash_mismatch|smmu_err=[1-9]
+@summary-regex vm: macOS proactive swap|\[boot-ms\]|\[sys\] snap:|\[ufs\] diag:|\[video\] vt:|\[touch\]|\[bt\] up=|\[audio\] stage=|\[bat\] up=|\[wifi\] state=|agx: started|OPD2515-VIDEO|\[isa\]
+
+# Wait for desktop / GPU / video / touch readiness (early boot may outpace USB enum)
+wait:agx: started on NativeAdrenoGpuPublished|OPD2515-VIDEO: vt-paravirt=1 auto-published|\[sns\] start\(10 Hz\)::120
+sleep:5
+
+# Snapshot core subsystems
+exec:sys snap::\[sys\] snap: uptime_ms=::10
+exec:ufs diag::\[ufs\] diag: CAP=::8
+exec:video status::\[video\] vt: stage=2::10
+exec:touch status::mode=(touch|trackpad)::10
+exec?:audio::\[audio\]::8
+exec?:rproc bat::\[bat\] up=::8
+exec?:bt status::\[bt\]::8
+exec?:s6 wifi status::\[wifi\] state=::10
+exec?:isa::\[isa\] ID_AA64ISAR0_EL1=::8
+
+# Final system health assertion
+exec:sys snap::\[sys\] snap:.*smmu_err=0::10
+assert:\[ufs\] diag:.*qd=16 irq=1::4
+assert:\[video\] vt: stage=2::4
+assert:smmu_err=0::4
+
+@on-fail
+exec?:sys snap::\[sys\] snap::6
+exec?:ufs diag::\[ufs\] diag::6
+exec?:video status::\[video\]::6
+exec?:touch status::\[touch\]::6
+exec?:s6 wifi status::\[wifi\]::6
+exec?:bt status::\[bt\]::6

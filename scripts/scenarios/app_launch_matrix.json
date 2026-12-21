@@ -1,0 +1,42 @@
+{
+  "name": "app_launch_matrix",
+  "description": "Built-in app launch matrix (Notes / Safari / Terminal) quantifying process start, frontmost activation, first frame, and process-tree expansion",
+  "phases": [
+    {
+      "name": "baseline",
+      "type": "idle",
+      "duration_s": 12
+    },
+    {
+      "name": "open_notes",
+      "type": "launch_app",
+      "app": "Notes",
+      "cold": false,
+      "post_wait_s": 8,
+      "fb_perf": true
+    },
+    {
+      "name": "open_safari",
+      "type": "launch_app",
+      "app": "Safari",
+      "cold": false,
+      "post_wait_s": 10,
+      "fb_perf": true
+    },
+    {
+      "name": "open_terminal",
+      "type": "launch_app",
+      "app": "Terminal",
+      "cold": false,
+      "post_wait_s": 10,
+      "fb_perf": true,
+      "sys_trace_ms": 200,
+      "shot": true
+    },
+    {
+      "name": "cooldown",
+      "type": "cooldown",
+      "duration_s": 15
+    }
+  ]
+}

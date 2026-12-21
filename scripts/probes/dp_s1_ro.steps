@@ -1,0 +1,12 @@
+@fail-regex PANIC|Data abort|SError|SMMU.*fault
+@summary-regex \[dp\]|\[usb\]|\[dpu\]|\[hwmon\]|\[bat\]|PANIC
+
+wait:\[usb\] pmic-glink state=UP::45
+exec:dp regs::\[dp\] was4783::10
+exec:dp status::\[dp\] en=0::10
+exec:usb otg user usb3::\[usb\] otg: mode=2::10
+exec:usb otg idle 0::idle_timeout=0s::10
+exec:dp enable 1::\[dp\] enable=1::10
+sleep:2
+exec:usb status::\[usb\] alt::10
+exec:dp status::\[dp\] en=1::10

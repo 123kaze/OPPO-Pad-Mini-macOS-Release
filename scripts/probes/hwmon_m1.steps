@@ -1,0 +1,18 @@
+# Declarative serial probe contract for Phase M1 (Opd2515HwMon)
+@fail-regex panic\(
+@fail-regex Debugger called
+@fail-regex smmu_err=[1-9]
+@summary-regex \[hwmon\]|\[sys\] (snap|health)|  \[\d+\]|\[bat\]|\[sns\]|PANIC
+
+wait:\[hwmon\] ready:.*subsys=13::45
+wait:\[s6\]|\[wifi\] (ready|en0|DP init)|loginwindow|usbcon::40
+exec:sys snap::\[sys\] snap:.*smmu_err=0::12
+assert:tsens_max_c=::5
+exec:sys health::\[sys\] health:.*smmu_err=0::12
+assert:fault_mask=0x0::5
+
+@on-fail
+send:sys snap
+sleep:2
+send:sys health
+sleep:2

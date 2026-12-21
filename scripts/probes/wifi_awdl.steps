@@ -1,0 +1,26 @@
+# AWDL & Native AirDrop Regression Probe (Phase AD3.3)
+# Verifies en0 + awdl0 (AirLink/IFEF_AWDL) + WCN7750 vdev 1 (AP/RAW) + BLE MultiAdv + sleep quiesce + 0 SMMU errors.
+@fail-regex crash reason|Asserted in|PANIC|panic\(cpu
+@summary-regex OPD2515-Net:|\[awdl-k\]|\[awdl\]|\[bt\] ble_madv:|\[wifi\] state=|\[pm\] sleep WAKE|\[sys\] snap|PANIC
+
+# Wait for desktop/wifip2pd or already-booted console readiness
+exec:net::\[net\] awdl0::10
+exec:bt vsc::\[bt\] ble_madv::10
+exec:s6 wifi status::\[wifi\] state=::10
+exec:s6 wifi awdl::\[awdl\] stats::10
+exec:s6 wifi awdl peers::=== AWDL Peers::10
+exec:sys snap::\[sys\] snap::8
+assert:smmu_err=0::3
+
+# Verify <50ms sleep_quiesce + wake recovery
+exec:s6 pm sleep 6::\[pm\] sleep WAKE OK dur=6s::25
+sleep:2
+exec:s6 wifi awdl::\[awdl\] stats::10
+exec:sys snap::\[sys\] snap::8
+assert:smmu_err=0::3
+
+@on-fail
+exec?:net::\[net\]::6
+exec?:s6 wifi awdl::\[awdl\] stats::6
+exec?:s6 wifi status::\[wifi\] state=::6
+exec?:s6 wifi step smem::SMEM|CB78 FSR|crash reason::10

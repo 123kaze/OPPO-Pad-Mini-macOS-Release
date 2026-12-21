@@ -1,0 +1,44 @@
+{
+  "name": "daily_mix",
+  "description": "Daily mixed usage flow (idle -> Notes scroll -> Safari -> Terminal -> cooldown) comparing light vs active thermal/power delta",
+  "phases": [
+    {
+      "name": "idle_start",
+      "type": "idle",
+      "duration_s": 15,
+      "fb_perf": true
+    },
+    {
+      "name": "notes_browse",
+      "type": "launch_app",
+      "app": "Notes",
+      "post_wait_s": 5
+    },
+    {
+      "name": "notes_scroll",
+      "type": "ui_actions",
+      "fb_perf": true,
+      "actions": [
+        {"op": "scroll", "x": 0.5, "y": 0.5, "dy": -4, "steps": 8, "norm": true},
+        {"op": "sleep", "ms": 400},
+        {"op": "scroll", "x": 0.5, "y": 0.5, "dy": 4, "steps": 8, "norm": true}
+      ],
+      "post_wait_s": 5
+    },
+    {
+      "name": "safari_active",
+      "type": "launch_app",
+      "app": "Safari",
+      "post_wait_s": 15,
+      "fb_perf": true,
+      "sys_trace_ms": 200,
+      "shot": true
+    },
+    {
+      "name": "idle_cooldown",
+      "type": "cooldown",
+      "duration_s": 25,
+      "fb_perf": true
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+# Wi-Fi S1 (Minimal Live Pulse: first Beacon / AP scan hit) declarative probe contract
+@fail-regex crash reason|Asserted in|PANIC|panic\(cpu
+@summary-regex \[wifi\]|\[wifi-net\]|\[rproc\] wpss crash|PANIC
+
+# Wait for WCN7750 VDEV 0 ready
+wait:\[wifi\] WMI VDEV 0 created::45
+
+# Optional RF/chip temperature check + baseline PDEV stats
+exec?:s6 wifi temp::\[wifi\].*(?:temp|TEMP|degC|cmd:)::6
+exec:s6 wifi stats::PDEV_RX:|no 0x1d004 reply::10
+
+# 2.4 GHz (Ch 6) scan + post-scan stats
+exec:s6 wifi scan 2437::=== WCN7750 Scan Table::18
+exec:s6 wifi stats::PDEV_RX:|no 0x1d004 reply::10
+
+# 5 GHz (Ch 36) scan + post-scan stats + final status
+exec:s6 wifi scan 5180::=== WCN7750 Scan Table::18
+exec:s6 wifi stats::PDEV_RX:|no 0x1d004 reply::10
+exec:s6 wifi status::\[wifi\] state=::10
+
+# S1 primary acceptance: at least 1 live AP discovered
+assert:WCN7750 Scan Table: [1-9][0-9]* APs|aps=[1-9][0-9]*::3
+
+@on-fail
+exec?:s6 wifi diag 4::armed diag dump|WMI DIAG_EVENT::6
+sleep:1.5
+exec?:s6 wifi stats::PDEV_RX:|no 0x1d004 reply::8
+exec?:s6 wifi status::\[wifi\] state=::8
+exec?:s6 wifi step smem::SMEM|CB78 FSR|crash reason::10

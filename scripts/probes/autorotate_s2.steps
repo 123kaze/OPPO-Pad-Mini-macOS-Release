@@ -1,0 +1,31 @@
+# Phase R2/R3 Declarative Auto-Rotation S2 Hardware Probe
+# Verifies:
+#   1. Auto-start ADSP SSC sensors at boot (0 manual attach!) + live icm456xx accel
+#   2. Synthetic IMU orientation injection (`s6 sns fake 0/90/180/270/off`) -> IORegistry Opd2515Orient -> OPDTouchControl
+#   3. Dynamic volume button swap alignment across 0°/90°/180°/270° (`btn status`)
+#   4. Zero SMMU errors (`smmu_err=0`, CB9 FSR=0x400) & zero SPI errors
+@fail-regex Kernel Panic|panic\(cpu|Unhandled fault|smmu_err=[1-9]
+@on-fail exec:s6 sns status::\[sns\] status::5
+@on-fail exec:btn status::\[btn\] poll=::5
+@on-fail exec:sys snap::\[sys\] snap::5
+@always exec:s6 sns fake off::fake orient OFF::4
+
+wait:OPD2515-FB: swap accepted::55
+sleep:4
+exec:s6 sns status::orient=::6
+exec:s6 sns read::mm/s2::6
+exec:s6 sns fake 90::ORIENT=1 \(90 deg\)::5
+sleep:1.5
+exec:btn status::dynVol=::5
+exec:touch gesture::autoRot=::5
+exec:s6 sns fake 180::ORIENT=2 \(180 deg\)::5
+sleep:1.5
+exec:btn status::\[btn\] poll=::5
+exec:s6 sns fake 270::ORIENT=3 \(270 deg\)::5
+sleep:1.5
+exec:btn status::\[btn\] poll=::5
+exec:s6 sns fake 0::ORIENT=0 \(0 deg\)::5
+sleep:1.5
+exec:btn status::\[btn\] poll=::5
+exec:s6 sns fake off::fake orient OFF::5
+exec:sys snap::smmu_err=0::5

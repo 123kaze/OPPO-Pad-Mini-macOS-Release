@@ -1,0 +1,42 @@
+# Stage 6 Full Closure (Wi-Fi S1/S2/S3 + airportd + BT Orne + Audio/Mic + Battery) declarative probe
+@fail-regex crash reason|Asserted in|PANIC|panic\(cpu
+@summary-regex \[wifi\]|\[wifi-net\]|\[bt\]|\[audio\]|\[bat\]|OPD2515-Net:|\[rproc\] wpss crash|PANIC
+
+# 1. Wait for WCN7750 Wi-Fi VDEV 0 + en0 + BT bringup + macOS daemons (bluetoothd / airportd / coreaudiod)
+wait:\[wifi\] WMI VDEV 0 created::55
+wait:\[wifi-net\] attached WCN7750|OPD2515-Net: built-in Wi-Fi en0::25
+wait:\[bt\] PATCHED FW=::45
+wait:\[bt\] /dev/cu\.BLTH open -> rc=0::105
+
+# Give bluetoothd + airportd + coreaudiod a few seconds to finish initial handshake
+sleep:10
+
+# 2. Snapshot all Stage 6 subsystems simultaneously
+exec:bt status::\[bt\] assist::8
+exec:audio::\[audio\] mic::8
+exec:rproc bat::\[bat\] up=1::8
+exec:net::\[wifi-net\] stats::8
+exec:s6 wifi status::\[wifi\] state=::10
+exec:s6 wifi scan 2437::=== WCN7750 Scan Table::20
+exec:s6 wifi scan 5745::=== WCN7750 Scan Table::20
+exec:s6 wifi dp dump::stats: txOk=::10
+exec:s6 wifi status::\[wifi\] state=::10
+exec:bt status::\[bt\] assist::8
+
+# 3. Core Stage 6 acceptance assertions
+assert:\[wifi\] state=[1-9].*dp=1.*htt=1.*aps=[1-9][0-9]*::4
+assert:\[wifi-net\] kev_post code=55 len=248 -> 0::4
+assert:\[bt\] up=1 failed=0 open=1.*ver=OK::4
+assert:\[bt\] hci: hostCmds=[1-9][0-9]*.*chipEvts=[1-9][0-9]*.*drop=0::4
+assert:\[audio\] stage=4 clients=[1-9].*bad=0::4
+assert:\[audio\] mic: published=1::4
+assert:\[bat\] up=1 pub=1.*err=0.*to=0::4
+
+@on-fail
+exec?:bt status::\[bt\] assist::6
+exec?:net::\[wifi-net\] stats::6
+exec?:audio::\[audio\] mic::6
+exec?:rproc bat::\[bat\] up=::8
+exec?:s6 wifi stats::PDEV_RX:|no 0x1d004 reply::8
+exec?:s6 wifi status::\[wifi\] state=::8
+exec?:s6 wifi step smem::SMEM|CB78 FSR|crash reason::10

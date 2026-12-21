@@ -1,0 +1,41 @@
+# B2 OLED (60/90/120/144 Hz + DSI0 ULPS + DCI-P3 + VIG SSPP RO) + B3.3 Phase 1 Wi-Fi 6GHz/EHT RO Probe
+@fail-regex PANIC|panic\(cpu|watchdog timeout|WATCHDOG STALL|CORE SMMU FAULT
+@summary-regex \[dpu\]|\[wifi\] WMI (SERVICE_READY_EXT2|REG_CC_EXT)|\[fb-hash\]|\[sys\] snap:|\[pm\] sleep
+
+wait:\[dpu\] DIRECT SCANOUT LIVE::45
+sleep:22.0
+
+# 1. Strictly Read-Only hardware truth: VIG0/1 SSPP_SRC_FORMAT (0x2c030) + DSI0/DSI_PHY0 ULPS regs
+exec:dpu pipes::\[dpu\] === Survey DONE ===::10
+exec:dpu intf::\[dpu\] === Survey DONE ===::10
+exec:dpu dsi::\[dpu\] === Survey DONE ===::10
+
+# 2. B2.1 Discrete Refresh Rate Switching (144 / 90 / 60 / 120 Hz) via BOE XN254 v2 DCS
+exec:dpu fps 144::\[dpu\] fps=144 Hz OK::10
+exec:dpu fps 90::\[dpu\] fps=90 Hz OK::10
+exec:dpu fps 60::\[dpu\] fps=60 Hz OK::10
+exec:dpu fps 120::\[dpu\] fps=120 Hz OK::10
+
+# 3. B2.3 DSI0 Controller ULPS self-test + sleep ULPS cycle + wake verification
+exec:dpu ulps test::\[dpu\] ulps EXIT.*OK::10
+exec:fb hash::\[fb-hash\] roi=::8
+exec:s6 pm sleep 6::\[pm\] sleep WAKE OK dur=6s::25
+exec:dpu ulps status::\[dpu\] ulps: enable=1.*enters=[1-9].*exits=[1-9]::8
+exec:fb hash::\[fb-hash\] roi=::8
+
+# 4. B2.2 HBM brightness quick check + restore 55%
+exec:dpu hbm 3600::\[dpu\] dsi DCS_HBM\(0x51\): DMA OK::10
+exec:dpu bl 55%::\[dpu\] dsi DCS_BL\(0x51\): DMA OK::10
+
+# 5. B3.3 Phase 1 Wi-Fi RO check (0x3a003 REG_CC_EXT + 0x4022 SERVICE_READY_EXT2)
+exec:s6 wifi reg::\[wifi\]::10
+exec:s6 wifi status::\[wifi\]::10
+
+# 6. Full system health & SMMU zero-error audit
+exec:sys snap::\[sys\] snap:.*smmu_err=0::10
+
+@on-fail
+exec?:dpu ulps off::\[dpu\]::6
+exec?:dpu fps 120::\[dpu\]::6
+exec?:dpu dsi::\[dpu\]::8
+exec?:sys snap::\[sys\]::8

@@ -1,0 +1,81 @@
+# Stage 7 Wave 3B+3C+3D Comprehensive Single-Variable Power & Deep-Sleep Verification
+# Strictly Hot-Toggle Default OFF at boot; verifies one subsystem at a time:
+#   Phase 1 (3B): GPU GMU IFPC + MINBW (GX collapse gx=0 -> HID wake -> fb hash)
+#   Phase 2 (3C): PSCI CPU_SUSPEND probe -> C4 (0x04) -> CL5 (0x1000054) -> true idle mW
+#   Phase 3 (3D): 3-cycle True Screen-Off (OLED 0x28/0x10 + Touch pause + CPU 384 + IFPC + C4 + usbcon quiet)
+#                 & wake verification (fb hash + HID + Wi-Fi + BT + smmu_err=0)
+@fail-regex PANIC|panic\(cpu|watchdog timeout|WATCHDOG STALL|EMERGENCY OVERTEMP|CORE SMMU FAULT
+@summary-regex \[gpu\]|\[pm\]|\[dpu\] panel|\[fb-hash\]|\[sys\] snap:|\[bat\]|\[bench\]
+
+wait:agx: started on NativeAdrenoGpuPublished::90
+sleep:25.0
+
+# 0. Confirm ALL Stage 7D features default OFF at boot + RO PSCI probe
+exec:pm idle probe::\[pm\] PSCI::8
+exec:gpu ifpc status::\[gpu\] ifpc armed=1 on=0 oob=1 gx=1::8
+exec:fb hash::\[fb-hash\] roi=::8
+exec:sys snap::\[sys\] snap:.*gpu_ifpc=0/.*cstate=0\(.*smmu_err=0::8
+
+# === PHASE 1 (Wave 3B): GPU GMU IFPC + MINBW ===
+exec:freq gov on::\[freq\] cpu_perf_mhz=::10
+exec:gpu dcvs on::\[gpu\] dcvs ON::8
+exec:gpu minbw on::\[gpu\] minbw ON::6
+exec:gpu ifpc on::\[gpu\] ifpc ON::8
+sleep:3.0
+exec:gpu ifpc status::\[gpu\] ifpc armed=1 on=1.*collapses=[1-9]::8
+exec:touch drag 400 1200 1200 1200 250::\[hid\] drag::6
+sleep:1.0
+exec:gpu ifpc status::\[gpu\] ifpc armed=1 on=1.*wakeups=[1-9]::8
+exec:fb hash::\[fb-hash\] roi=::8
+
+# === PHASE 2 (Wave 3C): PSCI CPU_SUSPEND C4 -> CL5 ===
+exec:pm idle c4::\[pm\] idle mode=1::8
+sleep:4.0
+exec:pm idle status::\[pm\] idle mode=1.*c4=[1-9]::8
+exec:sys snap::\[sys\] snap:.*cstate=1\(.*smmu_err=0::8
+
+# Probe CL5 (0x1000054) — auto-falls back to C4 if firmware refuses OS-initiated mode
+exec:pm idle cl5::\[pm\] idle mode=::8
+sleep:3.0
+exec:pm idle status::\[pm\] idle mode=::8
+
+# Keep proven C4 for Phase 2 true idle power window
+exec:pm idle c4::\[pm\] idle mode=1::8
+exec:bench begin idle::\[bench\] BEGIN idle::5
+exec:sys snap::\[sys\] snap:.*cstate=1\(.*smmu_err=0::8
+sleep:4.0
+exec:sys snap::\[sys\] snap:.*cstate=1\(.*smmu_err=0::8
+sleep:4.0
+exec:sys snap::\[sys\] snap:.*cstate=1\(.*smmu_err=0::8
+exec:bench end idle::\[bench\] END idle::5
+
+# === PHASE 3 (Wave 3D): 3-Cycle True Screen-Off Low Power & Wake Verification ===
+# Cycle 1 (short 6s screen-off + wake + fb hash)
+exec:s6 pm sleep 6::\[pm\] sleep WAKE OK dur=6s::25
+exec:fb hash::\[fb-hash\] roi=::8
+exec:touch move 840 1260::\[hid\] move::6
+
+# Cycle 2 (short 6s screen-off + wake + fb hash)
+exec:s6 pm sleep 6::\[pm\] sleep WAKE OK dur=6s::25
+exec:fb hash::\[fb-hash\] roi=::8
+
+# Cycle 3 (18s true battery-only sleep power with chg_suspend + wake + full check!)
+exec:bench begin sleep::\[bench\] BEGIN sleep::5
+exec:s6 pm sleep 18 chg::\[pm\] sleep WAKE OK dur=18s::45
+exec:bench end sleep::\[bench\] END sleep::5
+exec:fb hash::\[fb-hash\] roi=::8
+exec:sys snap::\[sys\] snap:.*smmu_err=0::8
+
+# Clean teardown back to default OFF
+exec:pm idle wfi::\[pm\] idle mode=0::8
+exec:gpu ifpc off::\[gpu\] ifpc OFF::8
+exec:gpu minbw off::\[gpu\] minbw OFF::6
+exec:gpu dcvs off::\[gpu\] dcvs OFF::8
+exec:freq gov off::\[freq\] cpu_perf_mhz=::8
+exec:thermal gov off::\[thermal\] gov=0 running=0::8
+
+@on-fail
+exec?:pm idle wfi::\[pm\]::6
+exec?:gpu ifpc off::\[gpu\]::6
+exec?:s6 pm chg_resume::\[bat\]::6
+exec?:sys snap::\[sys\]::6

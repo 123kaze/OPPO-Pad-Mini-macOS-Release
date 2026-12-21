@@ -1,0 +1,16 @@
+# OPD2515 Fast Charging Phase C0-S1 Read-Only Hardware Probe
+@fail-regex PANIC|panic\(|SError|DABT|SMMU.*fault
+@summary-regex \[chg\]|\[bat\] (IOPMPowerSource|PDO reply)|PANIC
+
+wait:\[bat\] IOPMPowerSource published!::40
+exec:s6 chg probe::\[chg\] soccp_ro::10
+assert:\[chg\] was4783: id=0x31\(WAS4783\)::5
+assert:\[chg\] master_cp: id=0x(49|4a)\(SC8547[DG]\)::5
+assert:\[chg\] slave_cp: id=0x(49|4a)\(SC8547[DG]\)::5
+exec:s6 chg adc::\[chg\] slave_cp adc::10
+exec:s6 chg pdo::\[chg\] pdo: (cnt=|no cached)::10
+exec:s6 chg pd 9000::\[chg\] pd: REFUSED >5V on USB data host::10
+
+@on-fail
+exec?:rproc bat status::\[bat\] up=::5
+exec?:s6 chg dump::\[chg\] slave_cp regs::8

@@ -1,0 +1,34 @@
+# Declarative probe for Stage 2 multi-touch serial injection (`touch frame` / `touch m0` / `touch mgo`).
+@fail-regex panic\(
+@fail-regex ptr queue full
+@summary-regex \[touch\]|\[hid\] (frame|multi)|smmu_err=
+
+wait:usbcon:|\[hwmon\] ready|OPD2515-HID::35
+sleep:2.0
+exec:touch mode::current=\w+::15
+
+# 1. Raw 2-finger frame -> 3-finger frame -> release (hid route, direct digitizer)
+exec:touch frame hid 2 0 400 800 1 600 800::\[hid\] frame \(2,0\) done::5
+exec:touch frame hid 3 0 400 800 1 600 800 2 800 800::\[hid\] frame \(3,0\) done::5
+exec:touch frame hid 0::\[hid\] frame \(0,0\) done::5
+
+# 2. Raw 1-finger frame -> release (gest route)
+exec:touch frame gest 1 0 500 900::\[hid\] frame \(1,1\) done::5
+exec:touch frame gest 0::\[hid\] frame \(0,1\) done::5
+
+# 3. Staged 3-finger 120 Hz chained multi-drag (hid+ then hid release)
+exec:touch m0 3 0 400 1200 1 600 1200 2 800 1200::\[touch\] m0 n=3::5
+exec:touch mgo hid+ 80 400 1100 600 1100 800 1100::\[hid\] multi \(3,2\) done::5
+exec:touch mgo hid 80 400 1000 600 1000 800 1000::\[hid\] multi \(3,0\) done::5
+
+# 4. Staged 5-finger multi-drag (worst-case 78-byte command length check)
+exec:touch m0 5 0 200 1000 1 400 1000 2 600 1000 3 800 1000 4 1000 1000::\[touch\] m0 n=5::5
+exec:touch mgo hid 64 200 950 400 950 600 950 800 950 1000 950::\[hid\] multi \(5,0\) done::5
+
+# 5. Invariants: touch mode unchanged, zero SMMU errors
+exec:touch mode::current=\w+::5
+exec:sys snap::smmu_err=0::8
+
+@always
+exec?:touch frame hid 0::\[hid\] frame \(0,0\) done::4
+exec?:touch frame gest 0::\[hid\] frame \(0,1\) done::4

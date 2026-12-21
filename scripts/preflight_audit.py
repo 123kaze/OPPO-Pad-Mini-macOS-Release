@@ -948,29 +948,84 @@ def gate_c_host_unit_test(
             )
         )
 
+    hygiene_test = ROOT / "tests/test_check_pr_hygiene.py"
+    if hygiene_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_check_pr_hygiene",
+                hygiene_test,
+                [
+                    ROOT / "scripts/check_pr_hygiene.py",
+                    ROOT / "board/opd2515/board.toml",
+                    *sorted((ROOT / "scripts/probes").glob("*.steps")),
+                ],
+            )
+        )
+
+    lease_test = ROOT / "tests/test_device_lease.py"
+    if lease_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_device_lease",
+                lease_test,
+                [ROOT / "scripts/device_lease.py"],
+            )
+        )
+
+    pad_ui_test = ROOT / "tests/test_pad_ui.py"
+    if pad_ui_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_pad_ui",
+                pad_ui_test,
+                [
+                    ROOT / "scripts/pad_ui.py",
+                    ROOT / "scripts/ui_harness.py",
+                    ROOT / "scripts/device_lease.py",
+                ],
+            )
+        )
+
+    dw_test = ROOT / "tests/test_daily_workload.py"
+    if dw_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_daily_workload",
+                dw_test,
+                [
+                    ROOT / "scripts/daily_workload.py",
+                    ROOT / "scripts/daily_workload_lib.py",
+                    ROOT / "scripts/daily_workload_report.py",
+                    *sorted((ROOT / "scripts/scenarios").glob("*.json")),
+                ],
+            )
+        )
+
     if include_workspace_tests and WORKSPACE_ROOT != ROOT:
-        ws_lease = WORKSPACE_ROOT / "tests/test_device_lease.py"
-        if ws_lease.is_file():
-            jobs.append(
-                lambda: _run_workspace_unittest(
-                    "test_device_lease",
-                    ws_lease,
-                    [WORKSPACE_ROOT / "scripts/device_lease.py"],
+        if not lease_test.is_file():
+            ws_lease = WORKSPACE_ROOT / "tests/test_device_lease.py"
+            if ws_lease.is_file():
+                jobs.append(
+                    lambda: _run_workspace_unittest(
+                        "test_device_lease",
+                        ws_lease,
+                        [WORKSPACE_ROOT / "scripts/device_lease.py"],
+                    )
                 )
-            )
-        ws_pad = WORKSPACE_ROOT / "tests/test_pad_ui.py"
-        if ws_pad.is_file():
-            jobs.append(
-                lambda: _run_workspace_unittest(
-                    "test_pad_ui",
-                    ws_pad,
-                    [
-                        WORKSPACE_ROOT / "scripts/pad_ui.py",
-                        WORKSPACE_ROOT / "scripts/ui_harness.py",
-                        WORKSPACE_ROOT / "scripts/device_lease.py",
-                    ],
+        if not pad_ui_test.is_file():
+            ws_pad = WORKSPACE_ROOT / "tests/test_pad_ui.py"
+            if ws_pad.is_file():
+                jobs.append(
+                    lambda: _run_workspace_unittest(
+                        "test_pad_ui",
+                        ws_pad,
+                        [
+                            WORKSPACE_ROOT / "scripts/pad_ui.py",
+                            WORKSPACE_ROOT / "scripts/ui_harness.py",
+                            WORKSPACE_ROOT / "scripts/device_lease.py",
+                        ],
+                    )
                 )
-            )
 
     errs = []
     passed = 0

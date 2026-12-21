@@ -658,6 +658,21 @@ static inline bool hostGateOpen(bool statusValid, bool connected, uint8_t partne
     return powerSource || (allowSinkHost && !powerSource);
 }
 
+// Automatic host-role gate when manual 5V-boost OTG (`usb_otg`) is OFF:
+// Self-powered PD-IN / DP combo UFP docks supply their own power (`powerSource == false`)
+// and never require SOCCP 5V VBUS reverse boost (`OTG_SWITCH=0`). Allow them to enter
+// xHCI Host automatically alongside plug-and-play DP Alt-Mode while keeping Mac DFP
+// cables (`partnerType == kPartnerDfp`, `cableLive == true`) and wall chargers untouched.
+static inline bool autoPoweredDockHostOpen(bool autoDockEnabled, bool statusValid,
+                                           bool connected, uint8_t partnerType,
+                                           bool powerSource, bool cableLive,
+                                           bool dpActive) {
+    if (!autoDockEnabled || cableLive) return false;
+    if (!statusValid || !connected) return false;
+    if (partnerType != kPartnerUfp && partnerType != kPartnerCableUfp) return false;
+    return !powerSource || dpActive;
+}
+
 struct HostGate {
     bool     wanted;
     uint32_t gen;

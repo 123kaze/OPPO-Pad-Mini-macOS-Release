@@ -16,7 +16,7 @@
 
 | 模块 | 当前状态 | 说明与规划 |
 |---|---|---|
-| **USB-C Host (xHCI)、DisplayPort 外接屏与有线音频** | ✅ 已完备 | 冷启默认保持 USB-C 串口 + `en1` 高速直连网卡；在 **OPPO Pad 控制中心** 开启 **USB-C OTG** 后即可即插即用支持：**有源 PD-IN 扩展坞边充边用 + USB-C DisplayPort Alt-Mode 原生外接双屏（扩展/镜像、正反插自适应、息屏唤醒恢复，默认 `dp_enable=4`）+ DP 外接屏音频（ADSP `DISPLAY_PORT-RX-0`）+ 原生 `AppleUSBAudio` Type-C 数字耳机/DAC + 无源扩展坞 5V 反向供电**，拔线干净回退单屏、内置扬声器与串口/`en1` |
+| **USB-C Host (xHCI)、DisplayPort 外接屏与有线音频** | ✅ 已完备 | 冷启默认保持 USB-C 串口 + `en1` 高速直连网卡并自动监听只读 UCSI 2.1 / AltMode PAN：插**有源 PD-IN / DP 扩展坞**时**免开 OTG 自动即插即用**拉起外接双屏（扩展/镜像、正反插自适应、息屏唤醒恢复）+ 扩展坞键鼠/U 盘 + DP 音频（ADSP `DISPLAY_PORT-RX-0`）+ PD 边充边用（零 5V 升压、无 10 分钟超时）；插**无源外设 / Type-C 耳机**（原生 `AppleUSBAudio`）时在 **OPPO Pad 控制中心** 开启 **USB-C OTG** 提供 5V 反向供电；拔线自动干净回退单屏、内置扬声器与串口/`en1` |
 | **真深度休眠（`CL5/SS3` `< 800 mW`）与 DDR 动态调频** | 🟡 持续调优中 | `v0.2.5` 已默认开启 OLED 面板真休眠（`0x28/0x10` + 5-lane DSI ULPS，短时最低 `539 mW`）与锁屏节流；`v0.3.0` 已落盘 CPU/DDR 解耦调频（含 UFS 4.0 DDR QoS 护栏）、Wi-Fi STA PS 与 `CL5` 深睡底座，断充持续息屏已由早期 `2028 mW` 降至 **`1291–1550 mW`**；后续将继续推进完整 `s2idle/SS3` 压至 `< 800 mW` |
 | **SuperVOOC v5 & 第三方 USB-PD/PPS 快充** | ✅ 已完备 | `v0.2.0` 已打通原厂 **SuperVOOC v5 67W 快充**（`WAS4783` + 双并联 `SC8547D`，默认 `opd-fastchg=61`），`v0.2.5`（PR #14）已补齐**第三方标准 USB-PD PPS 双电荷泵直充 + Fixed 9V/12V 降压回退**，均带 USB Host/OTG fail-closed 互锁与 **80% 充电上限滞回护电池** |
 | **主动手写笔与磁吸无线笔充** | ✅ 已完备 | `v0.2.1` 已打通 **OPPO Pencil 3** 原生 Stylus HID（Goodix GT9966 压感/倾斜/手掌防误触 + 150 ms 笔优先 + 16× 亚像素 + 双模式单击镜像）与 **`MT5806@0x2b` 磁吸无线笔充**（100% 停充 / 80% 回充），配套 `OPDPenBridge-kit.tar.zst`（液态玻璃灵动岛 HUD + BLE 电量/双击侧键） |

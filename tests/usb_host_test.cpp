@@ -230,6 +230,21 @@ static void testHostGateAndInterlocks() {
     // UFP + source (OTG): opens immediately.
     CHECK(hostGateOpen(true, true, kPartnerCableUfp, true, false));
 
+    // Passive self-powered PD-IN / DP UFP dock auto-host (when manual 5V-boost OTG is OFF):
+    // Mac DFP cable & wall chargers must NEVER open host.
+    CHECK(!autoPoweredDockHostOpen(true, true, true, kPartnerDfp, false, true, false));
+    CHECK(!autoPoweredDockHostOpen(true, true, true, kPartnerDfp, false, false, true));
+    CHECK(!autoPoweredDockHostOpen(true, true, true, kPartnerNone, false, false, false));
+    // Unpowered OTG (powerSource=true) without DP stays off until user enables OTG 5V boost.
+    CHECK(!autoPoweredDockHostOpen(true, true, true, kPartnerUfp, true, false, false));
+    // Self-powered PD-IN UFP dock (powerSource=false) opens automatically!
+    CHECK(autoPoweredDockHostOpen(true, true, true, kPartnerUfp, false, false, false));
+    CHECK(autoPoweredDockHostOpen(true, true, true, kPartnerCableUfp, false, false, true));
+    // Blocked when live Mac cable, disconnected, or disabled.
+    CHECK(!autoPoweredDockHostOpen(true, true, true, kPartnerUfp, false, true, true));
+    CHECK(!autoPoweredDockHostOpen(true, true, false, kPartnerUfp, false, false, true));
+    CHECK(!autoPoweredDockHostOpen(false, true, true, kPartnerUfp, false, false, true));
+
     HostGate g = {};
     CHECK(hostGateStep(&g, true, true, 1u, false, 1000u, 1000u) == 0);
     CHECK(hostGateStep(&g, true, true, 1u, false, 1999u, 1000u) == 0);

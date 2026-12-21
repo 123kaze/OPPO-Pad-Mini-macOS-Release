@@ -88,6 +88,7 @@ struct UsbState {
 
     // A1.3 OTG auto-role state
     bool              otgEnabled;
+    bool              autoDockEnabled; // Passive self-powered PD-IN / DP UFP dock auto-host (no 5V boost)
     bool              otgAllowSink;
     bool              otgEnableSs;
     bool              otgIdleManaged;
@@ -780,14 +781,14 @@ void dumpStatus() {
     const bool hasDpAe = gUsb.hasLastDpAlt;
     const uint32_t rx = gUsb.ucsiRxCnt, ntf = gUsb.ucsiNotifyCnt, tx = gUsb.ucsiTxCnt, te = gUsb.ucsiTxErr;
     const uint32_t arx = gUsb.altRxCnt, dprx = gUsb.dpAltRxCnt, aack = gUsb.altAckCnt, adrop = gUsb.altDropCnt;
-    const bool aen = gUsb.altEnabled, otg = gUsb.otgEnabled, sink = gUsb.otgAllowSink;
+    const bool aen = gUsb.altEnabled, otg = gUsb.otgEnabled, autoDock = gUsb.autoDockEnabled, sink = gUsb.otgAllowSink;
     const bool otgSs = gUsb.otgEnableSs, vben = gUsb.vbusEnabled;
     IOLockUnlock(gUsb.lock);
 
-    sm8845_usbcon_printf("[usb] status: glinkUp=%u host=%u otg=%u(sink=%u ss=%u) vbus=%u(on=%u) ucsi(st=%u ver=0x%04x buf=%u cci=0x%08x rx=%u ntf=%u tx=%u/%u err=%u gen=%u chg=%u)\r\n",
+    sm8845_usbcon_printf("[usb] status: glinkUp=%u host=%u otg=%u(auto=%u sink=%u ss=%u) vbus=%u(on=%u) ucsi(st=%u ver=0x%04x buf=%u cci=0x%08x rx=%u ntf=%u tx=%u/%u err=%u gen=%u chg=%u)\r\n",
                          __atomic_load_n(&gUsb.glinkUp, __ATOMIC_ACQUIRE),
                          __atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE),
-                         otg ? 1u : 0u, sink ? 1u : 0u, otgSs ? 1u : 0u,
+                         otg ? 1u : 0u, autoDock ? 1u : 0u, sink ? 1u : 0u, otgSs ? 1u : 0u,
                          vben ? 1u : 0u, __atomic_load_n(&gUsb.vbusOn, __ATOMIC_ACQUIRE),
                          static_cast<unsigned>(sm.state), sm.version, sm.bufBytes, sm.cci,
                          rx, ntf, tx, te, sm.errors, sm.generation, sm.changes);
@@ -817,15 +818,26 @@ void dumpStatus() {
     sm8845_usbcon_printf("\r\n");
 }
 
+void queueCmd(uint32_t bits);
+
 void onPmicState(void *, int up) {
     __atomic_store_n(&gUsb.glinkUp, up ? 1u : 0u, __ATOMIC_RELEASE);
     sm8845_usbcon_printf("[usb] pmic-glink state=%s\r\n", up ? "UP" : "DOWN");
+    if (up && gUsb.lock && gUsb.autoDockEnabled) {
+        IOLockLock(gUsb.lock);
+        const bool needUcsi = (gUsb.ucsi.state == kUcsiIdle || gUsb.ucsi.state == kUcsiFailed);
+        const bool needAlt  = !gUsb.altEnabled;
+        IOLockUnlock(gUsb.lock);
+        const uint32_t bits = (needUcsi ? kCmdUcsiInit : 0u) | (needAlt ? kCmdAltEn : 0u);
+        if (bits) queueCmd(bits);
+    }
 }
 
 void onUcsiRx(void *, const uint8_t *data, uint32_t len) {
     if (!gUsb.lock || len < kPmicGlinkHdrBytes) return;
     const uint32_t op = getLe32(data + 8);
     bool needTick = false;
+    bool wakeOtg  = false;
 
     IOLockLock(gUsb.lock);
     gUsb.ucsiRxCnt++;
@@ -851,10 +863,14 @@ void onUcsiRx(void *, const uint8_t *data, uint32_t len) {
                                  partnerName(gUsb.ucsi.conn.partnerType),
                                  gUsb.ucsi.conn.powerSource ? 1u : 0u,
                                  gUsb.ucsi.conn.opMode, gUsb.ucsi.conn.rawStatus);
+            if (gUsb.autoDockEnabled || gUsb.otgEnabled || __atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE)) {
+                wakeOtg = true;
+            }
         }
     }
     IOLockUnlock(gUsb.lock);
     if (needTick) armCallMs(gUsb.tickCall, 20u);
+    if (wakeOtg)  armCallMs(gUsb.otgCall, 100u);
 }
 
 void onAltmodeRx(void *, const uint8_t *data, uint32_t len) {
@@ -893,6 +909,9 @@ void onAltmodeRx(void *, const uint8_t *data, uint32_t len) {
         opd2515_dp_on_altmode(dpEv.portIndex, static_cast<uint8_t>(dpEv.orientation),
                               dpEv.mux, dpEv.pin, static_cast<uint8_t>(dpEv.mode),
                               dpEv.hpdHigh ? 1 : 0, dpEv.hpdIrq ? 1 : 0);
+        if (gUsb.autoDockEnabled || gUsb.otgEnabled || __atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE)) {
+            armCallMs(gUsb.otgCall, 100u);
+        }
     }
 }
 
@@ -943,27 +962,40 @@ void onOtg(thread_call_param_t, thread_call_param_t) {
     Opd2515BatteryTelemetry tel = {};
     opd2515_battery_get_telemetry(&tel);
     const bool cableLive = isUsbconCableLive(tel);
+    const bool dpActive  = (opd2515_dp_is_active() != 0);
     const uint64_t now = nowMs();
 
     IOLockLock(gUsb.lock);
-    if (!gUsb.otgEnabled) { IOLockUnlock(gUsb.lock); return; }
-    const bool inHost = __atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE) != 0u;
-    const bool periphActive = isPeripheralActiveLocked(tel, inHost);
+    const bool otgOn    = gUsb.otgEnabled;
+    const bool autoDock = gUsb.autoDockEnabled;
+    const bool inHost   = __atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE) != 0u;
+    if (!otgOn && !autoDock && !inHost) { IOLockUnlock(gUsb.lock); return; }
+
     bool idleExpired = false;
     uint32_t idleTimeoutS = gUsb.otgIdleTimeoutSec;
-    if (periphActive) {
-        gUsb.otgIdleStartMs = now;
-    } else if (gUsb.otgIdleManaged) {
-        uint32_t rem = 0u;
-        idleExpired = shouldOtgIdleAutoOff(true, false, gUsb.otgIdleStartMs, now, idleTimeoutS, &rem);
+    if (otgOn) {
+        const bool periphActive = isPeripheralActiveLocked(tel, inHost);
+        if (periphActive) {
+            gUsb.otgIdleStartMs = now;
+        } else if (gUsb.otgIdleManaged) {
+            uint32_t rem = 0u;
+            idleExpired = shouldOtgIdleAutoOff(true, false, gUsb.otgIdleStartMs, now, idleTimeoutS, &rem);
+        }
     }
-    const bool open = !cableLive && !idleExpired &&
-                      hostGateOpen(gUsb.ucsi.statusValid, gUsb.ucsi.conn.connected,
-                                   gUsb.ucsi.conn.partnerType, gUsb.ucsi.conn.powerSource,
-                                   gUsb.otgAllowSink);
+
+    const bool open = otgOn
+        ? (!cableLive && !idleExpired &&
+           hostGateOpen(gUsb.ucsi.statusValid, gUsb.ucsi.conn.connected,
+                        gUsb.ucsi.conn.partnerType, gUsb.ucsi.conn.powerSource,
+                        gUsb.otgAllowSink))
+        : autoPoweredDockHostOpen(autoDock, gUsb.ucsi.statusValid, gUsb.ucsi.conn.connected,
+                                  gUsb.ucsi.conn.partnerType, gUsb.ucsi.conn.powerSource,
+                                  cableLive, dpActive);
+    const bool useSs = otgOn ? gUsb.otgEnableSs : true;
     const int act = idleExpired ? 0 :
                     hostGateStep(&gUsb.gate, open, gUsb.ucsi.conn.connected,
                                  gUsb.ucsi.generation, inHost, now, 1000u);
+    const bool keepPolling = otgOn || inHost || open || (act > 0);
     IOLockUnlock(gUsb.lock);
 
     if (idleExpired) {
@@ -971,9 +1003,9 @@ void onOtg(thread_call_param_t, thread_call_param_t) {
         (void)setOtgModeInternal(kUsbOtgModeOff, "idle-timeout");
         return;
     }
-    if (act > 0) (void)enterHostInternal(0u, gUsb.otgEnableSs, true);
+    if (act > 0) (void)enterHostInternal(0u, useSs, true);
     else if (act < 0 && gUsb.hostByOtg) leaveHostInternal("cable");
-    armCallMs(gUsb.otgCall, 250u);
+    if (keepPolling) armCallMs(gUsb.otgCall, 250u);
 }
 
 int vbusSendGet(uint32_t prop) {
@@ -1416,6 +1448,8 @@ int cmdUsb(const char *line) {
         sm8845_usbcon_printf("[usb] otg: idle_timeout=%us (0=disabled)\r\n", sec);
     } else if (strcmp(arg, "otg sink on") == 0)  { gUsb.otgAllowSink = true;  sm8845_usbcon_printf("[usb] otg: sink=1\r\n"); }
     else if (strcmp(arg, "otg sink off") == 0)   { gUsb.otgAllowSink = false; sm8845_usbcon_printf("[usb] otg: sink=0\r\n"); }
+    else if (strcmp(arg, "autodock on") == 0)    { gUsb.autoDockEnabled = true;  armCallMs(gUsb.otgCall, 100u); sm8845_usbcon_printf("[usb] autodock: ON\r\n"); }
+    else if (strcmp(arg, "autodock off") == 0)   { gUsb.autoDockEnabled = false; sm8845_usbcon_printf("[usb] autodock: OFF\r\n"); }
     else if (strcmp(arg, "otg ss on") == 0)      { gUsb.otgEnableSs = true;   sm8845_usbcon_printf("[usb] otg: ss=1\r\n"); }
     else if (strcmp(arg, "otg ss off") == 0)     { gUsb.otgEnableSs = false;  sm8845_usbcon_printf("[usb] otg: ss=0\r\n"); }
     else if (strcmp(arg, "vbus") == 0 || strcmp(arg, "vbus status") == 0 || strcmp(arg, "otg vbus status") == 0) {
@@ -1477,6 +1511,7 @@ extern "C" void opd2515_usb_init(void) {
     if (gUsb.inited) return;
     gUsb.inited            = true;
     gUsb.rptrApid          = -1;
+    gUsb.autoDockEnabled   = true;
     gUsb.otgAllowSink      = true;
     gUsb.otgIdleTimeoutSec = kOtgIdleTimeoutDefaultS;
     gUsb.vbusMa            = kOtgVbusDefaultMa;
@@ -1494,6 +1529,7 @@ extern "C" void opd2515_usb_init(void) {
     const int rcA = opd2515_pmic_glink_register_owner(kOwnerAltmode, nullptr, onAltmodeRx, nullptr);
     if (rcU == 1 || rcA == 1 || opd2515_pmic_glink_is_up()) {
         __atomic_store_n(&gUsb.glinkUp, 1u, __ATOMIC_RELEASE);
+        if (gUsb.autoDockEnabled) queueCmd(kCmdUcsiInit | kCmdAltEn);
     }
     sm8845_usbcon_register_reset_hook(usbResetHook);
     sm8845_usbcon_register_cmd(cmdUsb);

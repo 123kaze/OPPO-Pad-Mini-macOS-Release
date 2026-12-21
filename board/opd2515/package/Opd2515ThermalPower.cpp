@@ -680,7 +680,7 @@ static void applyThermalProfile(uint8_t p) {
 }
 
 __attribute__((noinline))
-static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t sumBusyPm, bool uiActive) {
+static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t sumBusyPm, bool uiActive, bool inputActive) {
     static constexpr DdrCpuAutoConfig kDdrCpuCfg = {};
     if (opd2515_lpm_is_sleeping()) return;
     const uint32_t swaps = __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE);
@@ -717,7 +717,7 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
     opd2515_gpu_get_telemetry(&gt);
     const uint32_t targetKbps = ddrAutoStepCpuOnly(kDdrCpuCfg, gDdr.autoSt,
                                                    busiestPerf, busiestPrime, sumBusyPm, gt.busyPct,
-                                                   uiActive, ufsActive);
+                                                   uiActive, ufsActive, inputActive);
     if (targetKbps != 0u) {
         if (targetKbps >= kDdrCpuCfg.highKbps) {
             if (ddrVoteKbps(targetKbps, true, true) == 0) {
@@ -1067,18 +1067,19 @@ static void govTickOnce() {
         }
     }
 
-    // 3. CPU Dynamic Governor (7B.2)
+    // 3. Shared UI/Input Activity + CPU Dynamic Governor (7B.2)
+    const uint64_t fastSwapAbs = __atomic_load_n(&opd2515_ui_fast_swap_abs, __ATOMIC_ACQUIRE);
+    const uint64_t touchAbs    = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
+    const uint64_t hidAbs      = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
+    const bool inputActive     = (touchAbs != 0ULL && absDeltaMs(nowAbs, touchAbs) < 400ULL) ||
+                                 (hidAbs   != 0ULL && absDeltaMs(nowAbs, hidAbs)   < 400ULL);
+    const bool fastSwapActive  = (fastSwapAbs != 0ULL && absDeltaMs(nowAbs, fastSwapAbs) < 60ULL);
+    const bool off             = opd2515_buttons_is_screen_off() != 0;
+    const bool pacedOff        = opd2515_buttons_is_sleep_paced() != 0;
+    const bool swapBoostOn     = (__atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u);
+    const bool uiActive        = !off && (inputActive || (fastSwapActive && swapBoostOn));
+
     if (__atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) != 0u) {
-        const uint64_t fastSwapAbs = __atomic_load_n(&opd2515_ui_fast_swap_abs, __ATOMIC_ACQUIRE);
-        const uint64_t touchAbs    = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
-        const uint64_t hidAbs      = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
-        const bool inputActive     = (touchAbs != 0ULL && absDeltaMs(nowAbs, touchAbs) < 400ULL) ||
-                                     (hidAbs   != 0ULL && absDeltaMs(nowAbs, hidAbs)   < 400ULL);
-        const bool fastSwapActive  = (fastSwapAbs != 0ULL && absDeltaMs(nowAbs, fastSwapAbs) < 60ULL);
-        const bool off             = opd2515_buttons_is_screen_off() != 0;
-        const bool pacedOff        = opd2515_buttons_is_sleep_paced() != 0;
-        const bool swapBoostOn     = (__atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u);
-        const bool uiActive        = !off && (inputActive || (fastSwapActive && swapBoostOn));
         const bool swapMaskOn      = (__atomic_load_n(&opd2515_ui_swap_mask, __ATOMIC_ACQUIRE) != 0u);
         if (!off && (inputActive || (fastSwapActive && swapMaskOn))) {
             uint64_t uiHold = 0ULL;
@@ -1118,9 +1119,30 @@ static void govTickOnce() {
                 }
             }
         }
-        // 3b. Wave 1/4 (docs/34 T1.2 + T4.2) CPU-only decoupled DDR/LLCC bandwidth auto-scaling.
-        govTickDdrAuto(busiest[0], busiest[1], sumBusyPm, uiActive);
     }
+
+    // 3b. Wave 1/4 (docs/34 T1.2 + T4.2) CPU-only decoupled DDR/LLCC bandwidth auto-scaling.
+    // Decoupled from gGov.freqGovOn so `freq gov off` never silently freezes DDR at 4.8 GB/s.
+    // K4.2: pass `inputActive` (real touch/HID only, never fastSwap) to hold 16.5 GB/s during active bursts.
+    govTickDdrAuto(busiest[0], busiest[1], sumBusyPm, uiActive, inputActive);
+}
+
+static uint32_t gGovWakeEvt = 0u;
+static volatile uint32_t gGovInShortSleep = 0u;
+static volatile uint64_t gGovLastInputWakeAbs = 0ULL;
+
+extern "C" void opd2515_gov_wake_on_input(uint64_t nowAbs) {
+    if (__atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) == 0u ||
+        __atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) == 0u ||
+        __atomic_load_n(&gGovInShortSleep, __ATOMIC_ACQUIRE) == 0u) {
+        return;
+    }
+    const uint64_t prev = __atomic_load_n(&gGovLastInputWakeAbs, __ATOMIC_RELAXED);
+    if (prev != 0ULL && absDeltaMs(nowAbs, prev) < 150ULL) {
+        return;
+    }
+    __atomic_store_n(&gGovLastInputWakeAbs, nowAbs, __ATOMIC_RELAXED);
+    thread_wakeup(reinterpret_cast<event_t>(&gGovWakeEvt));
 }
 
 static void govThreadMain(void *, wait_result_t) {
@@ -1129,7 +1151,14 @@ static void govThreadMain(void *, wait_result_t) {
     sm8845_usbcon_printf("\r\n[s7] gov thread STARTED (freq=%u thermal=%u turbo=%u, 12ms tick)\r\n",
                          gGov.freqGovOn, gGov.thermGovOn, gGov.turboOn);
     while (__atomic_load_n(&gGov.runRequested, __ATOMIC_ACQUIRE) != 0u) {
-        IOSleep(opd2515_lpm_is_sleeping() ? 250u : 12u);
+        if (opd2515_lpm_is_sleeping()) {
+            IOSleep(250u);
+        } else {
+            __atomic_store_n(&gGovInShortSleep, 1u, __ATOMIC_RELEASE);
+            assert_wait_timeout(reinterpret_cast<event_t>(&gGovWakeEvt), THREAD_UNINT, 12u, NSEC_PER_MSEC);
+            thread_block(THREAD_CONTINUE_NULL);
+            __atomic_store_n(&gGovInShortSleep, 0u, __ATOMIC_RELEASE);
+        }
         if (__atomic_load_n(&gGov.runRequested, __ATOMIC_ACQUIRE) == 0u) break;
         govTickOnce();
     }
@@ -1161,7 +1190,8 @@ static bool ensureGovThreadStarted() {
 
 static void maybeStopGovThread() {
     if (__atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) != 0u ||
-        __atomic_load_n(&gGov.thermGovOn, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_load_n(&gGov.thermGovOn, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) != 0u) {
         return;
     }
     __atomic_store_n(&gGov.runRequested, 0u, __ATOMIC_RELEASE);
@@ -1638,17 +1668,12 @@ static void stage7Worker(void *, wait_result_t) {
     case kCmdFreqGovOff:
         __atomic_store_n(&gGov.freqGovOn, 0u, __ATOMIC_RELEASE);
         maybeStopGovThread();
-        IOSleep(20); // fence any in-flight govTickOnce before releasing DDR/ACV
-        if (__atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE) > 0u) {
+        IOSleep(20); // fence any in-flight govTickOnce before restoring safe clocks
+        // Only downshift DDR/ACV here if ddr_auto is NOT active (ddr_auto stays independently alive!)
+        if (__atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) == 0u &&
+            __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE) > 0u) {
             if (__atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) != 0u) {
                 (void)ddrVoteAcv(0u, true);
-            }
-            if (__atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) != 0u &&
-                __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE) >= 16500000u) {
-                if (ddrVoteKbps(4800000u, true, true) == 0) {
-                    gDdr.autoSt = { 0, 0u, 0u };
-                    __atomic_store_n(&gDdr.state, 0, __ATOMIC_RELEASE);
-                }
             }
         }
         // Restore safe UEFI-equivalent 1651 MHz on both domains when stopping governor
@@ -1749,6 +1774,7 @@ static void stage7Worker(void *, wait_result_t) {
         }
         __atomic_store_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gDdr.autoOn, 1u, __ATOMIC_RELEASE);
+        (void)ensureGovThreadStarted();
         sm8845_usbcon_printf("\r\n[ddr] auto ON (cpu_only: lazy idle -> 16.5G >=85%% CPU / 60ms, defers to GMU when GPU>=25%%, safe floor 4.8G)\r\n");
         dumpDdrStatus();
         break;
@@ -1756,8 +1782,7 @@ static void stage7Worker(void *, wait_result_t) {
     case kCmdDdrAutoOff:
         __atomic_store_n(&gDdr.autoOn, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gDdr.pendingOffDownshift, 1u, __ATOMIC_RELEASE);
-        if (__atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) != 0u &&
-            __atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) != 0u) {
+        if (__atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) != 0u) {
             IOSleep(20); // allow govTickOnce() to cleanly release 16.5G -> 4.8G race-free
         } else if (__atomic_exchange_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_ACQ_REL) != 0u &&
                    __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE) > 0u) {
@@ -1770,6 +1795,7 @@ static void stage7Worker(void *, wait_result_t) {
                 __atomic_store_n(&gDdr.state, 0, __ATOMIC_RELEASE);
             }
         }
+        maybeStopGovThread();
         dumpDdrStatus();
         break;
     case kCmdSysTraceStart: {
@@ -2205,8 +2231,7 @@ extern "C" int opd2515_ddr_set_auto(uint32_t on) {
     if (on == 0u) {
         __atomic_store_n(&gDdr.autoOn, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gDdr.pendingOffDownshift, 1u, __ATOMIC_RELEASE);
-        if (__atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) == 0u ||
-            __atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) == 0u) {
+        if (__atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) == 0u) {
             if (__atomic_exchange_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_ACQ_REL) != 0u &&
                 __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE) > 0u) {
                 if (__atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) != 0u) {
@@ -2218,12 +2243,16 @@ extern "C" int opd2515_ddr_set_auto(uint32_t on) {
                     __atomic_store_n(&gDdr.state, 0, __ATOMIC_RELEASE);
                 }
             }
+        } else {
+            IOSleep(20);
         }
+        maybeStopGovThread();
         return 0;
     }
     if (!ddrEnsureProbed()) return -2;
     __atomic_store_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gDdr.autoOn, 1u, __ATOMIC_RELEASE);
+    (void)ensureGovThreadStarted();
     return 0;
 }
 

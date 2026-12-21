@@ -63,10 +63,12 @@ def main():
             str(KBD_DIR / "OPDKeyboardEngine.swift"),
             str(KBD_DIR / "OPDKeyboardIPC.swift"),
             str(KBD_DIR / "OPDKeyboardLayout.swift"),
+            str(KBD_DIR / "OPDQuickTypeEngine.swift"),
             str(KBD_DIR / "OPDTopBarView.swift"),
             str(KBD_DIR / "OPDMultiTouchKeyView.swift"),
             str(RELEASE_ROOT / "tests/kbd_ui_render_test.swift"),
             "-framework", "AppKit", "-framework", "QuartzCore",
+            "-framework", "AVFoundation", "-framework", "CoreText",
             "-o", str(ui_bin),
         ])
         ui_ok = (r_ucomp.returncode == 0)
@@ -109,15 +111,55 @@ def main():
             rime_skipped = True
             rime_out = f"SKIPPED: rime_api.h not found at {rime_prefix or '(unset)'} (set RIME_PREFIX or install librime)"
 
-    # 4. Static audits & self-contained packaging check
+    # 4. Static audits & anti-regression checks (docs/36 K5.2)
     mt_src = (KBD_DIR / "OPDMultiTouchKeyView.swift").read_text()
     panel_src = (KBD_DIR / "OPDKeyboardPanel.swift").read_text()
+    qt_src = (KBD_DIR / "OPDQuickTypeEngine.swift").read_text()
+    tb_src = (KBD_DIR / "OPDTopBarView.swift").read_text()
     uses_sm = "OPDKeyStrokeStateMachine" in mt_src and "stateMachine.handleTouchDown" in mt_src
     uses_composer = "OPDHidStateComposer" in mt_src and "hidComposer.beginPulse" in mt_src
     no_flick_bs = "enqueueQuickTap(mods: 0, usage: OPDHidKey.backspace)" not in mt_src.split("case .emitDoubleSpacePeriod")[0]
     serial_replace = "isLast = (i == n - 1)" in mt_src
-    audio_warm = "warmUpAudioAndSymbols()" in panel_src
     non_activating = "canBecomeKey: Bool { false }" in panel_src and "canBecomeMain: Bool { false }" in panel_src
+
+    # RC1 anti-regression: show() must NEVER synchronously call resumeAudio()/AVAudioEngine.start()
+    # before panel.orderFrontRegardless(), and AVAudioEngine must stay off @MainActor with backoff.
+    import re as _re
+    show_idx = panel_src.find("func show(animated:")
+    hide_idx = panel_src.find("func hide(animated:", show_idx if show_idx >= 0 else 0)
+    show_raw = panel_src[show_idx:hide_idx] if (show_idx >= 0 and hide_idx > show_idx) else ""
+    show_body = "\n".join(_re.sub(r"//.*$", "", ln) for ln in show_raw.splitlines())
+    panel_code = "\n".join(_re.sub(r"//.*$", "", ln) for ln in panel_src.splitlines())
+    mt_code = "\n".join(_re.sub(r"//.*$", "", ln) for ln in mt_src.splitlines())
+    order_pos = show_body.find("panel.orderFrontRegardless()")
+    resume_pos = show_body.find("resumeAudio()")
+    audio_non_blocking = (
+        order_pos > 0
+        and (resume_pos == -1 or resume_pos > order_pos)
+        and "AVAudioEngine" not in show_body
+        and "OPDKeySoundAudioCore" in qt_src
+        and "DispatchQueue(label:" in qt_src
+        and "nextRetryMonotonic" in qt_src
+    )
+
+    # RC2/RC3 anti-regression: no full-width keyboard .glassEffect, GPU callout layer (no NSShadow / per-tap setFrameOrigin),
+    # wantsUpdateLayer CALayer highlights in OPDMultiTouchKeyView, CoreText + symbol cache in OPDTopBarView.
+    no_fullwidth_glass = "OPDKeyboardGlassBackdrop" not in panel_code and "OPDKeyboardBackdropView" in panel_code
+    gpu_callout_ok = (
+        "OPDKeyCalloutOverlayView" in panel_code
+        and "NSShadow(" not in panel_code
+        and "calloutPanel.setFrameOrigin" not in panel_code
+    )
+    calayer_keys_ok = (
+        "wantsUpdateLayer: Bool { true }" in mt_code
+        and "highlightLayers" in mt_code
+        and "setNeedsDisplay(" not in mt_code
+    )
+    topbar_cache_ok = (
+        "CTLineDraw(" in tb_src
+        and "symbolCache" in tb_src
+        and "textMetricsCache" in tb_src
+    )
 
     # Check OPDInputMethod.app has ZERO /opt/homebrew or /usr/local links
     im_bin = RELEASE_ROOT / "out/OPDInputMethod/OPDInputMethod.app/Contents/MacOS/OPDInputMethod"
@@ -151,10 +193,16 @@ def main():
             "note": rime_out,
         },
         "L1_Static_Architecture": {
-            "pass": bool(uses_sm and uses_composer and no_flick_bs and serial_replace and audio_warm and non_activating),
+            "pass": bool(
+                uses_sm and uses_composer and no_flick_bs and serial_replace and non_activating
+                and audio_non_blocking and no_fullwidth_glass and gpu_callout_ok
+                and calayer_keys_ok and topbar_cache_ok
+            ),
             "note": (
                 f"uses_sm={uses_sm} uses_composer={uses_composer} no_flick_bs={no_flick_bs} "
-                f"serial_replace={serial_replace} audio_warm={audio_warm} non_activating={non_activating}"
+                f"serial_replace={serial_replace} non_activating={non_activating} "
+                f"audio_non_blocking={audio_non_blocking} no_fullwidth_glass={no_fullwidth_glass} "
+                f"gpu_callout_ok={gpu_callout_ok} calayer_keys_ok={calayer_keys_ok} topbar_cache_ok={topbar_cache_ok}"
             ),
         },
         "L1_Gestures_Wiring": {

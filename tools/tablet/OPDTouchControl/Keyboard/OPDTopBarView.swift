@@ -11,6 +11,7 @@
 //        3-6 high-frequency items tailored to Normal / URL / Email / Search / Terminal / Password.
 
 import AppKit
+import CoreText
 import QuartzCore
 
 @MainActor
@@ -68,8 +69,30 @@ private final class OPDTopBarDirectTouchGR: NSGestureRecognizer {
 final class OPDTopBarView: NSView {
     weak var delegate: OPDTopBarDelegate?
 
-    var isDarkAppearance: Bool = true { didSet { if oldValue != isDarkAppearance { needsDisplay = true } } }
-    var isFloating: Bool = false { didSet { if oldValue != isFloating { rebuildItems() } } }
+    var isDarkAppearance: Bool = true {
+        didSet {
+            if oldValue != isDarkAppearance {
+                symbolCache.removeAll(keepingCapacity: true)
+                ctLineCache.removeAll(keepingCapacity: true)
+                chipImageCache.removeAll(keepingCapacity: true)
+                lastExpandKey = ""
+                lastPreeditKey = ""
+                needsDisplay = true
+            }
+        }
+    }
+    var isFloating: Bool = false {
+        didSet {
+            if oldValue != isFloating {
+                ctLineCache.removeAll(keepingCapacity: true)
+                chipImageCache.removeAll(keepingCapacity: true)
+                lastExpandKey = ""
+                lastPreeditKey = ""
+                rebuildItems()
+                layoutComposingStrip()
+            }
+        }
+    }
     var isChineseActive: Bool = false { didSet { if oldValue != isChineseActive { rebuildItems() } } }
     var contextKind: OPDInputContextKind = .normal { didSet { if oldValue != contextKind { rebuildItems() } } }
     var isGridExpanded: Bool = false { didSet { if oldValue != isGridExpanded { needsDisplay = true } } }
@@ -79,6 +102,14 @@ final class OPDTopBarView: NSView {
     var candidateState: OPDCandidateSnapshot = .empty {
         didSet {
             guard oldValue != candidateState else { return }
+            let visualChanged =
+                oldValue.isComposing != candidateState.isComposing ||
+                oldValue.preedit != candidateState.preedit ||
+                oldValue.candidates != candidateState.candidates ||
+                oldValue.highlightedIndex != candidateState.highlightedIndex ||
+                oldValue.page != candidateState.page ||
+                oldValue.isLastPage != candidateState.isLastPage
+            guard visualChanged else { return }
             let changedList = oldValue.candidates != candidateState.candidates || oldValue.isComposing != candidateState.isComposing
             if changedList {
                 lastCandidateRefreshTime = CACurrentMediaTime()
@@ -86,11 +117,39 @@ final class OPDTopBarView: NSView {
             if !candidateState.isComposing || candidateState.page == 0 {
                 scrollOffsetX = 0
             }
-            layoutComposingStrip()
-            needsDisplay = true
+            let layoutChanged =
+                oldValue.isComposing != candidateState.isComposing ||
+                oldValue.preedit != candidateState.preedit ||
+                oldValue.candidates != candidateState.candidates ||
+                oldValue.page != candidateState.page
+            if layoutChanged {
+                layoutComposingStrip()
+            }
+            if window != nil && !isHidden {
+                syncSublayers()
+            } else {
+                needsDisplay = true
+            }
         }
     }
 
+    // Read-only telemetry for Gate C performance & cache regression assertions
+    private(set) var symbolCacheMissCount: Int = 0
+    private(set) var textMeasureMissCount: Int = 0
+    private(set) var layoutComposingCount: Int = 0
+    private(set) var drawCount: Int = 0
+
+    private struct TextMetrics {
+        let width: CGFloat
+        let ascent: CGFloat
+        let descent: CGFloat
+    }
+    private struct CachedCTLine {
+        let line: CTLine
+        let width: CGFloat
+        let ascent: CGFloat
+        let descent: CGFloat
+    }
     private struct LaidOutItem {
         let item: OPDTopBarItem
         let frame: NSRect
@@ -108,6 +167,98 @@ final class OPDTopBarView: NSView {
     private var laidOutCandidates: [LaidOutCandidate] = []
     private var candidateContentWidth: CGFloat = 0
     private var scrollOffsetX: CGFloat = 0
+
+    // Bounded caches: eliminate repeated CoreText measurement, chip rasterization & SF Symbol tinting
+    private var textMetricsCache: [String: TextMetrics] = [:]
+    private var ctLineCache: [String: CachedCTLine] = [:]
+    private var symbolCache: [String: NSImage] = [:]
+    private var chipImageCache: [String: CGImage] = [:]
+
+    // Pure GPU sublayer pool (eliminates 1.07 MB full-bar bitmap upload & RGBA->BGRA swizzle per keystroke!)
+    private static let noImplicitActions: [String: CAAction] = [
+        "position": NSNull(),
+        "bounds": NSNull(),
+        "contents": NSNull(),
+        "contentsScale": NSNull(),
+        "hidden": NSNull(),
+        "opacity": NSNull(),
+        "backgroundColor": NSNull(),
+        "sublayers": NSNull(),
+    ]
+    private static let nativeBgraBitmapInfo: UInt32 =
+        CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+
+    private let dividerLayer: CALayer = {
+        let l = CALayer()
+        l.actions = noImplicitActions
+        return l
+    }()
+    private let preeditLayer: CALayer = {
+        let l = CALayer()
+        l.actions = noImplicitActions
+        l.contentsGravity = .resize
+        l.isHidden = true
+        return l
+    }()
+    private let expandLayer: CALayer = {
+        let l = CALayer()
+        l.actions = noImplicitActions
+        l.contentsGravity = .resize
+        l.isHidden = true
+        return l
+    }()
+    private let candidateClipLayer: CALayer = {
+        let l = CALayer()
+        l.actions = noImplicitActions
+        l.masksToBounds = true
+        l.isHidden = true
+        return l
+    }()
+    private let candidateChipLayers: [CALayer] = (0..<20).map { _ in
+        let l = CALayer()
+        l.actions = noImplicitActions
+        l.contentsGravity = .resize
+        l.isHidden = true
+        return l
+    }
+    private let contextItemLayers: [CALayer] = (0..<12).map { _ in
+        let l = CALayer()
+        l.actions = noImplicitActions
+        l.contentsGravity = .resize
+        l.isHidden = true
+        return l
+    }
+    private var activeCandLayerCount: Int = 0
+    private var activeItemLayerCount: Int = 0
+    private var lastExpandKey: String = ""
+    private var lastPreeditKey: String = ""
+
+    private func ensureSublayersAttached() {
+        guard let root = layer else { return }
+        if dividerLayer.superlayer !== root {
+            root.actions = Self.noImplicitActions
+            root.addSublayer(dividerLayer)
+            root.addSublayer(preeditLayer)
+            root.addSublayer(candidateClipLayer)
+            for cl in candidateChipLayers {
+                candidateClipLayer.addSublayer(cl)
+            }
+            root.addSublayer(expandLayer)
+            for il in contextItemLayers {
+                root.addSublayer(il)
+            }
+        }
+    }
+
+    // Cached fonts (zero per-frame NSFont allocation)
+    private static let fontPreeditDocked   = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+    private static let fontPreeditFloating = NSFont.systemFont(ofSize: 12.0, weight: .semibold)
+    private static let fontCandRegDocked   = NSFont.systemFont(ofSize: 17.5, weight: .regular)
+    private static let fontCandRegFloating = NSFont.systemFont(ofSize: 15.5, weight: .regular)
+    private static let fontCandBoldDocked  = NSFont.systemFont(ofSize: 17.5, weight: .semibold)
+    private static let fontCandBoldFloat   = NSFont.systemFont(ofSize: 15.5, weight: .semibold)
+    private static let fontItemDocked      = NSFont.systemFont(ofSize: 13.0, weight: .medium)
+    private static let fontItemFloating    = NSFont.systemFont(ofSize: 12.0, weight: .medium)
 
     func debugItemSnapshots() -> [(id: String, label: String, frame: NSRect)] {
         laidOutItems.map { ($0.item.id, $0.item.label, $0.frame) }
@@ -135,13 +286,16 @@ final class OPDTopBarView: NSView {
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
+    override var wantsUpdateLayer: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var acceptsFirstResponder: Bool { false }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
         layer?.backgroundColor = NSColor.clear.cgColor
+        ensureSublayersAttached()
         allowedTouchTypes = [.direct]
 
         let gr = OPDTopBarDirectTouchGR()
@@ -201,6 +355,7 @@ final class OPDTopBarView: NSView {
     }
 
     private func layoutComposingStrip() {
+        layoutComposingCount &+= 1
         guard candidateState.isComposing, bounds.width > 40 else {
             preeditRect = .zero
             expandRect = .zero
@@ -214,10 +369,11 @@ final class OPDTopBarView: NSView {
         let h = max(26, bounds.height - 6)
         let y = round((bounds.height - h) * 0.5)
 
-        // Left: preedit anchor pill
-        let preFont = NSFont.systemFont(ofSize: isFloating ? 12 : 13.5, weight: .medium)
+        // Left: preedit anchor pill (uses cached CoreText metrics, shared with draw)
+        let preFont = isFloating ? Self.fontPreeditFloating : Self.fontPreeditDocked
+        let preTag = isFloating ? "pf" : "pd"
         let preText = candidateState.preedit.isEmpty ? "…" : candidateState.preedit
-        let preTextW = (preText as NSString).size(withAttributes: [.font: preFont]).width
+        let preTextW = cachedTextMetrics(preText, font: preFont, fontTag: preTag).width
         let maxPreW = min(bounds.width * 0.30, isFloating ? 96 : 168)
         let preW = round(min(max(preTextW + 18, 44), maxPreW))
         preeditRect = NSRect(x: padX, y: y, width: preW, height: h)
@@ -231,12 +387,13 @@ final class OPDTopBarView: NSView {
         let clipW = max(44, expandRect.minX - gap - clipX)
         candidateClipRect = NSRect(x: clipX, y: y, width: clipW, height: h)
 
-        let candFont = NSFont.systemFont(ofSize: isFloating ? 15 : 17.5, weight: .regular)
+        let candFont = isFloating ? Self.fontCandRegFloating : Self.fontCandRegDocked
+        let candTag = isFloating ? "crf" : "crd"
         let minChipW: CGFloat = 44.0 // HI spec: even single-char candidates have >= 44 pt tap width!
         laidOutCandidates.removeAll(keepingCapacity: true)
         var cx: CGFloat = 0
         for (idx, word) in candidateState.candidates.enumerated() {
-            let tw = (word as NSString).size(withAttributes: [.font: candFont]).width
+            let tw = cachedTextMetrics(word, font: candFont, fontTag: candTag).width
             let cw = round(max(minChipW, tw + 20))
             laidOutCandidates.append(LaidOutCandidate(index: idx, text: word, frame: NSRect(x: cx, y: 0, width: cw, height: h)))
             cx += cw + 4
@@ -267,6 +424,10 @@ final class OPDTopBarView: NSView {
         dragStartPt = pt
         dragLastX = pt.x
         isDraggingCandidates = false
+        let oldID = pressedID
+        let oldCand = pressedCandidateIdx
+        let oldPre = pressedPreedit
+        let oldExp = pressedExpand
         pressedID = nil
         pressedCandidateIdx = nil
         pressedPreedit = false
@@ -288,7 +449,9 @@ final class OPDTopBarView: NSView {
                 pressedID = hit.item.id
             }
         }
-        needsDisplay = true
+        if pressedID != oldID || pressedCandidateIdx != oldCand || pressedPreedit != oldPre || pressedExpand != oldExp {
+            needsDisplay = true
+        }
     }
 
     private func handlePointerMove(to pt: NSPoint) {
@@ -310,13 +473,16 @@ final class OPDTopBarView: NSView {
     }
 
     private func handlePointerUp(at pt: NSPoint, cancelled: Bool) {
+        let hadPressed = (pressedID != nil || pressedCandidateIdx != nil || pressedPreedit || pressedExpand)
         defer {
             pressedID = nil
             pressedCandidateIdx = nil
             pressedPreedit = false
             pressedExpand = false
             isDraggingCandidates = false
-            needsDisplay = true
+            if hadPressed {
+                needsDisplay = true
+            }
         }
         guard !cancelled else { return }
 
@@ -341,143 +507,448 @@ final class OPDTopBarView: NSView {
         }
     }
 
-    // MARK: - Drawing
+    // MARK: - Pure Sublayer Rendering (Per-Chip Native BGRA8 Cache, Zero 1 MB Full-Bar Upload!)
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        ctx.setAllowsAntialiasing(true)
-        ctx.setShouldAntialias(true)
-        ctx.setShouldSmoothFonts(true)
+    override func updateLayer() {
+        syncSublayers()
+    }
 
+    /// Synchronously updates top bar sublayers (used by offscreen tests & updateLayer).
+    func syncLayerNow() {
+        syncSublayers()
+    }
+
+    private func syncSublayers() {
+        ensureSublayersAttached()
+        guard bounds.width > 4, bounds.height > 4 else { return }
+        drawCount &+= 1
+        let scale = max(1.0, window?.backingScaleFactor ?? 2.0)
         let pal = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: isFloating)
 
-        // Subtle divider line separating top bar from main keyplane
-        let divColor = isDarkAppearance ? NSColor.white.withAlphaComponent(0.12) : NSColor.black.withAlphaComponent(0.08)
-        divColor.setFill()
-        NSRect(x: 10, y: bounds.height - 1.0, width: max(0, bounds.width - 20), height: 0.75).fill()
+        dividerLayer.frame = CGRect(x: 10, y: bounds.height - 1.0, width: max(0, bounds.width - 20), height: 0.75)
+        dividerLayer.backgroundColor = isDarkAppearance ? CGColor(gray: 1.0, alpha: 0.12) : CGColor(gray: 0.0, alpha: 0.08)
 
         if candidateState.isComposing {
-            drawComposingStrip(pal: pal, in: ctx)
+            hideAllContextItemLayers()
+            syncComposingSublayers(pal: pal, scale: scale)
         } else {
-            drawContextItems(pal: pal)
+            hideComposingSublayers()
+            syncContextItemSublayers(pal: pal, scale: scale)
         }
     }
 
-    private func drawComposingStrip(pal: OPDKeyboardPalette, in ctx: CGContext) {
-        // 1. Preedit pill
-        let preBg = pressedPreedit ? pal.accentKeyBg : pal.functionKeyBg
-        let preFg = pressedPreedit ? pal.accentFg : pal.primaryFg
-        let prePath = NSBezierPath(roundedRect: preeditRect, xRadius: 9, yRadius: 9)
-        nsColor(preBg).setFill()
-        prePath.fill()
-        let preFont = NSFont.systemFont(ofSize: isFloating ? 12 : 13.5, weight: .semibold)
-        drawCenteredText(candidateState.preedit, in: preeditRect.insetBy(dx: 6, dy: 0), font: preFont, color: nsColor(preFg), truncate: true)
+    private func hideComposingSublayers() {
+        if !preeditLayer.isHidden { preeditLayer.isHidden = true }
+        if !expandLayer.isHidden { expandLayer.isHidden = true }
+        if !candidateClipLayer.isHidden { candidateClipLayer.isHidden = true }
+        if activeCandLayerCount > 0 {
+            for i in 0..<activeCandLayerCount {
+                candidateChipLayers[i].isHidden = true
+            }
+            activeCandLayerCount = 0
+        }
+    }
 
-        // 2. Scrollable candidates
-        ctx.saveGState()
-        ctx.clip(to: candidateClipRect)
-        let candFont = NSFont.systemFont(ofSize: isFloating ? 15.5 : 17.5, weight: .regular)
-        let boldFont = NSFont.systemFont(ofSize: isFloating ? 15.5 : 17.5, weight: .semibold)
+    private func hideAllContextItemLayers() {
+        if activeItemLayerCount > 0 {
+            for i in 0..<activeItemLayerCount {
+                contextItemLayers[i].isHidden = true
+            }
+            activeItemLayerCount = 0
+        }
+    }
+
+    private func syncComposingSublayers(pal: OPDKeyboardPalette, scale: CGFloat) {
+        let scaleTag = Int((scale * 10).rounded())
+
+        // 1. Preedit pill (tiny ~70x38 pt native BGRA8 chip, cached by key)
+        if preeditRect.width > 1 && preeditRect.height > 1 {
+            let preBg = pressedPreedit ? pal.accentKeyBg : pal.functionKeyBg
+            let preFg = pressedPreedit ? pal.accentFg : pal.primaryFg
+            let preFont = isFloating ? Self.fontPreeditFloating : Self.fontPreeditDocked
+            let preTag = isFloating ? "pf" : "pd"
+            let preKey = "pre|\(candidateState.preedit)|\(pressedPreedit ? 1 : 0)|\(isDarkAppearance ? 1 : 0)|\(isFloating ? 1 : 0)|\(Int(preeditRect.width))x\(Int(preeditRect.height))@\(scaleTag)"
+            preeditLayer.frame = preeditRect
+            preeditLayer.contentsScale = scale
+            if preKey != lastPreeditKey || preeditLayer.contents == nil {
+                lastPreeditKey = preKey
+                preeditLayer.contents = cachedTextChipImage(
+                    cacheKey: preKey,
+                    size: preeditRect.size,
+                    bg: preBg,
+                    text: candidateState.preedit,
+                    insetX: 6,
+                    font: preFont,
+                    fontTag: preTag,
+                    fg: preFg,
+                    truncate: true,
+                    scale: scale
+                )
+            }
+            if preeditLayer.isHidden { preeditLayer.isHidden = false }
+        } else if !preeditLayer.isHidden {
+            preeditLayer.isHidden = true
+        }
+
+        // 2. Scrollable visible candidate chips (only visible chips, each ~50x38 pt cached by word+state!)
+        candidateClipLayer.frame = candidateClipRect
+        if candidateClipLayer.isHidden { candidateClipLayer.isHidden = false }
+
+        let candFont = isFloating ? Self.fontCandRegFloating : Self.fontCandRegDocked
+        let candTag = isFloating ? "crf" : "crd"
+        let boldFont = isFloating ? Self.fontCandBoldFloat : Self.fontCandBoldDocked
+        let boldTag = isFloating ? "cbf" : "cbd"
+        let topHighlightAlpha: CGFloat = isDarkAppearance ? 0.65 : 0.90
+        let topHighlightBg = OPDRGBA(
+            pal.standardKeyBg.r,
+            pal.standardKeyBg.g,
+            pal.standardKeyBg.b,
+            pal.standardKeyBg.a * topHighlightAlpha
+        )
+
+        var slot = 0
         for c in laidOutCandidates {
-            let drawRect = NSRect(
-                x: candidateClipRect.minX + c.frame.minX - scrollOffsetX,
-                y: candidateClipRect.minY,
-                width: c.frame.width,
-                height: c.frame.height
-            )
-            if drawRect.maxX < candidateClipRect.minX || drawRect.minX > candidateClipRect.maxX { continue }
+            let localX = c.frame.minX - scrollOffsetX
+            if localX + c.frame.width < 0 || localX > candidateClipRect.width { continue }
+            guard slot < candidateChipLayers.count else { break }
+
             let isSel = (c.index == pressedCandidateIdx)
             let isTop = (c.index == candidateState.highlightedIndex)
-            if isSel {
-                nsColor(pal.accentKeyBg).setFill()
-                NSBezierPath(roundedRect: drawRect, xRadius: 9, yRadius: 9).fill()
-            } else if isTop {
-                nsColor(pal.standardKeyBg).withAlphaComponent(isDarkAppearance ? 0.65 : 0.90).setFill()
-                NSBezierPath(roundedRect: drawRect, xRadius: 9, yRadius: 9).fill()
-            }
-            let fg = isSel ? nsColor(pal.accentFg) : nsColor(pal.primaryFg)
-            drawCenteredText(c.text, in: drawRect, font: isTop ? boldFont : candFont, color: fg)
-        }
-        ctx.restoreGState()
+            let stateTag = isSel ? 2 : (isTop ? 1 : 0)
+            let chipKey = "c|\(c.text)|\(stateTag)|\(isDarkAppearance ? 1 : 0)|\(isFloating ? 1 : 0)|\(Int(c.frame.width))x\(Int(c.frame.height))@\(scaleTag)"
+            let bg: OPDRGBA? = isSel ? pal.accentKeyBg : (isTop ? topHighlightBg : nil)
+            let fg: OPDRGBA = isSel ? pal.accentFg : pal.primaryFg
+            let img = cachedTextChipImage(
+                cacheKey: chipKey,
+                size: c.frame.size,
+                bg: bg,
+                text: c.text,
+                insetX: 0,
+                font: isTop ? boldFont : candFont,
+                fontTag: isTop ? boldTag : candTag,
+                fg: fg,
+                truncate: false,
+                scale: scale
+            )
 
-        // 3. Expand chevron button
-        let expBg = (pressedExpand || isGridExpanded) ? pal.accentKeyBg : pal.functionKeyBg
-        let expFg = (pressedExpand || isGridExpanded) ? pal.accentFg : pal.primaryFg
-        nsColor(expBg).setFill()
-        NSBezierPath(roundedRect: expandRect, xRadius: 9, yRadius: 9).fill()
-        let sym = isGridExpanded ? "chevron.up" : "chevron.down"
-        drawSymbol(sym, size: 13.5, in: expandRect, color: nsColor(expFg))
+            let cl = candidateChipLayers[slot]
+            cl.frame = CGRect(x: localX, y: 0, width: c.frame.width, height: c.frame.height)
+            cl.contentsScale = scale
+            if (cl.contents as AnyObject?) !== (img as AnyObject?) {
+                cl.contents = img
+            }
+            if cl.isHidden { cl.isHidden = false }
+            slot += 1
+        }
+        if slot < activeCandLayerCount {
+            for i in slot..<activeCandLayerCount {
+                candidateChipLayers[i].isHidden = true
+            }
+        }
+        activeCandLayerCount = slot
+
+        // 3. Expand chevron button (44x38 pt, cached once — 0 re-uploads during typing!)
+        if expandRect.width > 1 && expandRect.height > 1 {
+            let expBg = (pressedExpand || isGridExpanded) ? pal.accentKeyBg : pal.functionKeyBg
+            let expFg = (pressedExpand || isGridExpanded) ? pal.accentFg : pal.primaryFg
+            let sym = isGridExpanded ? "chevron.up" : "chevron.down"
+            let expKey = "exp|\(sym)|\(pressedExpand ? 1 : 0)|\(isGridExpanded ? 1 : 0)|\(isDarkAppearance ? 1 : 0)|\(isFloating ? 1 : 0)|\(Int(expandRect.width))x\(Int(expandRect.height))@\(scaleTag)"
+            expandLayer.frame = expandRect
+            expandLayer.contentsScale = scale
+            if expKey != lastExpandKey || expandLayer.contents == nil {
+                lastExpandKey = expKey
+                expandLayer.contents = cachedSymbolChipImage(
+                    cacheKey: expKey,
+                    size: expandRect.size,
+                    bg: expBg,
+                    symbol: sym,
+                    symSize: 13.5,
+                    label: nil,
+                    font: Self.fontItemDocked,
+                    fontTag: "id",
+                    fg: expFg,
+                    scale: scale
+                )
+            }
+            if expandLayer.isHidden { expandLayer.isHidden = false }
+        } else if !expandLayer.isHidden {
+            expandLayer.isHidden = true
+        }
     }
 
-    private func drawContextItems(pal: OPDKeyboardPalette) {
-        let font = NSFont.systemFont(ofSize: isFloating ? 12 : 13, weight: .medium)
+    private func syncContextItemSublayers(pal: OPDKeyboardPalette, scale: CGFloat) {
+        let font = isFloating ? Self.fontItemFloating : Self.fontItemDocked
+        let fontTag = isFloating ? "if" : "id"
+        let scaleTag = Int((scale * 10).rounded())
+        var slot = 0
         for lo in laidOutItems {
+            guard slot < contextItemLayers.count, lo.frame.width > 1, lo.frame.height > 1 else { break }
             let isPressed = (lo.item.id == pressedID)
             let isEmph = lo.item.isEmphasized
             let bg: OPDRGBA
             let fg: OPDRGBA
+            let bgTag: Int
             if isPressed || isEmph {
                 bg = isPressed ? pal.accentKeyPressedBg : pal.accentKeyBg
                 fg = pal.accentFg
+                bgTag = isPressed ? 3 : 2
             } else if case .quickType = lo.item.action {
                 bg = pal.standardKeyBg
                 fg = pal.primaryFg
+                bgTag = 1
             } else {
                 bg = pal.shortcutKeyBg
                 fg = pal.primaryFg
+                bgTag = 0
             }
-            nsColor(bg).setFill()
-            NSBezierPath(roundedRect: lo.frame, xRadius: 9, yRadius: 9).fill()
 
-            let color = nsColor(fg)
+            let img: CGImage?
             if let sym = lo.item.symbol, !lo.item.label.isEmpty, lo.frame.width >= 56 {
-                let cfg = NSImage.SymbolConfiguration(pointSize: isFloating ? 11 : 12, weight: .semibold)
-                if let img = NSImage(systemSymbolName: sym, accessibilityDescription: lo.item.label)?.withSymbolConfiguration(cfg) {
-                    let tsz = (lo.item.label as NSString).size(withAttributes: [.font: font])
-                    let totalW = img.size.width + 4 + tsz.width
-                    let x0 = round(lo.frame.midX - totalW * 0.5)
-                    let tinted = tint(img, color: color)
-                    tinted.draw(in: NSRect(x: x0, y: round(lo.frame.midY - img.size.height * 0.5), width: img.size.width, height: img.size.height))
-                    (lo.item.label as NSString).draw(at: NSPoint(x: x0 + img.size.width + 4, y: round(lo.frame.midY - tsz.height * 0.5)), withAttributes: [.font: font, .foregroundColor: color])
-                    continue
-                }
-            }
-            if let sym = lo.item.symbol {
-                drawSymbol(sym, size: isFloating ? 12.5 : 13.5, in: lo.frame, color: color)
+                let symSize: CGFloat = isFloating ? 11 : 12
+                let key = "is|\(sym)|\(lo.item.label)|\(bgTag)|\(isDarkAppearance ? 1 : 0)|\(isFloating ? 1 : 0)|\(Int(lo.frame.width))x\(Int(lo.frame.height))@\(scaleTag)"
+                img = cachedSymbolChipImage(cacheKey: key, size: lo.frame.size, bg: bg, symbol: sym, symSize: symSize, label: lo.item.label, font: font, fontTag: fontTag, fg: fg, scale: scale)
+            } else if let sym = lo.item.symbol {
+                let symSize: CGFloat = isFloating ? 12.5 : 13.5
+                let key = "so|\(sym)|\(bgTag)|\(isDarkAppearance ? 1 : 0)|\(isFloating ? 1 : 0)|\(Int(lo.frame.width))x\(Int(lo.frame.height))@\(scaleTag)"
+                img = cachedSymbolChipImage(cacheKey: key, size: lo.frame.size, bg: bg, symbol: sym, symSize: symSize, label: nil, font: font, fontTag: fontTag, fg: fg, scale: scale)
             } else {
-                drawCenteredText(lo.item.label, in: lo.frame, font: font, color: color, truncate: true)
+                let key = "tx|\(lo.item.label)|\(bgTag)|\(isDarkAppearance ? 1 : 0)|\(isFloating ? 1 : 0)|\(Int(lo.frame.width))x\(Int(lo.frame.height))@\(scaleTag)"
+                img = cachedTextChipImage(cacheKey: key, size: lo.frame.size, bg: bg, text: lo.item.label, insetX: 4, font: font, fontTag: fontTag, fg: fg, truncate: true, scale: scale)
+            }
+
+            let il = contextItemLayers[slot]
+            il.frame = lo.frame
+            il.contentsScale = scale
+            if (il.contents as AnyObject?) !== (img as AnyObject?) {
+                il.contents = img
+            }
+            if il.isHidden { il.isHidden = false }
+            slot += 1
+        }
+        if slot < activeItemLayerCount {
+            for i in slot..<activeItemLayerCount {
+                contextItemLayers[i].isHidden = true
             }
         }
+        activeItemLayerCount = slot
     }
 
-    private func drawCenteredText(_ text: String, in rect: NSRect, font: NSFont, color: NSColor, truncate: Bool = false) {
-        let p = NSMutableParagraphStyle()
-        p.alignment = .center
-        p.lineBreakMode = truncate ? .byTruncatingMiddle : .byClipping
-        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color, .paragraphStyle: p]
-        let sz = (text as NSString).size(withAttributes: attrs)
-        let dr = NSRect(x: rect.minX, y: round(rect.midY - sz.height * 0.5), width: rect.width, height: ceil(sz.height))
-        (text as NSString).draw(in: dr, withAttributes: attrs)
+    private func makeNativeBgraContext(size: NSSize, scale: CGFloat) -> CGContext? {
+        let pxW = max(1, Int(round(size.width * scale)))
+        let pxH = max(1, Int(round(size.height * scale)))
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil,
+                width: pxW,
+                height: pxH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: cs,
+                bitmapInfo: Self.nativeBgraBitmapInfo
+              ) else { return nil }
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: 0, y: size.height)
+        ctx.scaleBy(x: 1.0, y: -1.0)
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.setShouldSmoothFonts(true)
+        return ctx
     }
 
-    private func drawSymbol(_ name: String, size: CGFloat, in rect: NSRect, color: NSColor) {
+    private func cachedTextChipImage(
+        cacheKey: String,
+        size: NSSize,
+        bg: OPDRGBA?,
+        text: String,
+        insetX: CGFloat,
+        font: NSFont,
+        fontTag: String,
+        fg: OPDRGBA,
+        truncate: Bool,
+        scale: CGFloat
+    ) -> CGImage? {
+        if let hit = chipImageCache[cacheKey] { return hit }
+        guard let ctx = makeNativeBgraContext(size: size, scale: scale) else { return nil }
+        let localRect = NSRect(origin: .zero, size: size)
+        if let bg {
+            fillRoundedRect(localRect, radius: 9, color: cgColor(bg), in: ctx)
+        }
+        drawCenteredCTLine(text, in: localRect.insetBy(dx: insetX, dy: 0), font: font, fontTag: fontTag, color: fg, truncate: truncate, in: ctx)
+        guard let img = ctx.makeImage() else { return nil }
+        if chipImageCache.count >= 256 {
+            chipImageCache.removeAll(keepingCapacity: true)
+        }
+        chipImageCache[cacheKey] = img
+        return img
+    }
+
+    private func cachedSymbolChipImage(
+        cacheKey: String,
+        size: NSSize,
+        bg: OPDRGBA,
+        symbol: String,
+        symSize: CGFloat,
+        label: String?,
+        font: NSFont,
+        fontTag: String,
+        fg: OPDRGBA,
+        scale: CGFloat
+    ) -> CGImage? {
+        if let hit = chipImageCache[cacheKey] { return hit }
+        guard let ctx = makeNativeBgraContext(size: size, scale: scale) else { return nil }
+        let localRect = NSRect(origin: .zero, size: size)
+        fillRoundedRect(localRect, radius: 9, color: cgColor(bg), in: ctx)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        if let label, !label.isEmpty, let tinted = cachedTintedSymbol(symbol, size: symSize, color: fg) {
+            let cl = cachedCTLine(label, font: font, fontTag: fontTag, color: fg)
+            let totalW = tinted.size.width + 4 + cl.width
+            let x0 = round(localRect.midX - totalW * 0.5)
+            tinted.draw(in: NSRect(
+                x: x0,
+                y: round(localRect.midY - tinted.size.height * 0.5),
+                width: tinted.size.width,
+                height: tinted.size.height
+            ))
+            let baselineY = round(localRect.midY + (cl.ascent - cl.descent) * 0.5)
+            ctx.saveGState()
+            ctx.textMatrix = CGAffineTransform(scaleX: 1.0, y: -1.0)
+            ctx.textPosition = CGPoint(x: round(x0 + tinted.size.width + 4), y: baselineY)
+            CTLineDraw(cl.line, ctx)
+            ctx.restoreGState()
+        } else {
+            drawCachedSymbol(symbol, size: symSize, in: localRect, color: fg)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        guard let img = ctx.makeImage() else { return nil }
+        if chipImageCache.count >= 256 {
+            chipImageCache.removeAll(keepingCapacity: true)
+        }
+        chipImageCache[cacheKey] = img
+        return img
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        // Not invoked when wantsUpdateLayer == true; kept as fallback only.
+        syncSublayers()
+    }
+
+    private func fillRoundedRect(_ rect: CGRect, radius: CGFloat, color: CGColor, in ctx: CGContext) {
+        let r = min(radius, min(rect.width, rect.height) * 0.5)
+        ctx.setFillColor(color)
+        ctx.addPath(CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil))
+        ctx.fillPath()
+    }
+
+    private func colorKey(_ c: OPDRGBA) -> String {
+        "\(Int((c.r * 255).rounded())),\(Int((c.g * 255).rounded())),\(Int((c.b * 255).rounded())),\(Int((c.a * 255).rounded()))"
+    }
+
+    private func cachedTextMetrics(_ text: String, font: NSFont, fontTag: String) -> TextMetrics {
+        let key = "\(fontTag)|\(text)"
+        if let hit = textMetricsCache[key] { return hit }
+        textMeasureMissCount &+= 1
+        let attr = NSAttributedString(string: text, attributes: [.font: font])
+        let line = CTLineCreateWithAttributedString(attr)
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        var leading: CGFloat = 0
+        let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        let m = TextMetrics(width: width, ascent: ascent, descent: descent)
+        if textMetricsCache.count >= 512 {
+            textMetricsCache.removeAll(keepingCapacity: true)
+        }
+        textMetricsCache[key] = m
+        return m
+    }
+
+    private func cachedCTLine(_ text: String, font: NSFont, fontTag: String, color: OPDRGBA) -> CachedCTLine {
+        let key = "\(fontTag)|\(colorKey(color))|\(text)"
+        if let hit = ctLineCache[key] { return hit }
+        let attr = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: nsColor(color)])
+        let line = CTLineCreateWithAttributedString(attr)
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        var leading: CGFloat = 0
+        let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        let cl = CachedCTLine(line: line, width: width, ascent: ascent, descent: descent)
+        if ctLineCache.count >= 256 {
+            ctLineCache.removeAll(keepingCapacity: true)
+        }
+        ctLineCache[key] = cl
+        // Also populate width cache so subsequent layout passes hit without re-measuring
+        let mKey = "\(fontTag)|\(text)"
+        if textMetricsCache[mKey] == nil {
+            if textMetricsCache.count >= 512 { textMetricsCache.removeAll(keepingCapacity: true) }
+            textMetricsCache[mKey] = TextMetrics(width: width, ascent: ascent, descent: descent)
+        }
+        return cl
+    }
+
+    private func drawCenteredCTLine(
+        _ text: String,
+        in rect: NSRect,
+        font: NSFont,
+        fontTag: String,
+        color: OPDRGBA,
+        truncate: Bool,
+        in ctx: CGContext
+    ) {
+        guard !text.isEmpty, rect.width > 1 else { return }
+        let cl = cachedCTLine(text, font: font, fontTag: fontTag, color: color)
+        var lineToDraw = cl.line
+        var drawWidth = cl.width
+        if truncate && drawWidth > rect.width {
+            let ellip = cachedCTLine("…", font: font, fontTag: fontTag, color: color)
+            if let trunc = CTLineCreateTruncatedLine(cl.line, Double(rect.width), .middle, ellip.line) {
+                lineToDraw = trunc
+                drawWidth = CGFloat(CTLineGetTypographicBounds(trunc, nil, nil, nil))
+            }
+        }
+        let x = round(rect.midX - min(drawWidth, rect.width) * 0.5)
+        let baselineY = round(rect.midY + (cl.ascent - cl.descent) * 0.5)
+        ctx.saveGState()
+        if drawWidth > rect.width {
+            ctx.clip(to: rect)
+        }
+        ctx.textMatrix = CGAffineTransform(scaleX: 1.0, y: -1.0)
+        ctx.textPosition = CGPoint(x: x, y: baselineY)
+        CTLineDraw(lineToDraw, ctx)
+        ctx.restoreGState()
+    }
+
+    private func cachedTintedSymbol(_ name: String, size: CGFloat, color: OPDRGBA) -> NSImage? {
+        let key = "\(name)|\(Int((size * 10).rounded()))|\(colorKey(color))"
+        if let hit = symbolCache[key] { return hit }
+        symbolCacheMissCount &+= 1
         let cfg = NSImage.SymbolConfiguration(pointSize: size, weight: .semibold)
-        guard let img = NSImage(systemSymbolName: name, accessibilityDescription: name)?.withSymbolConfiguration(cfg) else { return }
-        let t = tint(img, color: color)
-        t.draw(in: NSRect(x: round(rect.midX - t.size.width * 0.5), y: round(rect.midY - t.size.height * 0.5), width: t.size.width, height: t.size.height))
-    }
-
-    private func tint(_ img: NSImage, color: NSColor) -> NSImage {
-        NSImage(size: img.size, flipped: false) { r in
-            img.draw(in: r)
-            color.set()
+        guard let base = NSImage(systemSymbolName: name, accessibilityDescription: name)?.withSymbolConfiguration(cfg) else { return nil }
+        let c = nsColor(color)
+        let tinted = NSImage(size: base.size, flipped: false) { r in
+            base.draw(in: r)
+            c.set()
             r.fill(using: .sourceAtop)
             return true
         }
+        tinted.isTemplate = false
+        if symbolCache.count >= 128 {
+            symbolCache.removeAll(keepingCapacity: true)
+        }
+        symbolCache[key] = tinted
+        return tinted
+    }
+
+    private func drawCachedSymbol(_ name: String, size: CGFloat, in rect: NSRect, color: OPDRGBA) {
+        guard let t = cachedTintedSymbol(name, size: size, color: color) else { return }
+        t.draw(in: NSRect(x: round(rect.midX - t.size.width * 0.5), y: round(rect.midY - t.size.height * 0.5), width: t.size.width, height: t.size.height))
     }
 
     private func nsColor(_ c: OPDRGBA) -> NSColor {
         NSColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: c.a)
+    }
+
+    private func cgColor(_ c: OPDRGBA) -> CGColor {
+        CGColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: c.a)
     }
 }
 

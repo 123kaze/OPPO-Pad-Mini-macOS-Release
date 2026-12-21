@@ -169,22 +169,17 @@ final class OPDQuickTypeEngine {
 
 // -----------------------------------------------------------------------------
 // 2. Zero-Latency Pre-Synthesized iPadOS Key-Click Sound Engine
+//    All AVAudioEngine creation, start(), buffer scheduling, and teardown run
+//    strictly off @MainActor on a dedicated serial queue so show()/play() NEVER
+//    block UI frames, while hide()/disable cleanly tears down the AudioUnit
+//    (preserving NO_SPEAKER_ASSERTION at idle).
 // -----------------------------------------------------------------------------
-@MainActor
-final class OPDKeySoundEngine {
-    enum ClickStyle {
-        case letter
-        case modifier
-        case delete
-        case space
-    }
+final class OPDKeySoundAudioCore: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "org.unixnu.opdkbd.audio", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var desiredActive: Bool = false
 
-    var enabled: Bool = true {
-        didSet {
-            if !enabled { suspend() }
-        }
-    }
-
+    // Accessed strictly on `queue`
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
     private var bufLetter: AVAudioPCMBuffer?
@@ -192,50 +187,73 @@ final class OPDKeySoundEngine {
     private var bufDelete: AVAudioPCMBuffer?
     private var bufSpace: AVAudioPCMBuffer?
     private var isStarted: Bool = false
+    private var consecutiveFailures: Int = 0
+    private var nextRetryMonotonic: CFAbsoluteTime = 0
 
-    /// Pre-synthesize click PCM buffers at startup WITHOUT starting AVAudioEngine while keyboard
-    /// is hidden (avoids permanent coreaudiod Speaker PreventUserIdleSystemSleep & ADSP idle stream).
-    func warmUp() {
-        ensureBuffersPrepared()
-    }
-
-    /// Start AVAudioEngine when keyboard becomes visible (overlapped with slide-up animation -> 0 ms first-key stall).
-    func resume() {
-        guard enabled, !isStarted else { return }
-        ensureStarted()
-    }
-
-    /// Tear down AVAudioEngine when keyboard hides or key clicks are disabled so coreaudiod
-    /// releases the Speaker AudioUnit / PreventUserIdleSystemSleep lock and route changes never wedge a stale graph.
-    func suspend() {
-        guard isStarted || engine != nil else { return }
-        player?.stop()
-        engine?.stop()
-        engine?.reset()
-        player = nil
-        engine = nil
-        isStarted = false
-    }
-
-    func play(_ style: ClickStyle) {
-        guard enabled else { return }
-        if !isStarted { ensureStarted() }
-        guard isStarted, let player else { return }
-        let buf: AVAudioPCMBuffer?
-        switch style {
-        case .letter:   buf = bufLetter
-        case .modifier: buf = bufMod
-        case .delete:   buf = bufDelete
-        case .space:    buf = bufSpace
-        }
-        guard let buf else { return }
-        player.scheduleBuffer(buf, at: nil, options: .interrupts, completionHandler: nil)
-        if !player.isPlaying {
-            player.play()
+    func warmUpAsync() {
+        queue.async { [self] in
+            ensureBuffersPreparedOnQueue()
         }
     }
 
-    private func ensureBuffersPrepared() {
+    func resumeAsync() {
+        stateLock.lock()
+        desiredActive = true
+        stateLock.unlock()
+        queue.async { [self] in
+            // Fresh show() resets retry backoff so route recovery works immediately
+            consecutiveFailures = 0
+            nextRetryMonotonic = 0
+            guard isDesiredActive() else { return }
+            ensureStartedOnQueue()
+        }
+    }
+
+    func suspendAsync() {
+        stateLock.lock()
+        desiredActive = false
+        stateLock.unlock()
+        queue.async { [self] in
+            teardownOnQueue()
+        }
+    }
+
+    func playAsync(_ style: OPDKeySoundEngine.ClickStyle) {
+        stateLock.lock()
+        let active = desiredActive
+        stateLock.unlock()
+        guard active else { return }
+        queue.async { [self] in
+            guard isDesiredActive() else { return }
+            if !isStarted {
+                let now = CFAbsoluteTimeGetCurrent()
+                if now < nextRetryMonotonic { return }
+                ensureStartedOnQueue()
+            }
+            guard isStarted, isDesiredActive(), let player else { return }
+            let buf: AVAudioPCMBuffer?
+            switch style {
+            case .letter:   buf = bufLetter
+            case .modifier: buf = bufMod
+            case .delete:   buf = bufDelete
+            case .space:    buf = bufSpace
+            }
+            guard let buf else { return }
+            player.scheduleBuffer(buf, at: nil, options: .interrupts, completionHandler: nil)
+            if !player.isPlaying {
+                player.play()
+            }
+        }
+    }
+
+    private func isDesiredActive() -> Bool {
+        stateLock.lock()
+        let v = desiredActive
+        stateLock.unlock()
+        return v
+    }
+
+    private func ensureBuffersPreparedOnQueue() {
         guard bufLetter == nil else { return }
         let fmt = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1)!
         // Crisp 7-9 ms damped resonant impulse modeled after iPadOS Tock.caf (zero asset files needed!)
@@ -245,9 +263,11 @@ final class OPDKeySoundEngine {
         bufSpace  = synthClick(format: fmt, freqHz: 1240.0, durMs: 8.0, gain: 0.45)
     }
 
-    private func ensureStarted() {
-        guard !isStarted else { return }
-        ensureBuffersPrepared()
+    private func ensureStartedOnQueue() {
+        guard !isStarted, isDesiredActive() else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        if now < nextRetryMonotonic { return }
+        ensureBuffersPreparedOnQueue()
         let eng = AVAudioEngine()
         let node = AVAudioPlayerNode()
         eng.attach(node)
@@ -257,18 +277,42 @@ final class OPDKeySoundEngine {
 
         do {
             try eng.start()
+            // If keyboard hid while eng.start() was blocking on coreaudiod, immediately tear down
+            // so zero Speaker PreventUserIdleSystemSleep assertions leak!
+            guard isDesiredActive() else {
+                node.stop()
+                eng.stop()
+                eng.reset()
+                return
+            }
             node.play()
             engine = eng
             player = node
             isStarted = true
+            consecutiveFailures = 0
+            nextRetryMonotonic = 0
         } catch {
-            // Cleanly discard failed graph so subsequent show()/play() retries against current audio route
             node.stop()
             eng.stop()
+            eng.reset()
             engine = nil
             player = nil
             isStarted = false
+            consecutiveFailures = min(consecutiveFailures + 1, 5)
+            // Exponential backoff (1s, 2s, 4s, 8s, 16s) avoids tight retry loops if coreaudiod is unavailable
+            let delay = min(16.0, pow(2.0, Double(consecutiveFailures - 1)))
+            nextRetryMonotonic = CFAbsoluteTimeGetCurrent() + delay
         }
+    }
+
+    private func teardownOnQueue() {
+        guard isStarted || engine != nil else { return }
+        player?.stop()
+        engine?.stop()
+        engine?.reset()
+        player = nil
+        engine = nil
+        isStarted = false
     }
 
     private func synthClick(format: AVAudioFormat, freqHz: Double, durMs: Double, gain: Float) -> AVAudioPCMBuffer? {
@@ -285,5 +329,54 @@ final class OPDKeySoundEngine {
             ch[i] = Float(tone) * env * attack * gain
         }
         return buf
+    }
+}
+
+@MainActor
+final class OPDKeySoundEngine {
+    enum ClickStyle: Sendable {
+        case letter
+        case modifier
+        case delete
+        case space
+    }
+
+    var enabled: Bool = true {
+        didSet {
+            if !enabled {
+                core.suspendAsync()
+            } else if isVisibleRequested {
+                core.resumeAsync()
+            }
+        }
+    }
+
+    private let core = OPDKeySoundAudioCore()
+    private var isVisibleRequested: Bool = false
+
+    /// Pre-synthesize click PCM buffers asynchronously WITHOUT starting AVAudioEngine while
+    /// keyboard is hidden (avoids permanent coreaudiod Speaker PreventUserIdleSystemSleep).
+    func warmUp() {
+        core.warmUpAsync()
+    }
+
+    /// Asynchronously start AVAudioEngine off @MainActor when keyboard becomes visible
+    /// (zero blocking on show() / orderFrontRegardless()).
+    func resume() {
+        isVisibleRequested = true
+        guard enabled else { return }
+        core.resumeAsync()
+    }
+
+    /// Tear down AVAudioEngine asynchronously when keyboard hides or key clicks are disabled
+    /// so coreaudiod releases the Speaker AudioUnit / PreventUserIdleSystemSleep lock.
+    func suspend() {
+        isVisibleRequested = false
+        core.suspendAsync()
+    }
+
+    func play(_ style: ClickStyle) {
+        guard enabled else { return }
+        core.playAsync(style)
     }
 }

@@ -47,6 +47,7 @@ extern kmod_info_t g_kernel_kmod_info;
 
 extern "C" {
 extern void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVol);
+extern void opd2515_gov_wake_on_input(uint64_t nowAbs);
 volatile uint64_t opd2515_ui_touch_abs      = 0;
 volatile uint64_t opd2515_ui_hid_abs        = 0;
 volatile uint64_t opd2515_last_hid_inject_us = 0;
@@ -527,6 +528,7 @@ public:
         const uint64_t now = mach_absolute_time();
         __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
         __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
+        opd2515_gov_wake_on_input(now);
         gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kTouchReportLen)));
     }
 
@@ -1762,6 +1764,7 @@ void dispatchTouchSink(void *) {
         absolutetime_to_nanoseconds(now, &nowNs);
         __atomic_store_n(&opd2515_ui_touch_abs, now, __ATOMIC_RELEASE);
         __atomic_store_n(&opd2515_last_hid_inject_us, nowNs / 1000ULL, __ATOMIC_RELEASE);
+        opd2515_gov_wake_on_input(now);
         static uint64_t lastTouchPmAbs = 0;
         if (!lastTouchPmAbs || (now > lastTouchPmAbs && (absolutetime_to_nanoseconds(now - lastTouchPmAbs, &dtNs), dtNs >= 2000000000ULL))) {
             lastTouchPmAbs = now;
@@ -2553,6 +2556,7 @@ void opd2515_touch_hid_stylus(uint8_t flags, uint16_t x, uint16_t y,
     if (inRange) {
         const uint64_t now = mach_absolute_time();
         __atomic_store_n(&opd2515_ui_touch_abs, now, __ATOMIC_RELEASE);
+        opd2515_gov_wake_on_input(now);
         static uint64_t lastPenPmAbs = 0ULL;
         uint64_t dtNs = 0ULL;
         if (!lastPenPmAbs || (now > lastPenPmAbs && (absolutetime_to_nanoseconds(now - lastPenPmAbs, &dtNs), dtNs >= 2000000000ULL))) {

@@ -629,6 +629,24 @@ static void testWave1CpuOnlyDdrAuto() {
     }
     assert(ddrAutoStepCpuOnly(cfg, stUfs, 50u, 0u, 80u, 0u, false, false) == 4800000u);
 
+    // 7c. K4.2 (docs/36): Active real touch/keyboard input holds state=1 (no mid-burst
+    //     16.5 <-> 4.8 GB/s thrashing), never upshifts unsolicited from state=0, and cleanly
+    //     downshifts back to 4.8 GB/s in 40 ticks (480 ms) once input stops (0 idle power cost!).
+    DdrAutoState stIn = { 0, 0u, 0u };
+    for (int i = 0; i < 20; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, stIn, 200u, 100u, 400u, 0u, true, false, true) == 0u);
+    }
+    assert(stIn.state == 0);
+    stIn.state = 1;
+    for (int i = 0; i < 60; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, stIn, 200u, 100u, 400u, 0u, true, false, true) == 0u);
+        assert(stIn.downStreak == 0u);
+    }
+    for (uint32_t i = 0; i + 1u < cfg.downStreakTicks; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, stIn, 200u, 100u, 400u, 0u, false, false, false) == 0u);
+    }
+    assert(ddrAutoStepCpuOnly(cfg, stIn, 200u, 100u, 400u, 0u, false, false, false) == 4800000u);
+
     // 8. State sync after redundant auto=1 or manual 16.5G vote prevents permanent 16.5G pinning
     DdrAutoState stSync = { -1, 0u, 0u };
     ddrAutoSyncState(cfg, stSync, 16500000u);

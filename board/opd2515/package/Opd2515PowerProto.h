@@ -1198,7 +1198,8 @@ inline uint32_t ddrAutoStepCpuOnly(const DdrCpuAutoConfig &cfg,
                                    uint32_t sumBusyPm,
                                    uint32_t gpuBusyPct,
                                    bool uiActive = false,
-                                   bool ufsActive = false) {
+                                   bool ufsActive = false,
+                                   bool inputActive = false) {
     const uint32_t maxBusy   = (busiestPerf >= busiestPrime) ? busiestPerf : busiestPrime;
     const bool gpuActive     = (gpuBusyPct >= cfg.gpuDeferPct);
     const bool multiHeavy    = gpuActive
@@ -1232,7 +1233,12 @@ inline uint32_t ddrAutoStepCpuOnly(const DdrCpuAutoConfig &cfg,
     } else {
         st.upStreak = 0u;
         if (st.state == 1) {
-            if (++st.downStreak >= cfg.downStreakTicks) {
+            // K4.2 (docs/36): During active real touch/keyboard input bursts (`inputActive`),
+            // hold DDR at 16.5 GB/s rather than thrashing 16.5 <-> 4.8 GB/s mid-burst.
+            // Never triggers unsolicited upshift from state!=1 and leaves idle 100% unchanged!
+            if (inputActive) {
+                st.downStreak = 0u;
+            } else if (++st.downStreak >= cfg.downStreakTicks) {
                 st.downStreak = 0u;
                 return cfg.lowKbps;
             }

@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Real AppKit offscreen render, layout geometry, top-bar decoupling, and IPC round-trip test.
+// Real AppKit offscreen render, layout geometry, top-bar decoupling, non-blocking audio,
+// CALayer highlight isolation, and IPC round-trip test.
 // Links directly against production OPDKeyboardEngine, OPDKeyboardIPC, OPDKeyboardLayout,
-// OPDTopBarView, and OPDMultiTouchKeyView!
+// OPDQuickTypeEngine, OPDTopBarView, and OPDMultiTouchKeyView!
 
 import AppKit
+import AVFoundation
+import CoreText
 import Foundation
+import QuartzCore
 
-// Minimal shims for OPDTouchBridge / OPDQuickTypeEngine / OPDInputContextKind / opdKbdPerfLog
+// Minimal shims for OPDTouchBridge / OPDInputContextKind / opdKbdPerfLog
 func opdKbdPerfLog(_ msg: String) { _ = msg }
 
 enum OPDInputContextKind: Int, Equatable, Sendable {
@@ -28,16 +32,6 @@ enum OPDInputContextKind: Int, Equatable, Sendable {
 final class OPDTouchBridge {
     @discardableResult func sendKeyStateMods(_ mods: UInt8, keys: UnsafePointer<UInt8>?, count: UInt32) -> Bool { true }
     @discardableResult func clearAllKeys() -> Bool { true }
-}
-
-@MainActor
-final class OPDKeySoundEngine {
-    enum ClickStyle { case letter, modifier, delete, space }
-    var enabled: Bool = false
-    func warmUp() {}
-    func resume() {}
-    func suspend() {}
-    func play(_ style: ClickStyle) {}
 }
 
 func check(_ cond: Bool, _ msg: String) {
@@ -71,6 +65,8 @@ func renderSnapshot(
     let kvH = card.bounds.height - tbH
     topBar.frame = NSRect(x: 0, y: kvH, width: card.bounds.width, height: tbH)
     keyView.frame = NSRect(x: 0, y: 0, width: card.bounds.width, height: kvH)
+    topBar.syncLayerNow()
+    keyView.syncAllLayersNow()
     card.addSubview(topBar)
     card.addSubview(keyView)
     container.addSubview(card)
@@ -143,6 +139,62 @@ func runAll() {
     )
     let rebuildsAfterCand = keyView.keyplaneRebuildCount
     check(rebuildsAfterCand == rebuildsBefore, "Candidate update rebuilt keyplane! \(rebuildsBefore) -> \(rebuildsAfterCand)")
+
+    // K5.1: 50-iteration Chinese candidate snapshot + redraw stress benchmark (RC3 anti-regression)
+    let stressWords: [(String, [String])] = [
+        ("n", ["你", "那", "能", "年", "女", "呢", "内", "南"]),
+        ("ni", ["你", "拟", "泥", "尼", "逆", "腻", "匿", "妮"]),
+        ("ni h", ["你好", "你和", "你很", "你会", "你话", "你喝", "你画", "你回"]),
+        ("ni ha", ["你好", "你哈", "你喊", "你害", "你海", "你汉", "你航", "你汗"]),
+        ("ni hao", ["你好", "拟好", "泥嚎", "你号", "尼豪", "霓虹", "你好呀", "你好吗"]),
+    ]
+    let tbRep = topBar.bitmapImageRepForCachingDisplay(in: topBar.bounds)!
+    // Warm one pass so symbol cache is primed for steady-state measurement
+    topBar.candidateState = OPDCandidateSnapshot(
+        isComposing: true, isAsciiMode: false, preedit: "ni hao", caretIndex: 6,
+        candidates: stressWords[4].1, highlightedIndex: 0, page: 0, isLastPage: false, generation: 10
+    )
+    topBar.syncLayerNow()
+
+    let symMissBefore = topBar.symbolCacheMissCount
+    let rebuildsBeforeStress = keyView.keyplaneRebuildCount
+    let tStressStart = CACurrentMediaTime()
+    for i in 0..<50 {
+        let entry = stressWords[i % stressWords.count]
+        topBar.candidateState = OPDCandidateSnapshot(
+            isComposing: true, isAsciiMode: false, preedit: entry.0, caretIndex: entry.0.count,
+            candidates: entry.1, highlightedIndex: 0, page: 0, isLastPage: false, generation: UInt64(100 + i)
+        )
+        topBar.syncLayerNow()
+    }
+    let avgTopBarMs = ((CACurrentMediaTime() - tStressStart) * 1000.0) / 50.0
+    let symMissDelta = topBar.symbolCacheMissCount - symMissBefore
+    check(keyView.keyplaneRebuildCount == rebuildsBeforeStress, "50x candidate stress rebuilt keyplane!")
+    check(keyView.fullViewDrawCount == 0, "OPDMultiTouchKeyView must NOT invoke full-view draw(_:): got \(keyView.fullViewDrawCount)")
+    check(symMissDelta == 0, "OPDTopBarView rebuilt SF Symbol during 50x candidate redraws (misses=\(symMissDelta))")
+    check(avgTopBarMs < 2.5, String(format: "OPDTopBarView 50x avg layout+draw too slow: %.3f ms >= 2.5 ms", avgTopBarMs))
+
+    // Unchanged visual snapshot (generation bump only) MUST skip layoutComposingStrip
+    let layoutBeforeNoop = topBar.layoutComposingCount
+    let lastSnap = topBar.candidateState
+    topBar.candidateState = OPDCandidateSnapshot(
+        isComposing: lastSnap.isComposing, isAsciiMode: lastSnap.isAsciiMode,
+        preedit: lastSnap.preedit, caretIndex: lastSnap.caretIndex,
+        candidates: lastSnap.candidates, highlightedIndex: lastSnap.highlightedIndex,
+        page: lastSnap.page, isLastPage: lastSnap.isLastPage, generation: lastSnap.generation + 1
+    )
+    check(topBar.layoutComposingCount == layoutBeforeNoop, "No-op candidate snapshot needlessly triggered layoutComposingStrip")
+
+    // K5.1: Verify real OPDKeySoundEngine resume()/play()/suspend() never block @MainActor (RC1 anti-regression)
+    let sound = OPDKeySoundEngine()
+    sound.enabled = true
+    let tAudioStart = CACurrentMediaTime()
+    sound.warmUp()
+    sound.resume()
+    sound.play(.letter)
+    sound.suspend()
+    let audioMainThreadMs = (CACurrentMediaTime() - tAudioStart) * 1000.0
+    check(audioMainThreadMs < 5.0, String(format: "OPDKeySoundEngine blocked @MainActor for %.2f ms (>= 5.0 ms)!", audioMainThreadMs))
 
     // D5: Context pruning across all contexts
     let pwItems = OPDKeyboardLayoutBuilder.topBarItems(context: .password, isChinese: false, quickTypeCandidates: ["secret"], compact: false)
@@ -224,8 +276,8 @@ func runAll() {
     kbdEP.stop()
     imEP.stop()
 
-    print(String(format: "PASS: kbd_ui_render_test (portrait space=%.1f%%, a=%.1fpt, candRebuilds=%d->%d, 5 PNGs rendered to %@, IPC round-trip OK)",
-                 spaceRatio * 100.0, aCell.frame.width, rebuildsBefore, rebuildsAfterCand, outDir))
+    print(String(format: "PASS: kbd_ui_render_test (portrait space=%.1f%%, a=%.1fpt, candRebuilds=%d->%d, topBar50x=%.3fms/iter symMiss=%d, fullDraw=%d, audioMain=%.3fms, 5 PNGs rendered to %@, IPC round-trip OK)",
+                 spaceRatio * 100.0, aCell.frame.width, rebuildsBefore, rebuildsAfterCand, avgTopBarMs, symMissDelta, keyView.fullViewDrawCount, audioMainThreadMs, outDir))
 }
 
 @main

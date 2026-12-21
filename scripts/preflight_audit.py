@@ -166,6 +166,52 @@ def parse_elf_symbol(ko_bytes, target_sym):
     return None
 
 
+def _audit_keyboard_anti_regression(gate_label: str) -> list[str]:
+    """Static anti-regression invariants for virtual keyboard & Stage 7 DDR coupling (docs/36 K5.2)."""
+    errs: list[str] = []
+    kbd_dir = ROOT / "tools/tablet/OPDTouchControl/Keyboard"
+    panel_p = kbd_dir / "OPDKeyboardPanel.swift"
+    qt_p = kbd_dir / "OPDQuickTypeEngine.swift"
+    mt_p = kbd_dir / "OPDMultiTouchKeyView.swift"
+    tb_p = kbd_dir / "OPDTopBarView.swift"
+    if all(p.is_file() for p in (panel_p, qt_p, mt_p, tb_p)):
+        panel_src = panel_p.read_text()
+        qt_src = qt_p.read_text()
+        mt_src = mt_p.read_text()
+        tb_src = tb_p.read_text()
+        show_idx = panel_src.find("func show(animated:")
+        hide_idx = panel_src.find("func hide(animated:", show_idx if show_idx >= 0 else 0)
+        show_raw = panel_src[show_idx:hide_idx] if (show_idx >= 0 and hide_idx > show_idx) else ""
+        show_body = "\n".join(re.sub(r"//.*$", "", ln) for ln in show_raw.splitlines())
+        panel_code = "\n".join(re.sub(r"//.*$", "", ln) for ln in panel_src.splitlines())
+        mt_code = "\n".join(re.sub(r"//.*$", "", ln) for ln in mt_src.splitlines())
+        order_pos = show_body.find("panel.orderFrontRegardless()")
+        resume_pos = show_body.find("resumeAudio()")
+        if order_pos <= 0 or (0 <= resume_pos < order_pos) or "AVAudioEngine" in show_body:
+            errs.append(f"{gate_label}: OPDKeyboardPanel.show() must not invoke resumeAudio()/AVAudioEngine before orderFrontRegardless() (RC1)")
+        if "OPDKeySoundAudioCore" not in qt_src or "nextRetryMonotonic" not in qt_src:
+            errs.append(f"{gate_label}: OPDQuickTypeEngine must run AVAudioEngine off @MainActor with retry backoff (RC1)")
+        if "OPDKeyboardGlassBackdrop" in panel_code or "OPDKeyboardBackdropView" not in panel_code:
+            errs.append(f"{gate_label}: OPDKeyboardPanel must use lightweight OPDKeyboardBackdropView instead of full-width .glassEffect (RC2)")
+        if "NSShadow(" in panel_code or "calloutPanel.setFrameOrigin" in panel_code:
+            errs.append(f"{gate_label}: OPDKeyboardPanel callout must avoid CPU NSShadow blur and per-tap calloutPanel.setFrameOrigin IPC (RC3)")
+        if "wantsUpdateLayer: Bool { true }" not in mt_code or "setNeedsDisplay(" in mt_code:
+            errs.append(f"{gate_label}: OPDMultiTouchKeyView must use CALayer highlights (wantsUpdateLayer=true, zero per-tap setNeedsDisplay) (RC3)")
+        if "CTLineDraw(" not in tb_src or "symbolCache" not in tb_src or "textMetricsCache" not in tb_src:
+            errs.append(f"{gate_label}: OPDTopBarView must cache CoreText metrics/lines and tinted SF Symbols (RC3)")
+    tp_p = PKG_DIR / "Opd2515ThermalPower.cpp"
+    if tp_p.is_file():
+        tp_src = tp_p.read_text()
+        gt_idx = tp_src.find("static void govTickOnce()")
+        gt_end = tp_src.find("static void govThreadMain(", gt_idx if gt_idx >= 0 else 0)
+        gt_body = tp_src[gt_idx:gt_end] if (gt_idx >= 0 and gt_end > gt_idx) else ""
+        fg_idx = gt_body.find("gGov.freqGovOn")
+        ddr_idx = gt_body.find("govTickDdrAuto(")
+        if fg_idx < 0 or ddr_idx < 0 or "\n    }\n" not in gt_body[fg_idx:ddr_idx]:
+            errs.append(f"{gate_label}: govTickDdrAuto() must remain decoupled from gGov.freqGovOn block (K4.1)")
+    return errs
+
+
 def gate_b_stock_ko_crosscheck(public_mode: bool = False, allow_skip_ko: bool = False):
     print("[Gate B] Stock qca_cld3_wcn7750.ko cross-check, .pins & zero-silence audit...")
     capture_root = None if public_mode else find_capture_root()
@@ -372,6 +418,9 @@ def gate_b_stock_ko_crosscheck(public_mode: bool = False, allow_skip_ko: bool = 
                 'wifiHandleSaQueryAction', 'kWmiPhyMode11axHe160'):
         if tok not in wifi_src:
             errs.append(f"Gate B: zero-silence observability token missing in Opd2515Wifi.cpp: {tok}")
+
+    # 5. Virtual keyboard anti-regression audit (docs/36 K5.2: RC1/RC2/RC3/RC4)
+    errs.extend(_audit_keyboard_anti_regression("Gate B"))
 
     if not errs:
         if did_ko_disasm and ko is not None:
@@ -749,6 +798,7 @@ def gate_c_host_unit_test(
         kbd_dir / "OPDKeyboardEngine.swift",
         kbd_dir / "OPDKeyboardIPC.swift",
         kbd_dir / "OPDKeyboardLayout.swift",
+        kbd_dir / "OPDQuickTypeEngine.swift",
         kbd_dir / "OPDTopBarView.swift",
         kbd_dir / "OPDMultiTouchKeyView.swift",
         ROOT / "tests/kbd_ui_render_test.swift",
@@ -758,7 +808,7 @@ def gate_c_host_unit_test(
             lambda: _run_swift(
                 "kbd_ui_render_test",
                 swift_ui_srcs,
-                frameworks=["AppKit", "QuartzCore"],
+                frameworks=["AppKit", "QuartzCore", "AVFoundation", "CoreText"],
                 pass_tmpdir=True,
             )
         )
@@ -836,6 +886,8 @@ def gate_c_host_unit_test(
                 print(f"  {msg}")
             else:
                 errs.append(msg)
+
+    errs.extend(_audit_keyboard_anti_regression("Gate C"))
 
     if not errs:
         skip_note = f", {skipped} skipped" if skipped else ""

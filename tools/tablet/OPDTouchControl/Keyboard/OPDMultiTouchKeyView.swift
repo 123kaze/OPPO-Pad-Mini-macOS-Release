@@ -84,8 +84,62 @@ final class OPDMultiTouchKeyView: NSView {
     weak var delegate: OPDKeyboardViewDelegate?
     weak var bridge: OPDTouchBridge?
 
-    // Telemetry counter for automated tests: verify candidate updates cause 0 keyplane rebuilds!
+    // Telemetry counters for automated Gate C tests:
+    //   - keyplaneRebuildCount: candidate updates & keypresses MUST cause 0 keyplane rebuilds!
+    //   - fullViewDrawCount: wantsUpdateLayer=true -> 0 full-view NSView draw(_:) backing-store uploads!
+    //   - highlightLayerUpdateCount: lightweight CALayer press highlight updates
     private(set) var keyplaneRebuildCount: Int = 0
+    private(set) var fullViewDrawCount: Int = 0
+    private(set) var highlightLayerUpdateCount: Int = 0
+
+    // Pure GPU sublayer hierarchy (zero full-view CABackingStore upload per keypress!)
+    // Implicit actions disabled permanently on sublayers so rapid taps coalesce cleanly
+    // into the RunLoop's single vsync-aligned CA commit (zero synchronous per-tap commits!).
+    private static let noImplicitActions: [String: CAAction] = [
+        "position": NSNull(),
+        "bounds": NSNull(),
+        "contents": NSNull(),
+        "contentsScale": NSNull(),
+        "hidden": NSNull(),
+        "opacity": NSNull(),
+        "path": NSNull(),
+    ]
+    private static let nativeBgraBitmapInfo: UInt32 =
+        CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+
+    private let keyplaneLayer: CALayer = {
+        let l = CALayer()
+        l.actions = noImplicitActions
+        l.contentsGravity = .resize
+        return l
+    }()
+    private let highlightLayers: [CALayer] = (0..<6).map { _ in
+        let l = CALayer()
+        l.actions = noImplicitActions
+        l.isHidden = true
+        l.contentsGravity = .resize
+        return l
+    }
+    private let cursorHudLayer: CALayer = {
+        let l = CALayer()
+        l.actions = noImplicitActions
+        l.isHidden = true
+        l.contentsGravity = .resize
+        return l
+    }()
+    private let quickPathLayer: CAShapeLayer = {
+        let l = CAShapeLayer()
+        l.actions = noImplicitActions
+        l.isHidden = true
+        l.fillColor = nil
+        l.strokeColor = CGColor(srgbRed: 0.04, green: 0.48, blue: 0.96, alpha: 0.65)
+        l.lineWidth = 6.0
+        l.lineCap = .round
+        l.lineJoin = .round
+        return l
+    }()
+    private var activeHighlightCount: Int = 0
+    private var pressedKeyImageCache: [String: CGImage] = [:]
 
     // Pre-rendered static Retina keyplane bitmap cache
     private var cachedKeyplaneImage: CGImage?
@@ -94,6 +148,20 @@ final class OPDMultiTouchKeyView: NSView {
     private func invalidateKeyplaneCache() {
         cachedKeyplaneImage = nil
         cachedKeyplaneSig = ""
+        pressedKeyImageCache.removeAll(keepingCapacity: true)
+    }
+
+    private func ensureSublayersAttached() {
+        guard let root = layer else { return }
+        if keyplaneLayer.superlayer !== root {
+            keyplaneLayer.contentsGravity = .resize
+            root.addSublayer(keyplaneLayer)
+            for hl in highlightLayers {
+                root.addSublayer(hl)
+            }
+            root.addSublayer(cursorHudLayer)
+            root.addSublayer(quickPathLayer)
+        }
     }
 
     private func currentKeyplaneCacheSignature(shiftEngaged: Bool, cmdEngaged: Bool) -> String {
@@ -121,7 +189,7 @@ final class OPDMultiTouchKeyView: NSView {
                 bitsPerComponent: 8,
                 bytesPerRow: 0,
                 space: cs,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                bitmapInfo: Self.nativeBgraBitmapInfo
               ) else { return nil }
 
         ctx.scaleBy(x: scale, y: scale)
@@ -350,13 +418,16 @@ final class OPDMultiTouchKeyView: NSView {
     private var symbolCache: [String: NSImage] = [:]
 
     override var isFlipped: Bool { true }
+    override var wantsUpdateLayer: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var acceptsFirstResponder: Bool { false }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
         layer?.backgroundColor = NSColor.clear.cgColor
+        ensureSublayersAttached()
         allowedTouchTypes = [.direct]
         wantsRestingTouches = false
         addGestureRecognizer(OPDDirectTouchGestureRecognizer(keyView: self))
@@ -1532,14 +1603,19 @@ final class OPDMultiTouchKeyView: NSView {
     // MARK: - Visual Hold & Callout Helpers
 
     private func invalidateKeyRect(_ rect: NSRect) {
-        setNeedsDisplay(rect.insetBy(dx: -3.0, dy: -3.0))
+        _ = rect
+        syncHighlightLayers()
     }
 
     private func scheduleVisualHoldCleanup() {
         let now = CACurrentMediaTime()
+        var expiredAny = false
         for (kid, exp) in visualHoldUntil where exp <= now {
             visualHoldUntil.removeValue(forKey: kid)
-            if let r = visualHoldFrames.removeValue(forKey: kid) { invalidateKeyRect(r) }
+            if visualHoldFrames.removeValue(forKey: kid) != nil { expiredAny = true }
+        }
+        if expiredAny {
+            syncHighlightLayers()
         }
         visualHoldCleanupWork?.cancel()
         visualHoldCleanupWork = nil
@@ -1576,88 +1652,223 @@ final class OPDMultiTouchKeyView: NSView {
         return win.convertToScreen(convert(rect, to: nil))
     }
 
-    // MARK: - Drawing (Pre-Cached Keyplane + Incremental Pressed Overlay)
+    // MARK: - Pure CALayer Rendering (Static Keyplane Layer + Pooled Highlight Layers)
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        ctx.setAllowsAntialiasing(true)
-        ctx.setShouldAntialias(true)
-        ctx.setShouldSmoothFonts(true)
+    override func updateLayer() {
+        syncStaticKeyplaneLayer()
+        syncHighlightLayers()
+        syncOverlayLayers()
+    }
 
+    /// Force-sync static keyplane & highlight layers synchronously (useful for tests/offscreen capture).
+    func syncAllLayersNow() {
+        syncStaticKeyplaneLayer()
+        syncHighlightLayers()
+        syncOverlayLayers()
+    }
+
+    private func syncStaticKeyplaneLayer() {
+        ensureSublayersAttached()
+        guard bounds.width > 4, bounds.height > 4 else { return }
+        let shiftEngaged = isShiftVisuallyEngaged()
+        let cmdEngaged = isCmdVisuallyEngaged()
+        let scale = max(1.0, window?.backingScaleFactor ?? 2.0)
+        guard let baseImg = ensureStaticKeyplaneCache(shiftEngaged: shiftEngaged, cmdEngaged: cmdEngaged) else { return }
+        keyplaneLayer.frame = bounds
+        keyplaneLayer.contentsScale = scale
+        if (keyplaneLayer.contents as AnyObject?) !== (baseImg as AnyObject) {
+            keyplaneLayer.contents = baseImg
+        }
+    }
+
+    private func syncHighlightLayers() {
+        ensureSublayersAttached()
         let now = CACurrentMediaTime()
         var pressedIDs = Set<String>()
         var flickedIDs = Set<String>()
         var chordTargets = Set<String>()
-        for (_, c) in contacts {
-            pressedIDs.insert(c.keyID)
-            if c.didFlick || c.isPreviewingFlick { flickedIDs.insert(c.keyID) }
-            if let tid = c.chordSlideTargetID { chordTargets.insert(tid) }
+        if !cursorTrackpadActive {
+            for (_, c) in contacts {
+                pressedIDs.insert(c.keyID)
+                if c.didFlick || c.isPreviewingFlick { flickedIDs.insert(c.keyID) }
+                if let tid = c.chordSlideTargetID { chordTargets.insert(tid) }
+            }
+            for (kid, exp) in visualHoldUntil where exp > now {
+                pressedIDs.insert(kid)
+            }
         }
-        for (kid, exp) in visualHoldUntil where exp > now {
-            pressedIDs.insert(kid)
+        if pressedIDs.isEmpty && flickedIDs.isEmpty && chordTargets.isEmpty {
+            if activeHighlightCount == 0 { return }
+            for i in 0..<activeHighlightCount {
+                highlightLayers[i].isHidden = true
+            }
+            activeHighlightCount = 0
+            highlightLayerUpdateCount &+= 1
+            return
         }
+
         let shiftEngaged = isShiftVisuallyEngaged()
         let cmdEngaged = isCmdVisuallyEngaged()
+        let scale = max(1.0, window?.backingScaleFactor ?? 2.0)
 
-        if let baseImg = ensureStaticKeyplaneCache(shiftEngaged: shiftEngaged, cmdEngaged: cmdEngaged) {
-            ctx.saveGState()
-            ctx.translateBy(x: 0, y: bounds.height)
-            ctx.scaleBy(x: 1.0, y: -1.0)
-            ctx.draw(baseImg, in: bounds)
-            ctx.restoreGState()
+        var unionIDs = pressedIDs
+        unionIDs.formUnion(flickedIDs)
+        unionIDs.formUnion(chordTargets)
 
-            if !cursorTrackpadActive && (!pressedIDs.isEmpty || !flickedIDs.isEmpty || !chordTargets.isEmpty) {
-                for cell in cells {
-                    let isP = pressedIDs.contains(cell.spec.id)
-                    let isF = flickedIDs.contains(cell.spec.id)
-                    let isCT = chordTargets.contains(cell.spec.id)
-                    if !isP && !isF && !isCT { continue }
-                    if !cell.frame.insetBy(dx: -3.0, dy: -3.0).intersects(dirtyRect) { continue }
-                    ctx.saveGState()
-                    ctx.setBlendMode(.clear)
-                    ctx.fill(cell.frame.insetBy(dx: -1.5, dy: -1.5))
-                    ctx.restoreGState()
-                    drawKeyCell(cell, isPressed: isP, isFlicking: isF, isChordTarget: isCT, shiftEngaged: shiftEngaged, cmdEngaged: cmdEngaged, in: ctx)
-                }
+        var slot = 0
+        for kid in unionIDs {
+            guard slot < highlightLayers.count, let cell = cellByID[kid] else { continue }
+            let isP = pressedIDs.contains(kid)
+            let isF = flickedIDs.contains(kid)
+            let isCT = chordTargets.contains(kid)
+            guard let img = cachedPressedKeyImage(
+                for: cell,
+                isPressed: isP,
+                isFlicking: isF,
+                isChordTarget: isCT,
+                shiftEngaged: shiftEngaged,
+                cmdEngaged: cmdEngaged,
+                scale: scale
+            ) else { continue }
+            let hl = highlightLayers[slot]
+            hl.frame = cell.frame
+            hl.contentsScale = scale
+            if (hl.contents as AnyObject?) !== (img as AnyObject) {
+                hl.contents = img
             }
-        } else {
-            for cell in cells where cell.frame.insetBy(dx: -3.0, dy: -3.0).intersects(dirtyRect) {
-                drawKeyCell(
-                    cell,
-                    isPressed: !cursorTrackpadActive && pressedIDs.contains(cell.spec.id),
-                    isFlicking: !cursorTrackpadActive && flickedIDs.contains(cell.spec.id),
-                    isChordTarget: !cursorTrackpadActive && chordTargets.contains(cell.spec.id),
-                    shiftEngaged: shiftEngaged,
-                    cmdEngaged: cmdEngaged,
-                    in: ctx
-                )
-            }
-            drawGrabberIfNeeded()
+            if hl.isHidden { hl.isHidden = false }
+            slot += 1
         }
+        if slot < activeHighlightCount {
+            for i in slot..<activeHighlightCount {
+                highlightLayers[i].isHidden = true
+            }
+        }
+        activeHighlightCount = slot
+        highlightLayerUpdateCount &+= 1
+    }
 
-        if cursorTrackpadActive {
-            drawCursorTrackpadHUD(in: ctx)
+    private func syncOverlayLayers() {
+        ensureSublayersAttached()
+        let scale = max(1.0, window?.backingScaleFactor ?? 2.0)
+
+        if cursorTrackpadActive, bounds.width > 40, bounds.height > 40 {
+            let pillW: CGFloat = isCompactFloating ? 210 : 254
+            let pillH: CGFloat = isCompactFloating ? 40 : 46
+            let pr = NSRect(x: round((bounds.width - pillW) * 0.5), y: round((bounds.height - pillH) * 0.48), width: pillW, height: pillH)
+            cursorHudLayer.frame = pr
+            cursorHudLayer.contentsScale = scale
+            cursorHudLayer.contents = renderCursorHudImage(size: pr.size, scale: scale)
+            cursorHudLayer.isHidden = false
+        } else if !cursorHudLayer.isHidden {
+            cursorHudLayer.isHidden = true
         }
 
         if quickPathActive && quickPathPoints.count >= 2 {
-            ctx.saveGState()
-            let trail = NSBezierPath()
-            trail.lineCapStyle = .round
-            trail.lineJoinStyle = .round
-            trail.lineWidth = 6.0
-            trail.move(to: quickPathPoints[0])
-            for pt in quickPathPoints.dropFirst() { trail.line(to: pt) }
-            NSColor(srgbRed: 0.04, green: 0.48, blue: 0.96, alpha: 0.65).setStroke()
-            trail.stroke()
-            ctx.restoreGState()
+            let cgPath = CGMutablePath()
+            cgPath.move(to: quickPathPoints[0])
+            for pt in quickPathPoints.dropFirst() {
+                cgPath.addLine(to: pt)
+            }
+            quickPathLayer.frame = bounds
+            quickPathLayer.path = cgPath
+            quickPathLayer.isHidden = false
+        } else if !quickPathLayer.isHidden {
+            quickPathLayer.isHidden = true
+            quickPathLayer.path = nil
         }
     }
 
-    private func drawCursorTrackpadHUD(in ctx: CGContext) {
-        let pillW: CGFloat = isCompactFloating ? 210 : 254
-        let pillH: CGFloat = isCompactFloating ? 40 : 46
-        let pr = NSRect(x: round((bounds.width - pillW) * 0.5), y: round((bounds.height - pillH) * 0.48), width: pillW, height: pillH)
-        let path = NSBezierPath(roundedRect: pr, xRadius: pillH * 0.5, yRadius: pillH * 0.5)
+    private func cachedPressedKeyImage(
+        for cell: OPDKeyCell,
+        isPressed: Bool,
+        isFlicking: Bool,
+        isChordTarget: Bool,
+        shiftEngaged: Bool,
+        cmdEngaged: Bool,
+        scale: CGFloat
+    ) -> CGImage? {
+        let key = "\(cell.spec.id)|\(isPressed ? 1 : 0)|\(isFlicking ? 1 : 0)|\(isChordTarget ? 1 : 0)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isDarkAppearance ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(Int((scale * 10).rounded()))"
+        if let hit = pressedKeyImageCache[key] { return hit }
+        let w = cell.frame.width
+        let h = cell.frame.height
+        guard w > 1, h > 1 else { return nil }
+        let pxW = max(1, Int(round(w * scale)))
+        let pxH = max(1, Int(round(h * scale)))
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil,
+                width: pxW,
+                height: pxH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: cs,
+                bitmapInfo: Self.nativeBgraBitmapInfo
+              ) else { return nil }
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: 0, y: h)
+        ctx.scaleBy(x: 1.0, y: -1.0)
+        ctx.translateBy(x: -cell.frame.minX, y: -cell.frame.minY)
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.setShouldSmoothFonts(true)
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        drawKeyCell(
+            cell,
+            isPressed: isPressed,
+            isFlicking: isFlicking,
+            isChordTarget: isChordTarget,
+            shiftEngaged: shiftEngaged,
+            cmdEngaged: cmdEngaged,
+            forOverlay: true,
+            in: ctx
+        )
+        NSGraphicsContext.restoreGraphicsState()
+
+        guard let img = ctx.makeImage() else { return nil }
+        if pressedKeyImageCache.count >= 128 {
+            pressedKeyImageCache.removeAll(keepingCapacity: true)
+        }
+        pressedKeyImageCache[key] = img
+        return img
+    }
+
+    private func renderCursorHudImage(size: NSSize, scale: CGFloat) -> CGImage? {
+        let pxW = max(1, Int(round(size.width * scale)))
+        let pxH = max(1, Int(round(size.height * scale)))
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil,
+                width: pxW,
+                height: pxH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: cs,
+                bitmapInfo: Self.nativeBgraBitmapInfo
+              ) else { return nil }
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: 0, y: size.height)
+        ctx.scaleBy(x: 1.0, y: -1.0)
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.setShouldSmoothFonts(true)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        drawCursorTrackpadHUD(in: NSRect(origin: .zero, size: size), ctx: ctx)
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        // Not invoked when wantsUpdateLayer == true; kept only as a fallback for legacy callers.
+        fullViewDrawCount &+= 1
+        syncAllLayersNow()
+    }
+
+    private func drawCursorTrackpadHUD(in pr: NSRect, ctx: CGContext) {
+        let path = NSBezierPath(roundedRect: pr, xRadius: pr.height * 0.5, yRadius: pr.height * 0.5)
         let pal = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: isCompactFloating)
         nsColor(pal.accentKeyBg).setFill()
         path.fill()
@@ -1685,11 +1896,15 @@ final class OPDMultiTouchKeyView: NSView {
         isChordTarget: Bool,
         shiftEngaged: Bool,
         cmdEngaged: Bool,
+        forOverlay: Bool = false,
         in ctx: CGContext
     ) {
         if case .spacer = cell.spec.role { return }
         let pal = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: isCompactFloating)
-        let r = isPressed ? cell.frame.offsetBy(dx: 0, dy: 0.75) : cell.frame
+        // Overlay highlight layer stays flush with cell.frame (cleanly covering the unpressed keycap)
+        // and shifts glyph/content down +0.75 pt for tactile press depth without exposing top seams.
+        let r = (isPressed && !forOverlay) ? cell.frame.offsetBy(dx: 0, dy: 0.75) : cell.frame
+        let contentOffsetY: CGFloat = (isPressed && forOverlay) ? 0.75 : 0.0
         let corner: CGFloat = isCompactFloating ? 7.0 : 9.0
         let dimAll = cursorTrackpadActive
 
@@ -1720,19 +1935,24 @@ final class OPDMultiTouchKeyView: NSView {
             fgColor = nsColor(pal.accentFg)
             secColor = nsColor(pal.accentFg).withAlphaComponent(0.85)
         } else {
+            let rawBg: OPDRGBA
             switch cell.spec.style {
             case .standard, .spacebar:
-                bgColor = nsColor(isPressed ? pal.standardKeyPressedBg : pal.standardKeyBg)
+                rawBg = isPressed ? pal.standardKeyPressedBg : pal.standardKeyBg
             case .function, .shortcut:
-                bgColor = nsColor(isPressed ? pal.functionKeyPressedBg : pal.functionKeyBg)
+                rawBg = isPressed ? pal.functionKeyPressedBg : pal.functionKeyBg
             case .accent:
-                bgColor = nsColor(pal.accentKeyBg)
+                rawBg = pal.accentKeyBg
             }
+            // Overlay highlight fills opaquely so the unpressed keycap underneath never double-blends
+            bgColor = forOverlay
+                ? NSColor(srgbRed: rawBg.r, green: rawBg.g, blue: rawBg.b, alpha: 1.0)
+                : nsColor(rawBg)
             fgColor = nsColor(pal.primaryFg)
             secColor = nsColor(pal.secondaryFg)
         }
 
-        if !dimAll && !isPressed {
+        if !dimAll && !isPressed && !forOverlay {
             let shadowRect = NSRect(x: r.minX, y: r.minY + 1.15, width: r.width, height: r.height)
             (isDarkAppearance ? NSColor.black.withAlphaComponent(0.42) : NSColor.black.withAlphaComponent(0.20)).setFill()
             NSBezierPath(roundedRect: shadowRect, xRadius: corner, yRadius: corner).fill()
@@ -1749,16 +1969,18 @@ final class OPDMultiTouchKeyView: NSView {
         path.lineWidth = isPressed ? 1.0 : 0.6
         path.stroke()
 
+        let gr = contentOffsetY == 0 ? r : r.offsetBy(dx: 0, dy: contentOffsetY)
+
         if dimAll { return }
 
         if modState == .locked {
-            let ul = NSRect(x: r.midX - 8, y: r.maxY - 5, width: 16, height: 2.0)
+            let ul = NSRect(x: gr.midX - 8, y: gr.maxY - 5, width: 16, height: 2.0)
             NSColor.white.setFill()
             NSBezierPath(roundedRect: ul, xRadius: 1, yRadius: 1).fill()
         }
 
         if case .capsLock = cell.spec.role {
-            let dot = NSRect(x: r.minX + 6, y: r.minY + 6, width: 5, height: 5)
+            let dot = NSRect(x: gr.minX + 6, y: gr.minY + 6, width: 5, height: 5)
             (isCapsLockOn ? NSColor.white : secColor.withAlphaComponent(0.45)).setFill()
             NSBezierPath(ovalIn: dot).fill()
         }
@@ -1769,14 +1991,14 @@ final class OPDMultiTouchKeyView: NSView {
             if isFlicking, let fl = flickLabel, !fl.isEmpty {
                 // HI spec: when flick reaches threshold, primary shifts up & fades, secondary centers & enlarges!
                 let upFont = NSFont.systemFont(ofSize: isCompactFloating ? 11 : 12.5, weight: .regular)
-                drawCenteredText(mainText, in: NSRect(x: r.minX, y: r.minY + 2, width: r.width, height: 14), font: upFont, color: secColor.withAlphaComponent(0.45))
+                drawCenteredText(mainText, in: NSRect(x: gr.minX, y: gr.minY + 2, width: gr.width, height: 14), font: upFont, color: secColor.withAlphaComponent(0.45))
                 let bigFont = NSFont.systemFont(ofSize: isCompactFloating ? 19 : 22, weight: .semibold)
-                drawCenteredText(fl, in: r.offsetBy(dx: 0, dy: 5), font: bigFont, color: isActiveAccent ? .white : nsColor(pal.accentKeyBg))
+                drawCenteredText(fl, in: gr.offsetBy(dx: 0, dy: 5), font: bigFont, color: isActiveAccent ? .white : nsColor(pal.accentKeyBg))
             } else {
                 let mainSize: CGFloat = isCompactFloating ? 16.5 : 20
                 let mainFont = NSFont.systemFont(ofSize: mainSize, weight: isPressed ? .medium : .regular)
                 let mainOffsetY: CGFloat = (flickLabel != nil && !isCompactFloating) ? 3.5 : 0
-                drawCenteredText(mainText, in: r.offsetBy(dx: 0, dy: mainOffsetY), font: mainFont, color: fgColor)
+                drawCenteredText(mainText, in: gr.offsetBy(dx: 0, dy: mainOffsetY), font: mainFont, color: fgColor)
 
                 if cmdEngaged, let hint = OPDModifierTracker.cmdShortcutHints[label.lowercased()], !isCompactFloating {
                     // Subtle corner shortcut hint when Cmd is engaged (C/V/X/Z/A/S)
@@ -1784,46 +2006,46 @@ final class OPDMultiTouchKeyView: NSView {
                     let hColor = nsColor(pal.accentKeyBg)
                     let attr: [NSAttributedString.Key: Any] = [.font: hFont, .foregroundColor: hColor]
                     let sz = (hint as NSString).size(withAttributes: attr)
-                    (hint as NSString).draw(at: NSPoint(x: r.maxX - sz.width - 4.5, y: r.minY + 2.5), withAttributes: attr)
+                    (hint as NSString).draw(at: NSPoint(x: gr.maxX - sz.width - 4.5, y: gr.minY + 2.5), withAttributes: attr)
                 } else if let fl = flickLabel, !fl.isEmpty {
                     let flFont = NSFont.systemFont(ofSize: isCompactFloating ? 9.5 : 10.5, weight: .medium)
                     let attr: [NSAttributedString.Key: Any] = [.font: flFont, .foregroundColor: secColor]
                     let sz = (fl as NSString).size(withAttributes: attr)
-                    (fl as NSString).draw(at: NSPoint(x: r.maxX - sz.width - (isCompactFloating ? 3.5 : 5.5), y: r.minY + (isCompactFloating ? 1.5 : 2.5)), withAttributes: attr)
+                    (fl as NSString).draw(at: NSPoint(x: gr.maxX - sz.width - (isCompactFloating ? 3.5 : 5.5), y: gr.minY + (isCompactFloating ? 1.5 : 2.5)), withAttributes: attr)
                 }
             }
 
         case .space:
             let font = NSFont.systemFont(ofSize: isCompactFloating ? 12 : 13.5, weight: .medium)
-            drawCenteredText(currentSourceName, in: r, font: font, color: secColor)
+            drawCenteredText(currentSourceName, in: gr, font: font, color: secColor)
 
         case .enter:
-            if let lbl = cell.spec.secondaryHint, !lbl.isEmpty, r.width >= 58 {
+            if let lbl = cell.spec.secondaryHint, !lbl.isEmpty, gr.width >= 58 {
                 let font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
-                drawCenteredText(lbl, in: r, font: font, color: fgColor)
+                drawCenteredText(lbl, in: gr, font: font, color: fgColor)
             } else if let sym = cell.spec.sfSymbol {
-                drawSFSymbol(sym, pointSize: 15.5, weight: .semibold, in: r, color: fgColor, ctx: ctx)
+                drawSFSymbol(sym, pointSize: 15.5, weight: .semibold, in: gr, color: fgColor, ctx: ctx)
             }
 
         case .layerSwitch(_, let label):
-            drawCenteredText(label, in: r, font: .systemFont(ofSize: isCompactFloating ? 12 : 13.5, weight: .medium), color: fgColor)
+            drawCenteredText(label, in: gr, font: .systemFont(ofSize: isCompactFloating ? 12 : 13.5, weight: .medium), color: fgColor)
 
         case .literalText(let text):
-            drawCenteredText(text, in: r, font: .systemFont(ofSize: 13.5, weight: .medium), color: fgColor)
+            drawCenteredText(text, in: gr, font: .systemFont(ofSize: 13.5, weight: .medium), color: fgColor)
 
         case .modifier(let bit, let sym, _):
             let filled = (bit == OPDHidMod.shift && (modState != .off || contacts.values.contains { $0.heldModBit == bit })) ? "shift.fill" : sym
-            drawSFSymbol(filled, pointSize: isCompactFloating ? 13.5 : 15.5, weight: .medium, in: r, color: fgColor, ctx: ctx)
+            drawSFSymbol(filled, pointSize: isCompactFloating ? 13.5 : 15.5, weight: .medium, in: gr, color: fgColor, ctx: ctx)
 
         case .capsLock:
-            drawSFSymbol(isCapsLockOn ? "capslock.fill" : "capslock", pointSize: 15, weight: .medium, in: r, color: fgColor, ctx: ctx)
+            drawSFSymbol(isCapsLockOn ? "capslock.fill" : "capslock", pointSize: 15, weight: .medium, in: gr, color: fgColor, ctx: ctx)
 
         case .backspace:
-            drawSFSymbol(isPressed ? "delete.left.fill" : "delete.left", pointSize: isCompactFloating ? 14.5 : 16.5, weight: .medium, in: r, color: fgColor, ctx: ctx)
+            drawSFSymbol(isPressed ? "delete.left.fill" : "delete.left", pointSize: isCompactFloating ? 14.5 : 16.5, weight: .medium, in: gr, color: fgColor, ctx: ctx)
 
         default:
             if let sym = cell.spec.sfSymbol {
-                drawSFSymbol(sym, pointSize: isCompactFloating ? 14 : 15.5, weight: .medium, in: r, color: fgColor, ctx: ctx)
+                drawSFSymbol(sym, pointSize: isCompactFloating ? 14 : 15.5, weight: .medium, in: gr, color: fgColor, ctx: ctx)
             }
         }
     }

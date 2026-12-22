@@ -1178,6 +1178,77 @@ inline uint32_t computeLockscreenTargetScaleMilli(const DisplayAlignState &saved
     return clampDisplayScaleMilli(liveScaleMilli);
 }
 
+// Candidate entry extracted from WindowServer DisplayAnyUserSets["Configs"][configIndex]
+// for a given display UUID. WindowServer stores Configs in MRU-first order (index 0 is most recent);
+// trailing entries often come from older multi-display / virtual-display sessions (including 1x unscaled).
+struct DisplayConfigCandidate {
+    uint32_t wide         = 0u;  // CurrentInfo["Wide"]
+    uint32_t high         = 0u;  // CurrentInfo["High"]
+    uint32_t scale        = 0u;  // CurrentInfo["Scale"] (1 = unscaled 1x, 2 = HiDPI 2x)
+    uint32_t displayCount = 0u;  // Number of displays in this Config's DisplayConfig array
+    uint32_t configIndex  = 0u;  // Position in DisplayAnyUserSets["Configs"] (0 = MRU)
+};
+
+// Select the best DisplayAnyUserSets candidate to mirror into system DisplaySets for loginwindow.
+// Prevents stale trailing 1x / multi-display entries from overwriting the active desktop HiDPI mode
+// (which causes tiny unscaled lockscreen UI and forced mode 0 <-> 4 reconfigures on lock/unlock).
+inline int selectPreferredDisplayCandidateIndex(const std::vector<DisplayConfigCandidate> &candidates,
+                                                uint32_t targetScaleMilli,
+                                                uint32_t nativeShortPx = 1680u) {
+    const uint32_t clampedTarget = clampDisplayScaleMilli(targetScaleMilli);
+    const bool wantHiDpi = (clampedTarget == 0u || clampedTarget >= 1500u);
+
+    int bestIdx = -1;
+    auto isBetter = [&](const DisplayConfigCandidate &cand, const DisplayConfigCandidate &best) -> bool {
+        auto effDiff = [&](const DisplayConfigCandidate &c) -> uint32_t {
+            if (clampedTarget < 1000u || nativeShortPx == 0u) return 0u;
+            const uint32_t shortSide = (c.wide < c.high) ? c.wide : c.high;
+            if (shortSide == 0u) return 1000000u;
+            const uint32_t effMilli = static_cast<uint32_t>(
+                (static_cast<uint64_t>(nativeShortPx) * 1000ULL + (shortSide / 2u)) / shortSide);
+            return (effMilli >= clampedTarget) ? (effMilli - clampedTarget) : (clampedTarget - effMilli);
+        };
+
+        // 1. Prefer HiDPI (Scale >= 2) when desktop is HiDPI (or unspecified)
+        if (wantHiDpi) {
+            const bool cHi = (cand.scale >= 2u);
+            const bool bHi = (best.scale >= 2u);
+            if (cHi != bHi) return cHi;
+        } else if (clampedTarget >= 1000u) {
+            const bool c1x = (cand.scale <= 1u);
+            const bool b1x = (best.scale <= 1u);
+            if (c1x != b1x) return c1x;
+        }
+
+        // 2. When desktop scaleMilli is known, prefer exact match (within 50/1000), then closest scale
+        if (clampedTarget >= 1000u) {
+            const uint32_t cDiff = effDiff(cand);
+            const uint32_t bDiff = effDiff(best);
+            const bool cExact = (cDiff <= 50u);
+            const bool bExact = (bDiff <= 50u);
+            if (cExact != bExact) return cExact;
+            if (!cExact && cDiff != bDiff) return cDiff < bDiff;
+        }
+
+        // 3. Prefer single-display desktop config (standalone tablet) over multi-display/virtual configs
+        const bool cSingle = (cand.displayCount == 1u);
+        const bool bSingle = (best.displayCount == 1u);
+        if (cSingle != bSingle) return cSingle;
+
+        // 4. Tie-breaker: MRU-first (smaller configIndex wins; never let trailing stale entries clobber Configs[0])
+        return cand.configIndex < best.configIndex;
+    };
+
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const auto &c = candidates[i];
+        if (c.wide <= 100u || c.high <= 100u) continue;
+        if (bestIdx < 0 || isBetter(c, candidates[static_cast<size_t>(bestIdx)])) {
+            bestIdx = static_cast<int>(i);
+        }
+    }
+    return bestIdx;
+}
+
 // On desktop startup / session resume, if rotation is locked or auto-rotate is disabled,
 // reconcile macOS WindowServer back to the persisted desktop angle (covers reboot/session drift).
 inline bool shouldReconcileDesktopOnResume(const DisplayAlignState &saved, int liveDisplayDeg) {

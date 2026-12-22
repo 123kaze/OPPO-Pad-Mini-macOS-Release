@@ -50,7 +50,7 @@ clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
   -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror \
   -I"$REPO_ROOT/board/opd2515/package" -I"$SCRIPT_DIR" \
   "$SCRIPT_DIR/opd-unlockd.mm" \
-  -framework Foundation -framework OpenDirectory -framework Security -framework IOKit \
+  -framework Foundation -framework OpenDirectory -framework Security -framework IOKit -framework SystemConfiguration \
   -o "$OUT_DIR/opd-unlockd"
 
 echo "==> [2/4] Compiling OPDUnlockPlugin (ObjC++ mechanism + Liquid Glass PIN/Pattern SwiftUI)..."

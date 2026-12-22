@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "OPDAudioSpinGuard.h"
 #include "OPDUnlockCore.h"
 
 using namespace opd_unlock;
@@ -529,6 +530,338 @@ static void testDisplayOrientationAlignment() {
     CHECK(!parseDisplayStateJson("{\"scaleMilli\":2500}", bad) && !bad.hasSaved,
           "missing rotationDeg rejected");
 
+    // 6. DisplayAnyUserSets -> DisplaySets candidate selection (real-device regression:
+    //    trailing Configs[2] 1680x2520 Scale=1 multi-display entry must NEVER overwrite
+    //    Configs[0] 840x1260 Scale=2 single-display desktop HiDPI entry!)
+    {
+        std::vector<DisplayConfigCandidate> realDevice = {
+            // Configs[0]: active desktop single-display 2.0x HiDPI (840x1260, Scale=2)
+            {840u, 1260u, 2u, 1u, 0u},
+            // Configs[1]: external display session 2.0x HiDPI (840x1260, Scale=2, 2 displays)
+            {840u, 1260u, 2u, 2u, 1u},
+            // Configs[2]: stale virtual-display 1x unscaled native (1680x2520, Scale=1, 2 displays)
+            {1680u, 2520u, 1u, 2u, 2u},
+        };
+        CHECK(selectPreferredDisplayCandidateIndex(realDevice, 2000u) == 0,
+              "real-device vector picks Configs[0] 840x1260 Scale=2 over trailing 1680x2520 Scale=1");
+        CHECK(selectPreferredDisplayCandidateIndex(realDevice, 0u) == 0,
+              "unspecified scale still prefers MRU HiDPI single-display Configs[0]");
+
+        // If desktop uses 2.5x (672x1008 Scale=2) and DisplayAnyUserSets has 2.0x then 2.5x,
+        // exact scale match selects 2.5x!
+        std::vector<DisplayConfigCandidate> multiHiDpi = {
+            {840u, 1260u, 2u, 1u, 0u},
+            {672u, 1008u, 2u, 1u, 1u},
+            {1680u, 2520u, 1u, 2u, 2u},
+        };
+        CHECK(selectPreferredDisplayCandidateIndex(multiHiDpi, 2500u) == 1,
+              "exact targetScaleMilli=2500 picks 672x1008 Scale=2");
+        CHECK(selectPreferredDisplayCandidateIndex(multiHiDpi, 2000u) == 0,
+              "exact targetScaleMilli=2000 picks 840x1260 Scale=2");
+
+        // Intentional 1x desktop (targetScaleMilli=1000) selects 1x entry cleanly
+        CHECK(selectPreferredDisplayCandidateIndex(realDevice, 1000u) == 2,
+              "explicit 1.0x desktop picks 1680x2520 Scale=1");
+
+        // Invalid dimensions (<= 100) are skipped
+        std::vector<DisplayConfigCandidate> withBogus = {
+            {1u, 1u, 1u, 1u, 0u},
+            {840u, 1260u, 2u, 1u, 1u},
+        };
+        CHECK(selectPreferredDisplayCandidateIndex(withBogus, 2000u) == 1,
+              "bogus 1x1 candidate skipped");
+        CHECK(selectPreferredDisplayCandidateIndex({}, 2000u) == -1,
+              "empty candidate list returns -1");
+    }
+
+    ++gPassed;
+}
+
+// -----------------------------------------------------------------------------
+// Suite 9: AudioSpinGuard (Issue #48 UID 0 audiomxd 0ms-backoff spin guard)
+// -----------------------------------------------------------------------------
+static void testAudioSpinGuard() {
+    static constexpr uint64_t kSec = 1000000000ULL;
+    static constexpr uint64_t kMs  = 1000000ULL;
+
+    // 1. Console user classification & target process identity helpers
+    CHECK(isConsoleAtLoginWindow(false, 0u, ""), "no console user -> UID 0");
+    CHECK(isConsoleAtLoginWindow(true, 0u, "loginwindow"), "loginwindow -> UID 0");
+    CHECK(isConsoleAtLoginWindow(true, 0u, "root"), "uid 0 -> UID 0");
+    CHECK(isConsoleAtLoginWindow(true, 501u, ""), "empty username -> UID 0");
+    CHECK(!isConsoleAtLoginWindow(true, 501u, "macos"), "Aqua user 501 -> unlocked");
+
+    CHECK(isExpectedAudioMxdProcess("audiomxd", "/usr/libexec/audiomxd"), "canonical audiomxd accepted");
+    CHECK(isExpectedAudioMxdProcess("audiomxd", "/System/Library/Frameworks/CoreAudio.framework/audiomxd"),
+          "alternate path basename audiomxd accepted");
+    CHECK(!isExpectedAudioMxdProcess("audiomxd", ""), "empty exec path rejected");
+    CHECK(!isExpectedAudioMxdProcess("audiomxd", "/usr/libexec/audiomxd2"), "suffix mismatch rejected");
+    CHECK(!isExpectedAudioMxdProcess("audiomxd", "/tmp/fake_audiomxd"), "prefix mismatch rejected");
+    CHECK(!isExpectedAudioMxdProcess("coreaudiod", "/usr/libexec/audiomxd"), "comm mismatch rejected");
+    CHECK(!isExpectedAudioMxdProcess("syslogd", "/usr/sbin/syslogd"), "other daemon rejected");
+
+    // Mach absolute ticks -> ns conversion (Apple Silicon 125/3 & OPD2515 19.2 MHz 625/12)
+    CHECK(machTicksToNs(4800000ULL, 125u, 3u) == 200000000ULL, "Apple Silicon 24MHz timebase exact");
+    CHECK(machTicksToNs(19200000ULL, 625u, 12u) == 1000000000ULL, "OPD2515 19.2MHz timebase exact");
+    CHECK(machTicksToNs(1000ULL, 125u, 0u) == 0ULL, "zero denom safe");
+    CHECK(machTicksToNs(std::numeric_limits<uint64_t>::max(), 125u, 3u) ==
+          std::numeric_limits<uint64_t>::max(), "machTicksToNs saturates without overflow");
+
+    // 2. Zero polling overhead when unlocked & not paused
+    {
+        AudioSpinGuard g;
+        CHECK(!g.shouldPoll(/*consoleIsUid0=*/false, /*touchAcquired=*/false), "no polling when unlocked");
+        CHECK(g.shouldPoll(/*consoleIsUid0=*/true, /*touchAcquired=*/false), "poll when UID 0");
+        CHECK(g.shouldPoll(/*consoleIsUid0=*/false, /*touchAcquired=*/true), "poll when touch acquired");
+    }
+
+    // 3. Normal low-CPU lock screen (5% CPU on UID 0) -> NEVER stops
+    {
+        AudioSpinGuard g;
+        uint64_t t = 10 * kSec;
+        uint64_t cpu = 100 * kMs;
+        for (int i = 0; i < 6; ++i) {
+            AudioSpinSample s;
+            s.nowNs = t;
+            s.consoleIsUid0 = true;
+            s.touchAcquired = true;
+            s.targetPid = 844;
+            s.targetCpuTimeNs = cpu;
+            auto d = g.evaluateSample(s);
+            CHECK(d.action == AudioSpinAction::None && !d.pausedByGuard, "low CPU must never stop");
+            t += kSec;
+            cpu += 50 * kMs; // 5% CPU
+        }
+        CHECK(g.consecutiveHighSamples() == 0u && !g.isPausedByGuard(), "low CPU streak remains 0");
+    }
+
+    // 4. Unlocked high-CPU (80% CPU on UID 501, even with stale touchAcquired=true) -> NEVER stops
+    {
+        AudioSpinGuard g;
+        for (int i = 0; i < 5; ++i) {
+            AudioSpinSample s;
+            s.nowNs = (10 + static_cast<uint64_t>(i)) * kSec;
+            s.consoleIsUid0 = false;
+            s.touchAcquired = true;
+            s.targetPid = 844;
+            s.targetCpuTimeNs = static_cast<uint64_t>(i) * 800 * kMs;
+            auto d = g.evaluateSample(s);
+            CHECK(d.action == AudioSpinAction::None && !d.pausedByGuard, "unlocked high CPU must never stop");
+        }
+    }
+
+    // 5. Sustained >30% spin on UID 0 (76% Issue #48 repro) -> stops on 2nd consecutive interval
+    {
+        AudioSpinGuard g;
+        AudioSpinSample s;
+        s.consoleIsUid0 = true;
+        s.touchAcquired = true;
+        s.targetPid = 844;
+
+        // Baseline sample
+        s.nowNs = 10 * kSec;
+        s.targetCpuTimeNs = 100 * kMs;
+        auto d0 = g.evaluateSample(s);
+        CHECK(d0.action == AudioSpinAction::None && !d0.pausedByGuard, "baseline sample never stops");
+
+        // Interval 1: +760 ms CPU / 1000 ms wall = 76.0% (760 permille)
+        s.nowNs = 11 * kSec;
+        s.targetCpuTimeNs = 860 * kMs;
+        auto d1 = g.evaluateSample(s);
+        CHECK(d1.action == AudioSpinAction::None && d1.cpuPermille == 760u && d1.consecutiveHigh == 1u,
+              "first high interval arms streak=1");
+
+        // Interval 2: +760 ms CPU / 1000 ms wall = 76.0% -> SIGSTOP!
+        s.nowNs = 12 * kSec;
+        s.targetCpuTimeNs = 1620 * kMs;
+        auto d2 = g.evaluateSample(s);
+        CHECK(d2.action == AudioSpinAction::StopTarget && d2.actionPid == 844 &&
+              d2.cpuPermille == 760u && d2.pausedByGuard && g.isPausedByGuard(),
+              "second consecutive high interval triggers SIGSTOP");
+
+        // While paused, shouldPoll stays true even if consoleIsUid0/touchAcquired queries lag
+        CHECK(g.shouldPoll(false, false), "paused guard keeps poll safety net armed");
+
+        // Stay paused on next tick while still UID 0 and stopped
+        s.nowNs = 13 * kSec;
+        s.targetIsStopped = true;
+        auto d3 = g.evaluateSample(s);
+        CHECK(d3.action == AudioSpinAction::None && d3.pausedByGuard, "remains paused while locked");
+
+        // Unlock via touch_release -> immediate SIGCONT!
+        auto rel = g.onTouchRelease(844, true);
+        CHECK(rel.action == AudioSpinAction::ResumeTarget && rel.actionPid == 844 && !g.isPausedByGuard(),
+              "touch_release immediately resumes paused audiomxd");
+        CHECK(!g.shouldPoll(false, false), "polling disarms after resume+unlock");
+    }
+
+    // 6. Transient 1-sample spike + threshold boundary (299 vs 300 permille) + short/stale dt guards
+    {
+        AudioSpinGuard g;
+        AudioSpinSample s;
+        s.consoleIsUid0 = true;
+        s.targetPid = 900;
+
+        // Baseline
+        s.nowNs = 10 * kSec;
+        s.targetCpuTimeNs = 0;
+        CHECK(g.evaluateSample(s).action == AudioSpinAction::None, "baseline");
+
+        // Too-short interval (100ms < 250ms) ignored without shifting baseline
+        s.nowNs = 10 * kSec + 100 * kMs;
+        s.targetCpuTimeNs = 90 * kMs;
+        auto ds = g.evaluateSample(s);
+        CHECK(ds.action == AudioSpinAction::None && ds.consecutiveHigh == 0u, "short dt ignored");
+
+        // Spike 1: 60% over 1s -> streak=1
+        s.nowNs = 11 * kSec;
+        s.targetCpuTimeNs = 600 * kMs;
+        auto d1 = g.evaluateSample(s);
+        CHECK(d1.action == AudioSpinAction::None && d1.consecutiveHigh == 1u, "transient spike streak=1");
+
+        // Drops to 29.9% (299 permille < 300) -> resets streak to 0!
+        s.nowNs = 12 * kSec;
+        s.targetCpuTimeNs = 899 * kMs;
+        auto d2 = g.evaluateSample(s);
+        CHECK(d2.action == AudioSpinAction::None && d2.cpuPermille == 299u && d2.consecutiveHigh == 0u,
+              "29.9% resets consecutive high streak");
+
+        // Exact threshold 30.0% (300 permille) -> streak=1 (no stop yet)
+        s.nowNs = 13 * kSec;
+        s.targetCpuTimeNs = 1199 * kMs;
+        auto d3 = g.evaluateSample(s);
+        CHECK(d3.action == AudioSpinAction::None && d3.cpuPermille == 300u && d3.consecutiveHigh == 1u,
+              "exact 30.0% increments streak to 1");
+
+        // Long sleep gap (40s > 30s maxSampleIntervalNs) resets baseline instead of false stop
+        s.nowNs = 53 * kSec;
+        s.targetCpuTimeNs = 1199 * kMs + 20 * kSec;
+        auto d4 = g.evaluateSample(s);
+        CHECK(d4.action == AudioSpinAction::None && d4.consecutiveHigh == 0u && !g.isPausedByGuard(),
+              "stale >30s interval re-baselines safely");
+    }
+
+    // 7. Unlock via SCDynamicStore console-user callback & periodic fallback while paused
+    {
+        // 7a. Console user transition to UID != 0 immediately resumes
+        AudioSpinGuard g;
+        AudioSpinSample s;
+        s.consoleIsUid0 = true;
+        s.targetPid = 512;
+        s.nowNs = 1 * kSec; s.targetCpuTimeNs = 0; (void)g.evaluateSample(s);
+        s.nowNs = 2 * kSec; s.targetCpuTimeNs = 700 * kMs; (void)g.evaluateSample(s);
+        s.nowNs = 3 * kSec; s.targetCpuTimeNs = 1400 * kMs;
+        CHECK(g.evaluateSample(s).action == AudioSpinAction::StopTarget, "paused pid 512");
+
+        auto cu = g.onConsoleUserChanged(/*consoleIsUid0=*/false, 512, true);
+        CHECK(cu.action == AudioSpinAction::ResumeTarget && cu.actionPid == 512 && !g.isPausedByGuard(),
+              "console user UID != 0 callback immediately resumes");
+
+        // 7b. Periodic fallback tick resumes if SCDynamicStore callback was missed
+        s.nowNs = 10 * kSec; s.targetCpuTimeNs = 1400 * kMs; (void)g.evaluateSample(s);
+        s.nowNs = 11 * kSec; s.targetCpuTimeNs = 2100 * kMs; (void)g.evaluateSample(s);
+        s.nowNs = 12 * kSec; s.targetCpuTimeNs = 2800 * kMs;
+        CHECK(g.evaluateSample(s).action == AudioSpinAction::StopTarget, "re-paused pid 512");
+
+        s.nowNs = 13 * kSec;
+        s.consoleIsUid0 = false;
+        s.targetIsStopped = true;
+        auto fb = g.evaluateSample(s);
+        CHECK(fb.action == AudioSpinAction::ResumeTarget && fb.actionPid == 512 && !g.isPausedByGuard(),
+              "periodic unlocked tick immediately resumes paused audiomxd");
+    }
+
+    // 8. PID change / reuse safety & external SIGCONT detection & SIGSTOP failure rollback
+    {
+        AudioSpinGuard g;
+        AudioSpinSample s;
+        s.consoleIsUid0 = true;
+        s.targetPid = 700;
+        s.nowNs = 1 * kSec; s.targetCpuTimeNs = 0; (void)g.evaluateSample(s);
+        s.nowNs = 2 * kSec; s.targetCpuTimeNs = 500 * kMs; (void)g.evaluateSample(s);
+        s.nowNs = 3 * kSec; s.targetCpuTimeNs = 1000 * kMs;
+        CHECK(g.evaluateSample(s).action == AudioSpinAction::StopTarget, "stop pid 700");
+
+        // Simulate SIGSTOP failure -> state cleanly rolls back
+        g.onStopSignalFailed();
+        CHECK(!g.isPausedByGuard() && g.pausedPid() == -1, "onStopSignalFailed clears paused state");
+
+        // Re-stop pid 700
+        s.nowNs = 4 * kSec; s.targetCpuTimeNs = 1000 * kMs; (void)g.evaluateSample(s);
+        s.nowNs = 5 * kSec; s.targetCpuTimeNs = 1500 * kMs; (void)g.evaluateSample(s);
+        s.nowNs = 6 * kSec; s.targetCpuTimeNs = 2000 * kMs;
+        CHECK(g.evaluateSample(s).action == AudioSpinAction::StopTarget, "re-stop pid 700");
+
+        // PID 700 died and audiomxd respawned as PID 777 (not stopped):
+        // Guard MUST NOT signal stale PID 700 on unlock or touch_release!
+        auto relNew = g.onTouchRelease(/*liveTargetPid=*/777, /*liveTargetStopped=*/false);
+        CHECK(relNew.action == AudioSpinAction::None && !g.isPausedByGuard(),
+              "must not signal stale PID 700 after audiomxd respawned as 777");
+
+        // Re-stop PID 777, then simulate PID change mid-lock
+        s.targetPid = 777;
+        s.nowNs = 10 * kSec; s.targetCpuTimeNs = 0; (void)g.evaluateSample(s);
+        s.nowNs = 11 * kSec; s.targetCpuTimeNs = 600 * kMs; (void)g.evaluateSample(s);
+        s.nowNs = 12 * kSec; s.targetCpuTimeNs = 1200 * kMs;
+        CHECK(g.evaluateSample(s).action == AudioSpinAction::StopTarget, "stop pid 777");
+
+        s.targetPid = 888;
+        s.nowNs = 13 * kSec;
+        s.targetCpuTimeNs = 50 * kMs;
+        auto dNew = g.evaluateSample(s);
+        CHECK(dNew.action == AudioSpinAction::None && !g.isPausedByGuard(),
+              "PID change mid-lock drops old pause and re-baselines new PID");
+
+        // New PID 888 spins -> stops cleanly after 2 intervals
+        s.nowNs = 14 * kSec; s.targetCpuTimeNs = 850 * kMs;
+        CHECK(g.evaluateSample(s).action == AudioSpinAction::None, "new PID streak=1");
+        s.nowNs = 15 * kSec; s.targetCpuTimeNs = 1650 * kMs;
+        auto dStopNew = g.evaluateSample(s);
+        CHECK(dStopNew.action == AudioSpinAction::StopTarget && dStopNew.actionPid == 888,
+              "new PID 888 stopped after 2 sustained spin intervals");
+
+        // External SIGCONT while locked (CPU advances) -> re-arms detection
+        s.nowNs = 16 * kSec; s.targetCpuTimeNs = 2000 * kMs; s.targetIsStopped = false;
+        auto dExt = g.evaluateSample(s);
+        CHECK(dExt.action == AudioSpinAction::None && !g.isPausedByGuard(),
+              "external SIGCONT detected via CPU advance");
+    }
+
+    // 9. Daemon startup self-heal & shutdown cleanup
+    {
+        AudioSpinGuard g;
+        // Startup when audiomxd is healthy & running -> no signal
+        auto stRun = g.onDaemonStartup(/*consoleIsUid0=*/false, 420, /*liveTargetStopped=*/false);
+        CHECK(stRun.action == AudioSpinAction::None, "startup does not signal running audiomxd");
+
+        // Startup after daemon crash while audiomxd left in SSTOP on UID 501 -> self-heal SIGCONT!
+        auto stHealUnlocked = g.onDaemonStartup(/*consoleIsUid0=*/false, 420, /*liveTargetStopped=*/true);
+        CHECK(stHealUnlocked.action == AudioSpinAction::ResumeTarget && stHealUnlocked.actionPid == 420,
+              "startup self-heals stopped audiomxd on UID 501");
+
+        // Startup after daemon crash while audiomxd left in SSTOP on UID 0 -> self-heal SIGCONT!
+        auto stHealLocked = g.onDaemonStartup(/*consoleIsUid0=*/true, 420, /*liveTargetStopped=*/true);
+        CHECK(stHealLocked.action == AudioSpinAction::ResumeTarget && stHealLocked.actionPid == 420,
+              "startup self-heals orphaned stopped audiomxd on UID 0");
+
+        // Pause audiomxd then trigger daemon shutdown (SIGTERM/SIGINT) -> unconditional SIGCONT!
+        AudioSpinSample s;
+        s.consoleIsUid0 = true;
+        s.targetPid = 420;
+        s.nowNs = 1 * kSec; s.targetCpuTimeNs = 0; (void)g.evaluateSample(s);
+        s.nowNs = 2 * kSec; s.targetCpuTimeNs = 750 * kMs; (void)g.evaluateSample(s);
+        s.nowNs = 3 * kSec; s.targetCpuTimeNs = 1500 * kMs;
+        CHECK(g.evaluateSample(s).action == AudioSpinAction::StopTarget, "paused before shutdown");
+
+        auto sd = g.onDaemonShutdown(420, true);
+        CHECK(sd.action == AudioSpinAction::ResumeTarget && sd.actionPid == 420 && !g.isPausedByGuard(),
+              "daemon shutdown unconditionally resumes paused audiomxd");
+
+        // Shutdown when nothing is paused -> None
+        auto sdClean = g.onDaemonShutdown(420, false);
+        CHECK(sdClean.action == AudioSpinAction::None, "clean shutdown does not spuriously signal");
+    }
+
     ++gPassed;
 }
 
@@ -541,12 +874,13 @@ int main() {
     testLockoutStateMachine();
     testColdBootDevAutoLogin();
     testDisplayOrientationAlignment();
+    testAudioSpinGuard();
 
     if (gFailed > 0) {
         std::fprintf(stderr, "UNLOCK HOST TEST FAILED: %d passed, %d failed\n", gPassed, gFailed);
         return 1;
     }
-    std::printf("PASS: unlock_host_test (%d/8 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + ASan/UBSan)\n",
+    std::printf("PASS: unlock_host_test (%d/9 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + ASan/UBSan)\n",
                 gPassed);
     return 0;
 }

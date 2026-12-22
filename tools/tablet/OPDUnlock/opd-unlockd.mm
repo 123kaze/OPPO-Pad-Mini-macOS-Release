@@ -5,20 +5,27 @@
 // with strict LOCAL_PEERPID / proc_pidpath / LOCAL_PEERCRED peer verification.
 
 #import <Foundation/Foundation.h>
+#import <SystemConfiguration/SystemConfiguration.h>
 #import <os/log.h>
 #include <libproc.h>
+#include <mach/mach_time.h>
 #include <pwd.h>
 #include <signal.h>
+#include <sys/proc.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/ucred.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
+#include <cstring>
 #include <ctime>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
+#include "OPDAudioSpinGuard.h"
 #include "OPDUnlockCore.h"
 #include "OPDUnlockSystem.h"
 
@@ -34,6 +41,271 @@ volatile sig_atomic_t gRunning = 1;
 void onSignal(int) {
     gRunning = 0;
 }
+
+class AudioSpinGuardRuntime {
+public:
+    void start() {
+        mach_timebase_info(&tb_);
+        if (tb_.numer == 0 || tb_.denom == 0) {
+            tb_.numer = 1;
+            tb_.denom = 1;
+        }
+        queue_ = dispatch_queue_create("org.unixnu.opdunlock.audioguard", DISPATCH_QUEUE_SERIAL);
+
+        SCDynamicStoreContext ctx = {0, this, nullptr, nullptr, nullptr};
+        store_ = SCDynamicStoreCreate(kCFAllocatorDefault, CFSTR("org.unixnu.opd-unlockd.audioguard"),
+                                      &AudioSpinGuardRuntime::onStoreCallback, &ctx);
+        if (store_) {
+            CFStringRef consoleKey = SCDynamicStoreKeyCreateConsoleUser(kCFAllocatorDefault);
+            if (consoleKey) {
+                CFArrayRef keys = CFArrayCreate(kCFAllocatorDefault,
+                                                reinterpret_cast<const void **>(&consoleKey),
+                                                1, &kCFTypeArrayCallBacks);
+                if (keys) {
+                    SCDynamicStoreSetNotificationKeys(store_, keys, nullptr);
+                    CFRelease(keys);
+                }
+                CFRelease(consoleKey);
+            }
+            SCDynamicStoreSetDispatchQueue(store_, queue_);
+        }
+
+        timer_ = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue_);
+        dispatch_source_set_timer(timer_, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        dispatch_source_set_event_handler(timer_, ^{
+            this->onTimerTickLocked();
+        });
+        dispatch_resume(timer_);
+
+        dispatch_sync(queue_, ^{
+            started_ = true;
+            consoleIsUid0_ = queryConsoleIsUid0Locked(/*fallbackValue=*/false);
+            AudioMxdProbe p = probeAudioMxdLocked(/*needCpuTime=*/false);
+            AudioSpinDecision d = guard_.onDaemonStartup(consoleIsUid0_, p.pid, p.isStopped);
+            applyDecisionLocked(d, "startup");
+            reconcileTimerLocked();
+        });
+    }
+
+    void notifyTouchAcquire() {
+        if (!queue_) return;
+        dispatch_sync(queue_, ^{
+            if (!started_) return;
+            touchAcquired_ = true;
+            consoleIsUid0_ = queryConsoleIsUid0Locked(consoleIsUid0_);
+            reconcileTimerLocked();
+        });
+    }
+
+    void notifyTouchRelease() {
+        if (!queue_) return;
+        dispatch_sync(queue_, ^{
+            if (!started_) return;
+            touchAcquired_ = false;
+            AudioMxdProbe p = probeAudioMxdLocked(/*needCpuTime=*/false);
+            AudioSpinDecision d = guard_.onTouchRelease(p.pid, p.isStopped);
+            applyDecisionLocked(d, "touch_release");
+            consoleIsUid0_ = queryConsoleIsUid0Locked(/*fallbackValue=*/false);
+            reconcileTimerLocked();
+        });
+    }
+
+    void shutdown() {
+        if (!queue_) return;
+        dispatch_sync(queue_, ^{
+            if (!started_) return;
+            started_ = false;
+            touchAcquired_ = false;
+            if (timer_) {
+                dispatch_source_cancel(timer_);
+                timer_ = nullptr;
+                timerArmed_ = false;
+            }
+            if (store_) {
+                SCDynamicStoreSetDispatchQueue(store_, nullptr);
+                CFRelease(store_);
+                store_ = nullptr;
+            }
+            AudioMxdProbe p = probeAudioMxdLocked(/*needCpuTime=*/false);
+            AudioSpinDecision d = guard_.onDaemonShutdown(p.pid, p.isStopped);
+            applyDecisionLocked(d, "shutdown");
+        });
+    }
+
+private:
+    struct AudioMxdProbe {
+        int32_t  pid        = -1;
+        uint64_t cpuTimeNs  = 0;
+        bool     hasCpuTime = false;
+        bool     isStopped  = false;
+    };
+
+    static void onStoreCallback(SCDynamicStoreRef, CFArrayRef, void *info) {
+        auto *self = static_cast<AudioSpinGuardRuntime *>(info);
+        if (self) self->onConsoleStoreChangedLocked();
+    }
+
+    bool queryConsoleIsUid0Locked(bool fallbackValue) const {
+        uid_t uid = 0;
+        gid_t gid = 0;
+        CFStringRef cfUser = SCDynamicStoreCopyConsoleUser(store_, &uid, &gid);
+        if (!cfUser) {
+            const int scErr = SCError();
+            if (scErr == kSCStatusOK || scErr == kSCStatusNoKey) {
+                return isConsoleAtLoginWindow(false, 0u, "");
+            }
+            return fallbackValue;
+        }
+        char buf[256] = {};
+        std::string user;
+        if (CFStringGetCString(cfUser, buf, sizeof(buf), kCFStringEncodingUTF8)) {
+            user = buf;
+        }
+        CFRelease(cfUser);
+        return isConsoleAtLoginWindow(true, static_cast<uint32_t>(uid), user);
+    }
+
+    bool verifyAudioMxdPid(int32_t pid, bool *outStopped = nullptr) const {
+        if (pid <= 1) return false;
+        struct proc_bsdshortinfo si = {};
+        if (proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &si, sizeof(si)) != static_cast<int>(sizeof(si))) {
+            return false;
+        }
+        char pathBuf[PROC_PIDPATHINFO_MAXSIZE] = {};
+        const int pathLen = proc_pidpath(pid, pathBuf, sizeof(pathBuf));
+        const std::string path = (pathLen > 0) ? std::string(pathBuf) : std::string();
+        if (!isExpectedAudioMxdProcess(si.pbsi_comm, path)) {
+            return false;
+        }
+        if (outStopped) {
+            *outStopped = (si.pbsi_status == SSTOP);
+        }
+        return true;
+    }
+
+    AudioMxdProbe probeAudioMxdLocked(bool needCpuTime) {
+        AudioMxdProbe out;
+        bool stopped = false;
+        if (cachedPid_ > 1 && verifyAudioMxdPid(cachedPid_, &stopped)) {
+            out.pid = cachedPid_;
+            out.isStopped = stopped;
+        } else {
+            cachedPid_ = -1;
+            const int count = proc_listallpids(nullptr, 0);
+            if (count > 0) {
+                std::vector<pid_t> pids(static_cast<size_t>(count) + 64u, 0);
+                const int n = proc_listallpids(pids.data(), static_cast<int>(pids.size() * sizeof(pid_t)));
+                for (int i = 0; i < n; ++i) {
+                    const pid_t pid = pids[static_cast<size_t>(i)];
+                    if (pid <= 1) continue;
+                    struct proc_bsdshortinfo si = {};
+                    if (proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &si, sizeof(si)) != static_cast<int>(sizeof(si))) {
+                        continue;
+                    }
+                    if (std::strcmp(si.pbsi_comm, "audiomxd") != 0) continue;
+                    char pathBuf[PROC_PIDPATHINFO_MAXSIZE] = {};
+                    const int pathLen = proc_pidpath(pid, pathBuf, sizeof(pathBuf));
+                    const std::string path = (pathLen > 0) ? std::string(pathBuf) : std::string();
+                    if (!isExpectedAudioMxdProcess(si.pbsi_comm, path)) continue;
+                    cachedPid_ = static_cast<int32_t>(pid);
+                    out.pid = cachedPid_;
+                    out.isStopped = (si.pbsi_status == SSTOP);
+                    break;
+                }
+            }
+        }
+        if (needCpuTime && out.pid > 1) {
+            struct proc_taskinfo ti = {};
+            if (proc_pidinfo(out.pid, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) == static_cast<int>(sizeof(ti))) {
+                out.cpuTimeNs = machTicksToNs(ti.pti_total_user + ti.pti_total_system, tb_.numer, tb_.denom);
+                out.hasCpuTime = true;
+            }
+        }
+        return out;
+    }
+
+    void onConsoleStoreChangedLocked() {
+        if (!started_) return;
+        consoleIsUid0_ = queryConsoleIsUid0Locked(consoleIsUid0_);
+        if (!consoleIsUid0_) {
+            touchAcquired_ = false;
+        }
+        AudioMxdProbe p = probeAudioMxdLocked(/*needCpuTime=*/false);
+        AudioSpinDecision d = guard_.onConsoleUserChanged(consoleIsUid0_, p.pid, p.isStopped);
+        applyDecisionLocked(d, "console_user_changed");
+        reconcileTimerLocked();
+    }
+
+    void onTimerTickLocked() {
+        if (!started_) return;
+        consoleIsUid0_ = queryConsoleIsUid0Locked(consoleIsUid0_);
+        if (!consoleIsUid0_) {
+            touchAcquired_ = false;
+        }
+        AudioMxdProbe p = probeAudioMxdLocked(/*needCpuTime=*/consoleIsUid0_);
+        AudioSpinSample s;
+        s.nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        s.consoleIsUid0 = consoleIsUid0_;
+        s.touchAcquired = touchAcquired_;
+        s.targetPid = p.pid;
+        s.targetCpuTimeNs = p.cpuTimeNs;
+        s.targetCpuTimeValid = p.hasCpuTime;
+        s.targetIsStopped = p.isStopped;
+        AudioSpinDecision d = guard_.evaluateSample(s);
+        applyDecisionLocked(d, "tick");
+        reconcileTimerLocked();
+    }
+
+    void applyDecisionLocked(const AudioSpinDecision &d, const char *reason) {
+        if (d.action == AudioSpinAction::StopTarget && d.actionPid > 1) {
+            if (!verifyAudioMxdPid(d.actionPid) || kill(d.actionPid, SIGSTOP) != 0) {
+                guard_.onStopSignalFailed();
+                os_log(OS_LOG_DEFAULT,
+                       "[opd-unlockd] audio_spin_guard SIGSTOP skipped/failed pid=%d reason=%{public}s",
+                       d.actionPid, reason);
+            } else {
+                os_log(OS_LOG_DEFAULT,
+                       "[opd-unlockd] audio_spin_guard SIGSTOP audiomxd pid=%d cpu=%.1f%% reason=%{public}s",
+                       d.actionPid, static_cast<double>(d.cpuPermille) / 10.0, reason);
+            }
+        } else if (d.action == AudioSpinAction::ResumeTarget && d.actionPid > 1) {
+            if (verifyAudioMxdPid(d.actionPid)) {
+                const int rc = kill(d.actionPid, SIGCONT);
+                os_log(OS_LOG_DEFAULT,
+                       "[opd-unlockd] audio_spin_guard SIGCONT audiomxd pid=%d rc=%d reason=%{public}s",
+                       d.actionPid, rc, reason);
+            }
+        }
+    }
+
+    void reconcileTimerLocked() {
+        if (!timer_) return;
+        const bool wantPoll = guard_.shouldPoll(consoleIsUid0_, touchAcquired_);
+        if (wantPoll && !timerArmed_) {
+            dispatch_source_set_timer(timer_,
+                                      dispatch_time(DISPATCH_TIME_NOW, 100LL * NSEC_PER_MSEC),
+                                      1ULL * NSEC_PER_SEC,
+                                      100ULL * NSEC_PER_MSEC);
+            timerArmed_ = true;
+        } else if (!wantPoll && timerArmed_) {
+            dispatch_source_set_timer(timer_, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+            timerArmed_ = false;
+        }
+    }
+
+    dispatch_queue_t          queue_         = nullptr;
+    dispatch_source_t         timer_         = nullptr;
+    SCDynamicStoreRef         store_         = nullptr;
+    mach_timebase_info_data_t tb_            = {1, 1};
+    AudioSpinGuard            guard_;
+    bool                      touchAcquired_ = false;
+    bool                      consoleIsUid0_ = false;
+    bool                      timerArmed_    = false;
+    bool                      started_       = false;
+    int32_t                   cachedPid_     = -1;
+};
+
+AudioSpinGuardRuntime gAudioSpinGuard;
 
 struct PeerInfo {
     pid_t pid = -1;
@@ -191,11 +463,11 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
                    (int)next.rotationLocked, (int)next.dynamicVolumeKeys, peer.pid);
         }
         bool wsChanged = false;
-        bool wsOk = syncSystemWindowServerDisplayRotation(next.rotationDeg, &wsChanged);
+        bool wsOk = syncSystemWindowServerDisplayRotation(next.rotationDeg, next.scaleMilli, &wsChanged);
         if (wsChanged || !wsOk) {
             os_log(OS_LOG_DEFAULT,
-                   "[opd-unlockd] sync_windowserver_displays rot=%u ok=%d changed=%d",
-                   next.rotationDeg, wsOk ? 1 : 0, wsChanged ? 1 : 0);
+                   "[opd-unlockd] sync_windowserver_displays rot=%u scale=%u ok=%d changed=%d",
+                   next.rotationDeg, next.scaleMilli, wsOk ? 1 : 0, wsChanged ? 1 : 0);
         }
         return buildDisplayStateJson();
     }
@@ -268,6 +540,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return errJson("unauthorized");
         }
         uint32_t prev = gHidGuard.acquireDirectTouch();
+        gAudioSpinGuard.notifyTouchAcquire();
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] touch_acquire prevMode=%u (pid=%d)", prev, peer.pid);
         return "{\"ok\":true,\"prevMode\":" + std::to_string(prev) + "}";
     }
@@ -276,6 +549,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (!peer.isSecurityAgentHelper && !peer.isRoot) {
             return errJson("unauthorized");
         }
+        gAudioSpinGuard.notifyTouchRelease();
         uint32_t restored = gHidGuard.releaseDirectTouch();
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] touch_release restoredMode=%u (pid=%d)", restored, peer.pid);
         return "{\"ok\":true,\"restoredMode\":" + std::to_string(restored) + "}";
@@ -575,10 +849,27 @@ int main() {
         return 1;
     }
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGTERM, onSignal);
-    signal(SIGINT, onSignal);
+    struct sigaction sa = {};
+    sa.sa_handler = onSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // No SA_RESTART so SIGTERM/SIGINT wakes accept() for clean SIGCONT shutdown
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGINT, &sa, nullptr);
 
     ensureBaseDir();
+    {
+        DisplayAlignState bootDst;
+        if (loadDisplayState(bootDst)) {
+            bool wsChanged = false;
+            bool wsOk = syncSystemWindowServerDisplayRotation(bootDst.rotationDeg, bootDst.scaleMilli, &wsChanged);
+            if (wsChanged || !wsOk) {
+                os_log(OS_LOG_DEFAULT,
+                       "[opd-unlockd] startup sync_windowserver_displays rot=%u scale=%u ok=%d changed=%d",
+                       bootDst.rotationDeg, bootDst.scaleMilli, wsOk ? 1 : 0, wsChanged ? 1 : 0);
+            }
+        }
+    }
+    gAudioSpinGuard.start();
 
     unlink(kSockPath);
     int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -612,6 +903,7 @@ int main() {
         std::thread(handleClient, cfd).detach();
     }
 
+    gAudioSpinGuard.shutdown();
     close(sfd);
     unlink(kSockPath);
     return 0;

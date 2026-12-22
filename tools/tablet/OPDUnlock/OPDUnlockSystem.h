@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -161,11 +162,14 @@ inline bool saveDisplayState(const opd_unlock::DisplayAlignState &st) {
 // Sync macOS system-wide /Library/Preferences/com.apple.windowserver.displays.plist
 // ("DisplaySets" & "DisplayAnyUserSets") via native CFPreferences so WindowServer's
 // pre-login / cold-boot & SACSwitchToLoginWindow display configuration strictly matches
-// the desktop orientation (since WindowServer rejects SLSSetDisplayRotation with err=1014
-// on loginwindow and only updates DisplayAnyUserSets / per-user ByHost on user rotation).
-inline bool syncSystemWindowServerDisplayRotation(uint32_t rotDeg, bool *outChanged = nullptr) {
+// the desktop orientation AND HiDPI resolution/scale (preventing tiny 1x loginwindow UI
+// and forced mode 0 <-> 4 display reconfigures on lock/unlock).
+inline bool syncSystemWindowServerDisplayRotation(uint32_t rotDeg,
+                                                  uint32_t scaleMilli = 0u,
+                                                  bool *outChanged = nullptr) {
     if (outChanged) *outChanged = false;
     const int targetRot = static_cast<int>(opd_unlock::normalizeDisplayRotationDeg(static_cast<int>(rotDeg)));
+    const uint32_t targetScale = opd_unlock::clampDisplayScaleMilli(scaleMilli);
     @autoreleasepool {
         CFStringRef domain = CFSTR("com.apple.windowserver.displays");
         CFPreferencesSynchronize(domain, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
@@ -193,26 +197,54 @@ inline bool syncSystemWindowServerDisplayRotation(uint32_t rotDeg, bool *outChan
             return false;
         }
 
-        // Extract latest valid CurrentInfo per display UUID from DisplayAnyUserSets (if available)
-        NSMutableDictionary<NSString *, NSDictionary *> *latestInfoByUuid = [NSMutableDictionary dictionary];
+        // Collect all valid CurrentInfo candidates per display UUID from DisplayAnyUserSets
+        // and pick the preferred desktop HiDPI config via opd_unlock::selectPreferredDisplayCandidateIndex
+        // (MRU-first, single-display, matching desktop scaleMilli — never letting trailing stale 1x entries win).
+        NSMutableDictionary<NSString *, NSDictionary *> *bestInfoByUuid = [NSMutableDictionary dictionary];
         if (anyUserSets) {
             NSArray *configs = anyUserSets[@"Configs"];
             if ([configs isKindOfClass:[NSArray class]]) {
+                struct UuidPool {
+                    std::vector<opd_unlock::DisplayConfigCandidate> metas;
+                    std::vector<NSDictionary *> dicts;
+                };
+                std::map<std::string, UuidPool> pools;
+                uint32_t cfgIdx = 0u;
                 for (id cfgObj in configs) {
+                    const uint32_t thisIdx = cfgIdx++;
                     if (![cfgObj isKindOfClass:[NSDictionary class]]) continue;
                     NSArray *dcs = cfgObj[@"DisplayConfig"];
                     if (![dcs isKindOfClass:[NSArray class]]) continue;
+                    const uint32_t dispCount = static_cast<uint32_t>(dcs.count);
                     for (id dcObj in dcs) {
                         if (![dcObj isKindOfClass:[NSDictionary class]]) continue;
                         NSString *uuid = dcObj[@"UUID"];
                         NSDictionary *ci = dcObj[@"CurrentInfo"];
-                        if ([uuid isKindOfClass:[NSString class]] && [ci isKindOfClass:[NSDictionary class]]) {
-                            NSNumber *w = ci[@"Wide"];
-                            NSNumber *h = ci[@"High"];
-                            if ([w isKindOfClass:[NSNumber class]] && [h isKindOfClass:[NSNumber class]] &&
-                                w.intValue > 100 && h.intValue > 100) {
-                                latestInfoByUuid[uuid] = ci;
-                            }
+                        if (![uuid isKindOfClass:[NSString class]] || ![ci isKindOfClass:[NSDictionary class]]) continue;
+                        NSNumber *w = ci[@"Wide"];
+                        NSNumber *h = ci[@"High"];
+                        NSNumber *sc = ci[@"Scale"];
+                        if (![w isKindOfClass:[NSNumber class]] || ![h isKindOfClass:[NSNumber class]]) continue;
+                        if (w.intValue <= 100 || h.intValue <= 100) continue;
+                        opd_unlock::DisplayConfigCandidate cand;
+                        cand.wide         = static_cast<uint32_t>(w.intValue);
+                        cand.high         = static_cast<uint32_t>(h.intValue);
+                        cand.scale        = ([sc isKindOfClass:[NSNumber class]] && sc.intValue > 0)
+                                                ? static_cast<uint32_t>(sc.intValue)
+                                                : 1u;
+                        cand.displayCount = dispCount;
+                        cand.configIndex  = thisIdx;
+                        auto &pool = pools[std::string([uuid UTF8String])];
+                        pool.metas.push_back(cand);
+                        pool.dicts.push_back(ci);
+                    }
+                }
+                for (const auto &kv : pools) {
+                    const int pick = opd_unlock::selectPreferredDisplayCandidateIndex(kv.second.metas, targetScale);
+                    if (pick >= 0 && static_cast<size_t>(pick) < kv.second.dicts.size()) {
+                        NSString *nsUuid = [NSString stringWithUTF8String:kv.first.c_str()];
+                        if (nsUuid) {
+                            bestInfoByUuid[nsUuid] = kv.second.dicts[static_cast<size_t>(pick)];
                         }
                     }
                 }
@@ -238,7 +270,7 @@ inline bool syncSystemWindowServerDisplayRotation(uint32_t rotDeg, bool *outChan
                     }
                     if (syncCurrentInfo) {
                         NSString *uuid = dc[@"UUID"];
-                        NSDictionary *wantCi = ([uuid isKindOfClass:[NSString class]]) ? latestInfoByUuid[uuid] : nil;
+                        NSDictionary *wantCi = ([uuid isKindOfClass:[NSString class]]) ? bestInfoByUuid[uuid] : nil;
                         if (wantCi) {
                             NSDictionary *curCi = dc[@"CurrentInfo"];
                             if (![curCi isEqual:wantCi]) {

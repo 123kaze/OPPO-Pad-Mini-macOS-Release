@@ -205,6 +205,7 @@ struct OPDUnlockMechCtx {
     bool touchAcquired;
     DisplayAlignState targetDisplayState;
     uint32_t realignRetries;
+    uint32_t scaleRealignRetries;
     std::vector<id<OPDUnlockProvider>> extraProviders;
 };
 
@@ -350,6 +351,7 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
     }
     m->targetDisplayState = savedDisplay;
     m->realignRetries = 0u;
+    m->scaleRealignRetries = 0u;
 
     NSString *initialJson = [NSString stringWithUTF8String:statusResp.c_str()] ?: @"{}";
 
@@ -556,10 +558,19 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
                               curDeg, wantDeg, static_cast<int>(err), m->realignRetries);
                     if (err == 1014) {
                         m->realignRetries = 2u;
-                    } else if (m->targetDisplayState.scaleMilli >= 1000u) {
-                        applyHiDPIScaleForSession(d, m->targetDisplayState.scaleMilli);
                     }
                     curDeg = readLiveDisplayRotationDeg(d);
+                }
+            }
+            if (m->targetDisplayState.hasSaved &&
+                m->targetDisplayState.scaleMilli >= 1000u &&
+                m->scaleRealignRetries < 2u) {
+                uint32_t curScaleMilli = readLiveEffectiveScaleMilli(d);
+                int32_t scaleDiff = static_cast<int32_t>(curScaleMilli) -
+                                    static_cast<int32_t>(m->targetDisplayState.scaleMilli);
+                if (scaleDiff > 25 || scaleDiff < -25) {
+                    m->scaleRealignRetries++;
+                    applyHiDPIScaleForSession(d, m->targetDisplayState.scaleMilli);
                 }
             }
             NSRect f = currentMainDisplayFrame();

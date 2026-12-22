@@ -159,8 +159,10 @@ final class OPDUnlockDaemonClient {
         }
         if useSwitch {
             guard tryAcquireLockSwitchLatch() else { return }
+            OPDKeySoundAudioCore.suspendAllSync(timeout: 0.5)
             sacSwitchToLoginWindowFn?()
         } else {
+            OPDKeySoundAudioCore.suspendAllSync(timeout: 0.5)
             sacLockScreenImmediateFn?()
         }
     }
@@ -186,6 +188,7 @@ final class OPDUnlockDaemonClient {
         }
         guard enabled else { return }
         guard tryAcquireLockSwitchLatch() else { return }
+        OPDKeySoundAudioCore.suspendAllSync(timeout: 0.5)
         let now = CACurrentMediaTime()
         let wallMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         print(String(format: "[%.3f] [kbd-lock] switchToLoginWindow src=%@ wall_ms=%lld cached=%d",

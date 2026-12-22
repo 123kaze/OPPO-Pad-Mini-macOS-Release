@@ -174,7 +174,16 @@ final class OPDQuickTypeEngine {
 //    block UI frames, while hide()/disable cleanly tears down the AudioUnit
 //    (preserving NO_SPEAKER_ASSERTION at idle).
 // -----------------------------------------------------------------------------
+private final class WeakAudioCoreBox {
+    weak var core: OPDKeySoundAudioCore?
+    init(_ core: OPDKeySoundAudioCore) { self.core = core }
+}
+
 final class OPDKeySoundAudioCore: @unchecked Sendable {
+    private static let registryLock = NSLock()
+    private static var registry: [WeakAudioCoreBox] = []
+    private static let queueTagKey = DispatchSpecificKey<UInt8>()
+
     private let queue = DispatchQueue(label: "org.unixnu.opdkbd.audio", qos: .userInitiated)
     private let stateLock = NSLock()
     private var desiredActive: Bool = false
@@ -189,6 +198,41 @@ final class OPDKeySoundAudioCore: @unchecked Sendable {
     private var isStarted: Bool = false
     private var consecutiveFailures: Int = 0
     private var nextRetryMonotonic: CFAbsoluteTime = 0
+
+    init() {
+        queue.setSpecific(key: Self.queueTagKey, value: 1)
+        Self.register(self)
+    }
+
+    deinit {
+        Self.pruneRegistry()
+    }
+
+    private static func register(_ core: OPDKeySoundAudioCore) {
+        registryLock.lock()
+        registry.removeAll { $0.core == nil }
+        registry.append(WeakAudioCoreBox(core))
+        registryLock.unlock()
+    }
+
+    private static func pruneRegistry() {
+        registryLock.lock()
+        registry.removeAll { $0.core == nil }
+        registryLock.unlock()
+    }
+
+    /// Synchronously tears down every live keyboard audio engine before invoking
+    /// `SACSwitchToLoginWindow()` (UID 0 switch), preventing `UpdateAudioState`
+    /// from firing mid-switch while `audioaccessoryd` exits (GitHub Issue #48).
+    static func suspendAllSync(timeout: TimeInterval = 0.5) {
+        registryLock.lock()
+        registry.removeAll { $0.core == nil }
+        let cores = registry.compactMap { $0.core }
+        registryLock.unlock()
+        for core in cores {
+            core.suspendSync(timeout: timeout)
+        }
+    }
 
     func warmUpAsync() {
         queue.async { [self] in
@@ -216,6 +260,26 @@ final class OPDKeySoundAudioCore: @unchecked Sendable {
         queue.async { [self] in
             teardownOnQueue()
         }
+    }
+
+    /// Marks the engine inactive and synchronously drains `org.unixnu.opdkbd.audio`
+    /// (bounded by `timeout`) so `AVAudioEngine` teardown finishes before the console
+    /// switches to `loginwindow` (UID 0).
+    func suspendSync(timeout: TimeInterval = 0.5) {
+        stateLock.lock()
+        desiredActive = false
+        stateLock.unlock()
+        if DispatchQueue.getSpecific(key: Self.queueTagKey) != nil {
+            teardownOnQueue()
+            return
+        }
+        let sema = DispatchSemaphore(value: 0)
+        queue.async { [self] in
+            teardownOnQueue()
+            sema.signal()
+        }
+        let clamped = max(0.05, timeout)
+        _ = sema.wait(timeout: .now() + clamped)
     }
 
     func playAsync(_ style: OPDKeySoundEngine.ClickStyle) {
@@ -373,6 +437,13 @@ final class OPDKeySoundEngine {
     func suspend() {
         isVisibleRequested = false
         core.suspendAsync()
+    }
+
+    /// Synchronously tear down AVAudioEngine (bounded by `timeout`) before switching console
+    /// to UID 0 lockscreen so `audiomxd` does not observe mid-switch `UpdateAudioState` churn.
+    func suspendSync(timeout: TimeInterval = 0.5) {
+        isVisibleRequested = false
+        core.suspendSync(timeout: timeout)
     }
 
     func play(_ style: ClickStyle) {

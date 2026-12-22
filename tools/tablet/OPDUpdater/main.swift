@@ -28,12 +28,13 @@ private func usage() {
 
     Commands:
       status [--json]
-      check [--channel stable|prerelease] [--local <path>] [--json]
-      stage-next (--release <tag> | --local <path>) [--channel stable|prerelease] [--json] [--progress-ndjson]
+      check [--channel stable|prerelease] [--local <path>] [--oss-only] [--json]
+      stage-next (--release <tag> | --local <path>) [--channel stable|prerelease] [--oss-only] [--json] [--progress-ndjson]
       commit-pending [--json]
       promote-stable [--json]
       rollback [--json]
-      init-builder [--workspace <dir>] [--repo-dir <dir>] [--fw-dir <dir>] [--skip-clone] [--skip-kernelcache] [--json]
+      init-builder [--workspace <dir>] [--repo-dir <dir>] [--fw-dir <dir>] [--esp-dir <dir>] [--runtime-dir <dir>] [--skip-clone] [--skip-kernelcache] [--json]
+      install-daemon [--app <path>] [--json]
       update-companions --from <dir> [--json]
       daemon [--socket <path>]
     """
@@ -76,7 +77,7 @@ struct OPDUpdaterCLI {
                 }
 
             case "check":
-                let res = try OPDUpdaterEngine.check(channel: channel, localPath: flagValue("--local"), exactTag: flagValue("--release"))
+                let res = try OPDUpdaterEngine.check(channel: channel, localPath: flagValue("--local"), exactTag: flagValue("--release"), ossOnly: rest.contains("--oss-only"))
                 if wantJSON {
                     printJSON(OPDCommandEnvelope(ok: true, command: cmd, data: res))
                 } else {
@@ -92,7 +93,7 @@ struct OPDUpdaterCLI {
                 if rel == nil && loc == nil {
                     throw OPDUpdaterSysError.stateInvalid("stage-next requires --release <tag> or --local <path>")
                 }
-                let st = try OPDUpdaterEngine.stageNext(channel: channel, releaseTag: rel, localPath: loc) { ev in
+                let st = try OPDUpdaterEngine.stageNext(channel: channel, releaseTag: rel, localPath: loc, ossOnly: rest.contains("--oss-only")) { ev in
                     if wantProgress {
                         printNDJSON(ev)
                     } else if !wantJSON {
@@ -135,6 +136,8 @@ struct OPDUpdaterCLI {
                     workspace: flagValue("--workspace"),
                     repoDir: flagValue("--repo-dir"),
                     fwDir: flagValue("--fw-dir"),
+                    espDir: flagValue("--esp-dir"),
+                    runtimeDir: flagValue("--runtime-dir"),
                     skipClone: rest.contains("--skip-clone"),
                     skipKernelCache: rest.contains("--skip-kernelcache")
                 )
@@ -142,6 +145,14 @@ struct OPDUpdaterCLI {
                     print(out)
                 } else {
                     print("Builder initialized:\n\(out)")
+                }
+
+            case "install-daemon":
+                let info = try OPDUpdaterEngine.installDaemon(fromAppBundle: flagValue("--app"))
+                if wantJSON {
+                    printJSON(OPDCommandEnvelope(ok: true, command: cmd, data: info))
+                } else {
+                    print("Installed & reloaded opd-updaterd v\(info["version"] ?? "") -> \(info["binary"] ?? "")")
                 }
 
             case "update-companions":

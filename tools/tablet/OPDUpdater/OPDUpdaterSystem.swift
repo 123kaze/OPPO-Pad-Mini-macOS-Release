@@ -800,6 +800,8 @@ public enum OPDLocalBuilderBridge {
         workspace: String? = nil,
         repoDir: String? = nil,
         fwDir: String? = nil,
+        espDir: String? = nil,
+        runtimeDir: String? = nil,
         skipClone: Bool = false,
         skipKernelCache: Bool = false
     ) throws -> String {
@@ -809,6 +811,8 @@ public enum OPDLocalBuilderBridge {
         var args = [script, "init", "--workspace", workspace ?? workspaceURL.path, "--json"]
         if let repoDir, !repoDir.isEmpty { args += ["--repo-dir", repoDir] }
         if let fwDir, !fwDir.isEmpty { args += ["--fw-dir", fwDir] }
+        if let espDir, !espDir.isEmpty { args += ["--esp-dir", espDir] }
+        if let runtimeDir, !runtimeDir.isEmpty { args += ["--runtime-dir", runtimeDir] }
         if skipClone { args.append("--skip-clone") }
         if skipKernelCache { args.append("--skip-kernelcache") }
         let out = try OPDProcessRunner.run("/usr/bin/python3", args)
@@ -1005,7 +1009,7 @@ public final class OPDUpdaterEngine {
         return (true, actual.lowercased() == req.sha256.lowercased())
     }
 
-    public static func check(channel: OPDOtaChannel, localPath: String? = nil, exactTag: String? = nil) throws -> OPDCheckResult {
+    public static func check(channel: OPDOtaChannel, localPath: String? = nil, exactTag: String? = nil, ossOnly: Bool = false) throws -> OPDCheckResult {
         let st = status()
         let state = OPDSystemProbe.loadState()
 
@@ -1044,12 +1048,16 @@ public final class OPDUpdaterEngine {
             buildInfo: st.buildInfo,
             efiVersion: st.efiVersion,
             firmwareVerifier: verifyFirmware,
-            builderVerifier: OPDLocalBuilderBridge.checkBuilder
+            builderVerifier: OPDLocalBuilderBridge.checkBuilder,
+            ossOnly: ossOnly
         )
+        let includeComps = !ossOnly || (st.buildInfo.boot == "esp" && st.buildInfo.espFound)
         let diff = OPDDiffPlanner.plan(
             manifest: manifest,
             installedEspHashes: st.installedComponentSha256,
-            installedCompanionHashes: state.installedCompanionSha256
+            installedCompanionHashes: state.installedCompanionSha256,
+            ossOnly: ossOnly,
+            includeComponents: includeComps
         )
         let newer = OPDSemVer.compare(manifest.release, st.buildInfo.release) > 0 ||
             (!manifest.gitSha.isEmpty && !st.buildInfo.git.hasPrefix(manifest.gitSha))
@@ -1089,6 +1097,7 @@ public final class OPDUpdaterEngine {
         channel: OPDOtaChannel,
         releaseTag: String?,
         localPath: String?,
+        ossOnly: Bool = false,
         onProgress: ((OPDProgressEvent) -> Void)? = nil
     ) throws -> OPDUpdaterStatus {
         onProgress?(OPDProgressEvent(stage: "check", message: "校验签名与破坏性门禁…", fraction: 0.05))
@@ -1102,7 +1111,7 @@ public final class OPDUpdaterEngine {
             let diff = OPDDiffPlanner.plan(manifest: pkg.manifest, installedEspHashes: st.installedComponentSha256, installedCompanionHashes: state.installedCompanionSha256)
             checkRes = OPDCheckResult(source: pkg.source, releaseTag: pkg.manifest.release, signatureVerified: pkg.signatureVerified, updateAvailable: true, canInstall: blockers.isEmpty, manifest: pkg.manifest, blockers: blockers, diffPlan: diff)
         } else {
-            checkRes = try check(channel: channel, localPath: nil, exactTag: releaseTag)
+            checkRes = try check(channel: channel, localPath: nil, exactTag: releaseTag, ossOnly: ossOnly)
         }
 
         if !checkRes.blockers.isEmpty {
@@ -1153,11 +1162,12 @@ public final class OPDUpdaterEngine {
             bytesDone &+= item.size
         }
 
-        var effectiveComponents = manifest.components
+        let curSt = status()
+        var effectiveComponents = (ossOnly && (curSt.buildInfo.boot != "esp" || !curSt.buildInfo.espFound)) ? [] : manifest.components
         var effectiveKernelArgs = manifest.kernelArgs
 
         // Compliant self-hosted local build mode: compile locally from Ed25519-verified open-source tarball
-        if let sb = manifest.sourceBuild {
+        if !ossOnly, let sb = manifest.sourceBuild {
             guard let srcTar = fetchedAssets[sb.sourceTarballAsset] else {
                 throw OPDUpdaterSysError.invalidPackage("Source tarball \(sb.sourceTarballAsset) not downloaded")
             }
@@ -1253,9 +1263,9 @@ public final class OPDUpdaterEngine {
         // Stage companions: deferred two-stage commit when a new kernel was staged,
         // or immediate atomic install for pure oss_only companion/EFI updates!
         var state = OPDSystemProbe.loadState()
-        if !manifest.companions.isEmpty && !hasKernelPayload && manifest.otaMode == "oss_only" {
+        if !manifest.companions.isEmpty && !hasKernelPayload && (manifest.otaMode == "oss_only" || ossOnly) {
             onProgress?(OPDProgressEvent(stage: "stage_companions", message: "原子更新开源随行套件…", fraction: 0.92))
-            let installed = try installCompanions(from: dlDir, companions: manifest.companions)
+            let installed = try installCompanions(from: dlDir, companions: manifest.companions, reloadProcesses: true)
             for (k, v) in installed {
                 state.installedCompanionSha256[k] = v
             }
@@ -1326,8 +1336,10 @@ public final class OPDUpdaterEngine {
         }
     }
 
-    public static func installCompanions(from dir: URL, companions: [OPDOtaCompanion]) throws -> [String: String] {
+    public static func installCompanions(from dir: URL, companions: [OPDOtaCompanion], reloadProcesses: Bool = false) throws -> [String: String] {
         var installedHashes: [String: String] = [:]
+        var toReload: [String] = []
+        var daemonBinaryUpdated = false
         for app in companions {
             let archive = dir.appendingPathComponent(app.assetName)
             guard FileManager.default.fileExists(atPath: archive.path) else {
@@ -1372,23 +1384,168 @@ public final class OPDUpdaterEngine {
                 throw error
             }
             installedHashes[app.id] = sha
+            let execName = targetURL.deletingPathExtension().lastPathComponent
+            if !execName.isEmpty {
+                toReload.append(execName)
+            }
 
-            // Keep root LaunchDaemon / CLI binary synced with newly committed OPDTouchControl.app
+            // Keep root LaunchDaemon / CLI binary & helper scripts synced with newly committed OPDTouchControl.app
             if app.bundleId == OPDUpdaterConstants.trustedClientBundleID && geteuid() == 0 {
                 let bundledHelper = targetURL.appendingPathComponent("Contents/Helpers/opd-updater")
-                let installedBin = URL(fileURLWithPath: "/Library/Application Support/org.unixnu.OPDUpdater/opd-updater")
+                let installDir = URL(fileURLWithPath: "/Library/Application Support/org.unixnu.OPDUpdater")
+                let installedBin = installDir.appendingPathComponent("opd-updater")
                 if FileManager.default.isExecutableFile(atPath: bundledHelper.path),
-                   FileManager.default.fileExists(atPath: installedBin.deletingLastPathComponent().path) {
-                    let tmpBin = installedBin.deletingLastPathComponent().appendingPathComponent(".opd-updater.ota-tmp")
+                   FileManager.default.fileExists(atPath: installDir.path) {
+                    let oldSha = try? OPDOtaCrypto.sha256Hex(fileURL: installedBin)
+                    let newSha = try? OPDOtaCrypto.sha256Hex(fileURL: bundledHelper)
+                    let tmpBin = installDir.appendingPathComponent(".opd-updater.ota-tmp")
                     try? FileManager.default.removeItem(at: tmpBin)
                     if (try? FileManager.default.copyItem(at: bundledHelper, to: tmpBin)) != nil {
                         _ = chmod(tmpBin.path, 0o755)
-                        _ = try? FileManager.default.replaceItemAt(installedBin, withItemAt: tmpBin)
+                        if (try? FileManager.default.replaceItemAt(installedBin, withItemAt: tmpBin)) != nil, oldSha != newSha {
+                            daemonBinaryUpdated = true
+                        }
+                    }
+                    let otaResDir = targetURL.appendingPathComponent("Contents/Resources/ota")
+                    for scriptName in ["ota_local_build.py", "prepare_esp_upgrade.py"] {
+                        let srcScript = otaResDir.appendingPathComponent(scriptName)
+                        let dstScript = installDir.appendingPathComponent(scriptName)
+                        if FileManager.default.isReadableFile(atPath: srcScript.path) {
+                            let tmpS = installDir.appendingPathComponent(".\(scriptName).ota-tmp")
+                            try? FileManager.default.removeItem(at: tmpS)
+                            if (try? FileManager.default.copyItem(at: srcScript, to: tmpS)) != nil {
+                                _ = chmod(tmpS.path, 0o644)
+                                _ = try? FileManager.default.replaceItemAt(dstScript, withItemAt: tmpS)
+                            }
+                        }
                     }
                 }
             }
         }
+
+        // L-21: Swap disk bundles FIRST, then trigger clean post-swap respawn so LaunchAgent/launchd loads the new inode.
+        if reloadProcesses && ProcessInfo.processInfo.environment["OPD_OTA_ALLOW_ADHOC_TEST"] != "1" {
+            for procName in toReload {
+                let delay: TimeInterval = (procName == "OPDTouchControl") ? 1.0 : 0.2
+                DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
+                    _ = try? OPDProcessRunner.run("/usr/bin/pkill", ["-x", procName])
+                }
+            }
+            if daemonBinaryUpdated {
+                DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) {
+                    _ = try? OPDProcessRunner.run("/bin/launchctl", ["kickstart", "-k", "system/org.unixnu.opd-updaterd"])
+                }
+            }
+        }
         return installedHashes
+    }
+
+    /// Installs or upgrades the root LaunchDaemon (`opd-updaterd`) and helper scripts from the current binary / app bundle.
+    /// Strict L-21 order: atomically replace disk files FIRST, then reload launchd service so it maps the new inode.
+    public static func installDaemon(fromAppBundle appPath: String? = nil) throws -> [String: String] {
+        guard geteuid() == 0 else {
+            throw OPDUpdaterSysError.rootRequired("install-daemon requires root (run via sudo)")
+        }
+        let appURL = URL(fileURLWithPath: appPath ?? "/Applications/OPDTouchControl.app")
+        let bundledBin = appURL.appendingPathComponent("Contents/Helpers/opd-updater")
+        let selfBin = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+        let srcBin = FileManager.default.isExecutableFile(atPath: bundledBin.path) ? bundledBin : selfBin
+        guard FileManager.default.isExecutableFile(atPath: srcBin.path) else {
+            throw OPDUpdaterSysError.stateInvalid("opd-updater binary not found at \(srcBin.path)")
+        }
+
+        let installDir = URL(fileURLWithPath: "/Library/Application Support/org.unixnu.OPDUpdater")
+        try FileManager.default.createDirectory(at: installDir, withIntermediateDirectories: true)
+        let dstBin = installDir.appendingPathComponent("opd-updater")
+        let tmpBin = installDir.appendingPathComponent(".opd-updater.install-tmp")
+        try? FileManager.default.removeItem(at: tmpBin)
+        try FileManager.default.copyItem(at: srcBin, to: tmpBin)
+        _ = chmod(tmpBin.path, 0o755)
+        _ = chown(tmpBin.path, 0, 0)
+        if FileManager.default.fileExists(atPath: dstBin.path) {
+            _ = try FileManager.default.replaceItemAt(dstBin, withItemAt: tmpBin)
+        } else {
+            try FileManager.default.moveItem(at: tmpBin, to: dstBin)
+        }
+
+        // Sync helper Python scripts alongside daemon binary
+        let otaDirs = [
+            appURL.appendingPathComponent("Contents/Resources/ota"),
+            srcBin.deletingLastPathComponent().appendingPathComponent("../Resources/ota").standardizedFileURL,
+        ]
+        for scriptName in ["ota_local_build.py", "prepare_esp_upgrade.py"] {
+            if let dir = otaDirs.first(where: { FileManager.default.isReadableFile(atPath: $0.appendingPathComponent(scriptName).path) }) {
+                let srcS = dir.appendingPathComponent(scriptName)
+                let dstS = installDir.appendingPathComponent(scriptName)
+                let tmpS = installDir.appendingPathComponent(".\(scriptName).install-tmp")
+                try? FileManager.default.removeItem(at: tmpS)
+                try FileManager.default.copyItem(at: srcS, to: tmpS)
+                _ = chmod(tmpS.path, 0o644)
+                _ = chown(tmpS.path, 0, 0)
+                if FileManager.default.fileExists(atPath: dstS.path) {
+                    _ = try FileManager.default.replaceItemAt(dstS, withItemAt: tmpS)
+                } else {
+                    try FileManager.default.moveItem(at: tmpS, to: dstS)
+                }
+            }
+        }
+
+        // Install /usr/local/bin/opd-updater symlink
+        let usrLocalBin = URL(fileURLWithPath: "/usr/local/bin")
+        try? FileManager.default.createDirectory(at: usrLocalBin, withIntermediateDirectories: true)
+        let symlinkURL = usrLocalBin.appendingPathComponent("opd-updater")
+        try? FileManager.default.removeItem(at: symlinkURL)
+        try? FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: dstBin)
+
+        // Install LaunchDaemon plist
+        let plistDst = URL(fileURLWithPath: "/Library/LaunchDaemons/org.unixnu.opd-updaterd.plist")
+        let bundledPlist = appURL.appendingPathComponent("Contents/Library/LaunchDaemons/org.unixnu.opd-updaterd.plist")
+        let plistData: Data
+        if FileManager.default.isReadableFile(atPath: bundledPlist.path), let d = try? Data(contentsOf: bundledPlist) {
+            plistData = d
+        } else {
+            let fallbackPlist = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0">
+            <dict>
+                <key>Label</key>
+                <string>org.unixnu.opd-updaterd</string>
+                <key>ProgramArguments</key>
+                <array>
+                    <string>/Library/Application Support/org.unixnu.OPDUpdater/opd-updater</string>
+                    <string>daemon</string>
+                </array>
+                <key>RunAtLoad</key>
+                <true/>
+                <key>KeepAlive</key>
+                <true/>
+                <key>ProcessType</key>
+                <string>Standard</string>
+                <key>StandardErrorPath</key>
+                <string>/var/log/opd-updaterd.err</string>
+            </dict>
+            </plist>
+            """
+            plistData = Data(fallbackPlist.utf8)
+        }
+        try plistData.write(to: plistDst, options: .atomic)
+        _ = chmod(plistDst.path, 0o644)
+        _ = chown(plistDst.path, 0, 0)
+
+        // Reload LaunchDaemon AFTER disk files have been replaced
+        _ = try? OPDProcessRunner.run("/bin/launchctl", ["bootout", "system/org.unixnu.opd-updaterd"])
+        usleep(200_000)
+        _ = try OPDProcessRunner.check("/bin/launchctl", ["bootstrap", "system", plistDst.path])
+        _ = try? OPDProcessRunner.run("/bin/launchctl", ["kickstart", "-k", "system/org.unixnu.opd-updaterd"])
+
+        let installedSha = (try? OPDOtaCrypto.sha256Hex(fileURL: dstBin)) ?? ""
+        return [
+            "binary": dstBin.path,
+            "plist": plistDst.path,
+            "version": OPDUpdaterConstants.updaterVersion,
+            "sha256": installedSha,
+        ]
     }
 
     public static func commitPending() throws -> (action: String, status: OPDUpdaterStatus) {
@@ -1601,13 +1758,15 @@ public final class OPDUpdaterDaemon {
             case "check":
                 let ch = OPDOtaChannel(rawValue: (obj["channel"] as? String) ?? "stable") ?? .stable
                 let localPath = obj["localPath"] as? String
-                let res = try OPDUpdaterEngine.check(channel: ch, localPath: localPath)
+                let ossOnly = (obj["ossOnly"] as? Bool) ?? false
+                let res = try OPDUpdaterEngine.check(channel: ch, localPath: localPath, ossOnly: ossOnly)
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: res)))
             case "stage-next":
                 let ch = OPDOtaChannel(rawValue: (obj["channel"] as? String) ?? "stable") ?? .stable
                 let rel = obj["release"] as? String
                 let localPath = obj["localPath"] as? String
-                _ = try OPDUpdaterEngine.stageNext(channel: ch, releaseTag: rel, localPath: localPath) { ev in
+                let ossOnly = (obj["ossOnly"] as? Bool) ?? false
+                _ = try OPDUpdaterEngine.stageNext(channel: ch, releaseTag: rel, localPath: localPath, ossOnly: ossOnly) { ev in
                     if let d = try? enc.encode(ev) { writeLine(fd, d) }
                 }
                 let st = OPDUpdaterEngine.status(daemonReachable: true)
@@ -1627,7 +1786,9 @@ public final class OPDUpdaterDaemon {
             case "init-builder":
                 let ws = obj["workspace"] as? String
                 let fwDir = obj["fwDir"] as? String
-                let out = try OPDLocalBuilderBridge.initBuilder(workspace: ws, fwDir: fwDir)
+                let espDir = obj["espDir"] as? String
+                let runtimeDir = obj["runtimeDir"] as? String
+                let out = try OPDLocalBuilderBridge.initBuilder(workspace: ws, fwDir: fwDir, espDir: espDir, runtimeDir: runtimeDir)
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: out)))
             case "reboot":
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: "rebooting")))

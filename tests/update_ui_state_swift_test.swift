@@ -104,6 +104,40 @@ private func testPrimaryActionsAndBlockers() {
         if case .stagedAwaitingReboot(let r) = $0 { return r == "v0.3.3" }
         return false
     }), "staged awaiting reboot banner")
+
+    // 4. Outdated v1.0.0 daemon banner + ossOnly fallback when source_build blocked by builder_not_ready
+    let stOldDaemon = OPDUpdaterStatus(
+        updaterVersion: "1.0.0",
+        daemonReachable: true,
+        buildInfo: OPDBuildInfo(release: "v0.5.0", git: "d5e45ff2", abi: "v1", boot: "esp", espFound: true),
+        currentSlot: "stable",
+        defaultEntry: "macos-stable",
+        fallbackEntry: "macos-stable",
+        maxFailures: 2
+    )
+    let manifestWithComp = OPDOtaManifest(
+        schemaVersion: 2,
+        otaMode: "source_build",
+        release: "v0.5.1",
+        companions: [OPDOtaCompanion(id: "OPDTouchControl", bundleId: "org.unixnu.OPDTouchControl", installPath: "/Applications/OPDTouchControl.app", assetName: "tc.tar.gz", size: 4_200_000, sha256: "aaaa")]
+    )
+    let resBuilderBlocked = OPDCheckResult(
+        source: "github_releases",
+        releaseTag: "v0.5.1",
+        signatureVerified: true,
+        updateAvailable: true,
+        canInstall: false,
+        manifest: manifestWithComp,
+        blockers: [OPDGateBlocker(code: .builderNotReady, title: "Builder", detail: "d", remediation: "r")],
+        diffPlan: plan
+    )
+    let snapFallback = OPDUpdateUIStateMachine.deriveSnapshot(status: stOldDaemon, checkResult: resBuilderBlocked, phase: .blocked)
+    expect(snapFallback.daemonNeedsUpgrade, "v1.0.0 reachable daemon must trigger daemonNeedsUpgrade")
+    expect(snapFallback.banners.contains(where: {
+        if case .daemonNeedsUpgrade(let cur, _, _) = $0 { return cur == "1.0.0" }
+        return false
+    }), "daemonNeedsUpgrade banner must be present")
+    expect(snapFallback.canInstallOssOnly && snapFallback.ossOnlyBytes == 4_200_000, "builder_not_ready with signed companions must enable ossOnly fallback")
 }
 
 private func testLocalDropFilteringAndFormatting() {

@@ -742,7 +742,8 @@ public enum OPDBreakingGate {
         currentAbiEpoch: Int = OPDUpdaterConstants.currentAbiEpoch,
         firmwareVerifier: (OPDOtaFirmwareRequirement) -> (exists: Bool, shaMatches: Bool),
         allowRamdiskCheckOnly: Bool = false,
-        builderVerifier: ((OPDOtaSourceBuild) -> OPDLocalBuilderCheck)? = nil
+        builderVerifier: ((OPDOtaSourceBuild) -> OPDLocalBuilderCheck)? = nil,
+        ossOnly: Bool = false
     ) -> [OPDGateBlocker] {
         var blockers: [OPDGateBlocker] = []
 
@@ -774,7 +775,8 @@ public enum OPDBreakingGate {
         }
 
         let isCompanionOnlyOss = (manifest.otaMode == "oss_only" && manifest.sourceBuild == nil && manifest.components.isEmpty)
-        if !allowRamdiskCheckOnly && !isCompanionOnlyOss {
+        let skipEspGates = allowRamdiskCheckOnly || isCompanionOnlyOss || (ossOnly && (buildInfo.boot != "esp" || !buildInfo.espFound))
+        if !skipEspGates {
             if buildInfo.boot != "esp" {
                 blockers.append(OPDGateBlocker(
                     code: .ramdiskBoot,
@@ -793,7 +795,7 @@ public enum OPDBreakingGate {
             }
         }
 
-        if !efiSatisfies(current: efiVersion, required: manifest.minEfiVersion) {
+        if !skipEspGates && !efiSatisfies(current: efiVersion, required: manifest.minEfiVersion) {
             blockers.append(OPDGateBlocker(
                 code: .efiVersionTooOld,
                 title: "UEFI / efisp 引导版本过低 (需 \(manifest.minEfiVersion))",
@@ -803,7 +805,7 @@ public enum OPDBreakingGate {
         }
 
         let reqVroot = manifest.requiredRootVrootSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !reqVroot.isEmpty {
+        if !ossOnly && !reqVroot.isEmpty {
             let curVroot = buildInfo.vroot.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if curVroot.isEmpty || curVroot == "none" || curVroot != reqVroot {
                 blockers.append(OPDGateBlocker(
@@ -837,7 +839,7 @@ public enum OPDBreakingGate {
             }
         }
 
-        if let sb = manifest.sourceBuild, let verifyBuilder = builderVerifier {
+        if !ossOnly, let sb = manifest.sourceBuild, let verifyBuilder = builderVerifier {
             let bCheck = verifyBuilder(sb)
             if !bCheck.ready {
                 blockers.append(OPDGateBlocker(
@@ -861,7 +863,9 @@ public enum OPDDiffPlanner {
     public static func plan(
         manifest: OPDOtaManifest,
         installedEspHashes: [String: String],
-        installedCompanionHashes: [String: String]
+        installedCompanionHashes: [String: String],
+        ossOnly: Bool = false,
+        includeComponents: Bool = true
     ) -> OPDDiffPlan {
         var items: [OPDDiffPlanItem] = []
         var total: UInt64 = 0
@@ -869,7 +873,7 @@ public enum OPDDiffPlanner {
         var reused: UInt64 = 0
         var skipped = 0
 
-        if let sb = manifest.sourceBuild, !sb.sourceTarballAsset.isEmpty {
+        if !ossOnly, let sb = manifest.sourceBuild, !sb.sourceTarballAsset.isEmpty {
             total &+= sb.sourceTarballSize
             download &+= sb.sourceTarballSize
             items.append(OPDDiffPlanItem(
@@ -883,35 +887,37 @@ public enum OPDDiffPlanner {
             ))
         }
 
-        for comp in manifest.components {
-            total &+= comp.size
-            let want = comp.sha256.lowercased()
-            // Check if current `next` or `stable` slot on ESP already has an identical copy.
-            let nextHash = installedEspHashes[comp.espRelpath]?.lowercased()
-            let stableHash = installedEspHashes[comp.stableRelpath]?.lowercased()
-            if nextHash == want || stableHash == want {
-                reused &+= comp.size
-                skipped += 1
-                items.append(OPDDiffPlanItem(
-                    id: comp.id,
-                    kind: "component",
-                    assetName: comp.assetName,
-                    espRelpath: comp.espRelpath,
-                    size: comp.size,
-                    sha256: want,
-                    action: "reuse_local"
-                ))
-            } else {
-                download &+= comp.size
-                items.append(OPDDiffPlanItem(
-                    id: comp.id,
-                    kind: "component",
-                    assetName: comp.assetName,
-                    espRelpath: comp.espRelpath,
-                    size: comp.size,
-                    sha256: want,
-                    action: "download"
-                ))
+        if includeComponents {
+            for comp in manifest.components {
+                total &+= comp.size
+                let want = comp.sha256.lowercased()
+                // Check if current `next` or `stable` slot on ESP already has an identical copy.
+                let nextHash = installedEspHashes[comp.espRelpath]?.lowercased()
+                let stableHash = installedEspHashes[comp.stableRelpath]?.lowercased()
+                if nextHash == want || stableHash == want {
+                    reused &+= comp.size
+                    skipped += 1
+                    items.append(OPDDiffPlanItem(
+                        id: comp.id,
+                        kind: "component",
+                        assetName: comp.assetName,
+                        espRelpath: comp.espRelpath,
+                        size: comp.size,
+                        sha256: want,
+                        action: "reuse_local"
+                    ))
+                } else {
+                    download &+= comp.size
+                    items.append(OPDDiffPlanItem(
+                        id: comp.id,
+                        kind: "component",
+                        assetName: comp.assetName,
+                        espRelpath: comp.espRelpath,
+                        size: comp.size,
+                        sha256: want,
+                        action: "download"
+                    ))
+                }
             }
         }
 

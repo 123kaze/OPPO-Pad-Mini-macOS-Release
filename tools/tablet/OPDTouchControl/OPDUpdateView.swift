@@ -221,6 +221,17 @@ struct OPDUpdateView: View {
                         } else if case .upToDate = updateStore.phase {
                             Label("当前已是最新稳定版本", systemImage: "checkmark.circle.fill")
                                 .foregroundStyle(.green)
+                        } else if snap.canInstallOssOnly {
+                            Button {
+                                updateStore.stageUpdate(ossOnly: true)
+                            } label: {
+                                Label(
+                                    "仅更新开源随行套件 \(res.manifest.release)（\(OPDUpdateUIStateMachine.formatBytes(snap.ossOnlyBytes))）",
+                                    systemImage: "arrow.down.app.fill"
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(updateStore.phase.isBusy || snap.daemonNeedsUpgrade)
                         }
                         Spacer()
                     }
@@ -334,6 +345,28 @@ struct OPDUpdateView: View {
                 }
             }
             .padding(6)
+
+        case .daemonNeedsUpgrade(let cur, let tgt, _):
+            HStack(spacing: 10) {
+                Image(systemName: "wrench.and.screwdriver.fill")
+                    .font(.title2)
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("后台更新服务版本过旧（当前 v\(cur)，需 v\(tgt)）")
+                        .font(.subheadline.weight(.semibold))
+                    Text("更新 OPDTouchControl.app 后需同步升级系统守护进程 opd-updaterd，方可写入 p17 或执行在线升级。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("一键升级守护进程") {
+                    updateStore.upgradeDaemon()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .disabled(updateStore.phase.isBusy)
+            }
+            .padding(4)
 
         case .canaryReadyToPromote(let rel, let sha):
             VStack(alignment: .leading, spacing: 8) {

@@ -29,12 +29,14 @@ public enum OPDUpdatePhase: Equatable, Sendable {
 
 public enum OPDUpdateBanner: Equatable, Sendable, Identifiable {
     case autoRollbackDetected(OPDRollbackRecord)
+    case daemonNeedsUpgrade(currentVersion: String, targetVersion: String, reachable: Bool)
     case canaryReadyToPromote(release: String, gitSha: String)
     case stagedAwaitingReboot(release: String)
 
     public var id: String {
         switch self {
         case .autoRollbackDetected(let r): return "rollback:\(r.failedRelease):\(r.detectedAt)"
+        case .daemonNeedsUpgrade(let cur, let tgt, let r): return "daemon:\(cur):\(tgt):\(r)"
         case .canaryReadyToPromote(let rel, _): return "promote:\(rel)"
         case .stagedAwaitingReboot(let rel): return "reboot:\(rel)"
         }
@@ -76,6 +78,9 @@ public struct OPDUpdateUISnapshot: Equatable, Sendable {
     public var diffSummary: String
     public var slotBadgeText: String
     public var bootModeText: String
+    public var daemonNeedsUpgrade: Bool
+    public var canInstallOssOnly: Bool
+    public var ossOnlyBytes: UInt64
 }
 
 public enum OPDUpdateUIStateMachine {
@@ -161,6 +166,17 @@ public enum OPDUpdateUIStateMachine {
             banners.append(.autoRollbackDetected(rb))
         }
 
+        // 1.5. Outdated root LaunchDaemon (e.g. v1.0.0 daemon after upgrading OPDTouchControl to v2.0.0)
+        let daemonOutdated = status.daemonReachable &&
+            OPDSemVer.compare(status.updaterVersion, OPDUpdaterConstants.updaterVersion) < 0
+        if daemonOutdated {
+            banners.append(.daemonNeedsUpgrade(
+                currentVersion: status.updaterVersion,
+                targetVersion: OPDUpdaterConstants.updaterVersion,
+                reachable: status.daemonReachable
+            ))
+        }
+
         // 2. Canary healthy on next slot -> promote/rollback banner (green)
         if status.canPromoteStable {
             banners.append(.canaryReadyToPromote(release: status.buildInfo.release, gitSha: status.buildInfo.git))
@@ -219,13 +235,29 @@ public enum OPDUpdateUIStateMachine {
             ? "脱线双系统 (p17 unixnu_esp)"
             : "电脑联机 fastboot RAMDisk"
 
+        let ossFallbackAllowedCodes: Set<OPDBlockerCode> = [.builderNotReady, .ramdiskBoot, .espNotFound, .efiVersionTooOld]
+        var canInstallOssOnly = false
+        var ossOnlyBytes: UInt64 = 0
+        if let res = checkResult,
+           !res.blockers.isEmpty,
+           res.source == "github_releases",
+           res.signatureVerified,
+           !res.manifest.companions.isEmpty,
+           res.blockers.allSatisfy({ ossFallbackAllowedCodes.contains($0.code) }) {
+            canInstallOssOnly = true
+            ossOnlyBytes = res.manifest.companions.reduce(0) { $0 &+ $1.size }
+        }
+
         return OPDUpdateUISnapshot(
             banners: banners,
             primaryAction: primary,
             blockerCards: blockerCards,
             diffSummary: diffSummary,
             slotBadgeText: slotBadge,
-            bootModeText: bootMode
+            bootModeText: bootMode,
+            daemonNeedsUpgrade: daemonOutdated,
+            canInstallOssOnly: canInstallOssOnly,
+            ossOnlyBytes: ossOnlyBytes
         )
     }
 }

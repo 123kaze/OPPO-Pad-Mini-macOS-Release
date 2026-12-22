@@ -1086,6 +1086,7 @@ def main():
     global BOOT_IMG
     ap = argparse.ArgumentParser(description="OPD2515 4-gate pre-flight audit")
     ap.add_argument("--public", action="store_true", help="Skip private capture/ stock .ko checks and workspace harness tests")
+    ap.add_argument("--gate-a-only", action="store_true", help="Run only Gate A binary object audit")
     ap.add_argument("--gate-c-only", action="store_true", help="Run only Gate C host unit tests")
     ap.add_argument("--skip-gate-c", action="store_true", help="Skip Gate C (used when Gate C already passed in fast-fail stage)")
     ap.add_argument("--allow-skip-ko", action="store_true", help="Allow skipping stock .ko disassembly cross-check even when capture/ exists")
@@ -1100,7 +1101,9 @@ def main():
     include_ws = (not args.public) and (not args.no_workspace_tests)
 
     all_errs = []
-    if args.gate_c_only:
+    if args.gate_a_only:
+        all_errs.extend(gate_a_binary_audit())
+    elif args.gate_c_only:
         all_errs.extend(gate_c_host_unit_test(use_cache=use_cache, include_workspace_tests=include_ws))
     else:
         all_errs.extend(gate_a_binary_audit())

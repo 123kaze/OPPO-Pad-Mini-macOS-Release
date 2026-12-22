@@ -13,17 +13,15 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-UNIXNU_DIR="$ROOT/work/UniXNU"
+WORK_DIR="$ROOT/work"
 UNIXNU_URL="https://github.com/GuangYiDing/UniXNU.git"
 UNIXNU_UPSTREAM_URL="https://github.com/UniXNU/UniXNU.git"
 UNIXNU_BRANCH="opd2515"
 UNIXNU_COMMIT="d040838"
-GBL_DIR="$ROOT/work/gbl_root_canoe"
 GBL_URL="https://github.com/GuangYiDing/gbl_root_canoe.git"
 GBL_UPSTREAM_URL="https://github.com/SuperTurtleDev/gbl_root_canoe.git"
 GBL_BRANCH="opd2515"
 GBL_COMMIT="121a168"
-RUNTIME_DIR="$UNIXNU_DIR/out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime"
 
 INIT_SUBMODULES=1
 WITH_GBL=0
@@ -34,6 +32,7 @@ while [[ $# -gt 0 ]]; do
       echo "Note: --with-adrenometal is now a no-op (AdrenoMetal opd2515 patches are included in the fork submodule)."
       shift
       ;;
+    --work-dir)      WORK_DIR="$2"; shift 2 ;;
     --with-gbl)      WITH_GBL=1; shift ;;
     --no-submodules) INIT_SUBMODULES=0; shift ;;
     -h|--help)       sed -n '2,12p' "$0"; exit 0 ;;
@@ -41,7 +40,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-mkdir -p "$ROOT/work" "$ROOT/inputs" "$ROOT/out"
+UNIXNU_DIR="$WORK_DIR/UniXNU"
+GBL_DIR="$WORK_DIR/gbl_root_canoe"
+RUNTIME_DIR="$UNIXNU_DIR/out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime"
+
+mkdir -p "$WORK_DIR" "$ROOT/inputs" "$ROOT/out"
 
 if [[ ! -d "$UNIXNU_DIR/.git" && ! -f "$UNIXNU_DIR/.git" ]]; then
   echo "==> [1/3] Cloning UniXNU fork ($UNIXNU_URL, branch $UNIXNU_BRANCH)..."

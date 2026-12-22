@@ -168,11 +168,65 @@ final class OPDUpdateStore: ObservableObject {
         infoMessage = nil
         phase = .checking
         let ch = channel.rawValue
+        let daemonUpToDate = status.daemonReachable &&
+            OPDSemVer.compare(status.updaterVersion, OPDUpdaterConstants.updaterVersion) >= 0
 
         Task.detached(priority: .userInitiated) {
-            let data = OPDUpdaterDaemonClient.sendStreaming(["cmd": "check", "channel": ch], timeoutSec: 45)
-                ?? OPDUpdaterDaemonClient.runCLI(["check", "--channel", ch, "--json"])
+            let data: Data?
+            if daemonUpToDate {
+                data = OPDUpdaterDaemonClient.sendStreaming(["cmd": "check", "channel": ch], timeoutSec: 45)
+                    ?? OPDUpdaterDaemonClient.runCLI(["check", "--channel", ch, "--json"])
+            } else {
+                // Outdated daemon (e.g. v1.0.0) cannot parse schema v2 manifests; use bundled v2.0.0 CLI for read-only check.
+                data = OPDUpdaterDaemonClient.runCLI(["check", "--channel", ch, "--json"])
+                    ?? OPDUpdaterDaemonClient.sendStreaming(["cmd": "check", "channel": ch], timeoutSec: 45)
+            }
             await self.handleCheckResponse(data)
+        }
+    }
+
+    func upgradeDaemon() {
+        guard !phase.isBusy else { return }
+        guard let bin = OPDUpdaterDaemonClient.bundledCLIPath() else {
+            phase = .error("未找到内置 opd-updater 可执行文件")
+            return
+        }
+        infoMessage = nil
+        phase = .staging(stage: "daemon", message: "正在升级后台更新服务 opd-updaterd…", fraction: 0.3, bytesDone: 0, bytesTotal: 0)
+        let appPath = Bundle.main.bundlePath
+        let escapedBin = bin.replacingOccurrences(of: "'", with: "'\\''")
+        let escapedApp = appPath.replacingOccurrences(of: "'", with: "'\\''")
+        let shellCmd = "'\(escapedBin)' install-daemon --app '\(escapedApp)' --json"
+        let appleScript = "do shell script \"\(shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
+
+        Task.detached(priority: .userInitiated) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            proc.arguments = ["-e", appleScript]
+            let errPipe = Pipe()
+            proc.standardOutput = Pipe()
+            proc.standardError = errPipe
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                if proc.terminationStatus == 0 {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    await MainActor.run {
+                        self.phase = .idle
+                        self.infoMessage = "后台更新服务已升级至 opd-updaterd v\(OPDUpdaterConstants.updaterVersion)。"
+                        self.refreshStatus()
+                    }
+                } else {
+                    let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                    await MainActor.run {
+                        self.phase = .error("升级后台服务失败：\(errStr.trimmingCharacters(in: .whitespacesAndNewlines))")
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.phase = .error("启动提权安装失败：\(error.localizedDescription)")
+                }
+            }
         }
     }
 
@@ -225,19 +279,24 @@ final class OPDUpdateStore: ObservableObject {
         }
     }
 
-    func stageUpdate() {
-        guard !phase.isBusy, let res = checkResult, res.canInstall else { return }
+    func stageUpdate(ossOnly: Bool = false) {
+        guard !phase.isBusy, let res = checkResult else { return }
+        if !ossOnly && !res.canInstall { return }
         infoMessage = nil
-        phase = .staging(stage: "init", message: "准备更新任务…", fraction: 0.02, bytesDone: 0, bytesTotal: res.diffPlan.downloadBytes)
+        let initTotal = ossOnly ? res.manifest.companions.reduce(0) { $0 &+ $1.size } : res.diffPlan.downloadBytes
+        phase = .staging(stage: "init", message: ossOnly ? "准备更新开源随行套件…" : "准备更新任务…", fraction: 0.02, bytesDone: 0, bytesTotal: initTotal)
 
         var req: [String: Any] = ["cmd": "stage-next", "channel": channel.rawValue]
-        if let lp = localPackagePath, !lp.isEmpty {
+        if ossOnly {
+            req["ossOnly"] = true
+        }
+        if let lp = localPackagePath, !lp.isEmpty, !ossOnly {
             req["localPath"] = lp
         } else {
             req["release"] = res.releaseTag
         }
         let targetRel = res.manifest.release
-        let isOssOnlyNoKernel = (res.manifest.otaMode == "oss_only" && res.manifest.sourceBuild == nil && !res.manifest.components.contains(where: { $0.espRelpath.contains("kernel-next.macho") }))
+        let isOssOnlyNoKernel = ossOnly || (res.manifest.otaMode == "oss_only" && res.manifest.sourceBuild == nil && !res.manifest.components.contains(where: { $0.espRelpath.contains("kernel-next.macho") }))
 
         Task.detached(priority: .userInitiated) {
             let data = OPDUpdaterDaemonClient.sendStreaming(req, timeoutSec: 1200) { ev in

@@ -290,6 +290,28 @@ func testCompliantSchemaV2SourceBuildAndOssOnly() {
         firmwareVerifier: { _ in (true, true) }
     )
     expect(ossBlockers.isEmpty, "companion-only oss_only OTA should not require ESP boot")
+
+    // 4. Explicit ossOnly fallback on a source_build manifest bypasses builder_not_ready & ramdisk_boot and skips source-tarball
+    var srcWithComp = srcManifest
+    srcWithComp.companions = ossCompOnly.companions
+    let ossFallbackBlockers = OPDBreakingGate.evaluate(
+        manifest: srcWithComp,
+        buildInfo: ramBuild,
+        efiVersion: "",
+        firmwareVerifier: { _ in (true, true) },
+        builderVerifier: { _ in OPDLocalBuilderCheck(ready: false, detail: "no llvm", remediation: "init") },
+        ossOnly: true
+    )
+    expect(ossFallbackBlockers.isEmpty, "explicit ossOnly fallback must allow companion update even without builder/ESP")
+    let ossPlan = OPDDiffPlanner.plan(
+        manifest: srcWithComp,
+        installedEspHashes: [:],
+        installedCompanionHashes: [:],
+        ossOnly: true,
+        includeComponents: false
+    )
+    expect(ossPlan.downloadBytes == 3_000_000, "ossOnly diffPlan must only download companions (got \(ossPlan.downloadBytes))")
+    expect(!ossPlan.items.contains(where: { $0.kind == "source" }), "ossOnly diffPlan must omit source-tarball")
 }
 
 @main

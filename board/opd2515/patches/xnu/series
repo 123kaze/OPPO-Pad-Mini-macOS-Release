@@ -36,3 +36,4 @@
 0039-opd2515-early-panic-backtrace.patch
 0040-opd2515-necp-standalone-signing-identifier.patch
 0041-opd2515-vmm-hide-1024-and-space-escape.patch
+0042-opd2515-hide-zero-cpu-frequency-sysctls.patch

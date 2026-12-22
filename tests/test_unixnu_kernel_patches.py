@@ -172,6 +172,12 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "item[i] == '+' && pname[i] == ' '",
                 "__builtin_arm_yield()",
             ],
+            "0042-opd2515-hide-zero-cpu-frequency-sysctls.patch": [
+                "sysctl_cpu_frequency",
+                "OPD2515",
+                "#if 0",
+                "ENOENT",
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")

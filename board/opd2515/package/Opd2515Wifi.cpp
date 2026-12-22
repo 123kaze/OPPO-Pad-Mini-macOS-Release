@@ -614,6 +614,7 @@ struct WifiCtrlState {
     uint32_t  mgmtDropCrc = 0u;
     uint32_t  mgmtDropNoTlv = 0u;
     uint32_t  mgmtDropOther = 0u;
+    uint32_t  mgmtOffChanBleed = 0u;
     uint32_t  scanEventCount = 0u;
     uint32_t  htcShortRxCount = 0u;
     uint32_t  htcEp0RxCount = 0u;
@@ -1806,42 +1807,42 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
     uint8_t  sec       = (capInfo & 0x0010u) ? 1u : 0u;
     uint8_t  ssid[32]  = {};
     uint8_t  ssidLen   = 0u;
-    uint8_t  dsChan    = 0u;
 
-    uint32_t ieOff = 36u;
-    while (ieOff + 2u <= frmAvail) {
-        uint8_t id = frm[ieOff];
-        uint8_t il = frm[ieOff + 1u];
+    const uint8_t *ies = frm + 36u;
+    const uint32_t iesLen = frmAvail - 36u;
+
+    uint32_t ieOff = 0u;
+    while (ieOff + 2u <= iesLen) {
+        uint8_t id = ies[ieOff];
+        uint8_t il = ies[ieOff + 1u];
         ieOff += 2u;
-        if (ieOff + il > frmAvail) break;
+        if (ieOff + il > iesLen) break;
         if (id == 0u && il <= 32u) {
-            memcpy(ssid, frm + ieOff, il);
+            memcpy(ssid, ies + ieOff, il);
             ssidLen = il;
-        } else if (id == 3u && il >= 1u) {
-            dsChan = frm[ieOff];
         } else if (id == 48u) {
             sec |= 4u;
             for (uint8_t k = 0; k + 4u <= il; ++k) {
-                if (frm[ieOff + k] == 0x00u && frm[ieOff + k + 1u] == 0x0fu &&
-                    frm[ieOff + k + 2u] == 0xacu && frm[ieOff + k + 3u] == 0x08u) {
+                if (ies[ieOff + k] == 0x00u && ies[ieOff + k + 1u] == 0x0fu &&
+                    ies[ieOff + k + 2u] == 0xacu && ies[ieOff + k + 3u] == 0x08u) {
                     sec |= 8u;
                 }
             }
         } else if (id == 221u && il >= 4u &&
-                   frm[ieOff] == 0x00u && frm[ieOff + 1u] == 0x50u &&
-                   frm[ieOff + 2u] == 0xf2u && frm[ieOff + 3u] == 0x01u) {
+                   ies[ieOff] == 0x00u && ies[ieOff + 1u] == 0x50u &&
+                   ies[ieOff + 2u] == 0xf2u && ies[ieOff + 3u] == 0x01u) {
             sec |= 2u;
         }
         ieOff += il;
     }
 
+    const opd2515_a80211::BssChannelInfo chInfo =
+        opd2515_a80211::resolveBssChannelFromIes(ies, iesLen, freqMhz);
+    if (chInfo.offChannelBleed) gWifi.mgmtOffChanBleed++;
+
     int16_t rssi = static_cast<int16_t>(static_cast<int32_t>(snr) - 96);
     if (rssi > -10) rssi = -10;
     if (rssi < -105) rssi = -105;
-    if (!dsChan && freqMhz >= 2412u && freqMhz <= 2472u) dsChan = static_cast<uint8_t>((freqMhz - 2407u) / 5u);
-    else if (!dsChan && freqMhz == 2484u) dsChan = 14u;
-    else if (!dsChan && freqMhz >= 5180u && freqMhz <= 5885u) dsChan = static_cast<uint8_t>((freqMhz - 5000u) / 5u);
-    else if (!dsChan && freqMhz >= 5955u && freqMhz <= 7115u) dsChan = static_cast<uint8_t>((freqMhz - 5950u) / 5u);
 
     uint64_t nowMs = wifiNowMs();
     if (gWifi.lock) IOLockLock(gWifi.lock);
@@ -1865,26 +1866,33 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
         gWifi.aps[slot].rssiDbm = -105;
     }
     Opd2515WifiBss &ap = gWifi.aps[slot];
-    if (ssidLen > 0u) {
+    const opd2515_a80211::BssCacheUpdateDecision upd =
+        opd2515_a80211::evaluateBssCacheUpdate(ap.freqMhz, ap.lastSeenMs, ap.ieLen, chInfo, nowMs);
+    if (ssidLen > 0u && (!upd.suppressedBleed || ap.ssidLen == 0u)) {
         memcpy(ap.ssid, ssid, ssidLen);
         ap.ssidLen = ssidLen;
     }
-    if (freqMhz) ap.freqMhz = static_cast<uint16_t>(freqMhz);
-    if (dsChan)  ap.channel = dsChan;
-    ap.rssiDbm    = rssi;
-    ap.beaconInt  = beaconInt ? beaconInt : 100u;
-    ap.caps       = capInfo;
-    ap.secFlags  |= sec;
-    ap.lastSeenMs = nowMs;
+    if (upd.acceptFreq) {
+        ap.freqMhz = chInfo.primaryFreqMhz;
+        if (chInfo.primaryChan) ap.channel = chInfo.primaryChan;
+    }
+    if (upd.acceptRssi) {
+        ap.rssiDbm    = rssi;
+        ap.beaconInt  = beaconInt ? beaconInt : 100u;
+        ap.caps       = capInfo;
+        ap.lastSeenMs = nowMs;
+    }
+    if (!upd.suppressedBleed || ap.secFlags == 0u) ap.secFlags |= sec;
     gWifi.scanRefresh.noteBss();
-    uint32_t rawIeLen = opd2515_a80211::trimIeToBoundary(frm + 36u, frmAvail - 36u, sizeof(ap.ie));
+    uint32_t rawIeLen = opd2515_a80211::trimIeToBoundary(ies, iesLen, sizeof(ap.ie));
     // Never let a hidden Beacon (empty SSID) clobber a Probe Response IE blob that already carries the real SSID.
     const bool keepProbeIe = (ap.ssidLen > 0u && ssidLen == 0u && ap.ieLen > 0u);
-    if (rawIeLen > 0u && !keepProbeIe && (subtype == 0x50u || ap.ieLen == 0u || rawIeLen >= ap.ieLen)) {
-        memcpy(ap.ie, frm + 36u, rawIeLen);
+    if (upd.acceptIe && rawIeLen > 0u && !keepProbeIe &&
+        (upd.channelChanged || subtype == 0x50u || ap.ieLen == 0u || rawIeLen >= ap.ieLen)) {
+        memcpy(ap.ie, ies, rawIeLen);
         ap.ieLen = static_cast<uint16_t>(rawIeLen);
     }
-    if (gWifi.staState == OPD_STA_UP && memcmp(bssid, gWifi.connBssid, 6u) == 0) {
+    if (!chInfo.offChannelBleed && gWifi.staState == OPD_STA_UP && memcmp(bssid, gWifi.connBssid, 6u) == 0) {
         gWifi.connRssiDbm = rssi;
     }
     if (gWifi.lock) IOLockUnlock(gWifi.lock);
@@ -5520,9 +5528,10 @@ void wifiPrintScanTable() {
             gWifi.aps[best] = gWifi.sortTmpBss;
         }
     }
-    sm8845_usbcon_printf("\r\n[wifi] === WCN7750 Scan Table: %u APs (%u mgmt, drop=%u/%u/%u/%u, %u scan evts) ===\r\n",
+    sm8845_usbcon_printf("\r\n[wifi] === WCN7750 Scan Table: %u APs (%u mgmt, drop=%u/%u/%u/%u, offCh=%u, %u scan evts) ===\r\n",
                          gWifi.numAps, gWifi.mgmtRxCount,
                          gWifi.mgmtDropShort, gWifi.mgmtDropCrc, gWifi.mgmtDropNoTlv, gWifi.mgmtDropOther,
+                         gWifi.mgmtOffChanBleed,
                          gWifi.scanEventCount);
     wifiDumpEventStats();
     sm8845_usbcon_printf("[wifi]  #  RSSI   FREQ   CH  SEC         BSSID              SSID\r\n");
@@ -5868,7 +5877,7 @@ void opd2515_wifi_format_diag(char *buf, uint32_t bufCap) {
         "v=1 st=%u h=0x%04x att=%u ret=%u wmiSt=%u wake=%d "
         "mac=%02x:%02x:%02x:%02x:%02x:%02x match=%u "
         "dp=%u htt=%u srng=%u vdev=%u aps=%u scan=%u "
-        "rpmhD0=%u qmi=%u/%u/%u ce=%u/%u cred=%u vTo=%u/%u sStop=%u",
+        "rpmhD0=%u qmi=%u/%u/%u ce=%u/%u cred=%u vTo=%u/%u sStop=%u offCh=%u",
         static_cast<uint32_t>(gWifi.staState), h, attached ? 1u : 0u, gWifi.initRetries,
         gWifi.wmiInitStatus, gWifi.lastSocWakeRc,
         gWifi.macAddr[0], gWifi.macAddr[1], gWifi.macAddr[2],
@@ -5879,7 +5888,8 @@ void opd2515_wifi_format_diag(char *buf, uint32_t bufCap) {
         opd2515_rpmh_get_done0_count(),
         sS6.qmiDropCnt, sS6.qmiTruncCnt, sS6.qmiStaleTxnCnt,
         gWifi.ceTxFullCnt, gWifi.ceRxTruncDrop, gWifi.wmiCreditStallCnt,
-        gWifi.vdevStopTimeoutCnt, gWifi.peerDelTimeoutCnt, gWifi.scanStopSentCnt);
+        gWifi.vdevStopTimeoutCnt, gWifi.peerDelTimeoutCnt, gWifi.scanStopSentCnt,
+        gWifi.mgmtOffChanBleed);
     if (off < 0 || static_cast<uint32_t>(off) >= bufCap) return;
 
     uint32_t total = gWifi.diagRing.nextSeq;
@@ -6332,11 +6342,12 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
     if (strcmp(subcmd, "ce dump") == 0) { wifiDumpCeRegs("manual"); return; }
     if (strcmp(subcmd, "dp dump") == 0) { wifiDumpDpRegs("manual"); return; }
     if (strcmp(subcmd, "status") == 0) {
-        sm8845_usbcon_printf("[wifi] state=%u ce=%u htc=%u wmi=%u dp=%u htt=%u aps=%u mgmt=%u(drop=%u/%u/%u/%u) ssid='%.*s' freq=%u bw=%u he=%u akm=%u pmf=%u igtk=%u rssi=%d aid=%u tx=%llu/%llu(r0=%u,re=%u) rx=%llu eapol=%u/%u saq=%u\r\n",
+        sm8845_usbcon_printf("[wifi] state=%u ce=%u htc=%u wmi=%u dp=%u htt=%u aps=%u mgmt=%u(drop=%u/%u/%u/%u,offCh=%u) ssid='%.*s' freq=%u bw=%u he=%u akm=%u pmf=%u igtk=%u rssi=%d aid=%u tx=%llu/%llu(r0=%u,re=%u) rx=%llu eapol=%u/%u saq=%u\r\n",
                              gWifi.staState, gWifi.ceReady ? 1u : 0u, gWifi.htcReady ? 1u : 0u,
                              gWifi.wmiReady ? 1u : 0u, gWifi.dpReady ? 1u : 0u, gWifi.httVerOk ? 1u : 0u,
                              gWifi.numAps, gWifi.mgmtRxCount,
                              gWifi.mgmtDropShort, gWifi.mgmtDropCrc, gWifi.mgmtDropNoTlv, gWifi.mgmtDropOther,
+                             gWifi.mgmtOffChanBleed,
                              gWifi.connSsidLen, reinterpret_cast<const char *>(gWifi.connSsid),
                              gWifi.connFreqMhz, gWifi.connBwMhz, gWifi.connHe ? 1u : 0u,
                              gWifi.connAkm, gWifi.connPmf ? 1u : 0u, gWifi.wpa2.hasIgtk ? 1u : 0u,

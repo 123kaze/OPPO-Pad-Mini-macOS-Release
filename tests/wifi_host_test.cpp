@@ -1577,9 +1577,154 @@ static void testScanCoverage() {
     assert(!h.covers(nullptr, 0, 22001));
 }
 
+static void testBssPrimaryChannelAndBleed() {
+    // 1. Issue #53 exact vector: 5 GHz 80 MHz AP on primary ch 36 (5180 MHz, IE 61 only, no IE 3)
+    //    heard while scanning adjacent ch 48 (rxFreqMhz = 5240).
+    const uint8_t iesHtOnlyCh36[] = {
+        0u, 6u, 'T', 'e', 's', 't', '5', 'G',
+        61u, 22u, 36u, 0x05u, 0x04u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+    };
+    const BssChannelInfo c53 = resolveBssChannelFromIes(iesHtOnlyCh36, sizeof(iesHtOnlyCh36), 5240u);
+    assert(c53.primaryFreqMhz == 5180u && c53.primaryChan == 36u);
+    assert(c53.dsChan == 0u && c53.htPrimaryChan == 36u && c53.fromIe && c53.offChannelBleed);
+
+    // Minimal 1-byte IE 61 (len >= 1) also resolves cleanly
+    const uint8_t iesHtMinCh36[] = { 61u, 1u, 36u };
+    const BssChannelInfo c53Min = resolveBssChannelFromIes(iesHtMinCh36, sizeof(iesHtMinCh36), 5240u);
+    assert(c53Min.primaryFreqMhz == 5180u && c53Min.primaryChan == 36u && c53Min.fromIe && c53Min.offChannelBleed);
+
+    // 2. 5 GHz Beacon with IE 3 (DS Parameter Set = 36) received at rxFreqMhz = 5240 -> 5180 / 36 (NOT 5240!)
+    const uint8_t iesDsCh36[] = { 0u, 4u, 'A', 'P', '5', 'G', 3u, 1u, 36u };
+    const BssChannelInfo cDs5g = resolveBssChannelFromIes(iesDsCh36, sizeof(iesDsCh36), 5240u);
+    assert(cDs5g.primaryFreqMhz == 5180u && cDs5g.primaryChan == 36u);
+    assert(cDs5g.dsChan == 36u && cDs5g.fromIe && cDs5g.offChannelBleed);
+
+    // 3. On-channel Beacon (5180, primary=36, rssi=-21) followed by off-channel bleed (5240, primary=36, rssi=-65)
+    //    MUST preserve freqMhz=5180, channel=36, on-channel rssi=-21, and existing IE blob!
+    const BssChannelInfo cOn = resolveBssChannelFromIes(iesHtOnlyCh36, sizeof(iesHtOnlyCh36), 5180u);
+    assert(cOn.primaryFreqMhz == 5180u && cOn.primaryChan == 36u && cOn.fromIe && !cOn.offChannelBleed);
+
+    uint16_t bssFreq = 0u, bssIeLen = 0u;
+    uint8_t  bssChan = 0u;
+    int16_t  bssRssi = -105;
+    uint64_t bssLastSeen = 0u;
+    auto applyMockBss = [&](const BssChannelInfo &ch, int16_t rxRssi, uint16_t rxIeLen, uint64_t nowMs) {
+        const BssCacheUpdateDecision d = evaluateBssCacheUpdate(bssFreq, bssLastSeen, bssIeLen, ch, nowMs);
+        if (d.acceptFreq) {
+            bssFreq = ch.primaryFreqMhz;
+            if (ch.primaryChan) bssChan = ch.primaryChan;
+        }
+        if (d.acceptRssi) {
+            bssRssi = rxRssi;
+            bssLastSeen = nowMs;
+        }
+        if (d.acceptIe) bssIeLen = rxIeLen;
+        return d;
+    };
+
+    const BssCacheUpdateDecision d1 = applyMockBss(cOn, -21, 120u, 10000ULL);
+    assert(d1.acceptFreq && d1.acceptRssi && d1.acceptIe && !d1.channelChanged && !d1.suppressedBleed);
+    assert(bssFreq == 5180u && bssChan == 36u && bssRssi == -21 && bssLastSeen == 10000ULL && bssIeLen == 120u);
+
+    const BssCacheUpdateDecision d2 = applyMockBss(c53, -65, 160u, 10050ULL);
+    assert(!d2.acceptFreq && !d2.acceptRssi && !d2.acceptIe && !d2.channelChanged && d2.suppressedBleed);
+    assert(bssFreq == 5180u && bssChan == 36u && bssRssi == -21 && bssLastSeen == 10000ULL && bssIeLen == 120u);
+
+    // 3b. Brand-new BSS entry only heard via off-channel bleed still gets created with CORRECTED primaryFreqMhz=5180!
+    const BssCacheUpdateDecision dNewBleed = evaluateBssCacheUpdate(0u, 0ULL, 0u, c53, 10050ULL);
+    assert(dNewBleed.acceptFreq && dNewBleed.acceptRssi && dNewBleed.acceptIe && !dNewBleed.suppressedBleed);
+
+    // 3c. Stale BSS entry (> 60s old) allows off-channel bleed refresh with corrected primaryFreqMhz=5180
+    const BssCacheUpdateDecision dStaleBleed =
+        evaluateBssCacheUpdate(5180u, 10000ULL, 120u, c53, 10000ULL + kBssFreshWindowMs + 1ULL);
+    assert(dStaleBleed.acceptFreq && dStaleBleed.acceptRssi && dStaleBleed.acceptIe && !dStaleBleed.suppressedBleed);
+
+    // 4. AP channel switch: previously on 5180 (ch 36), now declares IE 61 primary=48 on rxFreqMhz=5240
+    const uint8_t iesHtCh48[] = { 61u, 22u, 48u, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 };
+    const BssChannelInfo cSw = resolveBssChannelFromIes(iesHtCh48, sizeof(iesHtCh48), 5240u);
+    assert(cSw.primaryFreqMhz == 5240u && cSw.primaryChan == 48u && cSw.fromIe && !cSw.offChannelBleed);
+    const BssCacheUpdateDecision dSw = applyMockBss(cSw, -26, 96u, 15000ULL);
+    assert(dSw.acceptFreq && dSw.acceptRssi && dSw.acceptIe && dSw.channelChanged && !dSw.suppressedBleed);
+    assert(bssFreq == 5240u && bssChan == 48u && bssRssi == -26 && bssLastSeen == 15000ULL && bssIeLen == 96u);
+
+    // 4b. AP channel switch heard via off-channel bleed (was 5240/48, now declares IE 61 primary=36 heard on 5220)
+    const BssChannelInfo cSwBleed = resolveBssChannelFromIes(iesHtOnlyCh36, sizeof(iesHtOnlyCh36), 5220u);
+    assert(cSwBleed.primaryFreqMhz == 5180u && cSwBleed.primaryChan == 36u && cSwBleed.offChannelBleed);
+    const BssCacheUpdateDecision dSwBleed = applyMockBss(cSwBleed, -58, 110u, 16000ULL);
+    assert(dSwBleed.acceptFreq && dSwBleed.acceptRssi && dSwBleed.acceptIe && dSwBleed.channelChanged && !dSwBleed.suppressedBleed);
+    assert(bssFreq == 5180u && bssChan == 36u && bssRssi == -58);
+
+    // 5. 2.4 GHz bleed: AP on ch 6 (2437 MHz, IE 3 = 6) heard on ch 7 (2442 MHz) -> resolves 2437 / 6
+    const uint8_t ies2gCh6[] = { 3u, 1u, 6u };
+    const BssChannelInfo c2g = resolveBssChannelFromIes(ies2gCh6, sizeof(ies2gCh6), 2442u);
+    assert(c2g.primaryFreqMhz == 2437u && c2g.primaryChan == 6u && c2g.fromIe && c2g.offChannelBleed);
+
+    // 2.4 GHz ch 14 (2484 MHz) heard on ch 13 (2472 MHz)
+    const uint8_t ies2gCh14[] = { 3u, 1u, 14u };
+    const BssChannelInfo c2g14 = resolveBssChannelFromIes(ies2gCh14, sizeof(ies2gCh14), 2472u);
+    assert(c2g14.primaryFreqMhz == 2484u && c2g14.primaryChan == 14u && c2g14.fromIe && c2g14.offChannelBleed);
+
+    // Dual IE preference: valid IE 3 takes precedence over IE 61 on 2.4 GHz
+    const uint8_t iesDual2g[] = { 3u, 1u, 6u, 61u, 1u, 11u };
+    const BssChannelInfo cDual2g = resolveBssChannelFromIes(iesDual2g, sizeof(iesDual2g), 2442u);
+    assert(cDual2g.primaryFreqMhz == 2437u && cDual2g.primaryChan == 6u && cDual2g.fromIe && cDual2g.offChannelBleed);
+
+    // 6. Bogus / corrupt / cross-band / truncated IE channels safely fall back to rxFreqMhz
+    const uint8_t iesBogus0[] = { 3u, 1u, 0u };
+    const BssChannelInfo cB0 = resolveBssChannelFromIes(iesBogus0, sizeof(iesBogus0), 5240u);
+    assert(cB0.primaryFreqMhz == 5240u && cB0.primaryChan == 48u && !cB0.fromIe && !cB0.offChannelBleed);
+
+    const uint8_t iesBogus255[] = { 61u, 1u, 255u };
+    const BssChannelInfo cB255 = resolveBssChannelFromIes(iesBogus255, sizeof(iesBogus255), 5240u);
+    assert(cB255.primaryFreqMhz == 5240u && cB255.primaryChan == 48u && !cB255.fromIe && !cB255.offChannelBleed);
+
+    // Cross-band: 2.4 GHz ch 6 inside a 5 GHz RX frame must be ignored
+    const BssChannelInfo cCross5g = resolveBssChannelFromIes(ies2gCh6, sizeof(ies2gCh6), 5240u);
+    assert(cCross5g.primaryFreqMhz == 5240u && cCross5g.primaryChan == 48u && !cCross5g.fromIe && !cCross5g.offChannelBleed);
+
+    // Cross-band: 5 GHz ch 36 inside a 2.4 GHz RX frame must be ignored
+    const BssChannelInfo cCross2g = resolveBssChannelFromIes(iesHtMinCh36, sizeof(iesHtMinCh36), 2437u);
+    assert(cCross2g.primaryFreqMhz == 2437u && cCross2g.primaryChan == 6u && !cCross2g.fromIe && !cCross2g.offChannelBleed);
+
+    // Bogus IE 3 (2.4 GHz ch 6) + valid IE 61 (5 GHz ch 36) on 5240 -> falls through to valid IE 61!
+    const uint8_t iesBogusDsValidHt[] = { 3u, 1u, 6u, 61u, 1u, 36u };
+    const BssChannelInfo cFallHt = resolveBssChannelFromIes(iesBogusDsValidHt, sizeof(iesBogusDsValidHt), 5240u);
+    assert(cFallHt.primaryFreqMhz == 5180u && cFallHt.primaryChan == 36u && cFallHt.fromIe && cFallHt.offChannelBleed);
+
+    // Non-primary 5 GHz channels (e.g. VHT80 center ch 42, radar gap ch 70, invalid ch 150) rejected
+    for (uint8_t bad5g : { uint8_t(38u), uint8_t(42u), uint8_t(70u), uint8_t(150u), uint8_t(155u) }) {
+        const uint8_t iesBad5g[] = { 61u, 1u, bad5g };
+        const BssChannelInfo cBad = resolveBssChannelFromIes(iesBad5g, sizeof(iesBad5g), 5745u);
+        assert(cBad.primaryFreqMhz == 5745u && cBad.primaryChan == 149u && !cBad.fromIe && !cBad.offChannelBleed);
+    }
+
+    // Valid 5 GHz primary channel boundaries across UNII-1/2A/2C/3/4
+    assert(isValid5gPrimaryChan(36u) && isValid5gPrimaryChan(64u));
+    assert(isValid5gPrimaryChan(100u) && isValid5gPrimaryChan(144u));
+    assert(isValid5gPrimaryChan(149u) && isValid5gPrimaryChan(165u) && isValid5gPrimaryChan(177u));
+
+    // Truncated / empty / null IEs safely fall back without OOB read
+    const uint8_t iesTrunc[] = { 61u, 22u, 36u };
+    const BssChannelInfo cTr = resolveBssChannelFromIes(iesTrunc, sizeof(iesTrunc), 5240u);
+    assert(cTr.primaryFreqMhz == 5240u && cTr.primaryChan == 48u && !cTr.fromIe && !cTr.offChannelBleed);
+    const BssChannelInfo cNull = resolveBssChannelFromIes(nullptr, 0u, 5240u);
+    assert(cNull.primaryFreqMhz == 5240u && cNull.primaryChan == 48u && !cNull.fromIe && !cNull.offChannelBleed);
+
+    // 7. 6 GHz RX frames (5955..7115 MHz) preserve rxFreqMhz cleanly even if IE 3/61 appears
+    const BssChannelInfo c6g1 = resolveBssChannelFromIes(iesHtMinCh36, sizeof(iesHtMinCh36), 5955u);
+    assert(c6g1.primaryFreqMhz == 5955u && c6g1.primaryChan == 1u && !c6g1.fromIe && !c6g1.offChannelBleed);
+    const BssChannelInfo c6g37 = resolveBssChannelFromIes(iesDsCh36, sizeof(iesDsCh36), 6135u);
+    assert(c6g37.primaryFreqMhz == 6135u && c6g37.primaryChan == 37u && !c6g37.fromIe && !c6g37.offChannelBleed);
+    const BssChannelInfo c6g233 = resolveBssChannelFromIes(nullptr, 0u, 7115u);
+    assert(c6g233.primaryFreqMhz == 7115u && c6g233.primaryChan == 233u && !c6g233.fromIe && !c6g233.offChannelBleed);
+}
+
 int main() {
     testScanCacheRefresh();
     testScanCoverage();
+    testBssPrimaryChannelAndBleed();
     testCeHtcWmiWire();
     testDpAndHttCodecs();
     testWpa2And80211Loopback();

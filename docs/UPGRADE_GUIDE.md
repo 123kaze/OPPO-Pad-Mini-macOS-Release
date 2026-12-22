@@ -1,4 +1,4 @@
-# 存量用户安全升级完整指南（`v0.1.0`–`v0.4.0` → `v0.5.0`，100% 保留数据）
+# 存量用户安全升级完整指南（`v0.1.0`–`v0.5.0` → `v0.5.1`，100% 保留数据）
 
 > **好消息：这是一次 100% 无损平滑升级（512 GB 与 12+256 GB 机型通用）！**  
 > 你**不需要**重建 `16.395 GiB SHNGROOT v2` 系统根盘，**不需要**清空 `SHNGDATA` 个人数据卷（无论 512 GB 的 `306 GiB` 还是 **256 GB 的 `96/128 GiB` 自定义种子**，**严禁在升级时执行 `--init-data`！**），也**不需要**重提外置固件或改写 `BOOTENTRIES` / GPT / `sde88`。
@@ -22,13 +22,19 @@
 
 ## 一、自 `v0.4.0` 以来的核心更新与跨版本兼容矩阵
 
-### 1.1 `v0.4.0` → `v0.5.0` 核心更新
+### 1.1 `v0.5.0` → `v0.5.1` 核心更新
+
+- **图形栈与内核稳定性**：合入 `AdrenoMetal` PRs #3–#6 + `MTLArgumentEncoder`（`UniXNU@d040838`），修复 `AGXBoView` backing 生命周期引发的 `pmap_assert_free` 内核 Panic，新增早期 Panic 16 层栈回溯与 VA 转储（`0039`），补全 `VtHost esup` 编码器属性。
+- **原生 AirDrop 全栈发现修复（Closes #25）**：联动修复 Wi-Fi AWDL `vdev 1`、BLE MultiAdv、Sharing 与 macOS 27.3 NECP 独立 `SIGNING_IDENTIFIER` 策略评估（`0040`），并新增脏工作区感知 `build_id` / `.meta.json` / `[opd-id]` 防镜像混淆守卫。
+- **随行套件、诊断与工具链**：`OPDPenBridge` 保留 Pencil 3 Pro >4095 压感（#29）、`OPDTouchControl` 新增 T0→T1 复现录制/全量崩溃现场保全与 `OPDLogSanitizer` 脱敏修复（#31/#39）、`prepare_esp_upgrade.py` TOML 合法性修复（#30）与 `prepare_runtime_inputs.py` `OPDCamera` 路径修复（#36）。
+
+### 1.2 `v0.4.0` → `v0.5.0` 核心更新
 
 - **USB-C DisplayPort Alt-Mode 原生外接双屏（A1.4）+ DP 音频（A6.2）+ Type-C 数字音频（A6.1）+ 有源 PD 扩展坞（A1.3）**：支持 USB-C 直连显示器/扩展坞双屏输出、DP 音频回传、`AppleUSBAudio` USB-C 数字耳机/声卡，有源 PD/DP 扩展坞无需 5V OTG 升压自动进入 USB Host 边充边用；根治拔掉 DP 线 CB3 故障与退出 xHCI 时的内核 Panic，并将内核 `text_fixups` 容量上限扩展至 64。
 - **虚拟键盘 K1–K5 呼出与打字延迟全面根治（`OPDTouchControl.app`）**：移除悬浮键盘全宽重度 `.glassEffect`、将 `AVAudioEngine` 移出 `@MainActor` 并加退避重试、改用 `CALayer` 零重绘按键高亮、CoreText 与 SF Symbols 全缓存、修复 K5.4 划键轨迹双翻转与游标 HUD 缓存，大幅降低打字 CPU 占用与呼出延迟。
 - **100% 开源合规双槽 OTA v2.0（`opd-updater v2.0` + `ota_local_build.py`）**：支持 `oss_only`（纯开源 EFI + 随行套件 3 秒在线更新）、`source_build`（免电脑平板本机增量编译 + 纯 Python `XnuPrelink` 双槽更新）与 `local_bootimg`（拖入本地编译镜像离线更新）三种模式，全程受 Ed25519 签名、租约只读 `p17` 与 `BootGuard` 自动回退保护。
 
-### 1.2 跨版本升级兼容性对照表（`v0.1.0`–`v0.4.0` → `v0.5.0`）
+### 1.3 跨版本升级兼容性对照表（`v0.1.0`–`v0.5.0` → `v0.5.1`）
 
 | 组件 | 从 **`v0.4.0`** 升级 | 从 **`v0.3.0`–`v0.3.2`** 升级 | 从 **`v0.1.0`–`v0.2.5`** 升级 | 说明 |
 |---|:-:|:-:|:-:|---|

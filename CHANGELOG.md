@@ -5,7 +5,29 @@
 
 ---
 
-## [`v0.5.0`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.5.0)（当前最新）
+## [`v0.5.1`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.5.1)（当前最新）
+
+- **图形栈兼容性与内核稳定性全面加固**：
+  - **`AdrenoMetal` PRs #3–#6 + `MTLArgumentEncoder` 全量合入**（`dbf710f` + `UniXNU@d040838` / `AdrenoMetal@3259f3a`，致谢 [@NEORUAA](https://github.com/NEORUAA)、[@hikkiflove](https://github.com/hikkiflove)）：补齐 depth/stencil attachment feedback 读取（`0099`）、被拒 CommandBuffer 的 `MTLSharedEvent` 信号推进（防管线卡死）、pre-2.3 `MTLB` 无扩展头兼容（`0100`）、ImageIO 函数级 `MTLArgumentEncoder` 与设备描述符 / `gpuResourceID` 一致性实现；
+  - **根治 `AGXBoView` 生命周期引发的 `pmap_assert_free` 内核 Panic**（`64cf077`）：将 `AGXBoView` backing 内存与 `device_close` 强绑定并增加 4096 并发线程压测护栏（Gate C `agx_bo_hold_host_test`）；
+  - **早期 Panic 诊断增强**（`8a7abb4`，XNU 补丁 `0039`）：在早期内核 Panic 时输出 `pid`/`comm`、16 层回溯栈与 `pmap_assert_free` 虚拟地址，大幅缩短崩溃定位周期；
+  - **视频硬编解码 `VtHost` 能力声明补全**（`3a6fb3f`）：在 `VtHost esup` 中广播 `ProfileLevel` 与编码器属性，并新增 `VtWire` 编解码主机单测。
+- **原生 AirDrop 发现根治与构建身份可观测性**：
+  - **原生 AirDrop 全栈发现修复**（`3bf3c72` + `71cde4c`，Closes [#25](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/25)）：联动修复 Wi-Fi AWDL `vdev 1` BSS `PEER_CREATE` 过滤与时序、蓝牙 BLE MultiAdv、Sharing 层及 macOS 27.3 NECP 独立 `SIGNING_IDENTIFIER`（无 `APP_ID`）策略评估（XNU 补丁 `0040`），恢复平板与 iPhone/iPad/Mac 原生双向隔空投送发现；
+  - **构建指纹与镜像防混淆守卫**（`1bacad3`）：新增脏工作区感知 `build_id`（`<git8>-<dirty8|clean>`）、`.meta.json` 旁路清单与串口 `[opd-id]` / `kern.opd2515.build_info` 身份透出。
+- **随行套件、一键报障诊断与隐私脱敏修复**：
+  - **`OPDPenBridge` Pencil 3 Pro 高压感修复**（[#29](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/29) by [@Aminark](https://github.com/Aminark)，`88988d3`）：解除 4095 压感截断，完整保留 Pencil 3 Pro 高阶压感输出；
+  - **T0→T1 复现录制、全量崩溃现场保全与 AI 一键报障/自动分诊**（`6b7def0` / `33b0e73`）：升级 `OPDTouchControl.app` 内置诊断录制与导出中心，保留完整崩溃/Panic/卡顿现场、降噪日志与进程快照，新增 `scripts/report_issue.py` 与 `.github/workflows/issue-triage.yml` 自动分诊；
+  - **`OPDLogSanitizer` 隐私脱敏全面修复**（[#31](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/31) by [@Aminark](https://github.com/Aminark) & [#39](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/39) by [@dadada98hu](https://github.com/dadada98hu)，`0ac6a21` / `78d4436`）：补齐 SSH 端点、跨平台 Home 路径、压缩 IPv6 与 MAC 地址正则静默漏脱敏问题，并纳入 Gate C `log_sanitizer_swift_test` 回归守护；
+  - **`OPDCamera` 套件路径修复**（[#36](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/36) by [@longdaydream40](https://github.com/longdaydream40)，`ee6cb56`）：修复 `prepare_runtime_inputs.py` 在 `OPDCamera-kit.tar.zst` 中定位二进制的路径问题。
+- **跨平台装机工具链、ESP 安全升级与开源协作工程化**：
+  - **跨平台 `SHNGROOT` 构建器与私有个人 CI**（`661d96a` / `f97856b` / `dcca3a9` / `86e54eb`）：新增跨平台 `scripts/build_shngroot.py` 与仅限私有仓库手动触发的 `.github/workflows/private-personal-build.yml`；
+  - **ESP `unixnu.toml` 升格合法性修复**（[#30](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/30) by [@Aminark](https://github.com/Aminark)，`a16b6f5`）：修复 `prepare_esp_upgrade.py` 写入升级选项时的 TOML 语法破坏风险；
+  - **工程化工作流与文档同步**（`c12d4e5` / `476658e` / `1eebcf4` / `ec04969` / `4c1574c` / `5287874` / `c0f7d3e`）：开源化 Agent Skills、声明式串口探针、PR 卫生门禁、`docs/DEV_WORKFLOW.md`、`docs/LESSONS_LEARNED.md` 及无 TWRP Root Android GPT 写入与降级解锁 Q&A。
+
+---
+
+## [`v0.5.0`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.5.0)
 
 - **USB-C DisplayPort Alt-Mode 原生外接双屏、有源 PD 扩展坞与 DP/USB-C 数字音频（A1.3 / A1.4 / A6.1 / A6.2）**（`c177278` / `387e4f2` / `86ad1cd` + `UniXNU@ec9c337`）：
   - **外接双屏（A1.4）与 DP 音频（A6.2）**：完整打通 QMP DP PHY / DPU DP Controller / AUX 通道，支持 USB-C 直连外接显示器或扩展坞原生双屏输出及 DP 数字音频回传；

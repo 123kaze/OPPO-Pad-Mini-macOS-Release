@@ -32,14 +32,14 @@
 > **Not remote desktop, VNC, or an emulator.**  
 > This is **native ARM64e macOS 27.3 (Golden Gate `26C5035r`)** running bare-metal on **Qualcomm Snapdragon 8 Gen 5 (SM8845P / 8-core Oryon) + Adreno 829 Metal GPU + 306 GiB UFS 4.0** — featuring **60/90/120/144Hz OLED with native brightness slider**, **native AirDrop**, **AV1 10-bit hardware decode**, **SuperVOOC 67W + 3rd-party USB-PD PPS fast charging**, **OPPO Pencil 3**, a full **iPadOS-style Liquid Glass touch/keyboard/auto-rotate/lockscreen suite**, and **untethered lossless Android ↔ macOS dual-boot**.
 
-[Changelog (v0.5.0)](CHANGELOG.md) · [AI One-Sentence Boot](#ai-agent-one-sentence-auto-boot) · [Unlock & Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [New User Setup (0→1)](docs/FIRST_TIME_INSTALL.md) · [Existing User Upgrade (→v0.5.0)](docs/UPGRADE_GUIDE.md) · [Build from Source](docs/BUILD_FROM_SOURCE.md) · [Daily Boot](docs/BOOT_GUIDE.md) · [Dual-Boot](docs/DUALBOOT_GUIDE.md) · [Risk Warning](#risk-warning-and-disclaimer) · [SHA-256](releases/SHA256SUMS.txt)
+[Changelog (v0.5.1)](CHANGELOG.md) · [AI One-Sentence Boot](#ai-agent-one-sentence-auto-boot) · [Unlock & Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [New User Setup (0→1)](docs/FIRST_TIME_INSTALL.md) · [Existing User Upgrade (→v0.5.1)](docs/UPGRADE_GUIDE.md) · [Build from Source](docs/BUILD_FROM_SOURCE.md) · [Daily Boot](docs/BOOT_GUIDE.md) · [Dual-Boot](docs/DUALBOOT_GUIDE.md) · [Risk Warning](#risk-warning-and-disclaimer) · [SHA-256](releases/SHA256SUMS.txt)
 
 </div>
 
 ---
 
-> **Latest Release [`v0.5.0`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.5.0)**: Native **USB-C DisplayPort Alt-Mode dual display + DP/USB-C digital audio (`AppleUSBAudio`) + self-powered PD dock auto-Host**, **virtual keyboard K1–K5 summon & typing lag fixes**, **100% open-source compliance overhaul & dual-slot OTA v2.0 (`oss_only` + zero-PC on-device `source_build`)**, and **`scripts/prepare_runtime_inputs.py`** (3-second `p17` import for existing users, automated Data/GPU/TrustCache staging for new users).  
-> See **[CHANGELOG.md](CHANGELOG.md)** for full history · New users: **[docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md)** · Existing users (`v0.1.0`–`v0.4.0`): **[docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)**.
+> **Latest Release [`v0.5.1`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.5.1)**: Integrates **`AdrenoMetal` PRs #3–#6 + `MTLArgumentEncoder` (`UniXNU@d040838`) & `AGXBoView` `pmap_assert_free` panic fix**, **native AirDrop discovery & NECP standalone `SIGNING_IDENTIFIER` fix (Closes #25)**, **Pencil 3 Pro >4095 pressure & `OPDLogSanitizer` / ESP TOML / `OPDCamera` community fixes (#29/#30/#31/#36/#39)**, **T0→T1 repro capture & AI one-command issue reporting**, and cross-platform `SHNGROOT` builder + private personal macOS CI workflow.  
+> See **[CHANGELOG.md](CHANGELOG.md)** for full history · New users: **[docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md)** · Existing users (`v0.1.0`–`v0.5.0`): **[docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)**.
 
 ---
 

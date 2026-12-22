@@ -12,7 +12,7 @@
  *   - bt_en:   SPMI v8 Bus 0 PM8550VE-D (SID 3) GPIO 3, PPID 0x38a (APID=630, EE=0, DIG_VIN=2)
  *   - Power:   RPMh L3D_E0 (1.2V/7), L2D_E0 (1.8V/7), S2D_E0 (0.976V/0), S4D_E0 (1.856V/0),
  *              S4F_E0 (1.304V/7), S3D_E0 (2.156V/0) + refcounted rfclka1 (OPD_CLK_CLIENT_BT)
- *   - FW:      UFS LUN4 FAT12 bluetooth_a:image/ornbtfw10.tlv (.mbn if absent or rejected) + ornnv10.bin
+ *   - FW:      UFS LUN4 FAT12 bluetooth_<slot>:image/ornbtfw10.tlv (.mbn if absent or rejected) + ornnv10.bin
  *   - Protocol: Opd2515BtProto.h (H4 4400B + symmetric QCA IBS + Orne NVM + macOS 27.3 shims
  *              + BLE 5.0+ lerdy + BLE silent-peripheral lesec) shared with Gate C host tests.
  */
@@ -47,7 +47,9 @@ extern void *IOMallocData(vm_size_t size);
 extern void IOFreeData(void *address, vm_size_t size);
 extern void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 extern void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
-extern int opd2515_fw_read_part_file(const char *part_name, const char *path, uint8_t **out_buf, uint32_t *out_size);
+extern int opd2515_fw_read_slot_file(const char *part_base, const char *path,
+                                     uint8_t **out_buf, uint32_t *out_size,
+                                     char *out_part_used, size_t out_part_cap);
 extern void opd2515_fw_free_buf(uint8_t *buf, uint32_t size);
 extern void opd2515_bt_publish_service(const uint8_t mac[6], uint32_t speed);
 extern void opd2515_bt_default_mac(uint8_t out[6]);
@@ -695,14 +697,16 @@ static bool bt_hw_bringup(void) {
     /* 8. Load & download rampatch (ornbtfw10.tlv -> fallback ornbtfw10.mbn) + ornnv10.bin */
     uint8_t *fwBuf = NULL, *nvBuf = NULL;
     uint32_t fwSz = 0u, nvSz = 0u;
+    char fwPart[32], nvPart[32];
     const char *fwPath = gUseMbn ? "image/ornbtfw10.mbn" : "image/ornbtfw10.tlv";
     const char *fwAlt  = gUseMbn ? "image/ornbtfw10.tlv" : "image/ornbtfw10.mbn";
     bool isMbn = gUseMbn;
-    if (opd2515_fw_read_part_file("bluetooth_a", fwPath, &fwBuf, &fwSz) != 0) {
+    if (opd2515_fw_read_slot_file("bluetooth", fwPath, &fwBuf, &fwSz, fwPart, sizeof(fwPart)) != 0) {
         fwPath = fwAlt;
         isMbn = !gUseMbn;
-        if (opd2515_fw_read_part_file("bluetooth_a", fwPath, &fwBuf, &fwSz) != 0) {
-            sm8845_usbcon_printf("[bt] failed to read bluetooth_a:%s\r\n", fwPath);
+        if (opd2515_fw_read_slot_file("bluetooth", fwPath, &fwBuf, &fwSz, fwPart, sizeof(fwPart)) != 0) {
+            sm8845_usbcon_printf("[bt] failed to read %s:%s\r\n",
+                                 fwPart[0] ? fwPart : "bluetooth", fwPath);
             return false;
         }
     }
@@ -710,13 +714,15 @@ static bool bt_hw_bringup(void) {
     if (!isMbn && fwSz > 15u && !(fwBuf[0] == 0x7fu && fwBuf[1] == 'E')) {
         ackFw = (fwBuf[14] == 0u);
     }
+    sm8845_usbcon_printf("[bt] loading rampatch from %s:%s (%u B)\r\n", fwPart, fwPath, fwSz);
     bool ok = edl_download_blob(fwPath, fwBuf, fwSz, ackFw, &gFwRejected);
     opd2515_fw_free_buf(fwBuf, fwSz);
     if (!ok) return false;
     IOSleep(15);
 
-    if (opd2515_fw_read_part_file("bluetooth_a", "image/ornnv10.bin", &nvBuf, &nvSz) != 0) {
-        sm8845_usbcon_printf("[bt] failed to read bluetooth_a:image/ornnv10.bin\r\n");
+    if (opd2515_fw_read_slot_file("bluetooth", "image/ornnv10.bin", &nvBuf, &nvSz, nvPart, sizeof(nvPart)) != 0) {
+        sm8845_usbcon_printf("[bt] failed to read %s:image/ornnv10.bin\r\n",
+                             nvPart[0] ? nvPart : "bluetooth");
         return false;
     }
     uint8_t defMac[6];
@@ -874,12 +880,14 @@ __attribute__((noinline))
 static void bt_dump_orne_nvm(void) {
     uint8_t *nvBuf = NULL;
     uint32_t nvSz = 0u;
-    if (opd2515_fw_read_part_file("bluetooth_a", "image/ornnv10.bin", &nvBuf, &nvSz) != 0) {
-        sm8845_usbcon_printf("\r\n[bt-nvm] failed to read bluetooth_a:image/ornnv10.bin\r\n");
+    char nvPart[32];
+    if (opd2515_fw_read_slot_file("bluetooth", "image/ornnv10.bin", &nvBuf, &nvSz, nvPart, sizeof(nvPart)) != 0) {
+        sm8845_usbcon_printf("\r\n[bt-nvm] failed to read %s:image/ornnv10.bin\r\n",
+                             nvPart[0] ? nvPart : "bluetooth");
         return;
     }
     uint8_t wrapType = 0u;
-    sm8845_usbcon_printf("\r\n[bt-nvm] === bluetooth_a:image/ornnv10.bin (%u B) ===\r\n", nvSz);
+    sm8845_usbcon_printf("\r\n[bt-nvm] === %s:image/ornnv10.bin (%u B) ===\r\n", nvPart, nvSz);
     uint32_t cnt = opd_bt_iter_orne_nvm(nvBuf, nvSz, &wrapType, bt_nvm_dump_cb, NULL);
     sm8845_usbcon_printf("[bt-nvm] END wrapType=%u totalTags=%u (*=audio/hci/sleep candidate)\r\n",
                          wrapType, cnt);
@@ -1624,7 +1632,7 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
         opd2515_bt_publish_service(bootMac, 3200000u);
         for (unsigned w = 0; w < 30u; ++w) {
             uint8_t *probe = NULL; uint32_t psz = 0u;
-            if (opd2515_fw_read_part_file("bluetooth_a", "image/ornbtfw10.ver", &probe, &psz) == 0) {
+            if (opd2515_fw_read_slot_file("bluetooth", "image/ornbtfw10.ver", &probe, &psz, NULL, 0u) == 0) {
                 opd2515_fw_free_buf(probe, psz);
                 break;
             }

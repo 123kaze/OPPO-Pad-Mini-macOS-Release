@@ -3007,6 +3007,7 @@ sources = [
     hw_survey_src,
     buttons_src,
     *qcom_srcs,
+    KITS / 'Opd2515FwSlot.h',
     fw_src,
     rproc_src,
     stage6_src,

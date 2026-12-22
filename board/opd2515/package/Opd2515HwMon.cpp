@@ -114,6 +114,7 @@ void     opd2515_boot_guard_format_status(char *buf, size_t cap);
 const char *opd2515_boot_guard_slot_name(void);
 int      opd2515_boot_guard_is_confirmed(void);
 int      opd2515_boot_guard_ctl(int op);
+const char *opd2515_fw_active_slot_name(void);
 }
 
 namespace {
@@ -846,11 +847,12 @@ static int sysctlBuildInfo(struct sysctl_oid *, void *, int, struct sysctl_req *
     if (!vrootSha || vrootSha[0] == '\0') vrootSha = "none";
     const char *bootSrc = detectBootSource();
     const char *bootSlot = detectBootSlot(bootSrc);
+    const char *fwSlot = opd2515_fw_active_slot_name();
     snprintf(gBuildInfoBuf, sizeof(gBuildInfoBuf),
-             "release=%s git=%s sha=%s abi=v%u boot=%s vroot=%s esp_found=%d esp_rw=%d built=%s_%s model=OPD2515 klog_ring=%u build_id=%s slot=%s",
+             "release=%s git=%s sha=%s abi=v%u boot=%s vroot=%s esp_found=%d esp_rw=%d built=%s_%s model=OPD2515 klog_ring=%u build_id=%s slot=%s fw_slot=%s",
              OPD2515_BUILD_RELEASE, OPD2515_BUILD_SHA, OPD2515_BUILD_SHA,
              OPD_TELEMETRY_ABI_VERSION, bootSrc, vrootSha, espFound, espRw ? 1 : 0,
-             __DATE__, __TIME__, cap, OPD2515_BUILD_ID, bootSlot);
+             __DATE__, __TIME__, cap, OPD2515_BUILD_ID, bootSlot, fwSlot);
     int err = SYSCTL_OUT(req, gBuildInfoBuf, strlen(gBuildInfoBuf) + 1u);
     IOLockUnlock(gHwMonLock);
     return err;

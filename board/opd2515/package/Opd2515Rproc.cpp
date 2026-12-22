@@ -1234,7 +1234,7 @@ void runAdspBringup() {
         e.partValid = true;
     }
 
-    // 1. Open adsp_dtb + adsp from modem_a (read-only!)
+    // 1. Open adsp_dtb + adsp from active modem_<slot> (read-only!)
     int rc = openFwImg(gDtbImg, "modem:adsp_dtb");
     if (rc) {
         sm8845_usbcon_printf("[rproc] open modem:adsp_dtb failed rc=%d\r\n", rc);

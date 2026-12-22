@@ -33,8 +33,10 @@ extern "C" {
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 int  opd2515_stage7_handle_s6_cmd(const char *arg);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
-void opd2515_fw_list_part(const char *part_name, const char *dir_path, const char *filter);
-int  opd2515_fw_read_part_file(const char *part_name, const char *path, uint8_t **out_buf, uint32_t *out_size);
+void opd2515_fw_list_slot_part(const char *part_base, const char *dir_path, const char *filter);
+int  opd2515_fw_read_slot_file(const char *part_base, const char *path,
+                               uint8_t **out_buf, uint32_t *out_size,
+                               char *out_part_used, size_t out_part_cap);
 void opd2515_fw_free_buf(uint8_t *buf, uint32_t size);
 void opd2515_audio_push_mic(const int16_t *samples, uint32_t count);
 uint64_t kvtophys(vm_offset_t addr);
@@ -382,9 +384,9 @@ void runWifiSurveyReadOnly() {
         if (!hits) sm8845_usbcon_printf("[s6]   apps-smmu: no pre-programmed SMR for WCN7750 SID 0x1400/0x100f (expected)\r\n");
         smmu.close();
     }
-    opd2515_fw_list_part("modem_a", "image/wcn7750", nullptr);
-    opd2515_fw_list_part("modem_a", "image", "wlan");
-    opd2515_fw_list_part("modem_a", "image", "regdb");
+    opd2515_fw_list_slot_part("modem", "image/wcn7750", nullptr);
+    opd2515_fw_list_slot_part("modem", "image", "wlan");
+    opd2515_fw_list_slot_part("modem", "image", "regdb");
 }
 
 void runWifiQmiProbe() {
@@ -519,9 +521,11 @@ bool wifiDownloadBdfBuf(uint32_t node, uint32_t port, uint16_t &txn, const char 
 bool wifiDownloadBdfFile(uint32_t node, uint32_t port, uint16_t &txn, const char *path, uint32_t fileId, uint8_t bdfType) {
     uint8_t *buf = nullptr;
     uint32_t sz = 0;
-    int rc = opd2515_fw_read_part_file("modem_a", path, &buf, &sz);
+    char partUsed[32];
+    int rc = opd2515_fw_read_slot_file("modem", path, &buf, &sz, partUsed, sizeof(partUsed));
     if (rc != 0 || !buf || !sz) {
-        sm8845_usbcon_printf("[s6] Wi-Fi BDF open modem_a:%s failed rc=%d\r\n", path, rc);
+        sm8845_usbcon_printf("[s6] Wi-Fi BDF open %s:%s failed rc=%d\r\n",
+                             partUsed[0] ? partUsed : "modem", path, rc);
         return false;
     }
     bool ok = wifiDownloadBdfBuf(node, port, txn, path, buf, sz, fileId, bdfType);
@@ -770,9 +774,11 @@ void wifiSmmuDumpFsr(const char *tag) {
 bool wifiLoadUcodeDma(const char *path, uint32_t dmaOff, uint32_t maxLen, uint32_t *outSize) {
     uint8_t *buf = nullptr;
     uint32_t sz = 0;
-    int rc = opd2515_fw_read_part_file("modem_a", path, &buf, &sz);
+    char partUsed[32];
+    int rc = opd2515_fw_read_slot_file("modem", path, &buf, &sz, partUsed, sizeof(partUsed));
     if (rc != 0 || !buf || !sz || sz > maxLen) {
-        sm8845_usbcon_printf("[s6] Wi-Fi ucode %s load failed rc=%d sz=%u max=%u\r\n", path, rc, sz, maxLen);
+        sm8845_usbcon_printf("[s6] Wi-Fi ucode %s:%s load failed rc=%d sz=%u max=%u\r\n",
+                             partUsed[0] ? partUsed : "modem", path, rc, sz, maxLen);
         if (buf) opd2515_fw_free_buf(buf, sz);
         return false;
     }
@@ -780,8 +786,8 @@ bool wifiLoadUcodeDma(const char *path, uint32_t dmaOff, uint32_t maxLen, uint32
     cleanDcacheRange(gWifiSmmu.dmaVa + dmaOff, sz);
     opd2515_fw_free_buf(buf, sz);
     *outSize = sz;
-    sm8845_usbcon_printf("[s6] Wi-Fi ucode %s staged at IOVA 0x%llx (%u B)\r\n",
-                         path, (unsigned long long)(kWifiIovaBase + dmaOff), sz);
+    sm8845_usbcon_printf("[s6] Wi-Fi ucode %s:%s staged at IOVA 0x%llx (%u B)\r\n",
+                         partUsed, path, (unsigned long long)(kWifiIovaBase + dmaOff), sz);
     return true;
 }
 
@@ -942,9 +948,11 @@ bool wifiStepQdss(uint32_t node, uint32_t port, uint16_t &txn, uint32_t chunkMax
     const char *path = "image/wcn7750/qdss_trace_config_perf_v1.cfg";
     uint8_t *buf = nullptr;
     uint32_t sz = 0;
-    int rc = opd2515_fw_read_part_file("modem_a", path, &buf, &sz);
+    char partUsed[32];
+    int rc = opd2515_fw_read_slot_file("modem", path, &buf, &sz, partUsed, sizeof(partUsed));
     if (rc != 0 || !buf || !sz) {
-        sm8845_usbcon_printf("[s6] Wi-Fi QDSS open modem_a:%s failed rc=%d\r\n", path, rc);
+        sm8845_usbcon_printf("[s6] Wi-Fi QDSS open %s:%s failed rc=%d\r\n",
+                             partUsed[0] ? partUsed : "modem", path, rc);
         return false;
     }
     if (chunkMax < 256u || chunkMax > 6144u) chunkMax = 3584u;
@@ -1233,7 +1241,7 @@ void runWifiMissionProbe() {
     // Exact stock Android OPD2515 download order:
     //   /odm/etc/wifi/wcn7750/regdb.bin (type=4) -> /odm/etc/wifi/wcn7750/bdwlan.elf (type=1)
     //   -> M3(phy_ucode) -> AUX(aux_ucode) -> QDSS(0x44).
-    // Prefer SHA-pinned ODM blobs (OPD2515 PCB FEM/LNA/antenna switch); fall back to modem_a if absent.
+    // Prefer SHA-pinned ODM blobs (OPD2515 PCB FEM/LNA/antenna switch); fall back to active modem_<slot> if absent.
     bool regdbOk = false;
     if (mode != 1u && opd2515_wifi_regdb_size > 0u) {
         regdbOk = wifiDownloadBdfBuf(node, port, txn, "odm:wcn7750/regdb.bin",
@@ -1547,9 +1555,9 @@ void runBtSurveyReadOnly() {
     static const char *const kBtRes[] = { "L3D_E0", "L2D_E0", "S2D_E0", "S4D_E0", "S4F_E0", "S3D_E0", "rfclka1", "rfclkd1" };
     dumpCmdDbList("bt", kBtRes, 8u);
 
-    // 4. Read-only FAT listing of bluetooth_a partition (ALWAYS run before any GCC/QUP MMIO)
-    opd2515_fw_list_part("bluetooth_a", "", nullptr);
-    opd2515_fw_list_part("bluetooth_a", "image", nullptr);
+    // 4. Read-only FAT listing of active bluetooth_<slot> partition (ALWAYS run before any GCC/QUP MMIO)
+    opd2515_fw_list_slot_part("bluetooth", "", nullptr);
+    opd2515_fw_list_slot_part("bluetooth", "image", nullptr);
 
     // 5. Verified GCC votes & Wrap2/SE6 CBCR + RCG only (ZERO blind scanning!)
     Window gcc;

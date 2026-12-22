@@ -149,6 +149,20 @@ class FirmwarePinsTests(unittest.TestCase):
                 self.assertFalse(firmware_pins.matches_pin(pins[self.zap.name], digest, 12087))
                 self.assertFalse(firmware_pins.matches_pin(pins[self.zap.name], digest, 12089))
 
+    def test_repository_keeps_both_vpu_fingerprints_for_310_and_500(self) -> None:
+        pins = firmware_pins.read_pins(ROOT / "board/opd2515/configs/video-firmware.pins")
+        vpu_key = "video-firmware/vpu40_1v.mbn"
+        self.assertEqual(set(pins), {vpu_key})
+        fingerprints = (
+            ("16.0.8.310(CN01)", "7a9c22263ed1c31e6339658cc092fb6ee4d105549f4af1197685f4210ae24c4b"),
+            ("16.0.10.500(CN01)", "6625c0f023cf70229f7057a3e1d71592986c0393aea560a57449a75c950b53b4"),
+        )
+        for version, digest in fingerprints:
+            with self.subTest(coloros=version):
+                self.assertIn((digest, 2478792), pins[vpu_key])
+                self.assertTrue(firmware_pins.matches_pin(pins[vpu_key], digest, 2478792))
+                self.assertFalse(firmware_pins.matches_pin(pins[vpu_key], digest, 2478791))
+
     def test_diagnostics_use_real_pin_column_order_and_input_directories(self) -> None:
         self.zap.write_bytes(self.old)
         stage = self.root / "stage"

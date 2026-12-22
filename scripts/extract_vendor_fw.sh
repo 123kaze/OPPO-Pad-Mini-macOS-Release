@@ -26,7 +26,7 @@ done
 OUT_DIR="${OUT_DIR:-${REPO_DIR}/vendor-fw-out}"
 STAGE_DIR="${OUT_DIR}/.stage-android"
 
-EXPECTED_VPU_SHA="7a9c22263ed1c31e6339658cc092fb6ee4d105549f4af1197685f4210ae24c4b"
+VIDEO_PINS="${REPO_DIR}/board/opd2515/configs/video-firmware.pins"
 
 sha256_file() {
     if command -v shasum >/dev/null 2>&1; then
@@ -79,10 +79,19 @@ adb exec-out "su -c 'cat ${VPU_SRC}'" > "${OUT_DIR}/vpu40_1v.mbn"
 VPU_SIZE=$(wc -c < "${OUT_DIR}/vpu40_1v.mbn" | tr -d ' ')
 VPU_SHA=$(sha256_file "${OUT_DIR}/vpu40_1v.mbn")
 echo "  Extracted ${VPU_SRC} -> ${OUT_DIR}/vpu40_1v.mbn (${VPU_SIZE} B)"
-if [[ "$VPU_SHA" == "$EXPECTED_VPU_SHA" ]]; then
-    echo "  SHA-256 matches OPD2515_16.0.8.310 baseline 100%: ${VPU_SHA}"
+if python3 - "$REPO_DIR" "$VIDEO_PINS" "$VPU_SHA" "$VPU_SIZE" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]) / "scripts"))
+import firmware_pins
+pins = firmware_pins.read_pins(Path(sys.argv[2]))
+variants = pins.get("video-firmware/vpu40_1v.mbn", ())
+raise SystemExit(0 if firmware_pins.matches_pin(variants, sys.argv[3], int(sys.argv[4])) else 1)
+PY
+then
+    echo "  SHA-256/size matches board/opd2515/configs/video-firmware.pins: ${VPU_SHA}"
 else
-    echo "  NOTE: SHA-256=${VPU_SHA} (differs from 16.0.8.310 baseline ${EXPECTED_VPU_SHA}; normal on newer/older OTA)"
+    echo "  NOTE: SHA-256=${VPU_SHA} (${VPU_SIZE} B) not in board/opd2515/configs/video-firmware.pins (normal on newer/older OTA)"
 fi
 
 echo "[3/4] Extracting & packing ADSP sensor registry (sensors_registry.bin)..."

@@ -1,4 +1,8 @@
 # OPD2515 (SM8845P alor / Iris4 1-pipe) stock VPU firmware pin manifest
 # Pulled from stock Android /vendor/firmware/vpu40_1v.mbn (verified in dmesg ueventd load log).
+# Repeated filenames list alternative exact SHA-256/size pairs.
 # Format: <sha256>  <size_bytes>  <relative_path_under_inputs>
 7a9c22263ed1c31e6339658cc092fb6ee4d105549f4af1197685f4210ae24c4b  2478792  video-firmware/vpu40_1v.mbn
+
+# ColorOS OPD2515_16.0.10.500(CN01)
+6625c0f023cf70229f7057a3e1d71592986c0393aea560a57449a75c950b53b4  2478792  video-firmware/vpu40_1v.mbn

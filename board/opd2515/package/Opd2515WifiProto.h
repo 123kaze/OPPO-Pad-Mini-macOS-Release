@@ -224,6 +224,11 @@ constexpr uint32_t kVdevParamDropUnencry      = 0x2fu;
 constexpr uint32_t kVdevParamNss              = 0x22u;
 constexpr uint32_t kVdevParamTxEncapType      = 0x30u; // 2 = ETHERNET
 constexpr uint32_t kVdevParamRxDecapType      = 0x5bu; // 2 = ETHERNET
+constexpr uint32_t kVdevParamRsnCap           = 0xa0u; // WMI_VDEV_PARAM_RSN_CAP (cm_csr_connect_done_ind @ 0x34cdb4, trace seq 910)
+constexpr uint32_t kWmiPdevParamPmfQos        = 0x22u; // WMI_PDEV_PARAM_PMF_QOS (wma_send_peer_assoc_req @ 0x370174, trace seq 862)
+constexpr uint32_t kWmiAuthWpa2Psk            = 0x0bu; // cm_crypto_authmode_to_wmi_authmode @ 0x190df4
+constexpr uint32_t kWmiAuthWpa2PskSha256      = 0x0eu;
+constexpr uint32_t kWmiAuthWpa3Sae            = 0x0fu;
 
 constexpr uint32_t kPeerParamAuthorize        = 0x03u; // WMI_PEER_AUTHORIZE (sme_set_peer_authorized @ 0x339f54, trace seq 1179)
 constexpr uint32_t kPeerParamDefaultRouting   = 0x13u; // WMI_PEER_PARAM_DEFAULT_ROUTING (19): hash_en(bit0) | (reo_dest_ring<<1)
@@ -730,7 +735,8 @@ inline uint32_t buildWmiPeerAssocCmd(uint8_t *out, uint32_t cap,
                                      bool vht80 = false, bool pmf = false,
                                      bool he = false, bool he160 = false,
                                      uint32_t peerHeOps = 0u,
-                                     const PeerHeCap *peerHeCap = nullptr) {
+                                     const PeerHeCap *peerHeCap = nullptr,
+                                     uint32_t peerAkm = kWmiAuthWpa2Psk) {
     // Basic-rate MSB (0x80) matching stock trace -02 seq 954 (8c 12 98 24 b0 48 60 6c)
     static const uint8_t kLegacy5g[8]  = { 0x8c,0x12,0x98,0x24,0xb0,0x48,0x60,0x6c };
     static const uint8_t kLegacy2g[12] = { 0x82,0x84,0x8b,0x96,0x0c,0x12,0x18,0x24,0x30,0x48,0x60,0x6c };
@@ -813,9 +819,10 @@ inline uint32_t buildWmiPeerAssocCmd(uint8_t *out, uint32_t cap,
         wrLe32(out + 0x090u, nHeRates);    // peer_he_mcs_count (1 for <=80M, 2 for <=80M + 160M)
         wrLe32(out + 0x094u, heMac1);
     }
-    // Verified from send_peer_assoc_cmd_tlv @ 0xebd38, 0xec128 & stock trace seq 954:
-    //   +0xac = 0x0b, +0xb4 = 0xffffffff (puncture bitmap, all 20MHz subchannels active)
-    wrLe32(out + 0x0acu, 0x0bu);
+    // Verified from send_peer_assoc_cmd_tlv @ 0xebd38, 0xec128 & cm_crypto_authmode_to_wmi_authmode @ 0x190df4:
+    //   +0xac = peer_akm (0x0b=WPA2-PSK, 0x0e=WPA2-PSK-SHA256, 0x0f=WPA3-SAE)
+    //   +0xb4 = 0xffffffff (puncture bitmap, all 20MHz subchannels active)
+    wrLe32(out + 0x0acu, peerAkm);
     wrLe32(out + 0x0b4u, 0xffffffffu);
     wrLe32(out + 0x0fcu, htSupported ? 2u : 1u); // max_tx_nss
     if (!is5Ghz) wrLe32(out + 0x104u, 0x0cu);    // cck_tx | cck_rx

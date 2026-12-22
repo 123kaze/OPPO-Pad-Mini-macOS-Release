@@ -426,6 +426,7 @@ struct ApSecurityInfo {
     bool    mfpc;
     bool    mfpr;
     bool    hasH2e;
+    bool    hasAppleIe;  // Vendor IE 0xdd with Apple OUI 00:17:f2 (iOS Personal Hotspot / Apple AP)
     bool    hasVht80;
     bool     hasHe;
     bool     hasHe160;
@@ -506,6 +507,8 @@ inline ApSecurityInfo parseApSecurity(const uint8_t *ies, uint32_t ieLen) {
                 info.hasHeOp = true;
                 info.heOps = static_cast<uint32_t>(b[1]) | (static_cast<uint32_t>(b[2]) << 8) | (static_cast<uint32_t>(b[3]) << 16) | (static_cast<uint32_t>(b[4]) << 24);
             }
+        } else if (tag == 221u && elen >= 3u && b[0] == 0x00u && b[1] == 0x17u && b[2] == 0xf2u) {
+            info.hasAppleIe = true;
         }
         o += 2u + elen;
     }
@@ -520,11 +523,13 @@ inline uint8_t parseRsnGroupCipher(const uint8_t *ies, uint32_t ieLen) {
 
 // Build RSN IE: returns 22 bytes (no PMF) or 28 bytes (PMF: RSN Cap MFPC/MFPR + PMKID cnt=0 + BIP-CMAC-128)
 inline uint32_t fillRsnIe(uint8_t *out, uint8_t groupCipher, uint8_t akmSuite,
-                          bool pmfCap, bool pmfReq) {
+                          bool pmfCap, bool pmfReq, uint16_t rsnCapOverride = 0xffffu) {
     const uint8_t grp = (groupCipher == kRsnCipherTkip) ? kRsnCipherTkip : kRsnCipherCcmp;
     const uint8_t akm = (akmSuite == kRsnAkmSae || akmSuite == kRsnAkmPskSha256) ? akmSuite : kRsnAkmPsk;
     const bool usePmf = pmfCap || pmfReq || (akm == kRsnAkmSae);
-    const uint16_t cap = (usePmf ? 0x0080u : 0x0000u) | ((pmfReq || akm == kRsnAkmSae) ? 0x0040u : 0x0000u);
+    const uint16_t cap = (rsnCapOverride != 0xffffu)
+        ? rsnCapOverride
+        : static_cast<uint16_t>((usePmf ? 0x0080u : 0x0000u) | ((pmfReq || akm == kRsnAkmSae) ? 0x0040u : 0x0000u));
     out[0] = 0x30u; // Element ID 48 (RSN)
     out[1] = usePmf ? 26u : 20u;
     out[2] = 0x01u; out[3] = 0x00u; // Version 1
@@ -636,7 +641,10 @@ inline uint32_t buildAssocReqFrame(uint8_t *out, uint32_t cap,
                                    bool vht80 = false,
                                    uint8_t akmSuite = kRsnAkmPsk,
                                    bool pmf = false, bool h2e = false,
-                                   bool he = false, bool he160 = false) {
+                                   bool he = false, bool he160 = false,
+                                   bool appleHsIe = false,
+                                   uint8_t appleHsFlags = 0x02u,
+                                   uint16_t rsnCapOverride = 0xffffu) {
     if (cap < 224u || ssidLen > 32u) return 0u;
     const bool useVht80 = vht80 && is5Ghz;
     const bool useHe160 = he && he160 && is5Ghz;
@@ -696,7 +704,7 @@ inline uint32_t buildAssocReqFrame(uint8_t *out, uint32_t cap,
     // IE 48: RSN IE (WPA2-PSK, WPA2-PSK-SHA256, or WPA3-SAE + PMF) & optional IE 244 RSNXE (H2E)
     if (wpa2) {
         const bool pmfReq = (akmSuite == kRsnAkmSae);
-        p += fillRsnIe(out + p, groupCipher, akmSuite, pmf || pmfReq, pmfReq);
+        p += fillRsnIe(out + p, groupCipher, akmSuite, pmf || pmfReq, pmfReq, rsnCapOverride);
         if (akmSuite == kRsnAkmSae && h2e) {
             out[p++] = 244u; // RSNXE
             out[p++] = 1u;
@@ -739,6 +747,18 @@ inline uint32_t buildAssocReqFrame(uint8_t *out, uint32_t cap,
     // IE 221: WMM Info Element (9B, required for QoS/HT peers matching kPeerFlagQos)
     static const uint8_t kWmmInfo[9] = { 0xdd, 0x07, 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00 };
     memcpy(out + p, kWmmInfo, 9u); p += 9u;
+    // IE 221: Apple Instant Hotspot Device IE (OUI 00:17:f2, subtype 0x0b)
+    // Verified from AppleBCMWLANJoinAdapter::addInstantHSAppleDeviceIE (0xfffffe0008faf338) and
+    // AppleBCMWLANIO80211APSTAInterface::handleEvent/checkForAppleIE (0xfffffe000913ec20):
+    // iOS Personal Hotspot in hidden/Instant-Hotspot mode (closednet=1) rejects non-Apple STAs
+    // lacking an Apple Vendor IE (00:17:f2 / 00:03:93 / 00:a0:40) in AssocReq.
+    if (appleHsIe && p + 13u <= cap) {
+        const uint8_t kAppleHsIe[13] = {
+            0xdd, 0x0b, 0x00, 0x17, 0xf2, 0x0b, 0x00, 0x01, 0x04, appleHsFlags, 0x00, 0x00, 0x00
+        };
+        memcpy(out + p, kAppleHsIe, sizeof(kAppleHsIe));
+        p += sizeof(kAppleHsIe);
+    }
     return p;
 }
 
@@ -884,6 +904,7 @@ struct Wpa2Session {
     bool    pmfEnabled;
     bool    h2eEnabled;
     bool    useSha256;    // PTK derivation only; the EAPOL MIC is selected by AKM
+    uint16_t rsnCapOverride; // 0xffff = auto; else exact 16-bit RSN Cap matching AssocReq
     uint8_t gtkRsc[8];
     uint8_t igtk[16];     // 16B BIP-CMAC-128 IGTK (802.11w PMF)
     uint8_t igtkKeyIdx;   // 4 or 5
@@ -928,6 +949,7 @@ inline void wpa2InitSession(Wpa2Session *s, const uint8_t staMac[6], const uint8
     s->pmfEnabled  = pmfEnabled || (s->akmSuite == kRsnAkmSae);
     s->h2eEnabled  = h2eEnabled && (s->akmSuite == kRsnAkmSae);
     s->useSha256   = (s->akmSuite == kRsnAkmSae || s->akmSuite == kRsnAkmPskSha256);
+    s->rsnCapOverride = 0xffffu;
 }
 
 inline bool extractIgtkFromKeyData(const uint8_t *kd, size_t kdLen, uint8_t igtkOut[16],
@@ -1081,7 +1103,8 @@ inline EapolAction wpa2ProcessEapol(Wpa2Session *s, const uint8_t *ethIn, uint32
         s->hasPtk = true;
 
         // Build RSN IE (+ optional 3B RSNXE for H2E) into scratch[0..31]
-        uint32_t ieLen = fillRsnIe(scratch, s->groupCipher, s->akmSuite, s->pmfEnabled, s->akmSuite == kRsnAkmSae);
+        uint32_t ieLen = fillRsnIe(scratch, s->groupCipher, s->akmSuite, s->pmfEnabled,
+                                   s->akmSuite == kRsnAkmSae, s->rsnCapOverride);
         if (s->h2eEnabled) {
             scratch[ieLen++] = 244u;
             scratch[ieLen++] = 1u;

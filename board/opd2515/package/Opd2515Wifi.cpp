@@ -415,6 +415,9 @@ struct WifiCtrlState {
     bool     connPmf = false;
     bool     connH2e = false;
     bool     connHasAkmPsk = false;
+    bool     connHasAppleIe = false;
+    bool     connApMfpr = false;
+    uint16_t connRsnCap = 0xffffu;
     bool     connHt = true;
     bool     connVht80 = false;
     bool     connHe = false;
@@ -4843,6 +4846,7 @@ bool wifiInitWpaKeySession(const PendingConnectReq &req, const uint8_t *saePmk) 
                             gWifi.connBssid, 6u, snonce);
     wpa2InitSession(&gWifi.wpa2, gWifi.macAddr, gWifi.connBssid, pmk, snonce,
                     gWifi.connGroupCipher, gWifi.connAkm, gWifi.connPmf, gWifi.connH2e);
+    gWifi.wpa2.rsnCapOverride = gWifi.connRsnCap;
     memset(pmk, 0, sizeof(pmk));
     return true;
 }
@@ -4908,6 +4912,8 @@ void wifiDoConnect(const PendingConnectReq &req) {
             gWifi.connWpa2    = (req.passLen > 0u) || ((ap.secFlags & 12u) != 0u) || sec.hasRsn;
             gWifi.connGroupCipher = sec.groupCipher;
             gWifi.connHasAkmPsk   = sec.hasAkmPsk || !sec.hasAkmSae;
+            gWifi.connHasAppleIe  = sec.hasAppleIe;
+            gWifi.connApMfpr      = sec.mfpr;
             const bool is5gBand = (gWifi.connFreqMhz >= 4900u);
             gWifi.connVht80   = is5gBand && sec.hasVht80 && (vht80CenterFreqMhz(gWifi.connFreqMhz) != 0u);
             gWifi.connHe       = gWifi.heEnabled && sec.hasHe;
@@ -4930,6 +4936,8 @@ void wifiDoConnect(const PendingConnectReq &req) {
                 gWifi.connPmf = gWifi.connWpa2 && sec.mfpc && sec.mfpr;
                 gWifi.connH2e = false;
             }
+            // Match AppleBCMWLANJoinAdapter::adjustMfp + QCA stock trace 01 (0x008c on MFPC=1/MFPR=0 transition AP)
+            gWifi.connRsnCap = gWifi.connPmf ? (gWifi.connApMfpr ? 0x00ccu : 0x008cu) : 0xffffu;
             gWifi.connBwMhz = gWifi.connHe160 ? 160u : (gWifi.connVht80 ? 80u : 20u);
         }
         if (gWifi.lock) IOLockUnlock(gWifi.lock);
@@ -4963,7 +4971,7 @@ void wifiDoConnect(const PendingConnectReq &req) {
     }
 
     const bool is5g = gWifi.connFreqMhz >= 4900u;
-    sm8845_usbcon_printf("[wifi] JOIN: '%.*s' BSSID=%02x:%02x:%02x:%02x:%02x:%02x freq=%u MHz bw=%u he=%u heOps=0x%08x(col=%u) hePhy=0x%08x/0x%08x akm=%u pmf=%u h2e=%u grp=%u psk=%u\r\n",
+    sm8845_usbcon_printf("[wifi] JOIN: '%.*s' BSSID=%02x:%02x:%02x:%02x:%02x:%02x freq=%u MHz bw=%u he=%u heOps=0x%08x(col=%u) hePhy=0x%08x/0x%08x akm=%u pmf=%u h2e=%u grp=%u psk=%u apple=%u rsnCap=0x%04x\r\n",
                          gWifi.connSsidLen, reinterpret_cast<const char *>(gWifi.connSsid),
                          gWifi.connBssid[0], gWifi.connBssid[1], gWifi.connBssid[2],
                          gWifi.connBssid[3], gWifi.connBssid[4], gWifi.connBssid[5],
@@ -4972,7 +4980,9 @@ void wifiDoConnect(const PendingConnectReq &req) {
                          gWifi.connHasHeCap ? gWifi.connHeCap.phyCap[0] : 0u,
                          gWifi.connHasHeCap ? gWifi.connHeCap.phyCap[1] : 0u,
                          gWifi.connAkm, gWifi.connPmf ? 1u : 0u, gWifi.connH2e ? 1u : 0u,
-                         gWifi.connGroupCipher, gWifi.connHasAkmPsk ? 1u : 0u);
+                         gWifi.connGroupCipher, gWifi.connHasAkmPsk ? 1u : 0u,
+                         gWifi.connHasAppleIe ? 1u : 0u,
+                         static_cast<uint32_t>(gWifi.connRsnCap));
 
     // Pre-check passphrase & derive WPA2-PSK PMK up front (WPA3-SAE derives PMK during Auth below)
     if (gWifi.connWpa2) {
@@ -5116,6 +5126,7 @@ void wifiDoConnect(const PendingConnectReq &req) {
             gWifi.connAkm = opd2515_wpa2::kRsnAkmPsk;
             gWifi.connPmf = false;
             gWifi.connH2e = false;
+            gWifi.connRsnCap = 0xffffu;
             if (!wifiInitWpaKeySession(req, nullptr)) {
                 failStage = OPD_JSTG_PMK; failStatus = 1u; failRes = OPD_WIFI_RES_BAD_KEY;
                 goto fail_join;
@@ -5158,7 +5169,8 @@ void wifiDoConnect(const PendingConnectReq &req) {
             gWifi.mgmtFrameBuf, sizeof(gWifi.mgmtFrameBuf),
             gWifi.macAddr, gWifi.connBssid, gWifi.connSsid, gWifi.connSsidLen,
             is5g, gWifi.connWpa2, gWifi.mgmtSeqNum++, gWifi.connGroupCipher, gWifi.connVht80,
-            gWifi.connAkm, gWifi.connPmf, gWifi.connH2e, gWifi.connHe, gWifi.connHe160);
+            gWifi.connAkm, gWifi.connPmf, gWifi.connH2e, gWifi.connHe, gWifi.connHe160,
+            gWifi.connHasAppleIe, 0x02u, gWifi.connRsnCap);
         (void)wifiSendMgmtFrame(gWifi.mgmtFrameBuf, flen, 0u);
         for (uint32_t ms = 0; ms < 600u && !gWifi.gotAssocResp; ms += 2u) {
             wmiDrainEvents(16u, false);
@@ -5178,13 +5190,19 @@ void wifiDoConnect(const PendingConnectReq &req) {
     // Step 5: WMI_PEER_ASSOC (0x6005) -> wait WMI_PEER_ASSOC_CONF (0x6006) -> WMI_VDEV_UP (0x5005)
     //         (Stock trace never sends DROP_UNENCRY=1 before 4-way; relies on NEED_PTK_4WAY|NEED_GTK_2WAY)
     {
+        if (gWifi.connPmf) {
+            uint32_t plen = buildWmiPdevSetParamCmd(gWifi.wmiTlvBuf, gWifi.vdevPdevId, kWmiPdevParamPmfQos, 1u);
+            (void)wmiSendCmd(kWmiCmdPdevSetParam, gWifi.wmiTlvBuf, plen);
+        }
+        const uint32_t peerAkm = (gWifi.connAkm == opd2515_wpa2::kRsnAkmSae) ? kWmiAuthWpa3Sae :
+                                 ((gWifi.connAkm == opd2515_wpa2::kRsnAkmPskSha256) ? kWmiAuthWpa2PskSha256 : kWmiAuthWpa2Psk);
         gWifi.gotPeerAssocConf = false;
         gWifi.peerAssocStatus = 0xffu;
         uint32_t palen = buildWmiPeerAssocCmd(
             gWifi.wmiTlvBuf, sizeof(gWifi.wmiTlvBuf), 0u, gWifi.connBssid,
             gWifi.connAid, gWifi.connCaps, is5g, gWifi.connWpa2, gWifi.connHt,
             gWifi.connVht80, gWifi.connPmf, gWifi.connHe, gWifi.connHe160, gWifi.connHeOps,
-            gWifi.connHasHeCap ? &gWifi.connHeCap : nullptr);
+            gWifi.connHasHeCap ? &gWifi.connHeCap : nullptr, peerAkm);
         if (!palen || !wmiSendCmd(kWmiCmdPeerAssoc, gWifi.wmiTlvBuf, palen)) {
             failStage = OPD_JSTG_PEER_ASSOC; failStatus = 0xfffdu; failRes = OPD_WIFI_RES_FAIL;
             goto fail_join;
@@ -5210,6 +5228,11 @@ void wifiDoConnect(const PendingConnectReq &req) {
             goto fail_join;
         }
         gWifi.vdevUp = true;
+        if (gWifi.connWpa2) {
+            const uint32_t rsnCapVal = (gWifi.connRsnCap != 0xffffu) ? gWifi.connRsnCap : 0x000cu;
+            uint32_t rlen = buildWmiVdevSetParamCmd(gWifi.wmiTlvBuf, 0u, kVdevParamRsnCap, rsnCapVal);
+            (void)wmiSendCmd(kWmiCmdVdevSetParam, gWifi.wmiTlvBuf, rlen);
+        }
     }
 
     if (!gWifi.connWpa2) {

@@ -1313,6 +1313,61 @@ static void testWpa3SaePmfAndHe160() {
     assert((pfHeNoPmf & 0x08000000u) == 0u);          // WMI_PEER_PMF clear
     assert(opd2515_wmi::rdLe32(paHeNoPmf + 0x3cu) == kWmiPhyMode11axHe80);
     assert((opd2515_wmi::rdLe32(paHeNoPmf + 0x84u) & 0xffu) == 0x04u); // 80 MHz only (not 160 MHz)
+
+    // 8. Apple Instant Hotspot 5 GHz wpa3-transition: Apple Vendor IE 00:17:f2 + RSN Cap 0x008c + WMI peer_akm=0x0f
+    const uint8_t appleHsTransitionIes[] = {
+        // RSN IE: CCMP group, CCMP pairwise, AKM=PSK(2) + SAE(8), Cap=0x00bc (MFPC=1, MFPR=0, PTKSA=16, GTKSA=16)
+        48u, 24u, 1u, 0u, 0x00,0x0f,0xac,0x04, 1u,0u, 0x00,0x0f,0xac,0x04,
+        2u,0u, 0x00,0x0f,0xac,0x02, 0x00,0x0f,0xac,0x08, 0xbcu,0x00u,
+        // RSNXE: H2E bit 5 (0x20)
+        244u, 1u, 0x20u,
+        // Apple Vendor IE (OUI 00:17:f2)
+        221u, 9u, 0x00,0x17,0xf2, 0x06,0x01,0x01,0x03,0x01,0x00,
+    };
+    auto appleSec = parseApSecurity(appleHsTransitionIes, sizeof(appleHsTransitionIes));
+    assert(appleSec.hasRsn && appleSec.hasAkmPsk && appleSec.hasAkmSae &&
+           appleSec.mfpc && !appleSec.mfpr && appleSec.hasH2e && appleSec.hasAppleIe);
+    uint8_t assocApple[256] = {};
+    uint32_t alApple = buildAssocReqFrame(assocApple, sizeof(assocApple), staMac, apMac, ssid, 12u,
+                                          true, true, 7u, kRsnCipherCcmp, true, kRsnAkmSae,
+                                          true, true, true, false, true, 0x02u, 0x008cu);
+    assert(alApple > 140u && alApple < 240u);
+    bool foundAppleHsIe = false, foundRsn8c = false;
+    for (uint32_t o = 28u; o + 2u <= alApple; ) {
+        uint8_t tag = assocApple[o], elen = assocApple[o + 1u];
+        assert(o + 2u + elen <= alApple);
+        if (tag == 48u && elen == 26u) {
+            assert(opd2515_wpa2::rdLe16(assocApple + o + 20u) == 0x008cu);
+            foundRsn8c = true;
+        }
+        if (tag == 221u && elen == 11u &&
+            assocApple[o + 2u] == 0x00u && assocApple[o + 3u] == 0x17u && assocApple[o + 4u] == 0xf2u &&
+            assocApple[o + 5u] == 0x0bu && assocApple[o + 9u] == 0x02u) {
+            foundAppleHsIe = true;
+        }
+        o += 2u + elen;
+    }
+    assert(foundAppleHsIe && foundRsn8c);
+    uint8_t paSae[512] = {};
+    assert(buildWmiPeerAssocCmd(paSae, sizeof(paSae), 0u, apMac, 13u, 0x0431u,
+                                true, true, true, true, true, true, false, 0u, nullptr, kWmiAuthWpa3Sae) > 0u);
+    assert(opd2515_wmi::rdLe32(paSae + 0x0acu) == kWmiAuthWpa3Sae);
+    // Verify EAPOL M2 RSN IE echoes rsnCapOverride=0x008c byte-for-byte with AssocReq
+    Wpa2Session trSess = {};
+    uint8_t trPmk[32] = { 0x42u }, trSn[32] = { 0x24u };
+    wpa2InitSession(&trSess, staMac, apMac, trPmk, trSn, kRsnCipherCcmp, kRsnAkmSae, true, true);
+    trSess.rsnCapOverride = 0x008cu;
+    uint8_t m1Tr[113] = {}, m2Tr[256] = {}, m2Scr[512] = {};
+    memcpy(m1Tr + 0u, staMac, 6u);
+    memcpy(m1Tr + 6u, apMac, 6u);
+    m1Tr[12] = 0x88u; m1Tr[13] = 0x8eu;
+    m1Tr[14] = 2u; m1Tr[15] = 3u; m1Tr[17] = 95u; m1Tr[18] = 2u;
+    m1Tr[19] = 0x00u; m1Tr[20] = 0x88u; // SAE M1 (ver=0, Pairwise|Ack)
+    EapolAction trAct = wpa2ProcessEapol(&trSess, m1Tr, sizeof(m1Tr), m2Tr, sizeof(m2Tr), m2Scr);
+    assert(trAct.sendReply && trAct.replyLen == 113u + 28u + 3u);
+    assert(m2Tr[113u] == 48u && m2Tr[114u] == 26u);
+    assert(opd2515_wpa2::rdLe16(m2Tr + 113u + 20u) == 0x008cu);
+    assert(m2Tr[113u + 28u] == 244u && m2Tr[113u + 29u] == 1u && m2Tr[113u + 30u] == 0x20u);
 }
 
 static void testWifiDiagAndVrmAgg() {

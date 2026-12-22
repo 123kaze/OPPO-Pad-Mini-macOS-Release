@@ -274,6 +274,26 @@ static void testOrientDebounceStateMachine() {
     CHECK(mapDeviceOrientMilli(2000, true, 1) == 3, "swapLr flips 90 <-> 270");
 }
 
+static void testWiseRgbLux() {
+    // tcs3720 sample: CCT 4750 K, R/G/B/C counts, lux 350 at index 9, flag at index 15.
+    const uint32_t vals[16] = {4750u, 25298u, 14179u, 9036u, 44976u, 0u, 0u, 0u, 0u, 350u,
+                               0u, 2u, 0u, 0u, 8u, 131072u};
+    uint8_t pay[80];
+    uint32_t n = 0;
+    pay[n++] = 0x0au; pay[n++] = 64u;
+    for (uint32_t v : vals) { wrLe32(pay + n, floatBitsFromUint(v)); n += 4u; }
+    SnsParsedMeas m;
+    parseSnsMeasPayload(pay, n, m);
+    CHECK(m.count == 16u, "wise_rgb keeps all 16 values");
+    int32_t mlux = -1;
+    CHECK(wiseRgbMilliLux(m, &mlux) && mlux == 350000, "lux comes from index 9, not CCT");
+
+    pay[1] = 12u;
+    parseSnsMeasPayload(pay, 14u, m);
+    mlux = -1;
+    CHECK(!wiseRgbMilliLux(m, &mlux) && mlux == -1, "short event has no lux");
+}
+
 int main() {
     testSmmuGuard();
     testPathMappingAndArchive();
@@ -281,8 +301,9 @@ int main() {
     testQrtrAndServloc();
     testSnsQmiAndProtobuf();
     testOrientDebounceStateMachine();
+    testWiseRgbLux();
     if (gFails == 0) {
-        std::printf("orient_host_test: ALL 6 SUITES PASS\n");
+        std::printf("orient_host_test: ALL 7 SUITES PASS\n");
         return 0;
     }
     std::fprintf(stderr, "orient_host_test: %d FAILURES\n", gFails);

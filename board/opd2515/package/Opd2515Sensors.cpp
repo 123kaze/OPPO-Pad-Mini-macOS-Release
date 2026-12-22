@@ -478,7 +478,12 @@ static void handleSnsQmiData(const uint8_t *data, uint32_t len) {
                                  sl.lastVals[0], sl.lastVals[1], sl.lastVals[2], sl.lastAcc);
         }
 
-        if ((match == kKindLight || match == kKindPadWiseRgb || match == kKindWiseRgb) && sl.lastValCount >= 1u) {
+        if (match == kKindWiseRgb) {
+            int32_t milliLux = 0;
+            if (wiseRgbMilliLux(ev.meas, &milliLux)) processAlsReading(milliLux, tMs, kKindNames[match]);
+            continue;
+        }
+        if ((match == kKindLight || match == kKindPadWiseRgb) && sl.lastValCount >= 1u) {
             processAlsReading(sl.lastVals[0], tMs, kKindNames[match]);
             continue;
         }

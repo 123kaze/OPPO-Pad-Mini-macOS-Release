@@ -601,8 +601,10 @@ struct SnsParsedSuid {
     uint32_t count;
 };
 
+static constexpr uint32_t kSnsMeasMaxValues = 16u;
+
 struct SnsParsedMeas {
-    int32_t milli[6];
+    int32_t milli[kSnsMeasMaxValues];
     uint32_t count;
     uint32_t accuracy;
 };
@@ -657,15 +659,25 @@ static inline void parseSnsMeasPayload(const uint8_t *p, uint32_t len, SnsParsed
     const uint8_t *b = nullptr;
     while ((p = pbNextField(p, end, &f, &w, &v, &b, &bl)) != nullptr) {
         if (f == 1u && w == 5u) {
-            if (out.count < 6u) out.milli[out.count++] = floatBitsToMilli((uint32_t)v);
+            if (out.count < kSnsMeasMaxValues) out.milli[out.count++] = floatBitsToMilli((uint32_t)v);
         } else if (f == 1u && w == 2u && b) {
-            for (uint32_t off = 0u; off + 4u <= bl && out.count < 6u; off += 4u) {
+            for (uint32_t off = 0u; off + 4u <= bl && out.count < kSnsMeasMaxValues; off += 4u) {
                 out.milli[out.count++] = floatBitsToMilli(rdLe32(b + off));
             }
         } else if (f == 2u && w == 0u) {
             out.accuracy = (uint32_t)v;
         }
     }
+}
+
+// tcs3720 `wise_rgb` event values: [0] colour temperature (K), [1..4] raw R/G/B/C counts,
+// [9] illuminance (lux).
+static constexpr uint32_t kWiseRgbLuxIndex = 9u;
+
+static inline bool wiseRgbMilliLux(const SnsParsedMeas &meas, int32_t *outMilliLux) {
+    if (!outMilliLux || meas.count <= kWiseRgbLuxIndex || meas.milli[kWiseRgbLuxIndex] < 0) return false;
+    *outMilliLux = meas.milli[kWiseRgbLuxIndex];
+    return true;
 }
 
 // Parse SNS_CLIENT_SVC QMI indication (0x0021 small / 0x0022 large)

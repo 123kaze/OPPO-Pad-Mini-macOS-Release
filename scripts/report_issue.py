@@ -412,7 +412,10 @@ def run_local_triage(files: dict[str, str], manifest: dict[str, Any]) -> list[di
 def extract_search_queries(title: str, topic: str, files: dict[str, str], triage: list[dict[str, Any]]) -> list[str]:
     """Derive 1-3 focused GitHub issue search queries from diagnostic evidence."""
     queries: list[str] = []
-    reports = _get_file(files, "reports-summary.txt", "ips-summary.txt")
+    # Imported diagnostic bundles may contain unsanitized data. Clean all source
+    # text before splitting it into keywords so credentials cannot leak as tokens.
+    title = collect_logs.sanitize_text(title)
+    reports = collect_logs.sanitize_text(_get_file(files, "reports-summary.txt", "ips-summary.txt"))
     if "KERNEL_PANIC" in reports:
         m = re.search(r"panic\([^)]+\):\s*([^\n]{6,60})", reports)
         if m:
@@ -426,14 +429,14 @@ def extract_search_queries(title: str, topic: str, files: dict[str, str], triage
         queries.append(m_proc.group(1))
 
     # .pins mismatch or build-log firmware/file identifier
-    build_env = files.get("build-env.txt", "")
+    build_env = collect_logs.sanitize_text(files.get("build-env.txt", ""))
     m_pin = re.search(r"^\s*MISMATCH\s+(\S+)", build_env, re.M)
     if m_pin:
         queries.append(Path(m_pin.group(1)).name)
     else:
         fw_or_sym = re.search(
             r"\b([A-Za-z0-9_\-]+\.(?:mbn|bin|elf|pins|efi|swift|cpp|py))\b",
-            title + "\n" + files.get("build-log-tail.txt", "")[:2000],
+            title + "\n" + collect_logs.sanitize_text(files.get("build-log-tail.txt", ""))[:2000],
         )
         if fw_or_sym:
             queries.append(fw_or_sym.group(1))
@@ -471,6 +474,10 @@ def search_duplicate_issues(
     gh_bin = shutil.which("gh")
 
     for q in queries:
+        # Search is an outbound request even in draft mode. Skip any query that
+        # would require redaction or still fails the independent privacy audit.
+        if collect_logs.sanitize_text(q) != q or audit_privacy_leaks(q):
+            continue
         items: list[dict[str, Any]] = []
         used_gh = False
         if gh_bin:
@@ -819,6 +826,12 @@ def build_web_prefill_url(
     """Build a GitHub Issue Form URL prefilling `.github/ISSUE_TEMPLATE/bug_report.yml`."""
     base = f"https://github.com/{repo}/issues/new"
     stage_val = STAGE_LABELS.get(stage, STAGE_LABELS["E"])
+    # Sanitize before truncation and URL encoding, particularly SUMMARY.md from
+    # an imported archive (it does not necessarily match the sanitized draft).
+    title = collect_logs.sanitize_text(title)
+    version = collect_logs.sanitize_text(version)
+    summary_md = collect_logs.sanitize_text(summary_md)
+    description_md = collect_logs.sanitize_text(description_md)
 
     # Fit query string strictly under MAX_WEB_URL_CHARS so browsers/GitHub never 414.
     sum_budget = 1800
@@ -874,6 +887,10 @@ def _create_secret_gist(files: dict[str, str], bundle_name: str) -> tuple[str | 
     gh_bin = shutil.which("gh")
     if not gh_bin:
         return None, "gh CLI not found"
+    description = collect_logs.sanitize_text(f"OPD2515 sanitized diagnostics ({bundle_name})")
+    leaks = audit_privacy_leaks(description)
+    if leaks:
+        return None, f"privacy audit blocked gist description: {leaks[0]['detail']}"
     # Upload only sanitized plain-text high-value logs (never binaries).
     wanted = [
         "SUMMARY.md",
@@ -910,7 +927,7 @@ def _create_secret_gist(files: dict[str, str], bundle_name: str) -> tuple[str | 
             return None, "no plain-text diagnostic files to upload"
         # Secret gist by default (never pass --public).
         rc, out, err = collect_logs.run_cmd(
-            [gh_bin, "gist", "create", "--desc", f"OPD2515 sanitized diagnostics ({bundle_name})", *paths],
+            [gh_bin, "gist", "create", "--desc", description, *paths],
             timeout=25.0,
         )
         if rc != 0:
@@ -1156,9 +1173,9 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # 5. Blocking pre-flight privacy & proprietary-binary leak audit
-    # Note: We audit body_md + repro.json + bundle member list.
+    # Audit the Markdown submission and structured reproduction; web fields are
+    # audited separately after building the URL below.
     violations = audit_privacy_leaks(body_md + "\n" + json.dumps(repro_obj, ensure_ascii=False), bundle_members=members)
-    privacy_passed = len(violations) == 0
 
     build_info = _extract_build_info(files, manifest)
     version_field = f"{args.device_spec} · {build_info[:90]}" if build_info else args.device_spec
@@ -1182,6 +1199,15 @@ def main(argv: list[str] | None = None) -> int:
         summary_md=files.get("SUMMARY.md", "") or body_md[:1500],
         description_md=collect_logs.sanitize_text("\n".join(desc_short_lines)),
     )
+
+    # Audit the exact query values the browser would send, after decoding and
+    # truncation. Never emit an openable prefill URL when the draft is blocked.
+    for field, value in urllib.parse.parse_qsl(urllib.parse.urlsplit(web_url).query):
+        for leak in audit_privacy_leaks(value):
+            violations.append({"rule": leak["rule"], "detail": f"web prefill {field}: {leak['detail']}"})
+    privacy_passed = not violations
+    if not privacy_passed:
+        web_url = ""
 
     draft_path = out_dir / "issue-draft.md"
     url_path = out_dir / "issue-url.txt"

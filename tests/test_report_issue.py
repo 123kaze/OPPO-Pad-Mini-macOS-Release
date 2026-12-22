@@ -9,6 +9,7 @@ import json
 import sys
 import tempfile
 import unittest
+import urllib.parse
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
@@ -192,6 +193,67 @@ class ReportIssueTests(unittest.TestCase):
             self.assertIn("2. 等待主窗口渲染", draft)
             self.assertIn("尚未经维护者证实", draft)
             self.assertIn("klog-delta.log", draft)
+
+    def test_web_prefill_sanitizes_imported_summary_before_encoding(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            summary = "# logs\nContact fixture@example.test; device at 2001:db8::42\n"
+            bundle = _make_bundle(root / "fixture.zip", {"SUMMARY.md": summary})
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = report_issue.main(["--bundle", str(bundle), "--no-network",
+                                        "--out-dir", str(root / "out"), "--json"])
+            self.assertEqual(rc, 0)
+            result = json.loads(buf.getvalue())
+            self.assertTrue(result["privacy_audit_passed"])
+            fields = urllib.parse.parse_qs(urllib.parse.urlsplit(result["web_url"]).query)
+            prefill = fields["summary"][0]
+            self.assertNotIn("fixture@example.test", prefill)
+            self.assertNotIn("2001:db8::42", prefill)
+            self.assertIn("<EMAIL>", prefill)
+            self.assertIn("<IPV6>", prefill)
+
+    def test_web_prefill_is_blocked_if_actual_query_fails_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle = _make_bundle(root / "fixture.zip", {"SUMMARY.md": "# ok\n"})
+            unsafe_url = "https://github.com/x/y/issues/new?" + urllib.parse.urlencode(
+                {"summary": "fixture@example.test"})
+            buf = io.StringIO()
+            with (patch.object(report_issue, "build_web_prefill_url", return_value=unsafe_url),
+                  patch.object(report_issue, "copy_to_clipboard", return_value=False) as copy,
+                  contextlib.redirect_stdout(buf)):
+                rc = report_issue.main(["--bundle", str(bundle), "--submit", "web",
+                                        "--no-network", "--out-dir", str(root / "out"), "--json"])
+            result = json.loads(buf.getvalue())
+            self.assertEqual(rc, 3)
+            self.assertFalse(result["privacy_audit_passed"])
+            self.assertEqual(result["submit_status"], "blocked_by_privacy_audit")
+            self.assertEqual(result["web_url"], "")
+            self.assertEqual((root / "out/issue-url.txt").read_text(encoding="utf-8").strip(), "")
+            copy.assert_not_called()
+
+    def test_duplicate_search_does_not_send_token_from_raw_panic_text(self) -> None:
+        token = "ghp_1234567890abcdefghijklmnopQRST"
+        files = {"reports-summary.txt": f"KERNEL_PANIC\npanic(cpu 0): {token} fault\n"}
+        queries = report_issue.extract_search_queries("GPU fault", "gpu", files, [])
+        self.assertNotIn(token, " ".join(queries))
+        with (patch.object(report_issue.shutil, "which", return_value="/usr/bin/gh"),
+              patch.object(collect_logs, "run_cmd", return_value=(0, "[]", "")) as run):
+            report_issue.search_duplicate_issues("x/y", [token, "GPU fault"])
+        self.assertEqual(run.call_count, 1)
+        self.assertIn("GPU fault", run.call_args.args[0])
+
+    def test_gist_description_is_sanitized(self) -> None:
+        with (patch.object(report_issue.shutil, "which", return_value="/usr/bin/gh"),
+              patch.object(collect_logs, "run_cmd", return_value=(0, "https://gist.github.com/fixture", "")) as run):
+            url, err = report_issue._create_secret_gist({"SUMMARY.md": "safe"}, "fixture@example.test.zip")
+        self.assertEqual(err, "")
+        self.assertEqual(url, "https://gist.github.com/fixture")
+        args = run.call_args.args[0]
+        description = args[args.index("--desc") + 1]
+        self.assertNotIn("fixture@example.test", description)
+        self.assertIn("<EMAIL>", description)
 
     def test_gh_submit_requires_confirm_flag_and_blocks_proprietary_binary_zip(self) -> None:
         with tempfile.TemporaryDirectory() as td:

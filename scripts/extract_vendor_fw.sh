@@ -132,15 +132,9 @@ if [[ "$FOR_BUILD" -eq 1 ]]; then
     for spec in "gpu-firmware.pins:inputs/gpu-firmware" "wifi-bdf.pins:inputs/wifi-bdf"; do
         PINS="${REPO_DIR}/board/opd2515/configs/${spec%%:*}"
         DIR="${REPO_DIR}/${spec#*:}"
-        while read -r sha sz fname; do
-            [[ -z "${sha:-}" || "$sha" == \#* ]] && continue
-            got=$(sha256_file "${DIR}/${fname}")
-            if [[ "$got" != "$sha" ]]; then
-                echo "WARNING: ${spec#*:}/${fname} SHA-256 mismatch (got ${got}, pin ${sha})" >&2
-            else
-                echo "  PIN OK: ${spec#*:}/${fname}"
-            fi
-        done < "$PINS"
+        if ! python3 "${REPO_DIR}/scripts/firmware_pins.py" "$PINS" "$DIR"; then
+            echo "WARNING: ${spec#*:} firmware pins do not match; resolve before building" >&2
+        fi
     done
 fi
 

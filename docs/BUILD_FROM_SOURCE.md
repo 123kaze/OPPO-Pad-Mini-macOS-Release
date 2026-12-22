@@ -88,6 +88,8 @@ bash scripts/extract_vendor_fw.sh --for-build
 - `inputs/wifi-bdf/{bdwlan.elf,regdb.bin}`
 - `vendor-fw-out/{vpu40_1v.mbn,sensors_registry.bin}`
 
+`gpu-firmware.pins` 允许同一文件列出多个已知的 SHA-256 与字节数配对。Issue #40 报告的 `OPD2515_16.0.10.500(CN01)` 的 `gen80900_zap.mbn` 构建期指纹与 `.310` 不同；两种指纹均可通过精确校验。`.500` 的 macOS 真机启动仍待确认。其他未知指纹须先核对本机提取来源，构建门禁会拒绝未列出的指纹。
+
 ### 第 3 步：生成内核配置并拉取锁定上游源码
 
 ```bash

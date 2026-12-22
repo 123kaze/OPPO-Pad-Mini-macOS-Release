@@ -2607,6 +2607,8 @@ print(f'XHCI: {len(xhci_used)} original AppleUSBXHCI bindings, {xhci_vt} matches
 
 board_dir = KITS.resolve().parent
 repo_root = board_dir.parents[1] if len(board_dir.parents) > 1 else ROOT
+sys.path.insert(0, str(repo_root / 'scripts'))
+from firmware_pins import describe_pins, matches_pin, read_pins
 gpu_fw_pins = board_dir / 'configs/gpu-firmware.pins'
 gpu_fw_dir = Path(os.environ.get('OPD2515_GPU_FW_DIR') or str(repo_root / 'inputs/gpu-firmware'))
 gpu_fw_symbols = {
@@ -2617,17 +2619,7 @@ gpu_fw_symbols = {
 gpu_fw_obj = None
 gpu_fw_pinned = {}
 if gpu_fw_pins.is_file():
-    parsed_pins = {}
-    for lineno, raw_line in enumerate(gpu_fw_pins.read_text().splitlines(), 1):
-        line = raw_line.split('#', 1)[0].strip()
-        if not line:
-            continue
-        parts = line.split()
-        require(len(parts) == 3 and len(parts[0]) == 64,
-                f'{gpu_fw_pins}:{lineno}: expected "<sha256> <bytes> <filename>"')
-        digest, size_s, fname = parts
-        require(fname in gpu_fw_symbols, f'{gpu_fw_pins}:{lineno}: unexpected firmware name {fname}')
-        parsed_pins[fname] = (digest.lower(), int(size_s))
+    parsed_pins = read_pins(gpu_fw_pins)
     require(set(parsed_pins) == set(gpu_fw_symbols), f'{gpu_fw_pins}: incomplete firmware pins')
     if all((gpu_fw_dir / fn).is_file() for fn in gpu_fw_symbols):
         fw_c_lines = [
@@ -2638,11 +2630,11 @@ if gpu_fw_pins.is_file():
         ]
         total_fw_bytes = 0
         for fname in sorted(gpu_fw_symbols):
-            exp_sha, exp_size = parsed_pins[fname]
             blob = (gpu_fw_dir / fname).read_bytes()
             got_sha = hashlib.sha256(blob).hexdigest()
-            require(len(blob) == exp_size and got_sha == exp_sha,
-                    f'{gpu_fw_dir / fname}: got {len(blob)} B sha256 {got_sha}, pin expects {exp_size} B {exp_sha}')
+            variants = parsed_pins[fname]
+            require(matches_pin(variants, got_sha, len(blob)),
+                    f'{gpu_fw_dir / fname}: got {len(blob)} B sha256 {got_sha}, pin expects {describe_pins(variants)}')
             sym = gpu_fw_symbols[fname]
             gpu_fw_pinned[fname] = {'bytes': len(blob), 'sha256': got_sha}
             total_fw_bytes += len(blob)
@@ -2672,17 +2664,7 @@ wifi_bdf_symbols = {
 wifi_bdf_obj = None
 wifi_bdf_pinned = {}
 if wifi_bdf_pins.is_file():
-    parsed_wb = {}
-    for lineno, raw_line in enumerate(wifi_bdf_pins.read_text().splitlines(), 1):
-        line = raw_line.split('#', 1)[0].strip()
-        if not line:
-            continue
-        parts = line.split()
-        require(len(parts) == 3 and len(parts[0]) == 64,
-                f'{wifi_bdf_pins}:{lineno}: expected "<sha256> <bytes> <filename>"')
-        digest, size_s, fname = parts
-        require(fname in wifi_bdf_symbols, f'{wifi_bdf_pins}:{lineno}: unexpected wifi bdf name {fname}')
-        parsed_wb[fname] = (digest.lower(), int(size_s))
+    parsed_wb = read_pins(wifi_bdf_pins)
     require(set(parsed_wb) == set(wifi_bdf_symbols), f'{wifi_bdf_pins}: incomplete wifi bdf pins')
     if all((wifi_bdf_dir / fn).is_file() for fn in wifi_bdf_symbols):
         wb_c_lines = [
@@ -2693,11 +2675,11 @@ if wifi_bdf_pins.is_file():
         ]
         total_wb_bytes = 0
         for fname in sorted(wifi_bdf_symbols):
-            exp_sha, exp_size = parsed_wb[fname]
             blob = (wifi_bdf_dir / fname).read_bytes()
             got_sha = hashlib.sha256(blob).hexdigest()
-            require(len(blob) == exp_size and got_sha == exp_sha,
-                    f'{wifi_bdf_dir / fname}: got {len(blob)} B sha256 {got_sha}, pin expects {exp_size} B {exp_sha}')
+            variants = parsed_wb[fname]
+            require(matches_pin(variants, got_sha, len(blob)),
+                    f'{wifi_bdf_dir / fname}: got {len(blob)} B sha256 {got_sha}, pin expects {describe_pins(variants)}')
             sym = wifi_bdf_symbols[fname]
             wifi_bdf_pinned[fname] = {'bytes': len(blob), 'sha256': got_sha}
             total_wb_bytes += len(blob)
@@ -3065,6 +3047,8 @@ sources = [
     HID_ABI_PATH,
     gpu_regs_hdr,
     *([gpu_fw_pins] if gpu_fw_pins.is_file() else []),
+    *([wifi_bdf_pins] if wifi_bdf_pins.is_file() else []),
+    repo_root / 'scripts/firmware_pins.py',
     ufs_storage_src,
     root_policies_src,
     root_windows_src,

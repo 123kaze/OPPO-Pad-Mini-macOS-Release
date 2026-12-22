@@ -32,6 +32,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORKSPACE_ROOT = ROOT.parent
 sys.path.insert(0, str(ROOT / "scripts"))
+from firmware_pins import matches_pin, read_pins
 PKG_DIR = ROOT / "board/opd2515/package"
 WIFI_CPP = PKG_DIR / "Opd2515Wifi.cpp"
 STAGE6_CPP = PKG_DIR / "Opd2515Stage6.cpp"
@@ -409,12 +410,12 @@ def gate_b_stock_ko_crosscheck(public_mode: bool = False, allow_skip_ko: bool = 
             continue
         if req_obj is not None and not req_obj.is_file():
             errs.append(f"Gate B: pinned firmware object not built/linked: {req_obj.name}")
-        for raw in pins_file.read_text().splitlines():
-            line = raw.split("#", 1)[0].strip()
-            if not line:
-                continue
-            sha, sz_s, fname = line.split()
-            sz = int(sz_s)
+        try:
+            pins = read_pins(pins_file)
+        except (OSError, ValueError) as err:
+            errs.append(f"Gate B: invalid firmware pins {pins_file.name}: {err}")
+            continue
+        for fname, variants in pins.items():
             inp = inputs_dir / fname
             if not inp.is_file():
                 if required_for_build or strict_runtime_pins:
@@ -423,14 +424,14 @@ def gate_b_stock_ko_crosscheck(public_mode: bool = False, allow_skip_ko: bool = 
                     print(f"  NOTE: optional runtime-only firmware not staged locally: {inp.relative_to(ROOT)}")
             else:
                 b = inp.read_bytes()
-                if len(b) != sz or hashlib.sha256(b).hexdigest() != sha.lower():
+                if not matches_pin(variants, hashlib.sha256(b).hexdigest(), len(b)):
                     if required_for_build or strict_runtime_pins or pins_file != SENSORS_REG_PINS:
                         errs.append(f"Gate B: SHA256/size mismatch for {inp}")
                     else:
                         print(f"  NOTE: {inp.relative_to(ROOT)} differs from reference baseline pin (expected for per-unit sensor calibration)")
             if not public_mode and gt_dir is not None and (gt_dir / fname).is_file():
                 gb = (gt_dir / fname).read_bytes()
-                if len(gb) != sz or hashlib.sha256(gb).hexdigest() != sha.lower():
+                if not matches_pin(variants, hashlib.sha256(gb).hexdigest(), len(gb)):
                     errs.append(f"Gate B: pin {pins_file.name}:{fname} disagrees with stock groundtruth {gt_dir / fname}")
 
     # 4. Zero-silence observability audit on Opd2515Wifi.cpp
@@ -844,6 +845,7 @@ def gate_c_host_unit_test(
         ota_watched = [
             ROOT / "scripts/build_ota_manifest.py",
             ROOT / "scripts/ota_local_build.py",
+            ROOT / "scripts/firmware_pins.py",
             ROOT / "scripts/prepare_esp_upgrade.py",
             ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift",
             ROOT / "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
@@ -887,7 +889,7 @@ def gate_c_host_unit_test(
     if collect_logs_test.is_file():
         jobs.append(
             lambda: _run_workspace_unittest(
-                "test_collect_logs", collect_logs_test, [ROOT / "scripts/collect_logs.py"],
+                "test_collect_logs", collect_logs_test, [ROOT / "scripts/collect_logs.py", ROOT / "scripts/firmware_pins.py"],
             )
         )
 
@@ -897,7 +899,7 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_report_issue",
                 report_issue_test,
-                [ROOT / "scripts/report_issue.py", ROOT / "scripts/collect_logs.py"],
+                [ROOT / "scripts/report_issue.py", ROOT / "scripts/collect_logs.py", ROOT / "scripts/firmware_pins.py"],
             )
         )
 
@@ -952,7 +954,19 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_runtime_inputs_helper",
                 rt_test,
-                [ROOT / "scripts/prepare_runtime_inputs.py"],
+                [ROOT / "scripts/prepare_runtime_inputs.py", ROOT / "scripts/firmware_pins.py"],
+            )
+        )
+
+    firmware_test = ROOT / "tests/test_firmware_pins.py"
+    if firmware_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_firmware_pins", firmware_test,
+                [ROOT / "scripts/firmware_pins.py", ROOT / "scripts/ota_local_build.py",
+                 ROOT / "scripts/collect_logs.py", ROOT / "scripts/prepare_runtime_inputs.py",
+                 ROOT / "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
+                 GPU_FW_PINS, WIFI_BDF_PINS],
             )
         )
 

@@ -1407,7 +1407,7 @@ public final class OPDUpdaterEngine {
                         }
                     }
                     let otaResDir = targetURL.appendingPathComponent("Contents/Resources/ota")
-                    for scriptName in ["ota_local_build.py", "prepare_esp_upgrade.py"] {
+                    for scriptName in ["firmware_pins.py", "ota_local_build.py", "prepare_esp_upgrade.py"] {
                         let srcScript = otaResDir.appendingPathComponent(scriptName)
                         let dstScript = installDir.appendingPathComponent(scriptName)
                         if FileManager.default.isReadableFile(atPath: srcScript.path) {
@@ -1473,7 +1473,7 @@ public final class OPDUpdaterEngine {
             appURL.appendingPathComponent("Contents/Resources/ota"),
             srcBin.deletingLastPathComponent().appendingPathComponent("../Resources/ota").standardizedFileURL,
         ]
-        for scriptName in ["ota_local_build.py", "prepare_esp_upgrade.py"] {
+        for scriptName in ["firmware_pins.py", "ota_local_build.py", "prepare_esp_upgrade.py"] {
             if let dir = otaDirs.first(where: { FileManager.default.isReadableFile(atPath: $0.appendingPathComponent(scriptName).path) }) {
                 let srcS = dir.appendingPathComponent(scriptName)
                 let dstS = installDir.appendingPathComponent(scriptName)

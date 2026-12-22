@@ -20,7 +20,6 @@ import base64
 import datetime as _dt
 import errno
 import glob
-import hashlib
 import ipaddress
 import json
 import os
@@ -35,6 +34,9 @@ import time
 import zipfile
 from pathlib import Path
 from typing import Callable, Iterable
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from firmware_pins import describe_pins, fingerprint_file, matches_pin, read_pins
 
 REPO_DIR = Path(__file__).resolve().parents[1]
 
@@ -613,17 +615,6 @@ def collect_local(stage: Path, topic: str = "auto") -> dict[str, str]:
     return info
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while True:
-            chunk = fh.read(131072)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def collect_build_env(stage: Path, build_log: str = "", repo_dir: Path | None = None) -> dict[str, str]:
     """Collect read-only local build/source/pins state (NEVER copies proprietary binaries)."""
     repo = repo_dir or REPO_DIR
@@ -679,48 +670,45 @@ def collect_build_env(stage: Path, build_log: str = "", repo_dir: Path | None = 
     inputs_dir = repo / "inputs"
     pins_mismatches: list[str] = []
     pins_missing: list[str] = []
+    pins_invalid: list[str] = []
+    pin_subdirs = {
+        "gpu-firmware.pins": "gpu-firmware",
+        "wifi-bdf.pins": "wifi-bdf",
+        "sensors-registry.pins": "sensors-registry",
+        "video-firmware.pins": "",  # paths already include video-firmware/
+    }
     if pins_dir.is_dir():
         lines.append("\n=== Firmware .pins Verification (hashes/sizes only) ===")
         for pin_file in sorted(pins_dir.glob("*.pins")):
             lines.append(f"-- {pin_file.name} --")
-            for raw_ln in pin_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                ln = raw_ln.strip()
-                if not ln or ln.startswith("#"):
-                    continue
-                parts = ln.split()
-                if len(parts) < 2:
-                    continue
-                # Support both "<sha256> <relpath> [bytes]" and "<relpath> <sha256> [bytes]" formats.
-                if re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
-                    exp_sha, rel = parts[0].lower(), parts[1]
-                    exp_sz = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else None
-                elif re.fullmatch(r"[0-9a-fA-F]{64}", parts[1]):
-                    rel, exp_sha = parts[0], parts[1].lower()
-                    exp_sz = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else None
-                else:
-                    continue
-                cand = inputs_dir / rel
-                if not cand.is_file():
-                    cand = inputs_dir / Path(rel).name
+            try:
+                pins = read_pins(pin_file, allow_legacy=pin_file.name not in pin_subdirs)
+            except (OSError, ValueError) as err:
+                pins_invalid.append(pin_file.name)
+                lines.append(f"  INVALID  {err}")
+                continue
+            base_dir = inputs_dir / pin_subdirs.get(pin_file.name, "")
+            for rel, variants in pins.items():
+                cand = base_dir / rel
+                if not cand.is_file() and pin_file.name not in pin_subdirs:
+                    cand = inputs_dir / Path(rel).name  # legacy custom manifests
                 if not cand.is_file():
                     pins_missing.append(Path(rel).name)
-                    lines.append(f"  MISSING  {rel} (expected sha={exp_sha[:12]}...)")
+                    lines.append(f"  MISSING  {rel} (expected {describe_pins(variants)})")
                     continue
-                act_sz = cand.stat().st_size
-                act_sha = _sha256_file(cand)
-                sz_ok = (exp_sz is None) or (act_sz == exp_sz)
-                if act_sha == exp_sha and sz_ok:
+                act_sha, act_sz = fingerprint_file(cand)
+                if matches_pin(variants, act_sha, act_sz):
                     lines.append(f"  OK       {rel} ({act_sz} B, sha={act_sha[:12]}...)")
                 else:
                     pins_mismatches.append(Path(rel).name)
-                    lines.append(
-                        f"  MISMATCH {rel} (actual={act_sz}B sha={act_sha[:16]}... "
-                        f"expected={exp_sz or '?'}B sha={exp_sha[:16]}...)"
-                    )
+                    lines.append(f"  MISMATCH {rel} (actual={act_sz}B sha={act_sha}; "
+                                 f"expected {describe_pins(variants)})")
     if pins_mismatches:
         info["pins_mismatch"] = ",".join(pins_mismatches)
     if pins_missing:
         info["pins_missing"] = ",".join(pins_missing)
+    if pins_invalid:
+        info["pins_invalid"] = ",".join(pins_invalid)
 
     out_dir = repo / "out"
     if out_dir.is_dir():

@@ -33,6 +33,22 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+def _add_firmware_pins_search_path(script_dir: Path, app_ota_dir: Path) -> None:
+    sys.path.insert(0, str(script_dir))
+    # A v2.0.0 daemon initially copies ota_local_build.py without the new helper.
+    # During that transition, load the copy already included in the upgraded app.
+    if not (script_dir / "firmware_pins.py").is_file() and (
+        app_ota_dir / "firmware_pins.py"
+    ).is_file():
+        sys.path.insert(1, str(app_ota_dir))
+
+
+_add_firmware_pins_search_path(
+    Path(__file__).resolve().parent,
+    Path("/Applications/OPDTouchControl.app/Contents/Resources/ota"),
+)
+from firmware_pins import fingerprint_file, matches_pin, read_pins
+
 DEFAULT_WORKSPACE = Path("/Library/Application Support/OPDUpdater/builder")
 DEFAULT_IPSW_URL = (
     "https://updates.cdn-apple.com/2026FallSeed/"
@@ -79,20 +95,6 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def parse_pins_file(pins_path: Path) -> dict[str, tuple[str, int]]:
-    out: dict[str, tuple[str, int]] = {}
-    if not pins_path.is_file():
-        return out
-    for raw in pins_path.read_text(encoding="utf-8").splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        parts = line.split()
-        if len(parts) == 3 and len(parts[0]) == 64:
-            out[parts[2]] = (parts[0].lower(), int(parts[1]))
-    return out
-
-
 def verify_workspace_firmware(workspace: Path, pins_dir: Path | None) -> tuple[bool, list[str]]:
     missing: list[str] = []
     specs = [
@@ -100,16 +102,20 @@ def verify_workspace_firmware(workspace: Path, pins_dir: Path | None) -> tuple[b
         ("wifi-bdf.pins", workspace / "inputs" / "wifi-bdf", ("bdwlan.elf", "regdb.bin")),
     ]
     for pins_name, fw_dir, fallback_names in specs:
-        pins = parse_pins_file(pins_dir / pins_name) if pins_dir else {}
-        expected_names = sorted(pins.keys()) if pins else list(fallback_names)
+        try:
+            pins = read_pins(pins_dir / pins_name) if pins_dir else {}
+        except (OSError, ValueError):
+            missing.append(f"firmware:{pins_name} (missing or invalid pin manifest)")
+            continue
+        expected_names = sorted(pins) if pins else list(fallback_names)
         for fname in expected_names:
             fp = fw_dir / fname
             if not fp.is_file():
                 missing.append(f"firmware:{fw_dir.name}/{fname} (missing)")
                 continue
             if fname in pins:
-                exp_sha, exp_sz = pins[fname]
-                if fp.stat().st_size != exp_sz or sha256_file(fp) != exp_sha:
+                digest, size = fingerprint_file(fp)
+                if not matches_pin(pins[fname], digest, size):
                     missing.append(f"firmware:{fw_dir.name}/{fname} (sha256/size mismatch)")
     return (len(missing) == 0), missing
 

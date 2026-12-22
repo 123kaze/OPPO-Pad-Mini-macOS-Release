@@ -160,30 +160,8 @@ jobs:
           done
           rm -rf /tmp/opd-fw-dl /tmp/opd-fw-unpack
 
-          python3 - <<'PY'
-          import hashlib, pathlib, sys
-
-          root = pathlib.Path(".")
-          for pins_rel, inp_rel in (
-              ("board/opd2515/configs/gpu-firmware.pins", "inputs/gpu-firmware"),
-              ("board/opd2515/configs/wifi-bdf.pins", "inputs/wifi-bdf"),
-          ):
-              for raw in (root / pins_rel).read_text(encoding="utf-8").splitlines():
-                  line = raw.split("#", 1)[0].strip()
-                  if not line:
-                      continue
-                  expected_sha, expected_sz, fname = line.split()
-                  p = root / inp_rel / fname
-                  actual_sz = p.stat().st_size
-                  actual_sha = hashlib.sha256(p.read_bytes()).hexdigest()
-                  if actual_sz != int(expected_sz) or actual_sha != expected_sha.lower():
-                      sys.exit(
-                          f"ERROR: Firmware pin mismatch for {fname}: "
-                          f"got size={actual_sz} sha256={actual_sha}, "
-                          f"expected size={expected_sz} sha256={expected_sha}"
-                      )
-                  print(f"  [PASS] {inp_rel}/{fname} ({actual_sz} B, sha256={actual_sha[:16]}...)")
-          PY
+          python3 scripts/firmware_pins.py board/opd2515/configs/gpu-firmware.pins inputs/gpu-firmware
+          python3 scripts/firmware_pins.py board/opd2515/configs/wifi-bdf.pins inputs/wifi-bdf
 
       - name: Free disk space on macOS runner
         run: |

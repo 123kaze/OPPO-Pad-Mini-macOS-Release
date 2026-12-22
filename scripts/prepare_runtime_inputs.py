@@ -38,6 +38,9 @@ import uuid
 import zlib
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from firmware_pins import describe_pins, fingerprint_file, matches_pin, read_pins
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_UNIXNU = ROOT / "work/UniXNU"
 RUNTIME_REL = Path("out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime")
@@ -528,21 +531,24 @@ def cmd_check(args: argparse.Namespace) -> int:
     ):
         pins_file = ROOT / pins_rel
         inp_dir = ROOT / inp_rel
-        if not pins_file.is_file():
+        try:
+            pins = read_pins(pins_file)
+        except (OSError, ValueError) as err:
+            errors.append(f"Invalid build firmware pins {pins_rel}: {err}")
+            print(f"  [FAIL] {pins_rel}: {err}")
             continue
         ok_cnt = 0
-        for raw in pins_file.read_text().splitlines():
-            line = raw.split("#", 1)[0].strip()
-            if not line:
-                continue
-            sha, sz_s, fname = line.split()
+        for fname, variants in pins.items():
             target = inp_dir / fname
             if not target.is_file():
                 errors.append(f"Missing build firmware {inp_rel}/{fname}")
                 print(f"  [FAIL] {inp_rel}/{fname} missing (run: bash scripts/extract_vendor_fw.sh --for-build)")
-            elif target.stat().st_size != int(sz_s) or sha256_file(target) != sha.lower():
+                continue
+            digest, size = fingerprint_file(target)
+            if not matches_pin(variants, digest, size):
                 errors.append(f"SHA-256/size mismatch for {inp_rel}/{fname}")
-                print(f"  [FAIL] {inp_rel}/{fname} SHA-256/size mismatch")
+                print(f"  [FAIL] {inp_rel}/{fname} got size={size} sha256={digest}, "
+                      f"expected {describe_pins(variants)}")
             else:
                 ok_cnt += 1
         if ok_cnt:

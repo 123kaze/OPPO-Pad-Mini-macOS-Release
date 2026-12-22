@@ -86,6 +86,42 @@ static inline uint32_t opd_bt_iter_orne_nvm(const uint8_t *nv, uint32_t sz,
     return count;
 }
 
+/*
+ * Rampatch container choice across bring-up attempts. WCN7750 ROMs differ in which
+ * ornbtfw10 container (.tlv or .mbn) they accept, and report it in the download
+ * Command Complete. A non-zero status there selects the other container for the next
+ * attempt and grants one extra attempt; timeouts and transport errors retry the same one.
+ */
+typedef struct {
+    bool     use_mbn;
+    bool     start_mbn;
+    uint32_t attempts;
+    uint32_t budget;
+} OpdBtFwRetry;
+
+static inline void opd_bt_fw_retry_init(OpdBtFwRetry *r, bool use_mbn) {
+    r->use_mbn = use_mbn;
+    r->start_mbn = use_mbn;
+    r->attempts = 0u;
+    r->budget = 2u;
+}
+
+static inline bool opd_bt_fw_rejected(bool cc_found, int cc_status) {
+    return cc_found && cc_status > 0;
+}
+
+/* Record a failed attempt. Returns true if another one is due; otherwise restores the initial choice. */
+static inline bool opd_bt_fw_retry_failed(OpdBtFwRetry *r, bool rejected) {
+    r->attempts++;
+    if (rejected) {
+        r->budget = 3u;
+        r->use_mbn = !r->use_mbn;
+    }
+    if (r->attempts < r->budget) return true;
+    r->use_mbn = r->start_mbn;
+    return false;
+}
+
 static inline uint32_t opd_bt_patch_orne_nvm(uint8_t *nv, uint32_t sz,
                                              bool enable_ibs, bool enable_sleep,
                                              uint8_t baud_code, const uint8_t mac_msb[6]) {

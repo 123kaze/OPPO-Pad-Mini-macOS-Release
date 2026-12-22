@@ -12,7 +12,7 @@
  *   - bt_en:   SPMI v8 Bus 0 PM8550VE-D (SID 3) GPIO 3, PPID 0x38a (APID=630, EE=0, DIG_VIN=2)
  *   - Power:   RPMh L3D_E0 (1.2V/7), L2D_E0 (1.8V/7), S2D_E0 (0.976V/0), S4D_E0 (1.856V/0),
  *              S4F_E0 (1.304V/7), S3D_E0 (2.156V/0) + refcounted rfclka1 (OPD_CLK_CLIENT_BT)
- *   - FW:      UFS LUN4 FAT12 bluetooth_a:image/ornbtfw10.tlv (fallback .mbn) + ornnv10.bin
+ *   - FW:      UFS LUN4 FAT12 bluetooth_a:image/ornbtfw10.tlv (.mbn if absent or rejected) + ornnv10.bin
  *   - Protocol: Opd2515BtProto.h (H4 4400B + symmetric QCA IBS + Orne NVM + macOS 27.3 shims
  *              + BLE 5.0+ lerdy + BLE silent-peripheral lesec) shared with Gate C host tests.
  */
@@ -128,6 +128,7 @@ static volatile bool gScanReq = false;
 static volatile bool gLeTestReq = false;
 static volatile uint32_t gLeTestMask = 0u;
 static bool gUseMbn = false;
+static bool gFwRejected = false; /* controller refused the rampatch in the last bring-up attempt */
 static uint32_t gRxH4Cnt[6];
 static volatile int gScoFcReq = -1;
 static bool gScoNvmTag28 = false;
@@ -482,7 +483,7 @@ static int bt_xchg(const uint8_t *cmd, uint32_t cmd_len,
 }
 
 __attribute__((noinline))
-static bool edl_download_blob(const char *tag, const uint8_t *data, uint32_t size, bool ackEach) {
+static bool edl_download_blob(const char *tag, const uint8_t *data, uint32_t size, bool ackEach, bool *rejected) {
     uint32_t segs = 0u;
     for (uint32_t off = 0u; off < size; ) {
         uint32_t n = size - off;
@@ -508,6 +509,7 @@ static bool edl_download_blob(const char *tag, const uint8_t *data, uint32_t siz
                 else IODelay(25);
             }
             if (!x.found || x.status != 0) {
+                if (rejected) *rejected = opd_bt_fw_rejected(x.found, x.status);
                 sm8845_usbcon_printf("[bt] %s: bad CC at seg %u (found=%u st=%d hwErr=%u)\r\n",
                                      tag, segs, x.found ? 1u : 0u, x.status, x.hw_err ? 1u : 0u);
                 return false;
@@ -708,7 +710,7 @@ static bool bt_hw_bringup(void) {
     if (!isMbn && fwSz > 15u && !(fwBuf[0] == 0x7fu && fwBuf[1] == 'E')) {
         ackFw = (fwBuf[14] == 0u);
     }
-    bool ok = edl_download_blob(fwPath, fwBuf, fwSz, ackFw);
+    bool ok = edl_download_blob(fwPath, fwBuf, fwSz, ackFw, &gFwRejected);
     opd2515_fw_free_buf(fwBuf, fwSz);
     if (!ok) return false;
     IOSleep(15);
@@ -724,7 +726,7 @@ static bool bt_hw_bringup(void) {
     sm8845_usbcon_printf("[bt] NVM patched (flags=0x%x, IBS=%s, sleep=%s, baud=3.2M, tag28=%s)\r\n",
                          patched, gIbsEnable ? "on" : "off", gIbsEnable ? "on" : "off",
                          tag28Patched ? "hci" : "stock");
-    ok = edl_download_blob("image/ornnv10.bin", nvBuf, nvSz, true);
+    ok = edl_download_blob("image/ornnv10.bin", nvBuf, nvSz, true, NULL);
     opd2515_fw_free_buf(nvBuf, nvSz);
     if (!ok) return false;
     IOSleep(10);
@@ -826,14 +828,21 @@ static bool bt_hw_bringup(void) {
 
 __attribute__((noinline))
 static bool bt_hw_bringup_with_retry(void) {
-    for (unsigned attempt = 1u; attempt <= 2u; ++attempt) {
+    OpdBtFwRetry retry;
+    opd_bt_fw_retry_init(&retry, gUseMbn);
+    for (;;) {
+        gFwRejected = false;
         if (bt_hw_bringup()) return true;
-        sm8845_usbcon_printf("[bt] bring-up attempt %u/2 failed%s\r\n",
-                             attempt, attempt < 2u ? ", retrying..." : "");
+        bool again = opd_bt_fw_retry_failed(&retry, gFwRejected);
+        gUseMbn = retry.use_mbn;
+        sm8845_usbcon_printf("[bt] bring-up attempt %u/%u failed (rampatch %s)%s\r\n",
+                             retry.attempts, retry.budget,
+                             gFwRejected ? "rejected by controller" : "not rejected",
+                             !again ? "" : (gUseMbn ? ", retrying with .mbn..." : ", retrying with .tlv..."));
         if (gBtApid >= 0) (void)spmi_wr8(gBtApid, 0x44, 0x00);
-        if (attempt < 2u) IOSleep(80);
+        if (!again) return false;
+        IOSleep(80);
     }
-    return false;
 }
 
 __attribute__((noinline))

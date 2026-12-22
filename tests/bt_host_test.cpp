@@ -796,9 +796,63 @@ void test_hci_scan_serialization_bug3() {
     assert(e.hw_rand_addr_valid == 0u && e.intern_inflight_op == 0u);
 }
 
+// Simulated controller for the bring-up retry loop. Status values are the ones an OPD2515 on
+// OPD2515_16.0.10.500(CN01) returned for ornbtfw10.tlv: "bad CC at seg 837 (found=1 st=1)" and
+// "(found=1 st=16)"; the same unit accepted ornbtfw10.mbn.
+struct FwAttempt { bool found; int status; };
+
+struct FwRun { bool ok; bool use_mbn; std::vector<bool> tried_mbn; };
+
+template <typename Ctl>
+FwRun run_bringup(bool start_mbn, Ctl ctl) {
+    FwRun run{};
+    OpdBtFwRetry r;
+    opd_bt_fw_retry_init(&r, start_mbn);
+    for (;;) {
+        run.tried_mbn.push_back(r.use_mbn);
+        assert(run.tried_mbn.size() <= 3u);
+        FwAttempt a = ctl(r.use_mbn, (unsigned)run.tried_mbn.size());
+        if (a.found && a.status == 0) { run.ok = true; break; }
+        if (!opd_bt_fw_retry_failed(&r, opd_bt_fw_rejected(a.found, a.status))) break;
+    }
+    run.use_mbn = r.use_mbn;
+    return run;
+}
+
+void test_rampatch_container_retry() {
+    using V = std::vector<bool>;
+    for (int st : { 1, 16 }) {
+        // Controller that refuses .tlv and accepts .mbn: up on the second attempt, choice kept.
+        FwRun a = run_bringup(false, [st](bool mbn, unsigned) { return FwAttempt{ true, mbn ? 0 : st }; });
+        assert(a.ok && a.use_mbn && (a.tried_mbn == V{ false, true }));
+        // Mirror case.
+        FwRun b = run_bringup(true, [st](bool mbn, unsigned) { return FwAttempt{ true, mbn ? st : 0 }; });
+        assert(b.ok && !b.use_mbn && (b.tried_mbn == V{ true, false }));
+    }
+    // .tlv accepted first time: .mbn is never tried.
+    FwRun c = run_bringup(false, [](bool, unsigned) { return FwAttempt{ true, 0 }; });
+    assert(c.ok && !c.use_mbn && (c.tried_mbn == V{ false }));
+    // No Command Complete (timeout / HW error): same container, two attempts.
+    FwRun d = run_bringup(false, [](bool, unsigned) { return FwAttempt{ false, -1 }; });
+    assert(!d.ok && !d.use_mbn && (d.tried_mbn == V{ false, false }));
+    // .tlv-only controller with one spurious rejection still gets its second .tlv attempt.
+    FwRun e = run_bringup(false, [](bool mbn, unsigned n) { return FwAttempt{ true, (mbn || n == 1u) ? 1 : 0 }; });
+    assert(e.ok && !e.use_mbn && (e.tried_mbn == V{ false, true, false }));
+    // Timeout, then rejection: the other container is still tried.
+    FwRun f = run_bringup(false, [](bool mbn, unsigned n) {
+        return n == 1u ? FwAttempt{ false, -1 } : FwAttempt{ true, mbn ? 0 : 1 }; });
+    assert(f.ok && f.use_mbn && (f.tried_mbn == V{ false, false, true }));
+    // Both refused: bounded, and the initial choice is restored for the next power-on.
+    for (bool start : { false, true }) {
+        FwRun g = run_bringup(start, [](bool, unsigned) { return FwAttempt{ true, 1 }; });
+        assert(!g.ok && g.use_mbn == start && g.tried_mbn.size() == 3u);
+    }
+}
+
 } // namespace
 
 int main() {
+    test_rampatch_container_retry();
     test_nvm_patcher();
     test_nvm_iterator();
     test_symmetric_ibs();
@@ -810,6 +864,6 @@ int main() {
     test_sco_hfp_telemetry();
     test_sco_enh_translation_and_tag28();
     test_hci_scan_serialization_bug3();
-    std::printf("PASS: real-source Mac host BT suite (Orne NVM + QCA IBS + H4 4400B + macOS 27.3 HCI shims + lerdy + lesec + BLE MultiAdv + Bug#3 Scan Serialization + TxGuard + HFP/SCO 0x043D) 100%% GREEN!\n");
+    std::printf("PASS: real-source Mac host BT suite (Rampatch container retry + Orne NVM + QCA IBS + H4 4400B + macOS 27.3 HCI shims + lerdy + lesec + BLE MultiAdv + Bug#3 Scan Serialization + TxGuard + HFP/SCO 0x043D) 100%% GREEN!\n");
     return 0;
 }

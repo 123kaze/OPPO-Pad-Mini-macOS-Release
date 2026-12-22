@@ -65,6 +65,7 @@ USB_HOST_TEST_CPP = ROOT / "tests/usb_host_test.cpp"
 DP_HOST_TEST_CPP = ROOT / "tests/dp_host_test.cpp"
 LPM_HOST_TEST_CPP = ROOT / "tests/lpm_host_test.cpp"
 BOOT_GUARD_HOST_TEST_CPP = ROOT / "tests/boot_guard_host_test.cpp"
+ROOT_POLICIES_HOST_TEST_CPP = ROOT / "tests/root_policies_host_test.cpp"
 FLASH_HOST_TEST_CPP = ROOT / "tests/flash_host_test.cpp"
 CAMERA_HOST_TEST_CPP = ROOT / "tests/camera_host_test.cpp"
 CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
@@ -607,6 +608,7 @@ def gate_c_host_unit_test(
         ("dp_host_test", DP_HOST_TEST_CPP),
         ("lpm_host_test", LPM_HOST_TEST_CPP),
         ("boot_guard_host_test", BOOT_GUARD_HOST_TEST_CPP),
+        ("root_policies_host_test", ROOT_POLICIES_HOST_TEST_CPP),
         ("flash_host_test", FLASH_HOST_TEST_CPP),
         ("camera_host_test", CAMERA_HOST_TEST_CPP),
         ("camera_isp_host_test", CAMERA_ISP_HOST_TEST_CPP),
@@ -871,7 +873,7 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_ota_local_build",
                 ota_local_test,
-                [ROOT / "scripts/ota_local_build.py", ROOT / "scripts/firmware_pins.py"],
+                [ROOT / "scripts/ota_local_build.py", ROOT / "scripts/firmware_pins.py", ROOT / "scripts/prepare_runtime_inputs.py"],
             )
         )
 
@@ -882,6 +884,7 @@ def gate_c_host_unit_test(
             ROOT / "scripts/ota_local_build.py",
             ROOT / "scripts/firmware_pins.py",
             ROOT / "scripts/prepare_esp_upgrade.py",
+            ROOT / "scripts/prepare_runtime_inputs.py",
             ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift",
             ROOT / "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
             ROOT / "tools/tablet/OPDUpdater/main.swift",

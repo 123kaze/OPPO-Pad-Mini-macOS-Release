@@ -102,6 +102,7 @@ int      sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_
 int      sm8845_ufs_esp_set_lease(uint32_t seconds);
 void     opd2515_esp_notify_rw_changed(void);
 const char *opd2515_root_policies_get_sha256(void);
+const char *opd2515_root_policies_get_content_sha256(void);
 
 void     opd2515_rtc_get_hwmon(uint8_t *outValid, uint64_t *outWallSec,
                                uint32_t *outReadOk, uint32_t *outReadMiss);
@@ -133,7 +134,7 @@ static Opd2515CoreTelemetryV1  gHealthCore = {};
 static char                    gWifiDiagBuf[1024] = {};
 static char                    gUsbStatusBuf[512] = {};
 static char                    gKlogChunk[OPD_KLOG_SLICE_BYTES] = {};
-static char                    gBuildInfoBuf[512] = {};
+static char                    gBuildInfoBuf[768] = {};
 static char                    gBootGuardBuf[256] = {};
 static char                    gFlashStatusBuf[256] = {};
 static char                    gDpStatusBuf[384] = {};
@@ -845,13 +846,15 @@ static int sysctlBuildInfo(struct sysctl_oid *, void *, int, struct sysctl_req *
     const int espFound = sm8845_ufs_esp_get_info(nullptr, nullptr, &espRw, nullptr) ? 1 : 0;
     const char *vrootSha = opd2515_root_policies_get_sha256();
     if (!vrootSha || vrootSha[0] == '\0') vrootSha = "none";
+    const char *vrootContentSha = opd2515_root_policies_get_content_sha256();
+    if (!vrootContentSha || vrootContentSha[0] == '\0') vrootContentSha = "none";
     const char *bootSrc = detectBootSource();
     const char *bootSlot = detectBootSlot(bootSrc);
     const char *fwSlot = opd2515_fw_active_slot_name();
     snprintf(gBuildInfoBuf, sizeof(gBuildInfoBuf),
-             "release=%s git=%s sha=%s abi=v%u boot=%s vroot=%s esp_found=%d esp_rw=%d built=%s_%s model=OPD2515 klog_ring=%u build_id=%s slot=%s fw_slot=%s",
+             "release=%s git=%s sha=%s abi=v%u boot=%s vroot=%s vroot_content=%s esp_found=%d esp_rw=%d built=%s_%s model=OPD2515 klog_ring=%u build_id=%s slot=%s fw_slot=%s",
              OPD2515_BUILD_RELEASE, OPD2515_BUILD_SHA, OPD2515_BUILD_SHA,
-             OPD_TELEMETRY_ABI_VERSION, bootSrc, vrootSha, espFound, espRw ? 1 : 0,
+             OPD_TELEMETRY_ABI_VERSION, bootSrc, vrootSha, vrootContentSha, espFound, espRw ? 1 : 0,
              __DATE__, __TIME__, cap, OPD2515_BUILD_ID, bootSlot, fwSlot);
     int err = SYSCTL_OUT(req, gBuildInfoBuf, strlen(gBuildInfoBuf) + 1u);
     IOLockUnlock(gHwMonLock);

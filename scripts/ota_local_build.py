@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import plistlib
@@ -121,6 +122,7 @@ def verify_workspace_firmware(workspace: Path, pins_dir: Path | None) -> tuple[b
 
 
 RUNTIME_REL = Path("out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime")
+ROOT_POLICY_REL = Path("out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build/verified-root-26C5035r")
 PAYLOAD_IMG_REL = Path("out/opd2515/macos-27.3-26C5035r/opd2515_macos/payload/payload.img")
 IPSW_KC_REL = Path("out/ipsw/26C5035r/kernelcache.decompressed")
 REQUIRED_LLVM_TOOLS = ("clang", "lld-link", "llvm-lib", "llvm-rc", "llvm-objdump")
@@ -193,6 +195,32 @@ def ensure_kernelcache_link(workspace: Path) -> Path | None:
         os.symlink(src.resolve(), dst)
         return dst
     return None
+
+
+def ensure_workspace_root_policies(
+    unixnu_dir: Path,
+    scripts_dirs: list[Path | None],
+) -> dict[str, Any] | None:
+    """Reuse existing valid verified-root-26C5035r owner key, or generate once if absent.
+
+    Preserves the device's per-installation RSA-3072 owner key across local OTA rebuilds so
+    the device's own VerifiedRoot trust anchor stays stable while keeping VROOTC01 content identical.
+    """
+    helper_path: Path | None = None
+    for d in scripts_dirs:
+        if d is not None:
+            cand = d / "prepare_runtime_inputs.py"
+            if cand.is_file():
+                helper_path = cand
+                break
+    if helper_path is None:
+        return None
+    spec = importlib.util.spec_from_file_location("_opd_prepare_runtime_inputs", helper_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.ensure_root_policies(unixnu_dir, force=False)
 
 
 def write_unixnu_local_toml(workspace: Path, device_dir: Path, llvm_bin: Path) -> Path:
@@ -704,6 +732,8 @@ def build_from_source_tarball(
         local_toml = write_unixnu_local_toml(workspace, src_root / "board" / "opd2515", llvm_bin)
         if ensure_kernelcache_link(workspace) is None:
             raise RuntimeError("Apple 26C5035r kernelcache.decompressed missing in builder workspace")
+        # Preserve existing verified-root-26C5035r owner key across OTA rebuilds (or create once if absent).
+        ensure_workspace_root_policies(unixnu_dir, [src_root / "scripts"])
 
         env = dict(os.environ)
         env.pop("SDKROOT", None)
@@ -836,12 +866,28 @@ def init_builder(
         dev_dir = (repo_dir / "board" / "opd2515") if (repo_dir and (repo_dir / "board" / "opd2515").is_dir()) else (workspace / "src" / "current" / "board" / "opd2515")
         write_unixnu_local_toml(workspace, dev_dir, llvm_bin)
 
+    root_policy_info: dict[str, Any] | None = None
+    if (workspace / "work" / "UniXNU").is_dir():
+        root_policy_info = ensure_workspace_root_policies(
+            workspace / "work" / "UniXNU",
+            [
+                (repo_dir / "scripts") if repo_dir else None,
+                Path(__file__).resolve().parent,
+                Path("/Applications/OPDTouchControl.app/Contents/Resources/ota"),
+            ],
+        )
+
     pins_dir = (repo_dir / "board" / "opd2515" / "configs") if repo_dir else None
     status = check_builder(workspace, pins_dir)
     status["imported_firmware"] = imported
     status["imported_runtime"] = imported_runtime
     if kc_info:
         status["kernelcache"] = kc_info
+    if root_policy_info:
+        status["root_policies"] = {
+            "trusted_key_sha256": root_policy_info.get("trusted_key_sha256", ""),
+            "root_content_sha256": root_policy_info.get("root_content_sha256", ""),
+        }
     return status
 
 

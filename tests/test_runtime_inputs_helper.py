@@ -293,6 +293,49 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.mod.validate_root_policies(policy_dir)
 
+    def test_vroot_content_digest_is_key_and_order_independent_and_mutation_sensitive(self) -> None:
+        import hashlib
+
+        expected_hex = "01a067531ff2fc3c200718373aabdefb1c64642859e50afa8cb9661c74a3dfd1"
+        self.assertEqual(self.mod.PINNED_ROOT_CONTENT_SHA256, expected_hex)
+
+        def pack_bundle(headers: list[bytes]) -> bytes:
+            cursor = 32 + 16 * len(headers)
+            table = bytearray()
+            for h in headers:
+                table += struct.pack("<QQ", cursor, len(h))
+                cursor += len(h)
+            return struct.pack("<8sQQQ", b"VROOTB01", 1, len(headers), cursor) + bytes(table) + b"".join(headers)
+
+        with tempfile.TemporaryDirectory() as td:
+            u1 = Path(td) / "u1"
+            u2 = Path(td) / "u2"
+            u1.mkdir()
+            u2.mkdir()
+            m1 = self.mod.ensure_root_policies(u1)
+            m2 = self.mod.ensure_root_policies(u2)
+            # Two independent installations MUST have different RSA-3072 keys but identical VROOTC01 digest
+            self.assertNotEqual(m1["trusted_key_sha256"], m2["trusted_key_sha256"])
+            self.assertEqual(m1["root_content_sha256"], expected_hex)
+            self.assertEqual(m2["root_content_sha256"], expected_hex)
+
+            p1 = u1 / self.mod.ROOT_POLICY_REL
+            p2 = u2 / self.mod.ROOT_POLICY_REL
+            hdrs1 = [(p1 / name / "manifest.header.bin").read_bytes() for name in ("OS", "SystemOS", "App")]
+            hdrs2 = [(p2 / name / "manifest.header.bin").read_bytes() for name in ("App", "OS", "SystemOS")]
+            b1 = pack_bundle(hdrs1)
+            b2 = pack_bundle(hdrs2)
+            self.assertNotEqual(hashlib.sha256(b1).hexdigest(), hashlib.sha256(b2).hexdigest())
+            self.assertEqual(self.mod.compute_root_content_sha256_from_bundle(b1), expected_hex)
+            self.assertEqual(self.mod.compute_root_content_sha256_from_bundle(b2), expected_hex)
+
+            # Flip 1 bit in volume_uuid / image_sha256 / table_sha256 -> digest MUST change
+            for off in (40, 56, 88):
+                mut = [bytearray(h) for h in hdrs1]
+                mut[0][off] ^= 0x01
+                mb = pack_bundle([bytes(h) for h in mut])
+                self.assertNotEqual(self.mod.compute_root_content_sha256_from_bundle(mb), expected_hex)
+
 
 if __name__ == "__main__":
     unittest.main()

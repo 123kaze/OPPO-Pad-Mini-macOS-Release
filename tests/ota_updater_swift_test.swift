@@ -48,14 +48,24 @@ private func testEd25519SignatureVerification() {
 }
 
 private func testBuildInfoAndBootGuardParsing() {
-    let rawBuild = "release=v0.3.2 git=1552facd sha=1552facd abi=v1 boot=esp vroot=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef esp_found=1 esp_rw=0 built=Dec_20_2026_07:45:00 model=OPD2515 klog_ring=262144"
+    let rawBuild = "release=v0.3.2 git=1552facd sha=1552facd abi=v1 boot=esp vroot=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef vroot_content=01a067531ff2fc3c200718373aabdefb1c64642859e50afa8cb9661c74a3dfd1 esp_found=1 esp_rw=0 built=Dec_20_2026_07:45:00 model=OPD2515 klog_ring=262144"
     let bi = OPDBuildInfo.parse(rawBuild)
     expect(bi.release == "v0.3.2", "release parse")
     expect(bi.git == "1552facd", "git parse")
     expect(bi.abi == "v1", "abi parse")
     expect(bi.boot == "esp", "boot parse")
     expect(bi.vroot == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "vroot parse")
+    expect(bi.vrootContent == OPDUpdaterConstants.pinned26C5035rRootContentSha256, "vroot_content parse")
     expect(bi.espFound && !bi.espRw, "esp flags parse")
+
+    // Older kernel build_info without vroot_content defaults to "none"
+    let oldBi = OPDBuildInfo.parse("release=v0.5.1 git=abcd1234 abi=v1 boot=esp vroot=deadbeef esp_found=1 esp_rw=0")
+    expect(oldBi.vrootContent == "none", "missing vroot_content must default to none")
+
+    // Older daemon JSON without vrootContent key must still decode cleanly
+    let legacyJson = Data("{\"release\":\"v0.5.1\",\"git\":\"abcd1234\",\"abi\":\"v1\",\"boot\":\"esp\",\"vroot\":\"deadbeef\",\"espFound\":true,\"espRw\":false,\"raw\":\"\"}".utf8)
+    let decodedLegacy = try! JSONDecoder().decode(OPDBuildInfo.self, from: legacyJson)
+    expect(decodedLegacy.vrootContent == "none", "legacy OPDBuildInfo JSON decode must default vrootContent to none")
 
     let rawBg = "sdam=1 sz=0x04 wr=1 state=valid slot=next pending=0 fails=0 tripped=0 wdog=0 timeout=120 ws_pid=245 confirmed=1 raw=0x82001847"
     let bg = OPDBootGuardInfo.parse(rawBg)
@@ -314,6 +324,181 @@ func testCompliantSchemaV2SourceBuildAndOssOnly() {
     expect(!ossPlan.items.contains(where: { $0.kind == "source" }), "ossOnly diffPlan must omit source-tarball")
 }
 
+private func makeSignedVrootHeader(
+    uuidHex: String,
+    imageBytes: UInt64,
+    blocks: UInt64,
+    imageShaHex: String,
+    tableShaHex: String,
+    keyFill: UInt8,
+    generation: UInt64,
+    sigFill: UInt8
+) -> Data {
+    var d = Data()
+    d.reserveCapacity(544)
+    d.append(contentsOf: [0x56, 0x52, 0x4f, 0x4f, 0x54, 0x30, 0x31, 0x00]) // "VROOT01\0"
+    func appendLE32(_ v: UInt32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) } }
+    func appendLE64(_ v: UInt64) { var le = v.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) } }
+    appendLE32(1)
+    appendLE32(160)
+    appendLE32(4096)
+    appendLE32(0)
+    appendLE64(imageBytes)
+    appendLE64(blocks)
+    d.append(OPDOtaCrypto.hexToData(uuidHex.replacingOccurrences(of: "-", with: ""))!)
+    d.append(OPDOtaCrypto.hexToData(imageShaHex)!)
+    d.append(OPDOtaCrypto.hexToData(tableShaHex)!)
+    d.append(Data(repeating: keyFill, count: 32))
+    appendLE64(generation)
+    d.append(Data(repeating: sigFill, count: 384))
+    expect(d.count == 544, "VROOT01 signed header must be 544 bytes")
+    return d
+}
+
+private func packVrootBundle(_ policies: [Data]) -> Data {
+    var d = Data()
+    func appendLE64(_ v: UInt64) { var le = v.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) } }
+    let headerAndTable = 32 + policies.count * 16
+    let total = headerAndTable + policies.reduce(0) { $0 + $1.count }
+    d.append(Data("VROOTB01".utf8))
+    appendLE64(1)
+    appendLE64(UInt64(policies.count))
+    appendLE64(UInt64(total))
+    var cursor = headerAndTable
+    for p in policies {
+        appendLE64(UInt64(cursor))
+        appendLE64(UInt64(p.count))
+        cursor += p.count
+    }
+    for p in policies { d.append(p) }
+    return d
+}
+
+private func testVrootContentDigestAndLocalOwnerKeyCompatibility() {
+    let windows: [(String, UInt64, UInt64, String, String)] = [
+        ("84581E99-85BE-4957-AC53-2947E887B3E4", 14493417472, 3538432,
+         "40d8282eb8650da9b4d7437a981764c48d47ee4bdc5b8b362248f25ecbce0e70",
+         "f10b77a0b2f0475c296a66c69ec3c1d26598dbca3e6b09751a0b1cc31af533b0"),
+        ("6678E466-2F88-4C56-9408-DC7361BAA0BA", 2917138432, 712192,
+         "14330ed990fe7022114b10718f4defe3049d49b6e5d52fd3ac71a487541cd1f3",
+         "48402d8eccea26cd5e226830f97a08fe3c1d8d2265bdd38977c39b761a79d608"),
+        ("F2AEA010-C8EB-4AF8-92A9-4B90781CD668", 54525952, 13312,
+         "797bb1e07e354e80e75d3be2658d8f586b343dbdc05cb93cb880e772ab0d23d1",
+         "8e0bfe4d34f4bda99b8f04fb2dc7af157ebf587631ed093b344023c4a092ec62"),
+    ]
+
+    // Two installations with DIFFERENT RSA-3072 keys, generations, signatures, and entry orderings
+    let bundleMaintainer = packVrootBundle(windows.map {
+        makeSignedVrootHeader(uuidHex: $0.0, imageBytes: $0.1, blocks: $0.2, imageShaHex: $0.3, tableShaHex: $0.4, keyFill: 0x11, generation: 1, sigFill: 0xaa)
+    })
+    let bundleSelfBuilt = packVrootBundle([windows[2], windows[0], windows[1]].map {
+        makeSignedVrootHeader(uuidHex: $0.0, imageBytes: $0.1, blocks: $0.2, imageShaHex: $0.3, tableShaHex: $0.4, keyFill: 0x77, generation: 3, sigFill: 0x55)
+    })
+
+    let vrootMaintainer = OPDOtaCrypto.sha256Hex(data: bundleMaintainer)
+    let vrootSelfBuilt = OPDOtaCrypto.sha256Hex(data: bundleSelfBuilt)
+    expect(vrootMaintainer != vrootSelfBuilt, "different owner keys MUST yield different full vroot hashes")
+
+    let contentMaintainer = OPDVrootBundle.contentSha256Hex(bundleData: bundleMaintainer)
+    let contentSelfBuilt = OPDVrootBundle.contentSha256Hex(bundleData: bundleSelfBuilt)
+    expect(contentMaintainer == OPDUpdaterConstants.pinned26C5035rRootContentSha256,
+           "Swift VROOTC01 digest must match C++/Python pinned constant (got \(contentMaintainer ?? "nil"))")
+    expect(contentSelfBuilt == contentMaintainer, "different owner keys/orderings MUST yield identical VROOTC01 digest")
+
+    // Flipping 1 bit in image_sha256, table_sha256, or volume_uuid MUST change digest
+    for bitOff in [40, 56, 88] {
+        var mutated = windows.map {
+            makeSignedVrootHeader(uuidHex: $0.0, imageBytes: $0.1, blocks: $0.2, imageShaHex: $0.3, tableShaHex: $0.4, keyFill: 0x77, generation: 1, sigFill: 0x55)
+        }
+        mutated[0][bitOff] ^= 0x01
+        let mDigest = OPDVrootBundle.contentSha256Hex(bundleData: packVrootBundle(mutated))
+        expect(mDigest != nil && mDigest != contentMaintainer, "1-bit mutation at offset \(bitOff) must change VROOTC01")
+    }
+
+    // 1. Self-built device with DIFFERENT vroot signature hash but MATCHING vroot_content MUST PASS new manifest
+    let newManifest = OPDOtaManifest(
+        schemaVersion: 2,
+        otaMode: "source_build",
+        release: "v0.5.2",
+        gitSha: "feed1234",
+        abiEpoch: 1,
+        minUpdaterVersion: "2.0.0",
+        minEfiVersion: "0x3d,0x3e-74ed59f",
+        requiredRootVrootSha256: vrootMaintainer,
+        requiredRootContentSha256: contentMaintainer
+    )
+    let selfBuiltNewKernel = OPDBuildInfo(
+        release: "v0.5.1", git: "1111aaaa", abi: "v1", boot: "esp",
+        vroot: vrootSelfBuilt, vrootContent: contentSelfBuilt!, espFound: true, espRw: false
+    )
+    let passNew = OPDBreakingGate.evaluate(
+        manifest: newManifest,
+        buildInfo: selfBuiltNewKernel,
+        efiVersion: "0x3d,0x3e-74ed59f",
+        firmwareVerifier: { _ in (true, true) }
+    )
+    expect(passNew.isEmpty, "local owner-key build with matching vroot_content must PASS gate, got \(passNew)")
+
+    // 2. Older v0.5.1 kernel (vroot_content=none) passes via injected ESP fallback provider
+    let selfBuiltOldKernel = OPDBuildInfo(
+        release: "v0.5.1", git: "1111aaaa", abi: "v1", boot: "esp",
+        vroot: vrootSelfBuilt, vrootContent: "none", espFound: true, espRw: false
+    )
+    let passFallback = OPDBreakingGate.evaluate(
+        manifest: newManifest,
+        buildInfo: selfBuiltOldKernel,
+        efiVersion: "0x3d,0x3e-74ed59f",
+        firmwareVerifier: { _ in (true, true) },
+        rootContentDigestProvider: { contentSelfBuilt }
+    )
+    expect(passFallback.isEmpty, "older kernel with verified local .vroot fallback must PASS gate, got \(passFallback)")
+
+    // 3. 1-bit flipped p16 root content MUST be BLOCKED with .rootVrootMismatch
+    var mutatedHdr = makeSignedVrootHeader(
+        uuidHex: windows[0].0, imageBytes: windows[0].1, blocks: windows[0].2,
+        imageShaHex: windows[0].3, tableShaHex: windows[0].4, keyFill: 0x77, generation: 1, sigFill: 0x55
+    )
+    mutatedHdr[60] ^= 0x01
+    let badContent = OPDVrootBundle.contentSha256Hex(bundleData: packVrootBundle([
+        mutatedHdr,
+        makeSignedVrootHeader(uuidHex: windows[1].0, imageBytes: windows[1].1, blocks: windows[1].2, imageShaHex: windows[1].3, tableShaHex: windows[1].4, keyFill: 0x77, generation: 1, sigFill: 0x55),
+        makeSignedVrootHeader(uuidHex: windows[2].0, imageBytes: windows[2].1, blocks: windows[2].2, imageShaHex: windows[2].3, tableShaHex: windows[2].4, keyFill: 0x77, generation: 1, sigFill: 0x55),
+    ]))!
+    let badContentBuild = OPDBuildInfo(
+        release: "v0.5.1", git: "1111aaaa", abi: "v1", boot: "esp",
+        vroot: vrootSelfBuilt, vrootContent: badContent, espFound: true, espRw: false
+    )
+    let blockedMutated = OPDBreakingGate.evaluate(
+        manifest: newManifest,
+        buildInfo: badContentBuild,
+        efiVersion: "0x3d,0x3e-74ed59f",
+        firmwareVerifier: { _ in (true, true) }
+    )
+    expect(blockedMutated.contains(where: { $0.code == .rootVrootMismatch }), "1-bit content mutation MUST be blocked")
+
+    // 4. Legacy v0.5.1 manifest WITHOUT required_root_content_sha256: still safely blocks mismatched vroot,
+    //    but clearly explains owner-key mismatch instead of instructing user to reflash p16!
+    let legacyManifest = OPDOtaManifest(
+        schemaVersion: 2,
+        otaMode: "source_build",
+        release: "v0.5.1",
+        gitSha: "abcd1234",
+        abiEpoch: 1,
+        minUpdaterVersion: "2.0.0",
+        minEfiVersion: "0x3d,0x3e-74ed59f",
+        requiredRootVrootSha256: vrootMaintainer,
+        requiredRootContentSha256: nil
+    )
+    let legacyBlocked = OPDBreakingGate.evaluate(
+        manifest: legacyManifest,
+        buildInfo: selfBuiltNewKernel,
+        efiVersion: "0x3d,0x3e-74ed59f",
+        firmwareVerifier: { _ in (true, true) }
+    )
+    expect(legacyBlocked.count == 1 && legacyBlocked[0].code == .rootVrootMismatch, "legacy manifest must still block mismatched vroot")
+    expect(legacyBlocked[0].remediation.contains("无需重刷 p16"), "legacy owner-key mismatch must not instruct p16 reflash")
+}
+
 @main
 struct OtaUpdaterSwiftTestMain {
     static func main() {
@@ -324,6 +509,7 @@ struct OtaUpdaterSwiftTestMain {
         testDualSlotUnixnuTomlPatcher()
         testDeferredCommitAndRollbackStateMachine()
         testCompliantSchemaV2SourceBuildAndOssOnly()
-        print("PASS: ota_updater_swift_test (7/7 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only 100% GREEN)")
+        testVrootContentDigestAndLocalOwnerKeyCompatibility()
+        print("PASS: ota_updater_swift_test (8/8 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility 100% GREEN)")
     }
 }

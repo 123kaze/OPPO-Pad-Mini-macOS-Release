@@ -1009,9 +1009,56 @@ public final class OPDUpdaterEngine {
         return (true, actual.lowercased() == req.sha256.lowercased())
     }
 
+    public static func resolveLocalVrootContentSha256(
+        buildInfo: OPDBuildInfo,
+        currentSlot: String,
+        espRoot: URL
+    ) -> String? {
+        let fromKernel = buildInfo.vrootContent.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !fromKernel.isEmpty && fromKernel != "none" {
+            return fromKernel
+        }
+        // Fallback for older kernels (e.g. v0.5.0/v0.5.1) that only emit `vroot=<bundle_sha256>`:
+        // read the ESP `.vroot` bundle whose full SHA-256 matches `buildInfo.vroot` so an
+        // unrelated/unauthenticated file on ESP can never spoof the running kernel's policy.
+        let liveVroot = buildInfo.vroot.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard liveVroot.count == 64, OPDOtaCrypto.hexToData(liveVroot) != nil else {
+            return nil
+        }
+        let base = espRoot.appendingPathComponent("EFI/UniXNU")
+        let candidates: [String] = (currentSlot == "next")
+            ? ["Payloads/kernel-next.macho.vroot", "Payloads/kernel-stable.macho.vroot", "Payloads/kernel.macho.vroot"]
+            : ["Payloads/kernel-stable.macho.vroot", "Payloads/kernel-next.macho.vroot", "Payloads/kernel.macho.vroot"]
+        for rel in candidates {
+            let url = base.appendingPathComponent(rel)
+            guard FileManager.default.fileExists(atPath: url.path),
+                  let data = try? Data(contentsOf: url) else {
+                continue
+            }
+            if OPDOtaCrypto.sha256Hex(data: data).lowercased() == liveVroot {
+                return OPDVrootBundle.contentSha256Hex(bundleData: data)
+            }
+        }
+        return nil
+    }
+
+    public static func resolveLiveRootContentSha256(buildInfo: OPDBuildInfo, currentSlot: String) -> String? {
+        let fromKernel = buildInfo.vrootContent.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !fromKernel.isEmpty && fromKernel != "none" {
+            return fromKernel
+        }
+        guard OPDSystemProbe.findEspBsdDevice() != nil else { return nil }
+        return try? OPDEspMountSession.withMountedESP(writable: false) { mnt in
+            resolveLocalVrootContentSha256(buildInfo: buildInfo, currentSlot: currentSlot, espRoot: mnt)
+        }
+    }
+
     public static func check(channel: OPDOtaChannel, localPath: String? = nil, exactTag: String? = nil, ossOnly: Bool = false) throws -> OPDCheckResult {
         let st = status()
         let state = OPDSystemProbe.loadState()
+        let rootContentProvider: () -> String? = {
+            resolveLiveRootContentSha256(buildInfo: st.buildInfo, currentSlot: st.currentSlot)
+        }
 
         if let lp = localPath, !lp.isEmpty {
             let pkg = try OPDLocalPackage.load(from: lp)
@@ -1019,7 +1066,8 @@ public final class OPDUpdaterEngine {
                 manifest: pkg.manifest,
                 buildInfo: st.buildInfo,
                 efiVersion: st.efiVersion,
-                firmwareVerifier: verifyFirmware
+                firmwareVerifier: verifyFirmware,
+                rootContentDigestProvider: rootContentProvider
             )
             let diff = OPDDiffPlanner.plan(
                 manifest: pkg.manifest,
@@ -1049,7 +1097,8 @@ public final class OPDUpdaterEngine {
             efiVersion: st.efiVersion,
             firmwareVerifier: verifyFirmware,
             builderVerifier: OPDLocalBuilderBridge.checkBuilder,
-            ossOnly: ossOnly
+            ossOnly: ossOnly,
+            rootContentDigestProvider: rootContentProvider
         )
         let includeComps = !ossOnly || (st.buildInfo.boot == "esp" && st.buildInfo.espFound)
         let diff = OPDDiffPlanner.plan(
@@ -1107,7 +1156,15 @@ public final class OPDUpdaterEngine {
         if let pkg = localPkg {
             let st = status()
             let state = OPDSystemProbe.loadState()
-            let blockers = OPDBreakingGate.evaluate(manifest: pkg.manifest, buildInfo: st.buildInfo, efiVersion: st.efiVersion, firmwareVerifier: verifyFirmware)
+            let blockers = OPDBreakingGate.evaluate(
+                manifest: pkg.manifest,
+                buildInfo: st.buildInfo,
+                efiVersion: st.efiVersion,
+                firmwareVerifier: verifyFirmware,
+                rootContentDigestProvider: {
+                    resolveLiveRootContentSha256(buildInfo: st.buildInfo, currentSlot: st.currentSlot)
+                }
+            )
             let diff = OPDDiffPlanner.plan(manifest: pkg.manifest, installedEspHashes: st.installedComponentSha256, installedCompanionHashes: state.installedCompanionSha256)
             checkRes = OPDCheckResult(source: pkg.source, releaseTag: pkg.manifest.release, signatureVerified: pkg.signatureVerified, updateAvailable: true, canInstall: blockers.isEmpty, manifest: pkg.manifest, blockers: blockers, diffPlan: diff)
         } else {
@@ -1407,7 +1464,7 @@ public final class OPDUpdaterEngine {
                         }
                     }
                     let otaResDir = targetURL.appendingPathComponent("Contents/Resources/ota")
-                    for scriptName in ["firmware_pins.py", "ota_local_build.py", "prepare_esp_upgrade.py"] {
+                    for scriptName in ["firmware_pins.py", "ota_local_build.py", "prepare_esp_upgrade.py", "prepare_runtime_inputs.py"] {
                         let srcScript = otaResDir.appendingPathComponent(scriptName)
                         let dstScript = installDir.appendingPathComponent(scriptName)
                         if FileManager.default.isReadableFile(atPath: srcScript.path) {
@@ -1473,7 +1530,7 @@ public final class OPDUpdaterEngine {
             appURL.appendingPathComponent("Contents/Resources/ota"),
             srcBin.deletingLastPathComponent().appendingPathComponent("../Resources/ota").standardizedFileURL,
         ]
-        for scriptName in ["firmware_pins.py", "ota_local_build.py", "prepare_esp_upgrade.py"] {
+        for scriptName in ["firmware_pins.py", "ota_local_build.py", "prepare_esp_upgrade.py", "prepare_runtime_inputs.py"] {
             if let dir = otaDirs.first(where: { FileManager.default.isReadableFile(atPath: $0.appendingPathComponent(scriptName).path) }) {
                 let srcS = dir.appendingPathComponent(scriptName)
                 let dstS = installDir.appendingPathComponent(scriptName)

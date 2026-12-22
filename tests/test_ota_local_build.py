@@ -138,6 +138,19 @@ class OtaDefconfigCacheTests(unittest.TestCase):
             self.build()
         self.assertFalse(self.stamp.exists())
 
+    def test_ensure_workspace_root_policies_preserves_existing_owner_key(self) -> None:
+        first = olb.ensure_workspace_root_policies(self.unixnu, [ROOT / "scripts"])
+        self.assertIsNotNone(first)
+        assert first is not None
+        self.assertEqual(
+            first["root_content_sha256"],
+            "01a067531ff2fc3c200718373aabdefb1c64642859e50afa8cb9661c74a3dfd1",
+        )
+        second = olb.ensure_workspace_root_policies(self.unixnu, [ROOT / "scripts"])
+        self.assertIsNotNone(second)
+        assert second is not None
+        self.assertEqual(first["trusted_key_sha256"], second["trusted_key_sha256"])
+
 
 if __name__ == "__main__":
     unittest.main()

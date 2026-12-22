@@ -87,6 +87,101 @@ PINNED_IPSW_TRUSTCACHES = (
 )
 GIB = 1024**3
 PAGE = 4096
+VROOT_HEADER_BYTES = 160
+VROOT_SIGNATURE_BYTES = 384
+VROOT_SIGNED_HEADER_BYTES = VROOT_HEADER_BYTES + VROOT_SIGNATURE_BYTES  # 544 B
+VROOT_CONTENT_PREFIX_BYTES = 120
+VROOT_MAX_POLICIES = 16
+
+
+def vroot_content_prefix_for_window(w: dict) -> bytes:
+    """Pack the 120-byte invariant VROOT01 content prefix for a root window spec."""
+    prefix = struct.pack(
+        "<8s4I2Q16s32s32s",
+        b"VROOT01\x00",
+        1,
+        VROOT_HEADER_BYTES,
+        PAGE,
+        0,
+        int(w["image_bytes"]),
+        int(w["blocks"]),
+        uuid.UUID(w["volume_uuid"]).bytes,
+        bytes.fromhex(w["image_sha256"]),
+        bytes.fromhex(w["table_sha256"]),
+    )
+    if len(prefix) != VROOT_CONTENT_PREFIX_BYTES:
+        raise ValueError(f"Unexpected VROOT01 content prefix length {len(prefix)}")
+    return prefix
+
+
+def _validate_vroot_policy_prefix(policy: bytes, label: str = "policy") -> bytes:
+    """Validate a VROOT01 signed policy blob and return its 120-byte invariant content prefix."""
+    if len(policy) < VROOT_SIGNED_HEADER_BYTES:
+        raise ValueError(f"{label}: policy too small ({len(policy)} B < {VROOT_SIGNED_HEADER_BYTES} B)")
+    magic, ver, hsz, bsz, flags, img_b, cnt = struct.unpack_from("<8s4I2Q", policy, 0)
+    if magic != b"VROOT01\x00" or ver != 1 or hsz != VROOT_HEADER_BYTES or bsz != PAGE or flags != 0:
+        raise ValueError(f"{label}: invalid VROOT01 header fields")
+    if img_b == 0 or cnt != (img_b + PAGE - 1) // PAGE:
+        raise ValueError(f"{label}: invalid VROOT01 image_bytes/blocks ({img_b}, {cnt})")
+    if len(policy) not in (VROOT_SIGNED_HEADER_BYTES, VROOT_SIGNED_HEADER_BYTES + cnt * 32):
+        raise ValueError(f"{label}: unexpected policy length {len(policy)} B for {cnt} blocks")
+    return bytes(policy[:VROOT_CONTENT_PREFIX_BYTES])
+
+
+def _canonical_vroot_content_sha256(prefixes: list[bytes]) -> str:
+    """Compute canonical VROOTC01 SHA-256 over 120-byte VROOT01 content prefixes sorted by volume_uuid."""
+    if not (1 <= len(prefixes) <= VROOT_MAX_POLICIES):
+        raise ValueError(f"Invalid VROOTC01 policy count {len(prefixes)}")
+    for p in prefixes:
+        if len(p) != VROOT_CONTENT_PREFIX_BYTES:
+            raise ValueError(f"Invalid VROOT01 prefix length {len(p)}")
+    ordered = sorted(prefixes, key=lambda p: p[40:56])
+    for i in range(1, len(ordered)):
+        if ordered[i - 1][40:56] == ordered[i][40:56]:
+            raise ValueError("Duplicate volume_uuid in VerifiedRoot policy set")
+    payload = b"VROOTC01" + struct.pack("<I", len(ordered)) + b"".join(ordered)
+    return hashlib.sha256(payload).hexdigest()
+
+
+def compute_root_content_sha256_from_windows(windows=PINNED_ROOT_WINDOWS) -> str:
+    """Compute canonical VROOTC01 SHA-256 directly from pinned root window descriptors."""
+    return _canonical_vroot_content_sha256([vroot_content_prefix_for_window(w) for w in windows])
+
+
+def compute_root_content_sha256_from_bundle(data: bytes) -> str:
+    """Compute canonical VROOTC01 SHA-256 from a serialized VROOTB01 bundle (kernel.macho.vroot)."""
+    if len(data) < 32 or data[:8] != b"VROOTB01":
+        raise ValueError("Invalid VROOTB01 bundle magic")
+    ver, count, total_len = struct.unpack_from("<QQQ", data, 8)
+    if ver != 1 or total_len != len(data) or not (1 <= count <= VROOT_MAX_POLICIES):
+        raise ValueError(f"Malformed VROOTB01 bundle header (ver={ver}, count={count}, total={total_len})")
+    cursor = 32 + 16 * count
+    if cursor > len(data):
+        raise ValueError("Truncated VROOTB01 entry table")
+    prefixes: list[bytes] = []
+    for i in range(count):
+        offset, size = struct.unpack_from("<QQ", data, 32 + 16 * i)
+        if offset != cursor or size < VROOT_SIGNED_HEADER_BYTES or size > len(data) - cursor:
+            raise ValueError(f"VROOTB01 entry[{i}] bounds invalid (off={offset}, size={size})")
+        prefixes.append(_validate_vroot_policy_prefix(data[offset : offset + size], f"VROOTB01[{i}]"))
+        cursor += size
+    if cursor != len(data):
+        raise ValueError(f"Trailing bytes in VROOTB01 bundle ({cursor} != {len(data)})")
+    return _canonical_vroot_content_sha256(prefixes)
+
+
+def compute_root_content_sha256_from_policy_dir(policy_dir: Path, windows=PINNED_ROOT_WINDOWS) -> str:
+    """Compute canonical VROOTC01 SHA-256 from verified-root-26C5035r/*/manifest.header.bin."""
+    prefixes: list[bytes] = []
+    for w in windows:
+        hdr_p = policy_dir / w["name"] / "manifest.header.bin"
+        if not hdr_p.is_file():
+            raise ValueError(f"Missing root policy header: {hdr_p}")
+        prefixes.append(_validate_vroot_policy_prefix(hdr_p.read_bytes(), str(hdr_p)))
+    return _canonical_vroot_content_sha256(prefixes)
+
+
+PINNED_ROOT_CONTENT_SHA256 = compute_root_content_sha256_from_windows(PINNED_ROOT_WINDOWS)
 
 
 def sha256_file(path: Path) -> str:
@@ -287,7 +382,17 @@ def validate_root_policies(policy_dir: Path) -> dict:
     if len(anchors) != 1:
         raise ValueError(f"{policy_dir}: OS/SystemOS/App do not share a single owner key anchor")
     anchor_sha = hashlib.sha256(next(iter(anchors))).hexdigest()
-    return {"path": str(policy_dir), "trusted_key_sha256": anchor_sha, "windows": windows_info}
+    content_sha = compute_root_content_sha256_from_policy_dir(policy_dir)
+    if content_sha != PINNED_ROOT_CONTENT_SHA256:
+        raise ValueError(
+            f"{policy_dir}: canonical VROOTC01 digest {content_sha} != pinned {PINNED_ROOT_CONTENT_SHA256}"
+        )
+    return {
+        "path": str(policy_dir),
+        "trusted_key_sha256": anchor_sha,
+        "root_content_sha256": content_sha,
+        "windows": windows_info,
+    }
 
 
 def ensure_root_policies(unixnu_dir: Path, force: bool = False) -> dict:
@@ -582,7 +687,10 @@ def cmd_check(args: argparse.Namespace) -> int:
     policy_dir = unixnu_dir / ROOT_POLICY_REL
     try:
         pmeta = validate_root_policies(policy_dir)
-        print(f"  [PASS] root_policies: verified-root-26C5035r (OS/SystemOS/App, key={pmeta['trusted_key_sha256'][:16]}...)")
+        print(
+            f"  [PASS] root_policies: verified-root-26C5035r "
+            f"(OS/SystemOS/App, content={pmeta['root_content_sha256'][:16]}..., key={pmeta['trusted_key_sha256'][:16]}...)"
+        )
     except Exception as err:
         errors.append(f"root_policies: {err}")
         print(f"  [FAIL] root_policies: {err} (run: python3 scripts/prepare_runtime_inputs.py build-root-policies)")
@@ -1049,7 +1157,10 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
 def cmd_build_root_policies(args: argparse.Namespace) -> int:
     unixnu_dir = args.unixnu.resolve()
     pmeta = ensure_root_policies(unixnu_dir, force=args.force)
-    print(f"SUCCESS: VerifiedRoot policies ready at {pmeta['path']} (key={pmeta['trusted_key_sha256'][:16]}...)")
+    print(
+        f"SUCCESS: VerifiedRoot policies ready at {pmeta['path']} "
+        f"(content={pmeta['root_content_sha256'][:16]}..., key={pmeta['trusted_key_sha256'][:16]}...)"
+    )
     return 0
 
 

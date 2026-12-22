@@ -540,6 +540,34 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         key_file = work / "test.key"
         key_file.write_text(key_seed.hex() + "\n", encoding="utf-8")
 
+        # Prepare a real VROOTB01 bundle signed with a local installation owner key (different from official vroot!)
+        sys.path.insert(0, str(RELEASE_ROOT / "scripts"))
+        import ota_local_build as olb
+        import prepare_runtime_inputs as pri
+
+        def _make_vroot_bundle(key_fill: int, sig_fill: int, mutate_offset: int | None = None) -> bytes:
+            hdrs = []
+            for idx, w in enumerate(pri.PINNED_ROOT_WINDOWS):
+                prefix = bytearray(pri.vroot_content_prefix_for_window(w))
+                if mutate_offset is not None and idx == 0:
+                    prefix[mutate_offset] ^= 0x01
+                hdr = bytes(prefix) + bytes([key_fill]) * 32 + struct.pack("<Q", 1) + bytes([sig_fill]) * 384
+                hdrs.append(hdr)
+            cursor = 32 + 16 * len(hdrs)
+            tbl = bytearray()
+            for h in hdrs:
+                tbl += struct.pack("<QQ", cursor, len(h))
+                cursor += len(h)
+            return struct.pack("<8sQQQ", b"VROOTB01", 1, len(hdrs), cursor) + bytes(tbl) + b"".join(hdrs)
+
+        official_vroot_bytes = _make_vroot_bundle(0x11, 0xAA)
+        local_vroot_bytes = _make_vroot_bundle(0x77, 0x55)
+        mutated_vroot_bytes = _make_vroot_bundle(0x77, 0x55, mutate_offset=60)
+        official_vroot_sha = sha256_bytes(official_vroot_bytes)
+        local_vroot_sha = sha256_bytes(local_vroot_bytes)
+        mutated_vroot_sha = sha256_bytes(mutated_vroot_bytes)
+        self.assertNotEqual(official_vroot_sha, local_vroot_sha)
+
         ota_out = work / "ota-src"
         out = subprocess.check_output(
             [
@@ -548,6 +576,7 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
                 "--mode", "source-build",
                 "--release", "v0.4.2",
                 "--git-sha", "d00d0402",
+                "--required-vroot-sha256", official_vroot_sha,
                 "--kernel-args", "rootdev=md0 armcpu-edge=1 gpuprobe=215",
                 "--key", str(key_file),
                 "--out", str(ota_out),
@@ -555,6 +584,9 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
             text=True,
         )
         pub_hex = next(l.split("->")[-1].strip() for l in out.splitlines() if "Public Key" in l)
+        src_manifest_obj = json.loads((ota_out / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(src_manifest_obj["required_root_vroot_sha256"], official_vroot_sha)
+        self.assertEqual(src_manifest_obj["required_root_content_sha256"], pri.PINNED_ROOT_CONTENT_SHA256)
 
         # Verify source tarball is 100% clean (contains LICENSE/NOTICE/THIRD_PARTY_NOTICES.md, zero proprietary blobs)
         src_tar = ota_out / "opd2515-v0.4.2-src.tar.gz"
@@ -569,8 +601,6 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
                 self.assertFalse(m.endswith((".macho", ".mbn", ".fw", ".elf", ".img", ".dbr", ".opdpkg")))
 
         # Verify tar-slip protection in ota_local_build.safe_extract_tarball
-        sys.path.insert(0, str(RELEASE_ROOT / "scripts"))
-        import ota_local_build as olb
         bad_tar = work / "evil.tar.gz"
         with tarfile.open(bad_tar, "w:gz") as tf:
             info = tarfile.TarInfo(name="../escape.txt")
@@ -583,7 +613,7 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         # Prepare mock local build script that builds a synthetic boot.img with new locally compiled kernel
         new_kernel = b"LOCALLY_BUILT_KERNEL_V042" * 2048
         new_adt = b"LOCALLY_BUILT_ADT_V042" * 64
-        new_vroot = b"VROOT_V042" * 64
+        new_vroot = local_vroot_bytes
         new_tc = b"TC_V042" * 128
         new_gpu = b"GPUADDON_V042" * 256
         mock_boot_src = work / "mock-built-v042.img"
@@ -613,7 +643,9 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
                 "EFI/UniXNU/unixnu.toml": TMPL_TOML.read_bytes(),
                 "EFI/UniXNU/Payloads/scratch-data.img": scratch_img,
                 "EFI/UniXNU/Payloads/kernel-stable.macho": old_kernel,
+                "EFI/UniXNU/Payloads/kernel-stable.macho.vroot": local_vroot_bytes,
                 "EFI/UniXNU/Payloads/kernel-next.macho": old_kernel,
+                "EFI/UniXNU/Payloads/kernel-next.macho.vroot": local_vroot_bytes,
             },
         )
 
@@ -631,21 +663,59 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
                 "OPD_OTA_BUILDER_ROOT": str(builder_ws),
                 "OPD_OTA_BUILDER_SCRIPT": str(RELEASE_ROOT / "scripts" / "ota_local_build.py"),
                 "OPD_OTA_BUILDER_MOCK_CMD": f'cp "{mock_boot_src}" "$OPD_OTA_OUT_IMG"',
-                "OPD_OTA_MOCK_BUILD_INFO": "release=v0.4.0 git=0000aaaa abi=v1 boot=esp vroot=any esp_found=1 esp_rw=0",
+                # Local owner-key device with DIFFERENT vroot != official_vroot_sha, but matching vroot_content!
+                "OPD_OTA_MOCK_BUILD_INFO": (
+                    f"release=v0.4.0 git=0000aaaa abi=v1 boot=esp "
+                    f"vroot={local_vroot_sha} vroot_content={pri.PINNED_ROOT_CONTENT_SHA256} esp_found=1 esp_rw=0"
+                ),
                 "OPD_OTA_MOCK_BOOT_GUARD": "sdam=1 sz=0x04 wr=1 state=valid slot=stable pending=0 fails=0 tripped=0 wdog=0 timeout=120 ws_pid=100 confirmed=0 raw=0x0",
             }
-            # 1. Before builder workspace is initialized -> MUST block with builder_not_ready
+            # 1. Before builder workspace is initialized -> MUST block with builder_not_ready (and NOT root_vroot_mismatch!)
             rc, res = self._run_updater(["check", "--json"], env)
             self.assertEqual(rc, 0, res)
             self.assertFalse(res["data"]["canInstall"])
-            self.assertTrue(any(b["code"] == "builder_not_ready" for b in res["data"]["blockers"]))
+            blocker_codes = [b["code"] for b in res["data"]["blockers"]]
+            self.assertIn("builder_not_ready", blocker_codes)
+            self.assertNotIn("root_vroot_mismatch", blocker_codes)
 
-            # 2. Mark builder ready -> check passes & stage-next builds locally and writes next slot!
+            # 2. Mark builder ready -> check passes with local owner key & stage-next writes next slot!
             (builder_ws / ".mock-builder-ready").write_text("ready\n", encoding="utf-8")
             rc, res = self._run_updater(["check", "--json"], env)
             self.assertEqual(rc, 0, res)
             self.assertTrue(res["data"]["canInstall"])
             self.assertEqual(res["data"]["manifest"]["ota_mode"], "source_build")
+
+            # 2b. Older v0.5.1 self-built kernel (NO vroot_content= in build_info) passes via SHA256-bound ESP .vroot fallback!
+            old_kernel_env = dict(env)
+            old_kernel_env["OPD_OTA_MOCK_BUILD_INFO"] = (
+                f"release=v0.5.1 git=0000aaaa abi=v1 boot=esp vroot={local_vroot_sha} esp_found=1 esp_rw=0"
+            )
+            rc, res = self._run_updater(["check", "--json"], old_kernel_env)
+            self.assertEqual(rc, 0, res)
+            self.assertTrue(res["data"]["canInstall"], res)
+
+            # 2c. Older kernel whose buildInfo.vroot does NOT match ESP .vroot MUST be blocked (anti-spoof!)
+            spoof_env = dict(env)
+            spoof_env["OPD_OTA_MOCK_BUILD_INFO"] = (
+                f"release=v0.5.1 git=0000aaaa abi=v1 boot=esp vroot={mutated_vroot_sha} esp_found=1 esp_rw=0"
+            )
+            rc, res = self._run_updater(["check", "--json"], spoof_env)
+            self.assertEqual(rc, 0, res)
+            self.assertFalse(res["data"]["canInstall"])
+            self.assertTrue(any(b["code"] == "root_vroot_mismatch" for b in res["data"]["blockers"]))
+
+            # 2d. New kernel reporting a 1-bit mutated vroot_content MUST be blocked!
+            bad_content_env = dict(env)
+            bad_content_sha = pri.compute_root_content_sha256_from_bundle(mutated_vroot_bytes)
+            self.assertNotEqual(bad_content_sha, pri.PINNED_ROOT_CONTENT_SHA256)
+            bad_content_env["OPD_OTA_MOCK_BUILD_INFO"] = (
+                f"release=v0.5.1 git=0000aaaa abi=v1 boot=esp "
+                f"vroot={mutated_vroot_sha} vroot_content={bad_content_sha} esp_found=1 esp_rw=0"
+            )
+            rc, res = self._run_updater(["check", "--json"], bad_content_env)
+            self.assertEqual(rc, 0, res)
+            self.assertFalse(res["data"]["canInstall"])
+            self.assertTrue(any(b["code"] == "root_vroot_mismatch" for b in res["data"]["blockers"]))
 
             rc, res = self._run_updater(["stage-next", "--release", "v0.4.2", "--json"], env)
             self.assertEqual(rc, 0, res)

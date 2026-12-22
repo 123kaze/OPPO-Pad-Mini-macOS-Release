@@ -11,7 +11,7 @@ import Foundation
 public enum OPDUpdaterConstants {
     public static let githubRepo = "GuangYiDing/OPPO-Pad-Mini-macOS-Release"
     public static let githubReleasesAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases"
-    public static let updaterVersion = "2.0.0"
+    public static let updaterVersion = "2.0.1"
     public static let supportedSchemaVersion = 2
     public static let currentAbiEpoch = 1
     public static let expectedTeamID = "NCZGHKR266"
@@ -25,6 +25,8 @@ public enum OPDUpdaterConstants {
     public static let maxLeaseSeconds: Int32 = 180
     // Offline-generated Ed25519 public key (private key stored offline in gitignored capture/.ota_keys/)
     public static let defaultPublicKeyHex = "04b9d0d688a26abfcf2045794579697050623766800efe10643abd02779ecf1c"
+    // Canonical VROOTC01 content digest for pinned macOS 27.3 (26C5035r) OS/SystemOS/App root windows
+    public static let pinned26C5035rRootContentSha256 = "01a067531ff2fc3c200718373aabdefb1c64642859e50afa8cb9661c74a3dfd1"
 }
 
 public enum OPDOtaChannel: String, Codable, CaseIterable, Sendable {
@@ -185,6 +187,7 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
     public var minUpdaterVersion: String
     public var minEfiVersion: String
     public var requiredRootVrootSha256: String
+    public var requiredRootContentSha256: String?
     public var requiredFirmware: [OPDOtaFirmwareRequirement]
     public var kernelArgs: String
     public var changelogMd: String
@@ -204,6 +207,7 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
         case minUpdaterVersion = "min_updater_version"
         case minEfiVersion = "min_efi_version"
         case requiredRootVrootSha256 = "required_root_vroot_sha256"
+        case requiredRootContentSha256 = "required_root_content_sha256"
         case requiredFirmware = "required_firmware"
         case kernelArgs = "kernel_args"
         case changelogMd = "changelog_md"
@@ -224,6 +228,7 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
         minUpdaterVersion: String = "1.0.0",
         minEfiVersion: String = "",
         requiredRootVrootSha256: String = "",
+        requiredRootContentSha256: String? = nil,
         requiredFirmware: [OPDOtaFirmwareRequirement] = [],
         kernelArgs: String = "",
         changelogMd: String = "",
@@ -242,6 +247,7 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
         self.minUpdaterVersion = minUpdaterVersion
         self.minEfiVersion = minEfiVersion
         self.requiredRootVrootSha256 = requiredRootVrootSha256
+        self.requiredRootContentSha256 = requiredRootContentSha256
         self.requiredFirmware = requiredFirmware
         self.kernelArgs = kernelArgs
         self.changelogMd = changelogMd
@@ -257,9 +263,14 @@ public struct OPDBuildInfo: Codable, Equatable, Sendable {
     public var abi: String
     public var boot: String
     public var vroot: String
+    public var vrootContent: String
     public var espFound: Bool
     public var espRw: Bool
     public var raw: String
+
+    enum CodingKeys: String, CodingKey {
+        case release, git, abi, boot, vroot, vrootContent, espFound, espRw, raw
+    }
 
     public init(
         release: String = "unknown",
@@ -267,6 +278,7 @@ public struct OPDBuildInfo: Codable, Equatable, Sendable {
         abi: String = "v1",
         boot: String = "ramdisk",
         vroot: String = "none",
+        vrootContent: String = "none",
         espFound: Bool = false,
         espRw: Bool = false,
         raw: String = ""
@@ -276,9 +288,23 @@ public struct OPDBuildInfo: Codable, Equatable, Sendable {
         self.abi = abi
         self.boot = boot
         self.vroot = vroot
+        self.vrootContent = vrootContent
         self.espFound = espFound
         self.espRw = espRw
         self.raw = raw
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.release = try c.decodeIfPresent(String.self, forKey: .release) ?? "unknown"
+        self.git = try c.decodeIfPresent(String.self, forKey: .git) ?? "unknown"
+        self.abi = try c.decodeIfPresent(String.self, forKey: .abi) ?? "v1"
+        self.boot = try c.decodeIfPresent(String.self, forKey: .boot) ?? "ramdisk"
+        self.vroot = try c.decodeIfPresent(String.self, forKey: .vroot) ?? "none"
+        self.vrootContent = try c.decodeIfPresent(String.self, forKey: .vrootContent) ?? "none"
+        self.espFound = try c.decodeIfPresent(Bool.self, forKey: .espFound) ?? false
+        self.espRw = try c.decodeIfPresent(Bool.self, forKey: .espRw) ?? false
+        self.raw = try c.decodeIfPresent(String.self, forKey: .raw) ?? ""
     }
 
     public static func parse(_ raw: String) -> OPDBuildInfo {
@@ -290,14 +316,15 @@ public struct OPDBuildInfo: Codable, Equatable, Sendable {
             let k = String(parts[0])
             let v = String(parts[1])
             switch k {
-            case "release":   info.release = v
-            case "git":       info.git = v
-            case "sha":       if info.git == "unknown" { info.git = v }
-            case "abi":       info.abi = v
-            case "boot":      info.boot = v
-            case "vroot":     info.vroot = v
-            case "esp_found": info.espFound = (v == "1")
-            case "esp_rw":    info.espRw = (v == "1")
+            case "release":       info.release = v
+            case "git":           info.git = v
+            case "sha":           if info.git == "unknown" { info.git = v }
+            case "abi":           info.abi = v
+            case "boot":          info.boot = v
+            case "vroot":         info.vroot = v
+            case "vroot_content": info.vrootContent = v
+            case "esp_found":     info.espFound = (v == "1")
+            case "esp_rw":        info.espRw = (v == "1")
             default: break
             }
         }
@@ -666,6 +693,123 @@ public enum OPDOtaCrypto {
     }
 }
 
+// MARK: - Canonical VerifiedRoot Content Digest (VROOTC01)
+
+public enum OPDVrootBundle {
+    public static let maxPolicies = 16
+    public static let headerBytes = 160
+    public static let signatureBytes = 384
+    public static let signedHeaderBytes = headerBytes + signatureBytes // 544 B
+    public static let contentPrefixBytes = 120
+    public static let blockBytes: UInt64 = 4096
+    public static let volumeUuidOffset = 40
+    public static let volumeUuidBytes = 16
+
+    /// Computes canonical VROOTC01 SHA-256 over a serialized VROOTB01 bundle (`kernel.macho.vroot`),
+    /// excluding per-installation RSA-3072 `key_sha256`, `generation`, and `signature`.
+    /// Must match `Opd2515RootPoliciesProto.h` and `prepare_runtime_inputs.py` byte-for-byte.
+    public static func contentSha256Hex(bundleData: Data) -> String? {
+        return bundleData.withUnsafeBytes { raw -> String? in
+            let n = raw.count
+            guard n >= 32 else { return nil }
+            let buf = raw.bindMemory(to: UInt8.self)
+
+            func read32Le(_ off: Int) -> UInt32 {
+                UInt32(buf[off]) |
+                (UInt32(buf[off + 1]) << 8) |
+                (UInt32(buf[off + 2]) << 16) |
+                (UInt32(buf[off + 3]) << 24)
+            }
+            func read64Le(_ off: Int) -> UInt64 {
+                var v: UInt64 = 0
+                for i in 0..<8 { v |= UInt64(buf[off + i]) << UInt64(i * 8) }
+                return v
+            }
+            func matchesMagic(_ off: Int, _ expected: [UInt8]) -> Bool {
+                for i in 0..<expected.count {
+                    if buf[off + i] != expected[i] { return false }
+                }
+                return true
+            }
+
+            let bundleMagic: [UInt8] = [0x56, 0x52, 0x4f, 0x4f, 0x54, 0x42, 0x30, 0x31] // "VROOTB01"
+            let policyMagic: [UInt8] = [0x56, 0x52, 0x4f, 0x4f, 0x54, 0x30, 0x31, 0x00] // "VROOT01\0"
+            guard matchesMagic(0, bundleMagic),
+                  read64Le(8) == 1,
+                  read64Le(24) == UInt64(n) else {
+                return nil
+            }
+            let count64 = read64Le(16)
+            guard count64 >= 1, count64 <= UInt64(maxPolicies) else { return nil }
+            let count = Int(count64)
+            let tableEnd = 32 + count * 16
+            guard tableEnd <= n else { return nil }
+
+            var entries: [(uuid: Data, prefix: Data)] = []
+            entries.reserveCapacity(count)
+            var cursor = tableEnd
+            for i in 0..<count {
+                let off64 = read64Le(32 + i * 16)
+                let sz64 = read64Le(40 + i * 16)
+                guard off64 == UInt64(cursor),
+                      sz64 >= UInt64(signedHeaderBytes),
+                      sz64 <= UInt64(n - cursor) else {
+                    return nil
+                }
+                let p = cursor
+                guard matchesMagic(p, policyMagic),
+                      read32Le(p + 8) == 1,
+                      read32Le(p + 12) == UInt32(headerBytes),
+                      read32Le(p + 16) == UInt32(blockBytes),
+                      read32Le(p + 20) == 0 else {
+                    return nil
+                }
+                let imageBytes = read64Le(p + 24)
+                let blocks = read64Le(p + 32)
+                guard imageBytes > 0 else { return nil }
+                let expectedBlocks = (imageBytes / blockBytes) + (imageBytes % blockBytes != 0 ? 1 : 0)
+                guard blocks == expectedBlocks else { return nil }
+                if sz64 != UInt64(signedHeaderBytes) {
+                    let maxFullBlocks = (UInt64.max - UInt64(signedHeaderBytes)) / 32
+                    guard blocks <= maxFullBlocks, sz64 == UInt64(signedHeaderBytes) + blocks * 32 else {
+                        return nil
+                    }
+                }
+                let prefix = Data(bytes: raw.baseAddress!.advanced(by: p), count: contentPrefixBytes)
+                let uuid = Data(bytes: raw.baseAddress!.advanced(by: p + volumeUuidOffset), count: volumeUuidBytes)
+                entries.append((uuid: uuid, prefix: prefix))
+                cursor += Int(sz64)
+            }
+            guard cursor == n else { return nil }
+
+            entries.sort { $0.uuid.lexicographicallyPrecedes($1.uuid) }
+            for i in 1..<entries.count {
+                if entries[i - 1].uuid == entries[i].uuid { return nil }
+            }
+
+            var hasher = SHA256()
+            hasher.update(data: Data("VROOTC01".utf8))
+            var countLe = UInt32(count).littleEndian
+            withUnsafeBytes(of: &countLe) { hasher.update(bufferPointer: $0) }
+            for e in entries {
+                hasher.update(data: e.prefix)
+            }
+            let digest = hasher.finalize()
+            return digest.map { String(format: "%02x", $0) }.joined()
+        }
+    }
+
+    public static func contentSha256Hex(fileURL: URL) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let sz = (attrs[.size] as? NSNumber)?.uint64Value,
+              sz >= 32, sz <= 128 * 1024 * 1024,
+              let data = try? Data(contentsOf: fileURL) else {
+            return nil
+        }
+        return contentSha256Hex(bundleData: data)
+    }
+}
+
 // MARK: - SemVer & Version Comparison
 
 public enum OPDSemVer {
@@ -743,7 +887,8 @@ public enum OPDBreakingGate {
         firmwareVerifier: (OPDOtaFirmwareRequirement) -> (exists: Bool, shaMatches: Bool),
         allowRamdiskCheckOnly: Bool = false,
         builderVerifier: ((OPDOtaSourceBuild) -> OPDLocalBuilderCheck)? = nil,
-        ossOnly: Bool = false
+        ossOnly: Bool = false,
+        rootContentDigestProvider: (() -> String?)? = nil
     ) -> [OPDGateBlocker] {
         var blockers: [OPDGateBlocker] = []
 
@@ -804,20 +949,62 @@ public enum OPDBreakingGate {
             ))
         }
 
-        let reqVroot = manifest.requiredRootVrootSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !ossOnly && !reqVroot.isEmpty {
-            let curVroot = buildInfo.vroot.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if curVroot.isEmpty || curVroot == "none" || curVroot != reqVroot {
-                blockers.append(OPDGateBlocker(
-                    code: .rootVrootMismatch,
-                    title: "p16 根盘 (VerifiedRoot) 版本不匹配",
-                    detail: "此更新要求根盘 vroot 指纹为 \(String(reqVroot.prefix(16)))…，当前为 \(curVroot == "none" ? "未知" : String(curVroot.prefix(16)) + "…")。",
-                    remediation: "涉及 p16 前 20 GiB 根盘镜像变更，OTA 严禁写 p16；请使用电脑端按安装指南刷入新版根盘。"
-                ))
+        func normalizedDigest(_ s: String?) -> String {
+            let t = (s ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return (t.isEmpty || t == "none") ? "" : t
+        }
+
+        let reqContent = normalizedDigest(manifest.requiredRootContentSha256)
+        let reqVroot = normalizedDigest(manifest.requiredRootVrootSha256)
+        if !ossOnly && (!reqContent.isEmpty || !reqVroot.isEmpty) {
+            let curVroot = normalizedDigest(buildInfo.vroot)
+            var liveContent = normalizedDigest(buildInfo.vrootContent)
+            if liveContent.isEmpty, let provider = rootContentDigestProvider {
+                liveContent = normalizedDigest(provider())
+            }
+
+            if !reqContent.isEmpty {
+                // Prefer canonical content digest (VROOTC01): immune to per-installation RSA-3072 owner keys.
+                let contentMatches = !liveContent.isEmpty && liveContent == reqContent
+                let legacyExactMatches = liveContent.isEmpty && !reqVroot.isEmpty && !curVroot.isEmpty && curVroot == reqVroot
+                if !contentMatches && !legacyExactMatches {
+                    let detail: String
+                    if liveContent.isEmpty {
+                        detail = "此更新要求 p16 根盘内容摘要 (vroot_content) 为 \(String(reqContent.prefix(16)))…，但当前内核未提供 vroot_content 且未能从 p17 校验当前槽位 .vroot。"
+                    } else {
+                        detail = "此更新要求 p16 根盘内容摘要 (vroot_content) 为 \(String(reqContent.prefix(16)))…，当前设备为 \(String(liveContent.prefix(16)))…（与本机 RSA-3072 签名密钥无关，说明 p16 根盘镜像内容不同）。"
+                    }
+                    blockers.append(OPDGateBlocker(
+                        code: .rootVrootMismatch,
+                        title: "p16 根盘 (VerifiedRoot) 内容版本不匹配",
+                        detail: detail,
+                        remediation: "涉及 p16 前 20 GiB 根盘镜像变更，OTA 严禁写 p16；请使用电脑端按安装指南刷入新版根盘。"
+                    ))
+                }
+            } else {
+                // Legacy manifest without required_root_content_sha256: keep strict check, but clearly
+                // distinguish local owner-key signature identity mismatch from an actual p16 content mismatch.
+                if curVroot.isEmpty || curVroot != reqVroot {
+                    if !liveContent.isEmpty && liveContent == OPDUpdaterConstants.pinned26C5035rRootContentSha256 {
+                        blockers.append(OPDGateBlocker(
+                            code: .rootVrootMismatch,
+                            title: "旧版发布清单仅锁定官方签名指纹 (vroot)",
+                            detail: "当前 p16 根盘内容摘要 (vroot_content=\(String(liveContent.prefix(16)))…) 与 macOS 27.3 (26C5035r) 基线一致，但该旧版清单未提供 required_root_content_sha256，仅比对签名后的 vroot=\(String(reqVroot.prefix(16)))…（本机自签为 \(curVroot.isEmpty ? "未知" : String(curVroot.prefix(16)) + "…")）。",
+                            remediation: "无需重刷 p16 根盘！请升级至包含 required_root_content_sha256 的新版 Release，或使用电脑端本地构建镜像经离线导入升级。"
+                        ))
+                    } else {
+                        blockers.append(OPDGateBlocker(
+                            code: .rootVrootMismatch,
+                            title: "p16 根盘 (VerifiedRoot) 版本不匹配",
+                            detail: "此更新要求根盘 vroot 指纹为 \(String(reqVroot.prefix(16)))…，当前为 \(curVroot.isEmpty ? "未知" : String(curVroot.prefix(16)) + "…")。",
+                            remediation: "涉及 p16 前 20 GiB 根盘镜像变更，OTA 严禁写 p16；请使用电脑端按安装指南刷入新版根盘。"
+                        ))
+                    }
+                }
             }
         }
 
-        if manifest.breakingLevel == OPDBreakingLevel.rootVroot.rawValue && reqVroot.isEmpty {
+        if manifest.breakingLevel == OPDBreakingLevel.rootVroot.rawValue && reqVroot.isEmpty && reqContent.isEmpty {
             blockers.append(OPDGateBlocker(
                 code: .breakingLevelUnsupported,
                 title: "目标版本标记为根盘破坏性升级 (root_vroot)",

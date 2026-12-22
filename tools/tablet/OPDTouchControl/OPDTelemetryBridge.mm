@@ -724,7 +724,7 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
         @"sanitized": @YES,
         @"kernelAvailable": @(s.kernelAvailable),
         @"uptimeMs": @(s.uptimeMs),
-        @"buildInfo": [self readSysctlString:@"kern.opd2515.build_info" maxBytes:512] ?: @"",
+        @"buildInfo": [self readSysctlString:@"kern.opd2515.build_info" maxBytes:768] ?: @"",
         @"core": @{
             @"cpuPerfMhz": @(s.cpuPerfMhz),
             @"cpuPrimeMhz": @(s.cpuPrimeMhz),
@@ -761,7 +761,7 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
     OPDCoreTelemetrySample *s = _latestSample;
     NSMutableString *md = [NSMutableString string];
     [md appendFormat:@"# OPD2515 硬件体检报告 (%@)\n\n", stamp];
-    NSString *binfo = [self readSysctlString:@"kern.opd2515.build_info" maxBytes:512];
+    NSString *binfo = [self readSysctlString:@"kern.opd2515.build_info" maxBytes:768];
     if (binfo.length > 0) {
         [md appendFormat:@"- **Build**: `%@`\n", binfo];
     }

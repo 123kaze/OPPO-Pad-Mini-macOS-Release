@@ -35,6 +35,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import prepare_esp_upgrade as peu  # reuse exact Android boot.img & FAT32 extractors
+from prepare_runtime_inputs import (
+    PINNED_ROOT_CONTENT_SHA256,
+    compute_root_content_sha256_from_bundle,
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -205,6 +209,7 @@ def build_compliant_ota_release(
     min_updater_version: str,
     min_efi_version: str,
     required_vroot_sha256: str,
+    required_root_content_sha256: str = "",
     required_firmware: list[dict[str, str]],
     changelog_md: str,
     unixnu_efi: Path | None,
@@ -304,6 +309,7 @@ def build_compliant_ota_release(
         "min_updater_version": min_updater_version,
         "min_efi_version": min_efi_version,
         "required_root_vroot_sha256": required_vroot_sha256,
+        "required_root_content_sha256": required_root_content_sha256,
         "required_firmware": required_firmware,
         "kernel_args": kernel_args,
         "changelog_md": changelog_md,
@@ -335,6 +341,7 @@ def build_ota_release(
     min_updater_version: str,
     min_efi_version: str,
     required_vroot_sha256: str,
+    required_root_content_sha256: str | None = None,
     required_firmware: list[dict[str, str]],
     changelog_md: str,
     darwinboot_efi: Path | None,
@@ -421,6 +428,16 @@ def build_ota_release(
                 "team_id": team_id,
             })
 
+        effective_root_content_sha256 = required_root_content_sha256
+        if effective_root_content_sha256 is None:
+            vroot_file = raw_dir / "kernel.macho.vroot"
+            if vroot_file.is_file():
+                vroot_bytes = vroot_file.read_bytes()
+                if vroot_bytes[:8] == b"VROOTB01":
+                    effective_root_content_sha256 = compute_root_content_sha256_from_bundle(vroot_bytes)
+            if effective_root_content_sha256 is None:
+                effective_root_content_sha256 = ""
+
         manifest = {
             "schema_version": 1,
             "release": release,
@@ -432,6 +449,7 @@ def build_ota_release(
             "min_updater_version": min_updater_version,
             "min_efi_version": min_efi_version,
             "required_root_vroot_sha256": required_vroot_sha256,
+            "required_root_content_sha256": effective_root_content_sha256,
             "required_firmware": required_firmware,
             "kernel_args": kernel_args,
             "changelog_md": changelog_md,
@@ -477,6 +495,12 @@ def main() -> int:
     ap.add_argument("--min-updater-version", default="1.0.0")
     ap.add_argument("--min-efi-version", default="0x3d,0x3e-74ed59f")
     ap.add_argument("--required-vroot-sha256", default="")
+    ap.add_argument(
+        "--required-root-content-sha256",
+        default=None,
+        help="Canonical VROOTC01 root content SHA-256 (default: auto-computed from PINNED_ROOT_WINDOWS "
+             "in source-build mode, or from boot.img VROOTB01 in local-offline-bootimg mode; pass '' to omit).",
+    )
     ap.add_argument("--required-firmware", action="append", default=[], help="Spec: path:sha256:label")
     ap.add_argument("--changelog", type=Path, default=None, help="Markdown changelog file")
     ap.add_argument("--unixnu-efi", type=Path, default=None, help="Optional open-source UniXNU.efi binary")
@@ -509,6 +533,9 @@ def main() -> int:
             ap.error(f"--boot-img is forbidden in compliant public mode --mode {mode} (never distribute prebuilt kernel/boot images)")
         if args.pack_opdpkg:
             ap.error(f"--pack-opdpkg is not used in --mode {mode}")
+        req_content = args.required_root_content_sha256
+        if req_content is None:
+            req_content = PINNED_ROOT_CONTENT_SHA256 if mode == "source-build" else ""
         m_path, s_path, pub_hex = build_compliant_ota_release(
             mode=mode,
             repo_root=repo_root,
@@ -521,6 +548,7 @@ def main() -> int:
             min_updater_version=args.min_updater_version,
             min_efi_version=args.min_efi_version,
             required_vroot_sha256=args.required_vroot_sha256,
+            required_root_content_sha256=req_content,
             required_firmware=fw_reqs,
             changelog_md=changelog_md,
             unixnu_efi=args.unixnu_efi,
@@ -543,6 +571,7 @@ def main() -> int:
             min_updater_version=args.min_updater_version,
             min_efi_version=args.min_efi_version,
             required_vroot_sha256=args.required_vroot_sha256,
+            required_root_content_sha256=args.required_root_content_sha256,
             required_firmware=fw_reqs,
             changelog_md=changelog_md,
             darwinboot_efi=args.darwinboot_efi,

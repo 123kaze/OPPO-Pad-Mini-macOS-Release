@@ -176,6 +176,36 @@ if [[ -z "${OPD_LEASE_BOOT_WRAPPED:-}" && "${OPD_LEASE_BYPASS:-0}" != "1" && -f 
     -- bash "$0" "${ORIG_ARGS[@]}"
 fi
 
+# Informative cross-branch switch notice (reads shared tablet_state.json ledger before rebooting).
+if [[ -f "$ROOT/scripts/device_lease.py" ]]; then
+  python3 - "$ROOT" <<'PY' || true
+import subprocess, sys, time
+from pathlib import Path
+root = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(root / "scripts"))
+import device_lease as dl
+st = dl.read_tablet_state()
+prev_br = str(st.get("git_branch") or "").strip()
+cur_br = ""
+try:
+    cur_br = subprocess.check_output(
+        ["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"],
+        stderr=subprocess.DEVNULL, text=True, timeout=2.0,
+    ).strip()
+except Exception:
+    pass
+if prev_br and cur_br and prev_br != cur_br:
+    age_s = max(0.0, time.time() - float(st.get("updated_at") or 0.0))
+    overlays = st.get("userland_overlays") or {}
+    ov_note = f", overlays={list(overlays.keys())}" if overlays else ""
+    print(
+        f"==> [lease] switching tablet from branch={prev_br} "
+        f"(updated {age_s:.0f}s ago{ov_note}) -> {cur_br}",
+        flush=True,
+    )
+PY
+fi
+
 if [[ ! -f "$ROOT/work/toolchain/env.sh" && -f "$ROOT/scripts/setup_worktree.sh" ]]; then
   bash "$ROOT/scripts/setup_worktree.sh" --quiet || true
 fi

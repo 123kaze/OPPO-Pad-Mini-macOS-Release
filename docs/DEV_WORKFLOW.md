@@ -82,7 +82,10 @@ python3 scripts/pad_connect.py recover [--host macos@<pad-ip>]
 bash scripts/setup_worktree.sh                     # 为新建 Git worktree 补齐 work/inputs/capture/out 软链（build_and_audit/dev_cycle 亦会自动调用）
 python3 scripts/device_lease.py status
 python3 scripts/device_lease.py run --mode exclusive-ui --owner "my-test" --wait 180 -- <cmd>
+python3 scripts/device_lease.py hold --ttl 180     # 跨多条命令/短编译的连续实验显式保留会话（避免空档被其他分支 reboot 截胡）
+python3 scripts/device_lease.py yield              # 实验完成后立刻释放会话粘性，让排队 worktree 零等待接手
 ```
+- **跨命令软粘性保护**：`exclusive-ui` / `exclusive-boot` 释放后自动为当前 worktree 会话保留默认 `75s` 软粘性（`OPD_LEASE_STICKY_SEC` 可调，`--no-sticky` 或 `yield` 可立即让出），防止其他分支在两轮命令间的读图/思考空档把平板重启；全局锁目录统一落在本机缓存（macOS 为 `~/Library/Caches/opd2515-lease`），父仓、公开仓与所有 worktree 共享同一把物理设备锁。
 
 ---
 

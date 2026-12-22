@@ -33,6 +33,11 @@ class DeviceLeaseTest(unittest.TestCase):
                 "OPD_LEASE_BYPASS",
                 "OPD_BUILD_LOCK_BYPASS",
                 "OPD_LEASE_OWNER",
+                "OPD_LEASE_SESSION",
+                "OPD_LEASE_STICKY_SEC",
+                "OPD_LEASE_MAX_STREAK_SEC",
+                "T3_THREAD_ID",
+                "XDG_CACHE_HOME",
             )
         }
         os.environ["OPD_LEASE_DIR"] = str(self.lease_dir)
@@ -42,6 +47,11 @@ class DeviceLeaseTest(unittest.TestCase):
             "OPD_LEASE_BYPASS",
             "OPD_BUILD_LOCK_BYPASS",
             "OPD_LEASE_OWNER",
+            "OPD_LEASE_SESSION",
+            "OPD_LEASE_STICKY_SEC",
+            "OPD_LEASE_MAX_STREAK_SEC",
+            "T3_THREAD_ID",
+            "XDG_CACHE_HOME",
         ):
             os.environ.pop(k, None)
 
@@ -303,23 +313,28 @@ class DeviceLeaseTest(unittest.TestCase):
         r_bad = self._run_cli("state", "check", "--expect-os", "android")
         self.assertNotEqual(r_bad.returncode, 0)
 
-    def test_default_lease_dir_resolves_shared_git_common_dir(self) -> None:
-        # Main repo should resolve into <repo>/.git/opd2515-lease
-        expected = (ROOT / ".git" / "opd2515-lease").resolve()
-        self.assertEqual(dl.default_lease_dir(ROOT), expected)
-
-        # Simulated external worktree pointing to main .git via gitdir + commondir
-        fake_main = self.lease_dir / "ext_drive" / "repo"
-        fake_git = fake_main / ".git"
-        fake_wt_meta = fake_git / "worktrees" / "wt1"
-        fake_wt_meta.mkdir(parents=True)
-        (fake_wt_meta / "commondir").write_text("../..\n", encoding="utf-8")
-
+    def test_default_lease_dir_is_host_local_and_shared_across_repos_and_worktrees(self) -> None:
+        # All repos, nested parent/public repos, and linked worktrees on the same host
+        # must share one host-local physical-device lease directory.
+        fake_outer = self.lease_dir / "ext_drive" / "outer"
+        fake_inner = fake_outer / "OPPO-Pad-Mini-macOS-Release"
         fake_wt = self.lease_dir / "internal_ssd" / "wt1"
-        fake_wt.mkdir(parents=True)
-        (fake_wt / ".git").write_text(f"gitdir: {fake_wt_meta}\n", encoding="utf-8")
+        for p in (fake_outer, fake_inner, fake_wt):
+            p.mkdir(parents=True)
 
-        self.assertEqual(dl.default_lease_dir(fake_wt), (fake_git / "opd2515-lease").resolve())
+        d_root = dl.default_lease_dir(ROOT)
+        self.assertEqual(dl.default_lease_dir(fake_outer), d_root)
+        self.assertEqual(dl.default_lease_dir(fake_inner), d_root)
+        self.assertEqual(dl.default_lease_dir(fake_wt), d_root)
+        if sys.platform == "darwin":
+            self.assertEqual(d_root, Path.home() / "Library" / "Caches" / "opd2515-lease")
+        else:
+            self.assertEqual(d_root, Path.home() / ".cache" / "opd2515-lease")
+
+        # XDG_CACHE_HOME override takes precedence
+        xdg_dir = self.lease_dir / "xdg-cache"
+        os.environ["XDG_CACHE_HOME"] = str(xdg_dir)
+        self.assertEqual(dl.default_lease_dir(ROOT), xdg_dir / "opd2515-lease")
 
     def test_cross_host_stale_lease_reclaimed_immediately(self) -> None:
         # Simulate external drive moved from home Mac to company Mac with colliding PID & future TTL
@@ -341,13 +356,251 @@ class DeviceLeaseTest(unittest.TestCase):
                         "ttl_sec": 300.0,
                     }
                 },
+                "affinity": {
+                    "session": "wt:/other/mac/wt",
+                    "owner": "home-mac-thread",
+                    "branch": "main",
+                    "mode": "exclusive-boot",
+                    "host": "different-mac.local",
+                    "set_at": now,
+                    "started_at": now,
+                    "expires_at": now + 300.0,
+                    "sticky_sec": 300.0,
+                    "explicit_hold": True,
+                },
                 "queue": [],
             }),
             encoding="utf-8",
         )
-        tok, inherited = dl.acquire_lease("exclusive-ui", owner="company-mac", try_only=True, verbose=False)
+        tok, inherited = dl.acquire_lease(
+            "exclusive-ui", owner="company-mac", session="wt-company", try_only=True, verbose=False
+        )
         self.assertFalse(inherited)
-        dl.release_lease(tok)
+        dl.release_lease(tok, sticky_sec=0.0)
+
+    def test_soft_sticky_affinity_blocks_cross_session_hijack_and_allows_same_session(self) -> None:
+        # Session A finishes an exclusive-ui command with 10s sticky window
+        r_a1 = self._run_cli(
+            "run", "--mode", "exclusive-ui", "--owner", "thread-A", "--session", "wt-A",
+            "--sticky", "10", "--quiet", "--", "true",
+        )
+        self.assertEqual(r_a1.returncode, 0, r_a1.stderr)
+
+        # Immediately after A exits (LLM thinking gap):
+        # 1) Session B exclusive-boot (reboot hijack!) is BLOCKED
+        r_b_boot = self._run_cli(
+            "run", "--mode", "exclusive-boot", "--owner", "thread-B", "--session", "wt-B",
+            "--try", "--", "true",
+        )
+        self.assertEqual(r_b_boot.returncode, dl.EXIT_BUSY)
+        self.assertIn("affinity:thread-A", r_b_boot.stderr)
+        self.assertIn("sticky", r_b_boot.stderr)
+
+        # 2) Session B exclusive-ui is also BLOCKED
+        r_b_ui = self._run_cli(
+            "run", "--mode", "exclusive-ui", "--owner", "thread-B", "--session", "wt-B",
+            "--try", "--", "true",
+        )
+        self.assertEqual(r_b_ui.returncode, dl.EXIT_BUSY)
+
+        # 3) Session B non-destructive shared-ro IS allowed during soft-sticky
+        r_b_ro = self._run_cli(
+            "run", "--mode", "shared-ro", "--owner", "thread-B", "--session", "wt-B",
+            "--try", "--quiet", "--", "true",
+        )
+        self.assertEqual(r_b_ro.returncode, 0, r_b_ro.stderr)
+
+        # 4) Session A next command passes immediately (0 wait)
+        r_a2 = self._run_cli(
+            "run", "--mode", "exclusive-ui", "--owner", "thread-A", "--session", "wt-A",
+            "--sticky", "10", "--try", "--quiet", "--", "true",
+        )
+        self.assertEqual(r_a2.returncode, 0, r_a2.stderr)
+
+        # 5) Wrong session yield cannot clear A's affinity
+        r_y_wrong = self._run_cli("yield", "--session", "wt-B", "--json")
+        self.assertEqual(r_y_wrong.returncode, 0)
+        self.assertFalse(json.loads(r_y_wrong.stdout)["cleared"])
+
+        # 6) Session A yields -> Session B succeeds immediately
+        r_y_a = self._run_cli("yield", "--session", "wt-A", "--json")
+        self.assertEqual(r_y_a.returncode, 0)
+        self.assertTrue(json.loads(r_y_a.stdout)["cleared"])
+
+        r_b_after = self._run_cli(
+            "run", "--mode", "exclusive-boot", "--owner", "thread-B", "--session", "wt-B",
+            "--no-sticky", "--try", "--quiet", "--", "true",
+        )
+        self.assertEqual(r_b_after.returncode, 0, r_b_after.stderr)
+
+    def test_affinity_owner_does_not_deadlock_behind_queued_foreign_waiter(self) -> None:
+        # Session A finishes cmd 1 with 1.5s sticky window
+        r_a1 = self._run_cli(
+            "run", "--mode", "exclusive-ui", "--owner", "thread-A", "--session", "wt-A",
+            "--sticky", "1.5", "--quiet", "--", "true",
+        )
+        self.assertEqual(r_a1.returncode, 0)
+
+        # Session B starts waiting in FIFO queue for exclusive-boot
+        env_b = os.environ.copy()
+        env_b["OPD_LEASE_DIR"] = str(self.lease_dir)
+        p_b = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "scripts/device_lease.py"),
+                "run", "--mode", "exclusive-boot", "--owner", "thread-B", "--session", "wt-B",
+                "--no-sticky", "--wait", "10", "--quiet", "--", "true",
+            ],
+            env=env_b,
+        )
+        # Wait until B is visibly queued
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if dl.get_status()["device"]["queue"]:
+                break
+            time.sleep(0.05)
+        self.assertEqual(len(dl.get_status()["device"]["queue"]), 1)
+
+        # While B is queued, Session A runs cmd 2 and releases with --no-sticky:
+        # Must NOT deadlock behind B!
+        r_a2 = self._run_cli(
+            "run", "--mode", "exclusive-ui", "--owner", "thread-A", "--session", "wt-A",
+            "--no-sticky", "--wait", "3", "--quiet", "--", "true",
+        )
+        self.assertEqual(r_a2.returncode, 0, r_a2.stderr)
+
+        # Now B must wake up and finish cleanly
+        self.assertEqual(p_b.wait(timeout=10.0), 0)
+
+    def test_explicit_hold_blocks_even_shared_ro_and_survives_inner_run(self) -> None:
+        r_hold = self._run_cli(
+            "hold", "--ttl", "30", "--owner", "exp-A", "--session", "wt-A", "--json", "--quiet"
+        )
+        self.assertEqual(r_hold.returncode, 0, r_hold.stderr)
+        aff = json.loads(r_hold.stdout)
+        self.assertTrue(aff["explicit_hold"])
+        self.assertEqual(aff["session"], "wt-A")
+
+        # Another session is blocked even for shared-ro and hold
+        for mode in ("shared-ro", "exclusive-ui", "exclusive-boot"):
+            r_b = self._run_cli(
+                "run", "--mode", mode, "--owner", "thread-B", "--session", "wt-B", "--try", "--", "true"
+            )
+            self.assertEqual(r_b.returncode, dl.EXIT_BUSY, f"mode={mode} should be blocked by explicit hold")
+        r_b_hold = self._run_cli("hold", "--ttl", "30", "--session", "wt-B", "--try")
+        self.assertEqual(r_b_hold.returncode, dl.EXIT_BUSY)
+
+        # Same session runs an inner command with --no-sticky -> succeeds AND keeps explicit_hold intact
+        r_a_inner = self._run_cli(
+            "run", "--mode", "exclusive-ui", "--owner", "exp-A-step", "--session", "wt-A",
+            "--no-sticky", "--try", "--quiet", "--", "true",
+        )
+        self.assertEqual(r_a_inner.returncode, 0, r_a_inner.stderr)
+        st = dl.get_status()
+        self.assertIsNotNone(st["device"]["affinity"])
+        self.assertTrue(st["device"]["affinity"]["explicit_hold"])
+
+        # Explicit yield clears it -> Session B shared-ro now succeeds
+        self.assertEqual(self._run_cli("yield", "--session", "wt-A", "--quiet").returncode, 0)
+        r_b_ok = self._run_cli(
+            "run", "--mode", "shared-ro", "--owner", "thread-B", "--session", "wt-B",
+            "--try", "--quiet", "--", "true",
+        )
+        self.assertEqual(r_b_ok.returncode, 0, r_b_ok.stderr)
+
+    def test_sticky_streak_cap_prevents_starvation_when_contested(self) -> None:
+        env_cap = {"OPD_LEASE_MAX_STREAK_SEC": "0.5", "OPD_LEASE_STICKY_SEC": "2.0"}
+        # Session A runs cmd 1 -> sets sticky affinity
+        r1 = self._run_cli(
+            "run", "--mode", "exclusive-ui", "--owner", "A1", "--session", "wt-A",
+            "--quiet", "--", "true",
+            env_extra=env_cap,
+        )
+        self.assertEqual(r1.returncode, 0)
+
+        # Session B queues behind A's sticky affinity
+        env_b = os.environ.copy()
+        env_b["OPD_LEASE_DIR"] = str(self.lease_dir)
+        env_b.update(env_cap)
+        p_b = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "scripts/device_lease.py"),
+                "run", "--mode", "exclusive-boot", "--owner", "B1", "--session", "wt-B",
+                "--no-sticky", "--wait", "5", "--quiet", "--", "true",
+            ],
+            env=env_b,
+        )
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if dl.get_status()["device"]["queue"]:
+                break
+            time.sleep(0.05)
+
+        # After > 0.5s, Session A runs cmd 2 -> streak cap triggers on release, so B must NOT starve!
+        time.sleep(0.6)
+        r2 = self._run_cli(
+            "run", "--mode", "exclusive-ui", "--owner", "A2", "--session", "wt-A",
+            "--wait", "3", "--quiet", "--", "true",
+            env_extra=env_cap,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(p_b.wait(timeout=3.0), 0)
+
+    def test_crash_reclamation_clears_same_session_soft_affinity(self) -> None:
+        # Session A establishes soft affinity, then starts a second command that crashes via SIGKILL
+        self.assertEqual(
+            self._run_cli(
+                "run", "--mode", "exclusive-ui", "--owner", "A-prev", "--session", "wt-A",
+                "--sticky", "30", "--quiet", "--", "true",
+            ).returncode,
+            0,
+        )
+        env_a = os.environ.copy()
+        env_a["OPD_LEASE_DIR"] = str(self.lease_dir)
+        p = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "scripts/device_lease.py"),
+                "run", "--mode", "exclusive-ui", "--owner", "A-crash", "--session", "wt-A",
+                "--sticky", "30", "--quiet", "--", sys.executable, "-c", "import time; time.sleep(60)",
+            ],
+            env=env_a,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if dl.get_status()["device"]["leases"]:
+                break
+            time.sleep(0.05)
+        os.kill(p.pid, signal.SIGKILL)
+        p.wait(timeout=5.0)
+
+        # Another session must reclaim immediately without waiting 30s on crashed session's soft affinity
+        r_b = self._run_cli(
+            "run", "--mode", "exclusive-boot", "--owner", "B-reclaim", "--session", "wt-B",
+            "--no-sticky", "--try", "--quiet", "--", "true",
+        )
+        self.assertEqual(r_b.returncode, 0, r_b.stderr)
+
+    def test_status_reports_affinity_and_no_sticky_handoff(self) -> None:
+        r_ns = self._run_cli(
+            "run", "--mode", "exclusive-boot", "--owner", "A-oneshot", "--session", "wt-A",
+            "--no-sticky", "--quiet", "--", "true",
+        )
+        self.assertEqual(r_ns.returncode, 0)
+        st = json.loads(self._run_cli("status", "--json").stdout)
+        self.assertIsNone(st["device"]["affinity"])
+
+        r_st = self._run_cli(
+            "run", "--mode", "exclusive-ui", "--owner", "A-sticky", "--session", "wt-A",
+            "--sticky", "15", "--quiet", "--", "true",
+        )
+        self.assertEqual(r_st.returncode, 0)
+        st2 = json.loads(self._run_cli("status", "--json").stdout)
+        self.assertIsNotNone(st2["device"]["affinity"])
+        self.assertEqual(st2["device"]["affinity"]["session"], "wt-A")
+        self.assertFalse(st2["device"]["affinity"]["explicit_hold"])
+        self.assertGreater(st2["device"]["affinity"]["left_sec"], 0.0)
 
 
 if __name__ == "__main__":

@@ -219,7 +219,7 @@
 | **处理器平台** | 高通骁龙 8 Gen 5（`SM8845P` / `alor` / `canoe`，8 核 Oryon） | 依赖实机 `canoe` 设备树与 SMMU 上下文布局 |
 | **内存与存储规格** | **12 GB LPDDR5X + 512 GB / 256 GB UFS 4.0** | `12+512 GB` 默认 `306 GiB` Data 种子；**`12+256 GB` 社区已实机验证 `HEALTHY`**（使用 `prepare_runtime_inputs.py build-data-seed --gib 128` 或 `96` 本地生成，详见 [FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md)）；`8 GB / 16 GB` 运存请先只读核对 |
 | **屏幕面板** | BOE XN254 8.8" `1680×2520 @ 60–144 Hz` OLED | 144Hz 切频、DCI-P3 与 DSI PHY v7.2 ULPS 针对该面板实测签收 |
-| **实机基线固件** | `OPD2515_16.0.8.310(CN01)` | 项目实机验证基准版本（实机最初由 ColorOS 17 降级至此版本完成 BL 解锁、GBL 部署与永久 KernelSU Root；官方 ColorOS 助手在线降级通道受服务端策略影响可能已关闭，现状与排查详见 [降级解锁与 Root 教程](docs/UNLOCK_AND_ROOT_GUIDE.md)） |
+| **实机基线固件** | **`OPD2515_16.0.8.310(CN01)`**（主实机基线）<br>兼容维护：`16.0.10.500(CN01)` | 不同 ColorOS 整包 / OTA 会覆盖高通子系统固件（WPSS Wi-Fi / 蓝牙 / ADSP / GPU / VPU 等）。项目本地已留存 `.310` 与 `.500` 两套原厂固件用于持续维护与离线比对，**实机全栈回归仍以 `16.0.8.310(CN01)`（`_a` 槽位）为主**；提交 Issue / PR 时请务必注明原厂 ColorOS 版本号与 A/B 槽位（详见 [CONTRIBUTING.md](CONTRIBUTING.md)；降级/解锁现状见 [降级解锁与 Root 教程](docs/UNLOCK_AND_ROOT_GUIDE.md)） |
 
 > **重要须知：本仓库不分发预编译内核镜像，需先在本地构建！**  
 > 本仓库不分发任何包含 Apple `26C5035r` 闭源二进制或高通/OPPO 私有固件的预编译 `boot.img` / `kernel.macho`。  

@@ -41,7 +41,9 @@
 **验证环境信息（如实填写）：**
 
 - 验证基于的基线 Commit SHA：
-- 是否包含 **本 PR 之外的临时补丁 / 诊断日志**（如有请说明）：
+- 原厂 ColorOS 固件版本（如 `OPD2515_16.0.8.310(CN01)` / `OPD2515_16.0.10.500(CN01)` / 不适用）：
+- Android A/B 槽位与 macOS 启动方式（如 `Android _a` + `ESP active` / `next` / `RAM boot`，可用 `adb shell getprop ro.boot.slot_suffix` 查看）：
+- 是否包含 **本 PR 之外的临时补丁 / 临时 `.pins` 修改 / 诊断日志**（如有请说明）：
 - 实际运行的命令与结果（例如 `check_pr_hygiene.py`、`preflight_audit.py --public --gate-c-only`、`dev_cycle.sh --probe ...`）：
 
 ```text
@@ -66,6 +68,12 @@
 - [ ] 不适用
 - [ ] 严格遵守 **Act vs Assert 分离**（真实物理/系统入口触发动作，未用后门驱动；未使用主观 `0–10` 自评分）
 - [ ] 真机验收覆盖多宿主控件（如适用）并确认视觉留证、`pid_drift == {}`、`new_ips == 0`、`smmu_err == 0` 及 `touch_mode` 未被篡改
+
+### C. 跨 ColorOS 固件版本 / 高通子系统 / `.pins` 相关 PR（Wi-Fi、蓝牙、GPU、VPU、ADSP、引导/槽位、构建校验）
+- [ ] 不适用
+- [ ] 确认未破坏主实机基线 **`OPD2515_16.0.8.310(CN01)`** 默认路径（跨版本兼容优先采用运行时回包自协商/有界 fallback，而非未经 `.310` 实测直接切换默认行为）
+- [ ] 已在 Gate C 同源单测中同时覆盖基线（`.310`）与目标固件版本（如 `.500`）的真实状态/回包向量；如新增 `.pins` 候选，维持精确 `(sha256, size)` 配对并注明来源版本
+- [ ] 已在上方如实申报 ColorOS 完整版本、Android A/B 槽位与 macOS 启动槽位，并说明是否已在最新 `main` 基线复测
 
 ## 提交前强制检查 / Mandatory Checklist
 

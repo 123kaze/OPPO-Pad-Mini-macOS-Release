@@ -28,7 +28,16 @@ body:
     id: version
     attributes:
       label: Release 版本、构建指纹与机型规格
-      placeholder: "例如：v0.5.0 (build_id=64cf0770) · OPD2515 12GB/512GB · ESP 脱线双系统（或 RAM fastboot boot）"
+      placeholder: "例如：v0.5.1 (build_id=64cf0770) · OPD2515 12GB/512GB · ESP 脱线双系统（或 RAM fastboot boot）"
+    validations:
+      required: true
+
+  - type: input
+    id: firmware_slot
+    attributes:
+      label: 原厂 ColorOS 固件版本与 A/B 槽位（重要）
+      description: "不同 ColorOS 整包 / OTA 会覆盖高通子系统固件（WPSS Wi-Fi / 蓝牙 / ADSP / GPU / VPU 等），A/B 槽位差异也会影响 UFS 分区固件读取。可在 Android「设置 → 关于平板」及 `adb shell getprop ro.boot.slot_suffix`（或 GBL Fastboot 下 `fastboot getvar current-slot`）查看。"
+      placeholder: "例如：OPD2515_16.0.8.310(CN01) 或 16.0.10.500(CN01) · Android _a（或 _b）· macOS ESP active/next（或 RAM boot）"
     validations:
       required: true
 

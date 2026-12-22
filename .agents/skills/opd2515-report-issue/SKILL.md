@@ -53,23 +53,25 @@ description: Collect sanitized on-scene diagnostics (including Before/Action/Aft
   python3 scripts/report_issue.py --bundle /path/to/opd2515-diag-*.zip --json
   ```
 
-### 第 2 步：极简补齐“触发操作”（只问机器不知道的信息）
+### 第 2 步：极简补齐“固件版本/槽位与触发操作”（只问机器不知道的信息）
 
 读取上一步返回的 JSON：
 - 机器已自动提取 `build_info`、机型、通道、`triage_findings`、崩溃进程与日志，**不要重复向用户询问这些信息**。
+- **重要（跨 ColorOS 固件差异必采）**：不同 ColorOS 整包 / OTA 会覆盖高通子系统固件（WPSS/蓝牙/ADSP/GPU/VPU），A/B 槽位也会影响 UFS 分区固件读取。若本次为纯 macOS SSH / 串口 / 本地构建采集（无法自动读到 Android 属性），**必须确认并补齐原厂 ColorOS 完整版本号（如 `OPD2515_16.0.8.310(CN01)` / `OPD2515_16.0.10.500(CN01)`）、Android A/B 槽位（`_a` / `_b`，`ro.boot.slot_suffix`）及 macOS 启动槽位（`RAM boot` / `ESP active` / `next`）**。
 - 检查 `missing_fields`（`trigger_steps`、`actual`、`frequency`）：若用户在开场描述里尚未说明，用**最多 1 轮简洁问题**向用户补齐：
-  1. **具体触发步骤**（点了什么、打开了哪个 App 及版本号、连接了什么外设/充电头/路由器频段）？
-  2. **复现频率**（每次必现 `always` / 偶发 `intermittent` / 仅一次 `once`）？
-  3. **预期 vs 实际现象**（黑屏/白屏/卡死/无声/掉流等）？
+  1. **原厂 ColorOS 固件版本与槽位**（若未自动采集到：ColorOS 版本号 + Android `_a`/`_b` 槽位 + macOS 启动槽位）？
+  2. **具体触发步骤**（点了什么、打开了哪个 App 及版本号、连接了什么外设/充电头/路由器频段）？
+  3. **复现频率**（每次必现 `always` / 偶发 `intermittent` / 仅一次 `once`）？
+  4. **预期 vs 实际现象**（黑屏/白屏/卡死/无声/掉流等）？
 
-收集齐后，用 `--bundle <上一步生成的 zip>` 传入结构化参数重新渲染最终草稿（不会重复采集平板）：
+收集齐后，用 `--bundle <上一步生成的 zip>` 传入结构化参数重新渲染最终草稿（不会重复采集平板；请把 ColorOS 版本与槽位一并写入 `--device-spec`）：
 ```bash
 python3 scripts/report_issue.py \
   --bundle <bundle_zip> \
   --title "<简明标题>" \
   --stage <A|B|C|D|E> \
   --topic <topic> \
-  --device-spec "OPD2515 12GB/512GB · ESP 脱线双系统" \
+  --device-spec "OPD2515 12GB/512GB · ColorOS OPD2515_16.0.8.310(CN01) · Android _a · ESP active" \
   --trigger-step "步骤 1..." \
   --trigger-step "步骤 2..." \
   --frequency <always|intermittent|once> \
@@ -94,7 +96,7 @@ python3 scripts/report_issue.py \
 1. 确认 `privacy_audit_passed == true`（若为 `false`，说明具体 `privacy_violations` 并先清理，严禁强行提交）。
 2. 向用户展示简洁预览：
    - **提交目标**：新建 Issue 或追加评论到 `#N`
-   - **标题 / 阶段 / 子系统 / 是否 `dirty-build`**
+   - **标题 / 阶段 / 子系统 / ColorOS 版本与槽位 / 是否 `dirty-build`**
    - **触发步骤与已内联的现场日志清单**（`draft_md` 路径与字数）
    - **可选附件方式**：默认内联核心现场日志 + 本地 `.zip`（如需将脱敏纯文本上传 Secret Gist，可明确询问是否开启 `--attach-gist`）
 3. **等待用户明确回复“确认提交”**。

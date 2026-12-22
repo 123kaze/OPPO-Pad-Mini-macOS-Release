@@ -83,6 +83,12 @@
 ### 8. `docs/LESSONS_LEARNED.md` 沉淀自检（防重犯 & 防灌水）
 - 在提交修复 PR 前做一次 30 秒自检：仅当本次排查发现了**跨子系统可复用且经 E2/E3 实证**的隐蔽硬件/内核 ABI/Apple 框架雷区时，按 [docs/LESSONS_LEARNED.md](docs/LESSONS_LEARNED.md) 第六节准入标准合并或追加一条 `L-XX`；普通单点逻辑 Bug 一律只靠 Gate C `Red → Green` 单测与 PR 说明锁死，**严禁**向 `LESSONS_LEARNED.md` 灌水。
 
+### 9. 跨 ColorOS 固件版本与 A/B 槽位防回归纪律
+> 不同 ColorOS 整包 / OTA 会覆盖高通子系统固件（`modem_a` 的 WPSS/ADSP、`bluetooth_a`、`soccp_a`、`tz_a` 及 `/vendor/firmware/` 下的 GPU/VPU/Wi-Fi BDF/传感器固件）。维护者本地已留存 **`16.0.8.310(CN01)` 与 `16.0.10.500(CN01)`** 两套固件持续维护，但**实机回归以 `16.0.8.310(CN01)`（`_a` 槽位）为主**。
+- **严禁破坏 `.310` 默认路径**：针对 `.500` 或其他 ColorOS 版本的驱动/固件兼容修复，必须优先采用**运行时回包/能力位自协商或有界 fallback**，禁止未经 `.310` 实机验证直接翻转全局默认行为。
+- **双版本向量进 Gate C**：凡改动固件加载、容器选择、握手/错误状态机或 `.pins` 解析的 PR，必须在同源主机单测中同时锁死 `.310` 基线与目标固件版本的真实场景；`.pins` 必须维持精确 `(sha256, size)` 成对白名单，严禁放宽校验。
+- **PR 与 Issue 必填版本与槽位**：排查或提交涉及 Wi-Fi/BT/GPU/VPU/ADSP/引导/构建的 PR 或 Issue 时，必须采集并注明 **ColorOS 完整版本号**、**Android A/B 槽位（`ro.boot.slot_suffix`）** 与 **macOS 启动槽位（RAM boot / ESP `active` / `next`）**，避免将 A/B 槽位错配或不同子系统固件差异误判为代码 Bug。
+
 ---
 
 ## 第三部分：用户装机、引导、双系统与升级标准流程
@@ -125,7 +131,7 @@
 
 严格遵守 [.agents/skills/opd2515-report-issue/SKILL.md](.agents/skills/opd2515-report-issue/SKILL.md)：
 1. 按问题类型调用 `python3 scripts/report_issue.py --json`（可现场复现问题优先 `--repro` 截取 `T0→T1` 增量，构建/`.pins` 失败用 `--build-env --topic build`，平板本机用 `--local`，或用 `--bundle` 导入桌面 `opd2515-diag-*.zip`）。
-2. 机器自动采集的硬件/指纹/崩溃信息不重复追问，仅用最多 1 轮极简追问补齐「触发步骤 / 复现频率 / 预期与实际现象」。
+2. 机器自动采集的硬件/指纹/崩溃信息不重复追问，仅用最多 1 轮极简追问补齐「**原厂 ColorOS 版本号与 Android A/B 槽位 / macOS 启动槽位**（若未自动采集到） + 触发步骤 / 复现频率 / 预期与实际现象」。
 3. 先处理本地自诊提示（如误进 ABL Fastboot、缺外置固件）与 GitHub 查重（命中已有 Open Issue `#N` 时优先 `--comment-on N` 补充现场）。
 4. 确认 `privacy_audit_passed == true` 并将标题、分类、脱敏正文预览呈现给用户，**严禁未经用户明确确认自动发布到 GitHub**；确认后再用 `--submit gh --confirm`（可选 `--attach-gist`）或 `--submit web --open` 提交，且原始日志事实与可选 AI 初步观察（`--ai-note`）必须物理隔离。
 

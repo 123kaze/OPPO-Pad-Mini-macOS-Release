@@ -99,7 +99,21 @@ python3 scripts/preflight_audit.py --public --gate-c-only --no-cache
 - 输入/交互类改动至少覆盖 3 类不同宿主 App（如 `TextEdit` + `Safari` + `Terminal`/`System Settings`）及受保护密码输入场景（如适用），验证视觉留证（`fb snap` 旋正 PNG）、`pid_drift == {}`、`new_ips == 0`、`smmu_err == 0` 与 `touch_mode` 未被篡改（`L-07`）；
 - Bug 修复须先补修复前稳定复现失败的用例（`Red → Green`）。
 
-### 4. 完整内核构建与真机验证（如具备 OPD2515 硬件）
+### 4. 跨 ColorOS 固件版本与 A/B 槽位相关 PR（必读）
+
+> **背景**：OPPO 不同 ColorOS 整包 / OTA 会覆盖高通子系统固件（包括 UFS `modem_a` 中的 WPSS/ADSP、`bluetooth_a`、`soccp_a`、`tz_a`，以及 `/vendor/firmware/` 中的 GPU/VPU/Wi-Fi BDF/传感器固件）。
+> **当前维护策略**：
+> - **主实机验证基线**：`OPD2515_16.0.8.310(CN01)`（Android `_a` 槽位）—— 维护者实机回归测试以 `.310` 为主，**任何 PR 均不得破坏 `.310` 的默认启动与运行路径**；
+> - **多版本协同维护**：维护者本地已留存 **`16.0.8.310(CN01)` 与 `16.0.10.500(CN01)`** 两套原厂固件用于离线静态比对与持续维护；面向 `.500` 及其他可解锁版本的兼容 PR 遵循 **“对 `.310` 零回归 + 离线真值对照 + 同版本社区真机在最新 `main` 复测”** 闭环验收。
+
+凡涉及以下**固件敏感子系统**的 PR，必须满足下述 4 项要求：
+- **受影响范围**：Wi-Fi / AWDL（WPSS、`wifi-bdf.pins`）、蓝牙（`bluetooth_a` `.tlv`/`.mbn`/`ornnv10.bin`）、GPU（GMU/SQE/ZAP、`gpu-firmware.pins`）、视频硬解/硬编（Iris 4、`video-firmware.pins`）、ADSP 依赖链路（音频 / 传感器 / 电池 / 快充 / Type-C PD）、引导/UEFI/TZ/SOCCP、A/B 槽位分区读取，以及 `board/opd2515/configs/*.pins` 与构建/OTA 校验脚本。
+- **要求 1 — 运行时自协商优先，严禁破坏 `.310` 默认路径**：跨固件版本差异优先依据**控制器/固件真实回包、能力位或错误码**自动适配或 fallback（例如控制器明确拒绝主 rampatch 容器时再尝试备选容器）；未经 `.310` 实机验证前，**严禁**擅自切换全局默认格式/路径，也禁止依赖易碎的“系统版本号硬编码”。
+- **要求 2 — 双版本真值写入 Gate C 回归向量**：协议/状态机/回退逻辑须抽离到零内核依赖共享头文件，并在 `tests/*_host_test.cpp` 中**同时保留 `.310` 基线向量与目标版本（如 `.500`）真实错误/回包向量**，确保后续改动不会悄悄破坏另一套固件。
+- **要求 3 — `.pins` 精确多候选白名单，严禁放松校验**：新增不同 ColorOS 版本的固件指纹时，必须维持精确 `(sha256, size)` 成对校验，并在注释或 PR 说明中注明**来源 ColorOS 版本与原厂提取路径**；严禁以放宽/跳过哈希校验绕过差异，严禁提交任何专有固件二进制。
+- **要求 4 — 如实申报 ColorOS 版本、A/B 槽位与实测基线**：PR 模板必须写明测试设备的 **ColorOS 完整版本号**、**Android A/B 槽位**（`adb shell getprop ro.boot.slot_suffix` 或 `fastboot getvar current-slot`）、**macOS 启动方式/槽位**（RAM boot / ESP `active` / `next`）以及相关子系统固件版本日志（如蓝牙 `PATCHED FW`、WPSS/ADSP/VPU 版本串）；若真机测试基于旧 release tag 而非最新 `main`，须如实标为 `partial-hw` 并说明差异。
+
+### 5. 完整内核构建与真机验证（如具备 OPD2515 硬件）
 
 - 如已按 [docs/BUILD_FROM_SOURCE.md](docs/BUILD_FROM_SOURCE.md) 配置完整本地环境，可运行 `bash scripts/build_and_audit.sh` 或使用一键 0 按键闭环 `bash scripts/dev_cycle.sh --probe <probe_name>`（探针库位于 `scripts/probes/*.steps`，与 `check_pr_hygiene.py` 推荐探针一一对应）。
 - 真机试跑**只允许纯内存临时启动**（`fastboot boot`），并通过 `scripts/boot_and_probe.sh` 生成的 `*-summary.md` 或 `python3 scripts/collect_logs.py` 导出的脱敏 `SUMMARY.md` 贴入 PR 作为 Before/After 证据。
@@ -114,7 +128,7 @@ python3 scripts/preflight_audit.py --public --gate-c-only --no-cache
    - `hygiene`（`ubuntu-latest`）：自动运行 `scripts/check_pr_hygiene.py`（禁止文件、安全红线、`boot-args` 长度、敏感路径/IP、`.steps`/Python/Shell 语法）。
    - `gate-c`（标准 `macos-latest`，改动代码/测试/脚本时触发）：自动运行 `scripts/preflight_audit.py --public --gate-c-only --no-cache`。
    - 首次贡献者的工作流需等待维护者审批后触发，以防止资源滥用。
-3. **L2/L3 维护者全量审计与实机回归**：出于安全原因，公开 PR **不会**自动在连接真机或含专有固件的机器上执行。维护者审阅 diff 后，会在受控环境执行完整 Gate A–D 审计与 0 按键内存启动回归测试，并在 PR 评论区贴出带 Commit SHA 与镜像 SHA-256 的验证报告。
+3. **L2/L3 维护者全量审计与实机回归**：出于安全原因，公开 PR **不会**自动在连接真机或含专有固件的机器上执行。维护者审阅 diff 后，会在受控环境结合本地留存的 `.310` / `.500` 离线固件真值进行交叉核对，并以 **`16.0.8.310(CN01)` 实机为主**执行完整 Gate A–D 审计与 0 按键内存启动回归测试（必要时辅以故障注入/镜像分支验证，并请 `.500` 等目标版本报告人基于最新 `main` 复测），在 PR 评论区贴出带 Commit SHA 与镜像 SHA-256 的验证报告。
 
 ---
 

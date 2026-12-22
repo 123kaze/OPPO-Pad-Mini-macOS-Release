@@ -35,3 +35,4 @@
 0038-opd2515-text-fixup-max-64.patch
 0039-opd2515-early-panic-backtrace.patch
 0040-opd2515-necp-standalone-signing-identifier.patch
+0041-opd2515-vmm-hide-1024-and-space-escape.patch

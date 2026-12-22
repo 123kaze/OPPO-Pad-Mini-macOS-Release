@@ -1022,21 +1022,37 @@ static inline size_t sheng_awdl_svc_emit(struct sheng_awdl_ioctl_state *st, cons
 }
 
 /* Service names allowed in on-air 0x02 ServiceResponse TLVs (stored in __DATA_CONST to preserve __TEXT
- * headroom). Includes AirDrop/AirPlay/RAOP plus macOS 27 Rapport pairing services (_appsvcprepair and
- * _applicationservicepairing) so peers discover our pairing endpoints directly in MIF frames. */
-static inline SHENG_AWDL_NOINLINE int sheng_awdl_svc_allowed(const uint8_t *name, size_t name_len) {
-  static const char kAllow[][28] SHENG_AWDL_DC = {
+ * headroom). Tier 1 (priority 1): AirDrop/AirPlay/RAOP plus macOS 27 Rapport pairing services.
+ * Tier 2 (priority 2): Continuity services (_companion-link, _rdlink, _remotepairing, _sidecar,
+ * _continuity). Tier 1 records are always emitted ahead of Tier 2 so Continuity services can never
+ * evict AirDrop/AirPlay/pairing TLVs if the MIF TLV buffer fills up. */
+static inline SHENG_AWDL_NOINLINE int sheng_awdl_svc_priority(const uint8_t *name, size_t name_len) {
+  static const char kAllowCore[][28] SHENG_AWDL_DC = {
     "airplay",
     "raop",
     "airdrop",
     "appsvcprepair",
     "applicationservicepairing",
   };
+  static const char kAllowContinuity[][20] SHENG_AWDL_DC = {
+    "companion-link",
+    "rdlink",
+    "remotepairing",
+    "sidecar",
+    "continuity",
+  };
   if (!name || name_len <= 1u) return 0;
-  for (size_t i = 0u; i < sizeof(kAllow) / sizeof(kAllow[0]); i++) {
-    if (sheng_awdl_contains_ci((const char *)name, name_len - 1u, kAllow[i])) return 1;
+  for (size_t i = 0u; i < sizeof(kAllowCore) / sizeof(kAllowCore[0]); i++) {
+    if (sheng_awdl_contains_ci((const char *)name, name_len - 1u, kAllowCore[i])) return 1;
+  }
+  for (size_t i = 0u; i < sizeof(kAllowContinuity) / sizeof(kAllowContinuity[0]); i++) {
+    if (sheng_awdl_contains_ci((const char *)name, name_len - 1u, kAllowContinuity[i])) return 2;
   }
   return 0;
+}
+
+static inline SHENG_AWDL_NOINLINE int sheng_awdl_svc_allowed(const uint8_t *name, size_t name_len) {
+  return sheng_awdl_svc_priority(name, name_len) != 0;
 }
 
 /* Build what goes on air from the stored IOCTL 119/120 state, in st->service_tlvs_scratch (no kernel stack
@@ -1119,18 +1135,21 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_push_service_tlvs(
     }
   }
 
-  /* 0x02: PTRs, then SRVs, then TXTs, allowed AirDrop/AirPlay/RAOP and Rapport pairing services only. */
+  /* 0x02: Tier 1 (AirDrop/AirPlay/RAOP/Rapport pairing) PTR/SRV/TXT first, then Tier 2 Continuity
+   * (companion-link/rdlink/remotepairing/sidecar/continuity) PTR/SRV/TXT so AirDrop is never evicted. */
   static const uint8_t kPasses[3] SHENG_AWDL_DC = {SHENG_AWDL_RR_PTR, SHENG_AWDL_RR_SRV, SHENG_AWDL_RR_TXT};
-  for (unsigned p = 0u; p < 3u; p++) {
-    for (size_t cur = 0u; cur + 3u <= st->service_tlvs_len;) {
-      const size_t rl = 3u + ((size_t)st->service_tlvs[cur + 1u] | ((size_t)st->service_tlvs[cur + 2u] << 8));
-      if (cur + rl > st->service_tlvs_len) break;
-      if (sheng_awdl_svc_classify(st, st->service_tlvs + cur, &r, &name_len) == SHENG_AWDL_SVC_QUEUED &&
-          r.rr == kPasses[p] &&
-          sheng_awdl_svc_allowed(st->svc_name, name_len)) {
-        total += sheng_awdl_svc_emit(st, &r, name_len, out + total, cap - total);
+  for (int prio = 1; prio <= 2; prio++) {
+    for (unsigned p = 0u; p < 3u; p++) {
+      for (size_t cur = 0u; cur + 3u <= st->service_tlvs_len;) {
+        const size_t rl = 3u + ((size_t)st->service_tlvs[cur + 1u] | ((size_t)st->service_tlvs[cur + 2u] << 8));
+        if (cur + rl > st->service_tlvs_len) break;
+        if (sheng_awdl_svc_classify(st, st->service_tlvs + cur, &r, &name_len) == SHENG_AWDL_SVC_QUEUED &&
+            r.rr == kPasses[p] &&
+            sheng_awdl_svc_priority(st->svc_name, name_len) == prio) {
+          total += sheng_awdl_svc_emit(st, &r, name_len, out + total, cap - total);
+        }
+        cur += rl;
       }
-      cur += rl;
     }
   }
   (void)ops->set_service_tlvs(ops->ctx, total ? out : NULL, total);

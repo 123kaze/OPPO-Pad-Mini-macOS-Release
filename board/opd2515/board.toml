@@ -171,6 +171,19 @@ text_fixups = [
   # when Apple IDS returns 6001 (ServerRegistrationUnsupported), without altering SFDeviceIsVirtualMachine()
   # globally (preserving real WPNearby BLE).
   "dyld_shared_cache_arm64e.07,62c9ff8,60010036,1f2003d5",
+  # sharingd -[SDHotspotAgent _companionLinkShouldStart] (26C5035r fat slice 0 +0x116e8):
+  # Patch `b.lt +0x10` (8b000054 -> nop 1f2003d5) after `_idsTetheringHostDeviceCount < 1` so Instant Hotspot
+  # starts RPCompanionLinkClient over encrypted RPIdentity when Browser==YES, Pref==NO, and ManateeAvailable==YES
+  # even while IDSService.devices is empty due to IDS 6001 (ServerRegistrationUnsupported).
+  "sharingd,116e8,8b000054,1f2003d5",
+  # rapportd RPRemoteDisplayDaemon BLE device found + camera capabilities (26C5035r fat slice 0 +0xcf2ec, +0xdb3bc):
+  # 1. +0xcf2ec: `cbnz x20, +0xac` (740500b5 -> b +0xac 2b000014) after verifying MyiCloud (DF 0x08) so verified
+  #    same-account BLE peers enter the existing null-safe `cbz x20` path at +0xcb3a8 instead of being dropped.
+  # 2. +0xdb3bc: `b.eq +0x238` (c0110054 -> nop 1f2003d5) after `tst statusFlags, #0x3000000000` (wired USB)
+  #    so verified MyiCloud BLE peers enter the existing null-safe `[device model]` camera capabilities query
+  #    path at +0xd7428 over encrypted Rapport RPIdentity for wireless Continuity Camera.
+  "rapportd,cf2ec,740500b5,2b000014",
+  "rapportd,db3bc,c0110054,1f2003d5",
 ]
 # Stage 3: ~10.32 GiB RAM, 8-core SMP, GopFramebuffer (CPU scanout), AppleKeyStoreState, SoftwareAES,
 # owner-verified RO UFS root windows (wr=0), 2 GiB volatile sparse Data RAM disk, apfs_boot_util shim,

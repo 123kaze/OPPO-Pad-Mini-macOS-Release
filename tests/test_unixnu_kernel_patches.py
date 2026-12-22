@@ -167,6 +167,11 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "kernel_policy->cond_signing_identifier != NULL",
                 "cs_identity_get",
             ],
+            "0041-opd2515-vmm-hide-1024-and-space-escape.patch": [
+                "static char vmm_hide[1024];",
+                "item[i] == '+' && pname[i] == ' '",
+                "__builtin_arm_yield()",
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")
@@ -261,8 +266,8 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, f"XnuPrelink unit tests failed:\n{res.stdout}\n{res.stderr}")
 
     def test_apple_id_vmm_hide_and_identity_contracts(self) -> None:
-        # 1. PE_builtin_boot_args in KeyStoreProbe.cpp: strong symbol, required Apple ID daemons,
-        #    and vmm-hide value strictly within XNU's 255-byte buffer cap.
+        # 1. PE_builtin_boot_args in KeyStoreProbe.cpp: strong symbol, required Apple ID + Continuity daemons,
+        #    and vmm-hide value strictly within 0041's 1023-byte buffer cap (with AMFI/WindowServer/watchdogd excluded).
         ks = (BOARD_DIR / "package" / "KeyStoreProbe.cpp").read_text(encoding="utf-8")
         m = re.search(
             r'char\s+PE_builtin_boot_args\s*\[\s*\]\s*=\s*((?:"[^"]*"\s*)+);',
@@ -275,12 +280,21 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         self.assertIsNotNone(vm, f"PE_builtin_boot_args missing vmm-hide=...: {builtin_val!r}")
         vmm_hide = vm.group(1)
         self.assertLessEqual(
-            len(vmm_hide), 255,
-            f"vmm-hide value exceeds XNU 255-byte truncation cap ({len(vmm_hide)} bytes)",
+            len(vmm_hide), 1023,
+            f"vmm-hide value exceeds 0041 1023-byte truncation cap ({len(vmm_hide)} bytes)",
         )
         procs = set(vmm_hide.split(","))
-        for req in ("adid", "fairplayd", "fairplaydeviceidentityd", "akd", "apsd", "bluetoothd"):
+        for req in (
+            "adid", "fairplayd", "fairplaydeviceidentityd", "akd", "apsd", "bluetoothd",
+            "useractivityd", "UniversalControl", "AirPlay+Receiver",
+            "ContinuityCaptureAgent", "SidecarRelay", "SidecarDisplayAgent",
+            "avconferenced", "callservicesd", "chronod", "iPhone+Mirroring",
+        ):
             self.assertIn(req, procs, f"vmm-hide missing required daemon {req!r}")
+        for forbidden in ("amfid", "WindowServer", "watchdogd"):
+            self.assertNotIn(forbidden, procs, f"vmm-hide must never hide {forbidden!r}")
+        for tok in procs:
+            self.assertLessEqual(len(tok), 31, f"vmm-hide token exceeds 31-char proc_best_name limit: {tok!r}")
 
         # 2. board.toml kernel_args stays well under DarwinBoot's 1023-byte CommandLine limit
         #    and carries the appstoreagent cross-container fixup.
@@ -501,6 +515,34 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             parsed[("dyld_shared_cache_arm64e.07", 0x62C9FF8)],
             (bytes.fromhex("60010036"), bytes.fromhex("1f2003d5")),
         )
+        # sharingd -[SDHotspotAgent _companionLinkShouldStart] Instant Hotspot bypass for empty IDS count
+        self.assertIn(("sharingd", 0x116E8), parsed)
+        self.assertEqual(
+            parsed[("sharingd", 0x116E8)],
+            (bytes.fromhex("8b000054"), bytes.fromhex("1f2003d5")),
+        )
+        # rapportd RPRemoteDisplayDaemon BLE MyiCloud peer null-safe IDS fallback + camera capabilities query
+        self.assertIn(("rapportd", 0xCF2EC), parsed)
+        self.assertEqual(
+            parsed[("rapportd", 0xCF2EC)],
+            (bytes.fromhex("740500b5"), bytes.fromhex("2b000014")),
+        )
+        self.assertIn(("rapportd", 0xDB3BC), parsed)
+        self.assertEqual(
+            parsed[("rapportd", 0xDB3BC)],
+            (bytes.fromhex("c0110054"), bytes.fromhex("1f2003d5")),
+        )
+        # UniXNU 26C5035r profile includes zero-conflict USB-C networking / iOS host kexts when checked out
+        prof_toml = UNIXNU_DIR / "profiles" / "os" / "macos-27.3-26C5035r" / "profile.toml"
+        if prof_toml.is_file():
+            prof_txt = prof_toml.read_text(encoding="utf-8")
+            for kext_id in (
+                "com.apple.driver.usb.cdc.ncm",
+                "com.apple.driver.usb.cdc.ecm",
+                "com.apple.driver.usb.AppleUSBHostiOSDevice",
+                "com.apple.macos.driver.AppleUSBEthernetHost",
+            ):
+                self.assertIn(f'"{kext_id}"', prof_txt, f"profile.toml missing USB-C Continuity kext {kext_id}")
 
     def test_build_identity_wiring_and_parser(self) -> None:
         # 1. Static invariants across build-opd2515-drivers.py, Opd2515HwMon.cpp, and build_and_audit.sh

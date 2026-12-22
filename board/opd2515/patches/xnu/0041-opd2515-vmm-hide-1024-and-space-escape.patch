@@ -1,0 +1,69 @@
+Expand vmm-hide buffer to 1024 bytes and support '+' as space escape.
+
+OPD2515's Continuity daemon list (useractivityd, UniversalControl,
+AirPlay Receiver, ContinuityCaptureAgent, SidecarRelay, SidecarDisplayAgent,
+avconferenced, callservicesd, chronod, iPhone Mirroring) exceeds the original
+255-byte vmm_hide buffer and includes process names containing spaces, which
+PE_parse_boot_arg_str() cannot carry verbatim because whitespace delimits boot
+arguments.
+
+Raise vmm_hide to 1024 bytes (removing the 256-byte kernel stack fallback by
+briefly yielding during the one-time initialization race) and match '+' in a
+vmm-hide entry against ' ' in proc_best_name() (e.g. AirPlay+Receiver matches
+"AirPlay Receiver").
+
+diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
+index aeae540..9b24e10 100644
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -148,8 +148,16 @@ native_vmm_present_hidden_in_list(const char *list, const char *pname)
+ 	for (const char *item = list; *item != '\0';) {
+ 		const char *comma = strchr(item, ',');
+ 		size_t len = comma != NULL ? (size_t)(comma - item) : strlen(item);
+-		if (len == plen && strncmp(item, pname, len) == 0) {
+-			return true;
++		if (len == plen) {
++			size_t i = 0;
++			for (; i < len; ++i) {
++				if (item[i] != pname[i] && !(item[i] == '+' && pname[i] == ' ')) {
++					break;
++				}
++			}
++			if (i == len) {
++				return true;
++			}
+ 		}
+ 		if (comma == NULL) {
+ 			break;
+@@ -175,11 +183,10 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+ 
+ 	vmm_present = !!vmm_present;
+ 	if (vmm_present != 0 && req != NULL && req->p != NULL) {
+-		static char vmm_hide[256];
++		static char vmm_hide[1024];
+ 		static int vmm_hide_state; /* 0 unread, 1 reading, 2 absent, 3 present */
+ 		int state = __atomic_load_n(&vmm_hide_state, __ATOMIC_ACQUIRE);
+ 		const char *active_list = NULL;
+-		char fallback[256];
+ 		if (state < 2) {
+ 			int expected = 0;
+ 			if (__atomic_compare_exchange_n(&vmm_hide_state, &expected, 1, false,
+@@ -188,13 +195,12 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+ 				vmm_hide[sizeof(vmm_hide) - 1] = '\0';
+ 				state = has_arg ? 3 : 2;
+ 				__atomic_store_n(&vmm_hide_state, state, __ATOMIC_RELEASE);
+-			} else if (expected < 2) {
+-				if (PE_parse_boot_arg_str("vmm-hide", fallback, sizeof(fallback))) {
+-					fallback[sizeof(fallback) - 1] = '\0';
+-					active_list = fallback;
+-				}
+ 			} else {
+-				state = expected;
++				while ((state = __atomic_load_n(&vmm_hide_state, __ATOMIC_ACQUIRE)) < 2) {
++#if defined(__arm64__)
++					__builtin_arm_yield();
++#endif
++				}
+ 			}
+ 		}
+ 		if (state == 3) {

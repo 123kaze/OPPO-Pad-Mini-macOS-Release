@@ -557,6 +557,97 @@ void test_sui_preservation_and_sync_phase_and_rssi_guard() {
     assert(fLen == 1514u && dfcs.dataRxFcsTrim == 1u && outEth[1513] == 0x99u);
 }
 
+void test_continuity_service_allowlist_and_priority() {
+    auto prio = [](const char *s) -> int {
+        return sheng_awdl_svc_priority(reinterpret_cast<const uint8_t *>(s), std::strlen(s) + 1u);
+    };
+    auto allowed = [](const char *s) -> int {
+        return sheng_awdl_svc_allowed(reinterpret_cast<const uint8_t *>(s), std::strlen(s) + 1u);
+    };
+    // Tier 1 core AirDrop / AirPlay / Rapport pairing services
+    assert(prio("_airdrop._tcp.local") == 1 && allowed("_airdrop._tcp.local") == 1);
+    assert(prio("_airplay._tcp.local") == 1 && allowed("_airplay._tcp.local") == 1);
+    assert(prio("_raop._tcp.local") == 1 && allowed("_raop._tcp.local") == 1);
+    assert(prio("_appsvcprepair._tcp.local") == 1);
+    assert(prio("_applicationservicepairing._tcp.local") == 1);
+    // Tier 2 Continuity services over AWDL
+    assert(prio("_companion-link._tcp.local") == 2 && allowed("_companion-link._tcp.local") == 1);
+    assert(prio("_rdlink._tcp.local") == 2 && allowed("_rdlink._tcp.local") == 1);
+    assert(prio("_remotepairing._tcp.local") == 2 && allowed("_remotepairing._tcp.local") == 1);
+    assert(prio("_sidecar._tcp.local") == 2 && allowed("_sidecar._tcp.local") == 1);
+    assert(prio("_continuity._tcp.local") == 2 && allowed("_continuity._tcp.local") == 1);
+    // Non-Continuity LAN noise stays blocked on AWDL MIF frames
+    assert(prio("_http._tcp.local") == 0 && allowed("_http._tcp.local") == 0);
+    assert(prio("_smb._tcp.local") == 0 && allowed("_smb._tcp.local") == 0);
+    assert(prio("_printer._tcp.local") == 0 && allowed("_printer._tcp.local") == 0);
+
+    // Verify Tier 1 (_airdrop) is emitted ahead of Tier 2 (_companion-link) even when Tier 2 is queued first
+    struct sheng_awdl_ioctl_state st = {};
+    auto push_raw_ptr = [&](const char *name_wire, size_t nlen, const char *val_wire, size_t vlen) {
+        // Exact IOCTL 120 0x02 TLV wire format parsed by sheng_awdl_svc_parse:
+        // [type=0x02][tlv_len u16le][kl=nlen+2 u16le][name[nlen]][rr=PTR][0x01][vl u16le][frag=0 u16le][val[vl]]
+        uint8_t rec[160] = {};
+        const size_t kl = nlen + 2u;
+        const size_t body = 2u + kl + 4u + vlen;
+        assert(3u + body <= sizeof(rec));
+        rec[0] = 0x02u;
+        rec[1] = static_cast<uint8_t>(body & 0xffu);
+        rec[2] = static_cast<uint8_t>(body >> 8);
+        rec[3] = static_cast<uint8_t>(kl & 0xffu);
+        rec[4] = static_cast<uint8_t>(kl >> 8);
+        std::memcpy(rec + 5u, name_wire, nlen);
+        rec[5u + nlen] = SHENG_AWDL_RR_PTR;
+        rec[6u + nlen] = 0x01u;
+        rec[7u + nlen] = static_cast<uint8_t>(vlen & 0xffu);
+        rec[8u + nlen] = static_cast<uint8_t>(vlen >> 8);
+        rec[9u + nlen] = 0u;
+        rec[10u + nlen] = 0u;
+        std::memcpy(rec + 11u + nlen, val_wire, vlen);
+        sheng_awdl_service_tlvs_apply(&st, rec, 3u + body, 0);
+    };
+    const char kCompName[] = "\x0f_companion-link\x04_tcp\x05local\x00";
+    const char kCompVal[]  = "\x03opd\x0f_companion-link\x04_tcp\x05local\x00";
+    const char kDropName[] = "\x08_airdrop\x04_tcp\x05local\x00";
+    const char kDropVal[]  = "\x03opd\x08_airdrop\x04_tcp\x05local\x00";
+    const char kHttpName[] = "\x05_http\x04_tcp\x05local\x00";
+    const char kHttpVal[]  = "\x03opd\x05_http\x04_tcp\x05local\x00";
+    push_raw_ptr(kCompName, sizeof(kCompName) - 1u, kCompVal, sizeof(kCompVal) - 1u);
+    push_raw_ptr(kHttpName, sizeof(kHttpName) - 1u, kHttpVal, sizeof(kHttpVal) - 1u);
+    push_raw_ptr(kDropName, sizeof(kDropName) - 1u, kDropVal, sizeof(kDropVal) - 1u);
+
+    struct Capture {
+        uint8_t buf[sizeof(st.service_tlvs_scratch)];
+        size_t len;
+    } cap = {};
+    struct sheng_awdl_ops ops = {};
+    ops.ctx = &cap;
+    ops.set_service_tlvs = [](void *c, const uint8_t *d, size_t n) -> int {
+        auto *out = static_cast<Capture *>(c);
+        if (d && n <= sizeof(out->buf)) {
+            std::memcpy(out->buf, d, n);
+            out->len = n;
+        }
+        return 0;
+    };
+    sheng_awdl_push_service_tlvs(&st, &ops);
+    assert(cap.len > 0u);
+    auto find_bytes = [&](const uint8_t *needle, size_t nlen) -> size_t {
+        for (size_t i = 0u; i + nlen <= cap.len; ++i) {
+            if (std::memcmp(cap.buf + i, needle, nlen) == 0) return i;
+        }
+        return static_cast<size_t>(-1);
+    };
+    // _airdrop._tcp.local compresses via kShengAwdlAirLabels to 0xc0 0x07
+    const uint8_t kAirdropCompressed[2] = { 0xc0u, 0x07u };
+    const size_t pos_drop = find_bytes(kAirdropCompressed, 2u);
+    const size_t pos_comp = find_bytes(reinterpret_cast<const uint8_t *>("companion-link"), 14u);
+    const size_t pos_http = find_bytes(reinterpret_cast<const uint8_t *>("_http"), 5u);
+    assert(pos_drop != static_cast<size_t>(-1));
+    assert(pos_comp != static_cast<size_t>(-1));
+    assert(pos_http == static_cast<size_t>(-1));
+    assert(pos_drop < pos_comp); // Tier 1 AirDrop strictly precedes Tier 2 companion-link
+}
+
 } // namespace
 
 int main() {
@@ -567,6 +658,7 @@ int main() {
     test_election_and_lru_peer_table();
     test_iouc_ring_and_core_ioctls();
     test_sui_preservation_and_sync_phase_and_rssi_guard();
-    std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL ASan+UBSan) 100%% OK!\n");
+    test_continuity_service_allowlist_and_priority();
+    std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL + Continuity priority ASan+UBSan) 100%% OK!\n");
     return 0;
 }

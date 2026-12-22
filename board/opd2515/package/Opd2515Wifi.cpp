@@ -1689,6 +1689,7 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
                 gWifi.lastConnResult = res;
                 gWifi.staState = OPD_STA_IDLE;
                 __atomic_store_n(&gWifi.pendDisconnect, true, __ATOMIC_RELEASE);
+                __atomic_store_n(&gWifi.doneConnGen, gWifi.activeConnGen, __ATOMIC_RELEASE);
                 __atomic_fetch_add(&gWifi.connDoneSeq, 1u, __ATOMIC_RELEASE);
                 if (gWifi.cb.onConnectDone) gWifi.cb.onConnectDone(res);
             }
@@ -2793,7 +2794,7 @@ void dpReapTxCompLocked() {
     if (reaped > 0u) srngWriteDoorbell(r, r.tp);
 }
 
-int wifiTxEthFrame(const uint8_t *frame, uint32_t len, bool forceEapol) {
+int wifiTxEthFrame(const uint8_t *frame, uint32_t len, bool forceEapol, uint32_t *outSlot = nullptr) {
     if (!gWifi.dpReady || !frame || len < 14u || len > kDpBufStride) return EINVAL;
     if (!forceEapol && gWifi.staState != OPD_STA_UP) return ENOBUFS;
 
@@ -2835,6 +2836,7 @@ int wifiTxEthFrame(const uint8_t *frame, uint32_t len, bool forceEapol) {
 
     gWifi.txSlotBusy[slot] = true;
     gWifi.txSlotIsAwdl[slot] = false;
+    if (outSlot) *outSlot = slot;
     uint8_t *bufVa   = gWifi.hw.dmaVa + kOffDpTxBufs + static_cast<uint64_t>(slot) * kDpBufStride;
     uint64_t bufIova = gWifi.hw.dmaIova + kOffDpTxBufs + static_cast<uint64_t>(slot) * kDpBufStride;
     memcpy(bufVa, frame, len);
@@ -2921,19 +2923,26 @@ void wifiHandleEapolRx(const uint8_t *eth, uint32_t ethLen) {
     }
 
     if (act.sendReply && act.replyLen >= 113u) {
-        uint64_t prevComp = gWifi.dpTxComp;
-        int txRc = wifiTxEthFrame(gWifi.eapolReplyBuf, act.replyLen, true);
+        uint32_t m4Slot = kDpTxCount;
+        int txRc = wifiTxEthFrame(gWifi.eapolReplyBuf, act.replyLen, true, &m4Slot);
         sm8845_usbcon_printf("[wifi] WPA2 EAPOL TX reply (%u B, keyInfo=0x%04x, ptk=%u gtk=%u done=%u) -> %d\r\n",
                              act.replyLen, keyInfo, act.installPtk ? 1u : 0u, act.installGtk ? 1u : 0u,
                              act.completed ? 1u : 0u, txRc);
-        if (act.installPtk) {
-            // Wait up to 60ms for cleartext M4 TX completion before installing PTK
-            for (uint32_t ms = 0; ms < 60u && gWifi.dpTxComp == prevComp; ms += 2u) {
+        if (act.installPtk && txRc == 0 && m4Slot < kDpTxCount) {
+            // Wait up to 80ms for THIS exact cleartext M4 slot to finish OTA TX before installing PTK.
+            // Checking txSlotBusy[m4Slot] avoids being fooled by stale M2/AWDL completions reaped inside wifiTxEthFrame().
+            bool m4Done = false;
+            for (uint32_t ms = 0; ms < 80u; ms += 2u) {
                 IOSleep(2);
                 wifiEnsureLocks();
                 IOLockLock(gWifi.txLock);
                 dpReapTxCompLocked();
+                m4Done = !gWifi.txSlotBusy[m4Slot];
                 IOLockUnlock(gWifi.txLock);
+                if (m4Done) break;
+            }
+            if (!m4Done) {
+                sm8845_usbcon_printf("[wifi] WARN: EAPOL M4 slot=%u not reaped after 80ms\r\n", m4Slot);
             }
         }
     }

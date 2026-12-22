@@ -658,9 +658,10 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
                     break;
                 }
             }
+            const bool targetedScan = (ssidLen > 0u) || (nFreqs > 0u && nFreqs <= 3u);
             bool joining = (st.state >= OPD_STA_AUTH && st.state < OPD_STA_UP);
-            bool freshLink = (st.state == OPD_STA_UP && gNet.linkUpMs && (now - gNet.linkUpMs) < 15000ULL);
-            bool recentScan = st.state == OPD_STA_UP && bssCnt > 0 && ssidLen == 0u &&
+            bool freshLink = (st.state == OPD_STA_UP && gNet.linkUpMs && (now - gNet.linkUpMs) < 15000ULL && !targetedScan);
+            bool recentScan = st.state == OPD_STA_UP && bssCnt > 0 && !targetedScan &&
                               opd2515_wifi_scan_covers(gNet.scanFreqsTmp, nFreqs, now);
             if (joining || freshLink || recentScan) {
                 if (!gNet.cachedScanCall) gNet.cachedScanCall = thread_call_allocate(cachedScanDoneCb, nullptr);

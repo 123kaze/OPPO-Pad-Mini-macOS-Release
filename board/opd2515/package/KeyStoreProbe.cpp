@@ -24,7 +24,10 @@ extern "C" {
 char PE_builtin_boot_args[] =
     "vmm-hide=bluetoothd,BlueTool,sharingd,rapportd,wifip2pd,"
     "adid,fairplayd,fairplaydeviceidentityd,akd,apsd,identityservicesd,imagent,"
-    "corebrightnessd,AirPlayXPCHelper,AirPlayUIAgent,ControlCenter";
+    "corebrightnessd,AirPlayXPCHelper,AirPlayUIAgent,ControlCenter,"
+    "useractivityd,UniversalControl,AirPlay+Receiver,ContinuityCaptureAgent,"
+    "SidecarRelay,SidecarDisplayAgent,avconferenced,callservicesd,chronod,"
+    "iPhone+Mirroring";
 
 volatile uint32_t native_keyevents_stage;
 volatile uint32_t native_keyevents_refused_opens;

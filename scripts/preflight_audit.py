@@ -831,6 +831,14 @@ def gate_c_host_unit_test(
             )
         )
 
+    ota_local_test = ROOT / "tests/test_ota_local_build.py"
+    if ota_local_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_ota_local_build", ota_local_test, [ROOT / "scripts/ota_local_build.py"],
+            )
+        )
+
     ota_pipeline_test = ROOT / "tests/test_ota_pipeline.py"
     if sys.platform == "darwin" and ota_pipeline_test.is_file():
         ota_watched = [

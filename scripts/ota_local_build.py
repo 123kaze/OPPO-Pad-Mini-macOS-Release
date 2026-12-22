@@ -570,6 +570,55 @@ def extract_payloads_from_bootimg(boot_img: Path, out_dir: Path, scripts_dir: Pa
         return extract_payloads_from_fat32(rd, out_dir, scripts_dir)
 
 
+def ensure_defconfig(
+    unixnu_dir: Path,
+    source_tarball: Path,
+    local_toml: Path,
+    env: dict[str, str],
+    progress: bool,
+) -> None:
+    """Reuse defconfig only for the same verified source and generated config."""
+    config_path = unixnu_dir / RUNTIME_REL.parent / ".config"
+    stamp = config_path.parent / "tree" / ".ota_defconfig_sha"
+
+    # The complete source archive covers board.toml, the board defconfig, local
+    # SoC profile fragments and feed definitions without duplicating UniXNU's
+    # profile resolution logic. The checkout revision covers upstream fragments.
+    fingerprint = None
+    if (unixnu_dir / ".git").exists():
+        revision = subprocess.run(["git", "-C", str(unixnu_dir), "rev-parse", "HEAD"],
+                                  capture_output=True, text=True, check=False)
+        status = subprocess.run(["git", "-C", str(unixnu_dir), "status", "--porcelain", "--untracked-files=no"],
+                                capture_output=True, text=True, check=False)
+        # A locally modified upstream profile is not described by its HEAD, so
+        # do not cache such a checkout (or one whose state cannot be determined).
+        head = revision.stdout.strip()
+        if revision.returncode == 0 and head and status.returncode == 0 and not status.stdout.strip():
+            inputs = [sha256_file(source_tarball), head, sha256_file(local_toml)]
+            fingerprint = hashlib.sha256("\n".join(inputs).encode("utf-8")).hexdigest()
+
+    if fingerprint is not None and config_path.is_file() and config_path.stat().st_size > 0:
+        try:
+            cached = json.loads(stamp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cached = None
+        if cached == {"inputs": fingerprint, "config_sha256": sha256_file(config_path)}:
+            return
+
+    # Invalidate the old successful run before invoking defconfig. If the command
+    # fails after writing part of .config, a retry must configure again.
+    stamp.unlink(missing_ok=True)
+    emit_progress(progress, "local_build", "配置 UniXNU defconfig 与驱动源码树…", 0.38)
+    subprocess.run(["./unixnu", "defconfig", "opd2515_macos_defconfig"],
+                   cwd=str(unixnu_dir), env=env, check=True)
+    if not config_path.is_file() or config_path.stat().st_size == 0:
+        raise RuntimeError(f"UniXNU defconfig did not generate a nonempty .config ({config_path})")
+    if fingerprint is not None:
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(json.dumps({"inputs": fingerprint, "config_sha256": sha256_file(config_path)}) + "\n",
+                         encoding="utf-8")
+
+
 def build_from_source_tarball(
     *,
     source_tarball: Path,
@@ -646,7 +695,7 @@ def build_from_source_tarball(
 
         # Ensure unixnu.local.toml points at this extracted src_root + detected LLVM + local runtime payloads,
         # and Apple 26C5035r kernelcache.decompressed is linked where UniXNU expects it.
-        write_unixnu_local_toml(workspace, src_root / "board" / "opd2515", llvm_bin)
+        local_toml = write_unixnu_local_toml(workspace, src_root / "board" / "opd2515", llvm_bin)
         if ensure_kernelcache_link(workspace) is None:
             raise RuntimeError("Apple 26C5035r kernelcache.decompressed missing in builder workspace")
 
@@ -659,15 +708,7 @@ def build_from_source_tarball(
         if git_sha:
             env["OPD_BUILD_SHA"] = git_sha[:8]
 
-        # Run defconfig once when board tree is unconfigured or board.toml/defconfig changed
-        defconfig_stamp = unixnu_dir / "out" / "opd2515" / "macos-27.3-26C5035r" / "opd2515_macos" / "tree" / ".ota_defconfig_sha"
-        cur_cfg_sha = sha256_file(src_root / "board" / "opd2515" / "board.toml")
-        need_defconfig = (not defconfig_stamp.is_file()) or (defconfig_stamp.read_text(encoding="utf-8").strip() != cur_cfg_sha)
-        if need_defconfig:
-            emit_progress(progress, "local_build", "配置 UniXNU defconfig 与驱动源码树…", 0.38)
-            subprocess.run(["./unixnu", "defconfig", "opd2515_macos_defconfig"], cwd=str(unixnu_dir), env=env, check=True)
-            defconfig_stamp.parent.mkdir(parents=True, exist_ok=True)
-            defconfig_stamp.write_text(cur_cfg_sha + "\n", encoding="utf-8")
+        ensure_defconfig(unixnu_dir, source_tarball, local_toml, env, progress)
 
         emit_progress(progress, "local_build", "本机 8 核增量编译驱动并执行纯 Python XnuPrelink…", 0.45)
         subprocess.run(["./unixnu", "kernel"], cwd=str(unixnu_dir), env=env, check=True)

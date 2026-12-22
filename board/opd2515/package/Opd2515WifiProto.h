@@ -449,24 +449,39 @@ inline uint32_t buildWmiVdevSetParamCmd(uint8_t out[16], uint32_t vdevId, uint32
 }
 
 // ---- 5. WMI_START_SCAN_CMDID (0x3001, send_scan_start_cmd_tlv @ 0x0ec524) ----
-inline uint32_t buildWmiStartScanCmd(uint8_t *out, uint32_t cap,
-                                     uint32_t scanId, uint32_t vdevId,
-                                     const uint32_t *freqs, uint32_t numFreqs,
-                                     const uint8_t *targetSsid = nullptr, uint8_t targetSsidLen = 0u,
-                                     bool passive = false, bool connected = false) {
-    const uint32_t numSsids = (targetSsid && targetSsidLen > 0u && targetSsidLen <= 32u) ? 1u : 0u;
+inline uint32_t buildWmiStartScanCmdMulti(uint8_t *out, uint32_t cap,
+                                          uint32_t scanId, uint32_t vdevId,
+                                          const uint32_t *freqs, uint32_t numFreqs,
+                                          const uint8_t (*ssids)[32], const uint8_t *ssidLens,
+                                          uint32_t rawNumSsids, bool wildcard = true,
+                                          bool passive = false, bool connected = false) {
+    uint32_t validIdx[10] = {};
+    uint32_t numSsids = 0u;
+    if (ssids && ssidLens) {
+        const uint32_t lim = rawNumSsids < 10u ? rawNumSsids : 10u;
+        for (uint32_t i = 0; i < lim; ++i) {
+            if (ssidLens[i] > 0u && ssidLens[i] <= 32u) {
+                validIdx[numSsids++] = i;
+            }
+        }
+    }
     const uint32_t total = 0xccu + numFreqs * 4u + numSsids * 36u + 8u;
     if (cap < total) return 0u;
     memset(out, 0, total);
     const bool connActive = connected && !passive;
+    const bool targetedConn = connActive && numFreqs > 0u && numFreqs <= 3u;
+    // Stock wifi_live_state.txt: cold active=60/80(2G), passive=110; connected broad seq 2224: active=40, rest=50..100.
+    // Targeted connected scans (1..3 channels, e.g. Instant Hotspot ch 149 bi=300ms where airportd asks dwellTimeOverride=110ms)
+    // use 110ms active dwell so hidden/300ms-BI Personal Hotspots are discovered on the first sweep.
+    const uint32_t dwell5g = passive ? 200u : (targetedConn ? 110u : (connActive ? 40u : 60u));
+    const uint32_t dwell2g = passive ? 200u : (targetedConn ? 110u : (connActive ? 40u : 80u));
     wrLe32(out + 0x00u, makeTlvHdr(kTlvStartScanFixed, 0xa8u));
     wrLe32(out + 0x04u, scanId);
     wrLe32(out + 0x08u, 1u);
     wrLe32(out + 0x0cu, vdevId);
     wrLe32(out + 0x10u, connActive ? 1u : 2u); // stock seq 2224: prio=1 when connected, 2 (HIGH) cold
     wrLe32(out + 0x14u, 0x01ffu); // notify all scan events
-    // Stock wifi_live_state.txt: cold active=60/80(2G), passive=110; connected seq 2224: active=40, rest=50..100
-    wrLe32(out + 0x18u, passive ? 200u : (connActive ? 40u : 60u));  // dwell_time_active
+    wrLe32(out + 0x18u, dwell5g);                                    // dwell_time_active
     wrLe32(out + 0x1cu, passive ? 200u : 110u);                      // dwell_time_passive
     wrLe32(out + 0x20u, connActive ? 50u : 25u);                     // min_rest_time
     wrLe32(out + 0x24u, connActive ? 100u : 50u);                    // max_rest_time
@@ -478,25 +493,28 @@ inline uint32_t buildWmiStartScanCmd(uint8_t *out, uint32_t cap,
     //   bit 1 (0x0002) = BCAST_PROBE_REQ, bit 2 (0x0004) = CCK, bit 3 (0x0008) = OFDM,
     //   bit 5 (0x0020) = FILTER_PROBE_REQ, bit 10 (0x0400) = TPC_IE, bit 11 (0x0800) = DS_IE,
     //   bits 23:21 (0x00800000 = 4<<21) = adaptive_dwell_config STATIC (seq 2224: 0x00800c2e)
-    uint32_t ctrlFlags = passive ? 0x00000001u : (numSsids ? 0x00000c2cu : 0x00000c2eu);
+    const bool sendBcast = (numSsids == 0u) || wildcard;
+    uint32_t ctrlFlags = passive ? 0x00000001u : (sendBcast ? 0x00000c2eu : 0x00000c2cu);
     if (connActive) ctrlFlags |= 0x00800000u;
     wrLe32(out + 0x3cu, ctrlFlags);
     wrLe32(out + 0x44u, numFreqs);
     wrLe32(out + 0x48u, 1u);      // num_bssid (broadcast)
     wrLe32(out + 0x4cu, numSsids);
     wrLe32(out + 0x54u, passive ? 0u : 2u); // n_probes
-    wrLe32(out + 0x90u, passive ? 200u : (connActive ? 40u : 80u));  // dwell_time_active_2g (send_scan_start_cmd_tlv @ 0xec6e0)
+    wrLe32(out + 0x90u, dwell2g);                                    // dwell_time_active_2g (send_scan_start_cmd_tlv @ 0xec6e0)
     wrLe32(out + 0xa0u, passive ? 200u : 110u);                      // dwell_time_passive_2g (send_scan_start_cmd_tlv @ 0xec6f0)
 
     uint32_t pos = 0xacu;
     // TLV1: chan_list
     wrLe32(out + pos, makeTlvHdr(kTlvArrayUint32, static_cast<uint16_t>(numFreqs * 4u))); pos += 4u;
     for (uint32_t i = 0; i < numFreqs; ++i) { wrLe32(out + pos, freqs[i]); pos += 4u; }
-    // TLV2: ssid_list
+    // TLV2: ssid_list (36B/entry per send_scan_start_cmd_tlv @ 0xec54c)
     wrLe32(out + pos, makeTlvHdr(kTlvArrayFixedStruc, static_cast<uint16_t>(numSsids * 36u))); pos += 4u;
-    if (numSsids) {
-        wrLe32(out + pos, targetSsidLen);
-        memcpy(out + pos + 4u, targetSsid, targetSsidLen);
+    for (uint32_t i = 0; i < numSsids; ++i) {
+        const uint32_t idx = validIdx[i];
+        const uint8_t slen = ssidLens[idx];
+        wrLe32(out + pos, slen);
+        memcpy(out + pos + 4u, ssids[idx], slen);
         pos += 36u;
     }
     // TLV3: bssid_list (broadcast)
@@ -510,6 +528,24 @@ inline uint32_t buildWmiStartScanCmd(uint8_t *out, uint32_t cap,
     wrLe32(out + pos, makeTlvHdr(kTlvArrayFixedStruc, 0u)); pos += 4u;
     wrLe32(out + pos, makeTlvHdr(kTlvArrayFixedStruc, 0u)); pos += 4u;
     return pos;
+}
+
+inline uint32_t buildWmiStartScanCmd(uint8_t *out, uint32_t cap,
+                                     uint32_t scanId, uint32_t vdevId,
+                                     const uint32_t *freqs, uint32_t numFreqs,
+                                     const uint8_t *targetSsid = nullptr, uint8_t targetSsidLen = 0u,
+                                     bool passive = false, bool connected = false) {
+    uint8_t oneSsid[1][32] = {};
+    uint8_t oneLen[1] = {};
+    uint32_t n = 0u;
+    if (targetSsid && targetSsidLen > 0u && targetSsidLen <= 32u) {
+        memcpy(oneSsid[0], targetSsid, targetSsidLen);
+        oneLen[0] = targetSsidLen;
+        n = 1u;
+    }
+    return buildWmiStartScanCmdMulti(out, cap, scanId, vdevId, freqs, numFreqs,
+                                     n ? oneSsid : nullptr, n ? oneLen : nullptr, n,
+                                     n == 0u, passive, connected);
 }
 
 // ---- 6. WMI_PEER_CREATE_CMDID (0x6001, send_peer_create_cmd_tlv @ 0x0e9d08, 0x2c B) ----

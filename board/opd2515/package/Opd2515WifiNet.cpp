@@ -604,7 +604,8 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
                 rc = ENETDOWN;
                 break;
             }
-            uint32_t scanType = 0u, ssidLen = 0u, nFreqs = 0u;
+            uint32_t scanType = 0u, ssidLen = 0u, nFreqs = 0u, nNamed = 0u;
+            bool scanWildcard = true;
             const uint8_t *ssid = nullptr;
             if (type == kScanReq) {
                 uint32_t want = rq.req_len < sizeof(outp->raw) ? rq.req_len : static_cast<uint32_t>(sizeof(outp->raw));
@@ -618,6 +619,8 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
                 ssid = outp->raw + 20u;
                 memcpy(&scanType, outp->raw + 0x34u, 4u);
                 if (ssidLen > 32u) ssidLen = 0u;
+                nNamed = ssidLen ? 1u : 0u;
+                scanWildcard = (ssidLen == 0u);
                 nFreqs = parseScanFrequencies(outp->raw, want, kScanOneChanCountOff, kScanOneChansOff, gNet.scanFreqsTmp);
             } else {
                 uint32_t want = rq.req_len < sizeof(outp->raw) ? rq.req_len : static_cast<uint32_t>(sizeof(outp->raw));
@@ -632,12 +635,15 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
                     break;
                 }
                 scanType = gNet.scanMultTmp.scanType;
+                nNamed = gNet.scanMultTmp.named;
+                scanWildcard = (gNet.scanMultTmp.wildcard != 0u) || (nNamed == 0u);
                 pickScanMultipleTarget(gNet.scanMultTmp, &ssid, &ssidLen);
                 nFreqs = parseScanFrequencies(outp->raw, want, kScanMultChanCountOff, kScanMultChansOff, gNet.scanFreqsTmp);
             }
             gNet.ioctlScanLogCnt++;
-            sm8845_usbcon_printf("[wifi-net] airportd SET scan type=%d scanType=%u ssidLen=%u nFreqs=%u (#%u, bss=%d)\r\n",
-                                 type, scanType, ssidLen, nFreqs, gNet.ioctlScanLogCnt, opd2515_wifi_bss_count());
+            sm8845_usbcon_printf("[wifi-net] airportd SET scan type=%d scanType=%u ssidLen=%u named=%u wc=%u nFreqs=%u (#%u, bss=%d)\r\n",
+                                 type, scanType, ssidLen, nNamed, scanWildcard ? 1u : 0u, nFreqs,
+                                 gNet.ioctlScanLogCnt, opd2515_wifi_bss_count());
             int bssCnt = opd2515_wifi_bss_count();
             if (scanType == kScanTypeCached && bssCnt > 0) {
                 gNet.scanCursor = 0u;
@@ -658,7 +664,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
                     break;
                 }
             }
-            const bool targetedScan = (ssidLen > 0u) || (nFreqs > 0u && nFreqs <= 3u);
+            const bool targetedScan = (nNamed > 0u) || (nFreqs > 0u && nFreqs <= 3u);
             bool joining = (st.state >= OPD_STA_AUTH && st.state < OPD_STA_UP);
             bool freshLink = (st.state == OPD_STA_UP && gNet.linkUpMs && (now - gNet.linkUpMs) < 15000ULL && !targetedScan);
             bool recentScan = st.state == OPD_STA_UP && bssCnt > 0 && !targetedScan &&
@@ -682,9 +688,15 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             __atomic_store_n(&gNet.scanning, 1u, __ATOMIC_RELEASE);
             gNet.scanStartMs = now;
             gNet.scanCursor = 0u;
-            rc = opd2515_wifi_req_scan((ssid && ssidLen && ssidLen <= 32u) ? ssid : nullptr,
-                                       static_cast<uint8_t>(ssidLen <= 32u ? ssidLen : 0u),
-                                       nFreqs ? gNet.scanFreqsTmp : nullptr, nFreqs);
+            if (type == kScanReqMultiple && gNet.scanMultTmp.named > 0u) {
+                rc = opd2515_wifi_req_scan_multi(gNet.scanMultTmp.ssid, gNet.scanMultTmp.length,
+                                                 gNet.scanMultTmp.named, scanWildcard,
+                                                 nFreqs ? gNet.scanFreqsTmp : nullptr, nFreqs);
+            } else {
+                rc = opd2515_wifi_req_scan((ssid && ssidLen && ssidLen <= 32u) ? ssid : nullptr,
+                                           static_cast<uint8_t>(ssidLen <= 32u ? ssidLen : 0u),
+                                           nFreqs ? gNet.scanFreqsTmp : nullptr, nFreqs);
+            }
             if (rc != 0) {
                 __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
                 gNet.scanStartMs = 0u;

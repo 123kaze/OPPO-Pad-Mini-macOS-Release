@@ -159,11 +159,12 @@ static void testCeHtcWmiWire() {
     assert(opd2515_wmi::rdLe32(buf + 0x90u) == 200u);
     assert(opd2515_wmi::rdLe32(buf + 0xa0u) == 200u);
 
-    // 6b. Connected-state active scan (stock seq 2224) & passive ignores connected
-    n = buildWmiStartScanCmd(buf, sizeof(buf), 0xa003u, 0u, freqs, 3u, nullptr, 0u, false, true);
-    assert(n == 0xccu + 3u * 4u + 8u);
+    // 6b. Connected-state broad active scan (stock seq 2224: >3 freqs -> dwell=40), targeted (<=3 -> dwell=110), & passive
+    const uint32_t freqs4[4] = { 2412u, 2437u, 5180u, 5745u };
+    n = buildWmiStartScanCmd(buf, sizeof(buf), 0xa003u, 0u, freqs4, 4u, nullptr, 0u, false, true);
+    assert(n == 0xccu + 4u * 4u + 8u);
     assert(opd2515_wmi::rdLe32(buf + 0x10u) == 1u);           // scan_priority=1
-    assert(opd2515_wmi::rdLe32(buf + 0x18u) == 40u);          // dwell_time_active=40
+    assert(opd2515_wmi::rdLe32(buf + 0x18u) == 40u);          // dwell_time_active=40 (broad connected)
     assert(opd2515_wmi::rdLe32(buf + 0x1cu) == 110u);         // dwell_time_passive=110
     assert(opd2515_wmi::rdLe32(buf + 0x20u) == 50u);          // min_rest=50
     assert(opd2515_wmi::rdLe32(buf + 0x24u) == 100u);         // max_rest=100
@@ -171,6 +172,9 @@ static void testCeHtcWmiWire() {
     assert(opd2515_wmi::rdLe32(buf + 0x34u) == 30000u);       // max_scan_time=30000
     assert(opd2515_wmi::rdLe32(buf + 0x3cu) == 0x00800c2eu);  // adaptive_dwell STATIC (bit 23) | flags
     assert(opd2515_wmi::rdLe32(buf + 0x90u) == 40u);          // dwell_time_active_2g=40
+    n = buildWmiStartScanCmd(buf, sizeof(buf), 0xa005u, 0u, freqs, 3u, nullptr, 0u, false, true);
+    assert(n == 0xccu + 3u * 4u + 8u);
+    assert(opd2515_wmi::rdLe32(buf + 0x18u) == 110u && opd2515_wmi::rdLe32(buf + 0x90u) == 110u); // targeted <=3 freqs
     n = buildWmiStartScanCmd(buf, sizeof(buf), 0xa004u, 0u, freqs, 3u, nullptr, 0u, true, true);
     assert(opd2515_wmi::rdLe32(buf + 0x10u) == 2u && opd2515_wmi::rdLe32(buf + 0x18u) == 200u);
     assert(opd2515_wmi::rdLe32(buf + 0x3cu) == 0x00000001u);
@@ -775,6 +779,28 @@ static void testApple80211Abi() {
     uint32_t freqs[kScanMaxFreqs] = {};
     assert(parseScanFrequencies(mult, sizeof(mult), kScanMultChanCountOff, kScanMultChansOff, freqs) == 2u);
     assert(freqs[0] == 2437u && freqs[1] == 5745u);
+
+    // Multi-SSID WMI_START_SCAN + targeted connected 110ms dwell (Instant Hotspot ch 149)
+    {
+        uint8_t ssids[2][32] = {};
+        uint8_t slens[2] = { 12u, 7u };
+        memcpy(ssids[0], "DingHotspot!", 12u);
+        memcpy(ssids[1], "GDC-VIP", 7u);
+        uint32_t oneF[1] = { 5745u };
+        uint32_t fiveF[5] = { 5180u, 5200u, 5220u, 5240u, 5745u };
+        uint8_t cmd[1024] = {};
+        uint32_t clen = buildWmiStartScanCmdMulti(cmd, sizeof(cmd), 7u, 0u, oneF, 1u, ssids, slens, 2u, true, false, true);
+        assert(clen == 0xccu + 4u + 72u + 8u);
+        assert(opd2515_wmi::rdLe32(cmd + 0x18u) == 110u); // targeted connected dwell=110ms
+        assert(opd2515_wmi::rdLe32(cmd + 0x90u) == 110u); // 2G targeted dwell=110ms
+        assert(opd2515_wmi::rdLe32(cmd + 0x3cu) == 0x00800c2eu); // BCAST_PROBE_REQ + STATIC when wildcard=true
+        assert(opd2515_wmi::rdLe32(cmd + 0x4cu) == 2u);   // num_ssids=2
+        // Directed-only (wildcard=false) clears BCAST_PROBE_REQ bit 1; broad connected scan keeps dwell=40ms
+        uint32_t clen2 = buildWmiStartScanCmdMulti(cmd, sizeof(cmd), 8u, 0u, fiveF, 5u, ssids, slens, 2u, false, false, true);
+        assert(clen2 == 0xccu + 20u + 72u + 8u);
+        assert(opd2515_wmi::rdLe32(cmd + 0x18u) == 40u);
+        assert(opd2515_wmi::rdLe32(cmd + 0x3cu) == 0x00800c2cu);
+    }
 
     // IE boundary trimmer must drop partial trailing TLV
     const uint8_t rawIes[10] = { 0, 2, 'A', 'B', 48, 8, 1, 2, 3, 4 }; // second IE truncated (claims len 8, only 4 left)

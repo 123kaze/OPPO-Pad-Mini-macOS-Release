@@ -6,7 +6,7 @@
 > **合规整改后为什么没有预编译 `boot.img` 下载了？存量用户怎么省事？**  
 > 为严格遵守开源许可证与第三方版权规范（[#26](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/26)），本仓库与 GitHub Releases 不再分发预编译 `boot.img.zst` / `kernel.macho` / `.opdpkg`。但针对**已有旧版安装**的存量用户，我们提供了**三条零数据丢失的升级路线**：
 > 1. **路线 1（推荐 · Mac 3 分钟极速重编）**：用新增的 `scripts/prepare_runtime_inputs.py import-from-esp` **3 秒导入你平板 `p17` 现成的 `.gpuaddon`/`.trustcache`/`scratch-data.img`**（完全跳过 Mesa/Rust 与 Data 种子构建！），只编译新版内核 + 打包 `out/opd2515-stage6b.img`，再直接拖入 `OPDTouchControl → 系统更新` 或用 `prepare_esp_upgrade.py` 双槽无损升级；
-> 2. **路线 2（免电脑 · 平板本机增量编译双槽 OTA `source_build`）**：更新新版开源 `OPDTouchControl.app`（内置 `opd-updater v2.0`），在平板上做一次 `sudo opd-updater init-builder`，以后每次发版直接在平板 **「OPPO Pad 控制中心 → 系统更新」** 一键下载几 MB 的纯开源源码包并在 8 核 Oryon 本机增量编译 + 双槽自动试飞；
+> 2. **路线 2（免电脑 · 平板本机增量编译双槽 OTA `source_build`）**：先更新新版开源 `OPDTouchControl.app` 并点击「系统更新」橙色横幅 **「一键升级守护进程」**（或终端运行 `sudo /Applications/OPDTouchControl.app/Contents/Helpers/opd-updater install-daemon`）将 `opd-updaterd` 同步至 **`v2.0.0`**；在平板准备好 LLVM-23 / `dtc` 并执行一次 `sudo opd-updater init-builder` 后，以后每次发版可直接在平板 **「OPPO Pad 控制中心 → 系统更新」** 一键下载开源源码包并在 8 核 Oryon 本机增量编译 + 双槽自动试飞（未配本机编译环境时也可点击 **「仅更新开源随行套件」**）；
 > 3. **路线 3（3 秒轻量更新 · 仅升随行套件与 EFI）**：无需重编内核，直接更新仓库 `releases/` 的纯开源 `OPDTouchControl.app`（立即获得虚拟键盘 K1–K5 极速响应修复与 `opd-updater v2.0`）、`UniXNU.efi`、`DarwinBoot.efi` 与 `OPDCamera-kit`。
 
 > [!IMPORTANT]

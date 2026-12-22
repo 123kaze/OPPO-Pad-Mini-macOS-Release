@@ -1,0 +1,216 @@
+name: PR Policy & Template Check
+
+# Security design (CRITICAL):
+# - Uses `pull_request_target` ONLY so first-time external contributors receive
+#   immediate template/policy feedback (and `edited` re-checks) without waiting
+#   for maintainer CI approval.
+# - NEVER checks out PR head code (`pull_request.head`). Only checks out the
+#   trusted base branch (`main`) and runs base-branch `scripts/check_pr_policy.py`
+#   on static JSON metadata fetched via the GitHub API.
+# - NEVER interpolates `pull_request.title` or `pull_request.body` into a shell
+#   command; passes data strictly via JSON files and `execFileSync`.
+# - Publishes a commit status (`PR Policy Check`) on `pull_request.head.sha` so
+#   it works reliably as a Branch Protection required check across fork PRs and
+#   PR body edits.
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled, ready_for_review]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+  statuses: write
+
+concurrency:
+  group: pr-policy-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  policy:
+    name: PR Policy Triage
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout trusted base branch only (NEVER PR head)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Evaluate PR policy, update status check, label, and idempotent comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const { execFileSync } = require('child_process');
+
+            const prNum = context.payload.pull_request.number;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            // Fetch fresh PR metadata and full changed file list via GitHub API
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: prNum,
+            });
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number: prNum,
+              per_page: 100,
+            });
+
+            fs.writeFileSync('/tmp/pr_meta.json', JSON.stringify({
+              number: pr.number,
+              title: pr.title || '',
+              body: pr.body || '',
+              draft: Boolean(pr.draft),
+              labels: (pr.labels || []).map((l) => l.name),
+            }), 'utf8');
+            fs.writeFileSync('/tmp/pr_files.json', JSON.stringify(
+              files.map((f) => ({ filename: f.filename, status: f.status }))
+            ), 'utf8');
+
+            // Run trusted base-branch policy checker without shell interpolation
+            let rc = 0;
+            try {
+              execFileSync(
+                'python3',
+                [
+                  'scripts/check_pr_policy.py',
+                  '--meta', '/tmp/pr_meta.json',
+                  '--files', '/tmp/pr_files.json',
+                  '--repo', '.',
+                  '--json-out', '/tmp/pr_policy_result.json',
+                  '--comment-out', '/tmp/pr_policy_comment.md',
+                ],
+                { stdio: 'inherit' }
+              );
+            } catch (err) {
+              if (typeof err.status === 'number' && err.status === 1) {
+                rc = 1;
+              } else {
+                // Unexpected script error -> report error status and fail job
+                await github.rest.repos.createCommitStatus({
+                  owner,
+                  repo,
+                  sha: pr.head.sha,
+                  state: 'error',
+                  context: 'PR Policy Check',
+                  description: 'Internal error running check_pr_policy.py',
+                });
+                throw err;
+              }
+            }
+
+            const result = JSON.parse(fs.readFileSync('/tmp/pr_policy_result.json', 'utf8'));
+            const commentBody = fs.readFileSync('/tmp/pr_policy_comment.md', 'utf8');
+            const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+            if (summaryPath) {
+              fs.appendFileSync(summaryPath, commentBody, 'utf8');
+            }
+
+            // 1. Publish Commit Status on PR head SHA (used by Branch Protection)
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            let statusState = result.ok ? 'success' : 'failure';
+            let statusDesc = result.ok
+              ? (result.exempted
+                  ? 'Exempted via policy:exempt label'
+                  : (result.warnings.length > 0
+                      ? `Passed with ${result.warnings.length} warning(s)`
+                      : 'PR template, AI disclosure & conditional gates passed'))
+              : `${result.errors.length} policy violation(s) — see PR comment`;
+            if (statusDesc.length > 135) {
+              statusDesc = statusDesc.slice(0, 132) + '...';
+            }
+            await github.rest.repos.createCommitStatus({
+              owner,
+              repo,
+              sha: pr.head.sha,
+              state: statusState,
+              context: 'PR Policy Check',
+              description: statusDesc,
+              target_url: runUrl,
+            });
+
+            // 2. Sync `needs-compliance` label
+            const COMPLIANCE_LABEL = 'needs-compliance';
+            const existingLabels = new Set((pr.labels || []).map((l) => l.name));
+            if (!result.ok && !existingLabels.has(COMPLIANCE_LABEL)) {
+              try {
+                await github.rest.issues.getLabel({ owner, repo, name: COMPLIANCE_LABEL });
+              } catch (err) {
+                if (err.status === 404) {
+                  try {
+                    await github.rest.issues.createLabel({
+                      owner,
+                      repo,
+                      name: COMPLIANCE_LABEL,
+                      color: 'd93f0b',
+                      description: 'PR is missing mandatory template/AI/gate disclosures',
+                    });
+                  } catch (_) {}
+                }
+              }
+              try {
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: prNum,
+                  labels: [COMPLIANCE_LABEL],
+                });
+              } catch (_) {}
+            } else if (result.ok && existingLabels.has(COMPLIANCE_LABEL)) {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: prNum,
+                  name: COMPLIANCE_LABEL,
+                });
+              } catch (_) {}
+            }
+
+            // 3. Upsert ONE idempotent PR comment (create only on errors/warnings, update existing on pass)
+            const MARKER = '<!-- opd2515-pr-policy -->';
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: prNum,
+              per_page: 100,
+            });
+            const existing = comments.find((c) => (c.body || '').includes(MARKER));
+            if (!result.ok || result.warnings.length > 0) {
+              if (existing) {
+                if (existing.body !== commentBody) {
+                  await github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: existing.id,
+                    body: commentBody,
+                  });
+                }
+              } else {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: prNum,
+                  body: commentBody,
+                });
+              }
+            } else if (existing && existing.body !== commentBody) {
+              // Previously flagged, now cleanly resolved -> update existing comment to PASS
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body: commentBody,
+              });
+            }
+
+            core.info(`PR #${prNum} policy evaluation finished: ok=${result.ok} errors=${result.errors.length} warnings=${result.warnings.length} rc=${rc}`);

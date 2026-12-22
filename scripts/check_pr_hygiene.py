@@ -89,12 +89,14 @@ HIGH_RISK_PATHS = (
     "CONTRIBUTING.md",
     "scripts/preflight_audit.py",
     "scripts/check_pr_hygiene.py",
+    "scripts/check_pr_policy.py",
     "scripts/setup_build.sh",
     "board/opd2515/board.toml",
     "releases/",
 )
 
 C_LIKE_EXTS = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".m", ".mm"}
+SPDX_REQUIRED_EXTS = C_LIKE_EXTS | {".swift", ".py", ".sh"}
 
 GATE_C_PREFIXES = (
     "board/",
@@ -105,6 +107,7 @@ GATE_C_PREFIXES = (
 )
 GATE_C_EXACT = {
     ".github/workflows/pr-ci.yml",
+    ".github/workflows/pr-policy.yml",
 }
 
 GATE_C_MACOS_PREFIXES = (
@@ -130,6 +133,9 @@ GATE_C_MACOS_EXACT = {
 
 RE_SMMU_BYPASS = re.compile(r"\bS2CR\s*\[\s*0\s*\]\s*=\s*0x0*10000\b", re.IGNORECASE)
 RE_WEAK_ATTR = re.compile(r"__attribute__\s*\(\s*\(\s*[^)]*\bweak\b[^)]*\)\s*\)")
+RE_CTL_HW_DYNAMIC_SYSCTL = re.compile(
+    r"(?:&\s*sysctl__hw_children\b|\bSYSCTL_(?:NODE|PROC|INT|UINT|LONG|ULONG|QUAD|UQUAD|STRING|OPAQUE|STRUCT)\s*\(\s*_hw\b)"
+)
 RE_FASTBOOT_DESTRUCTIVE = re.compile(r"\bfastboot\s+(flash|erase|format)\b")
 RE_ADB_BOOTLOADER = re.compile(r"\badb\s+reboot\s+bootloader\b")
 RE_RESERVED_MEM = re.compile(
@@ -138,7 +144,28 @@ RE_RESERVED_MEM = re.compile(
 )
 RE_PERSONAL_HOST_PATH = re.compile(r"/Users/(?!macos\b|Shared\b|runner\b)[A-Za-z0-9_.-]+/")
 RE_PRIVATE_LAN_IP = re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b")
+RE_HOST_TEST_FILE = re.compile(
+    r"^tests/(?:.+_test\.(?:c|cc|cpp|cxx|mm|swift)|test_.+\.py)$"
+)
 MAX_KERNEL_ARGS_BYTES = 1020
+
+# Logical hardware driver subsystems under board/opd2515/package/ for scope-drift warning
+DRIVER_SUBSYSTEM_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("wifi", re.compile(r"(Wifi|Wpa2|Awdl)", re.IGNORECASE)),
+    ("bluetooth", re.compile(r"(Bluetooth|BtProto)", re.IGNORECASE)),
+    ("display", re.compile(r"(Dpu|Display|IdleDisplay|FbSnap|Oled)", re.IGNORECASE)),
+    ("gpu", re.compile(r"(Gpu|Adreno|Agx)", re.IGNORECASE)),
+    ("video", re.compile(r"(Video|qcom_iris|Iris)", re.IGNORECASE)),
+    ("camera", re.compile(r"(Camera|Flash|Torch)", re.IGNORECASE)),
+    ("sensors", re.compile(r"(Sensor|Orient)", re.IGNORECASE)),
+    ("touch", re.compile(r"(Touch|Stylus|PenChg)", re.IGNORECASE)),
+    ("kbd", re.compile(r"(Kbd|Keyboard)", re.IGNORECASE)),
+    ("audio", re.compile(r"(Audio)", re.IGNORECASE)),
+    ("usb", re.compile(r"(Usb|Xhci|Dp|TypeC)", re.IGNORECASE)),
+    ("power", re.compile(r"(Power|FastChg|Lpm|Rtc|Pm)", re.IGNORECASE)),
+    ("storage", re.compile(r"(Ufs|Storage)", re.IGNORECASE)),
+    ("keystore", re.compile(r"(KeyStore)", re.IGNORECASE)),
+)
 
 VALID_STEP_PREFIXES = (
     "@fail-regex ",
@@ -366,6 +393,71 @@ def _check_probe_steps_syntax(path: str, data: bytes) -> list[str]:
     return errs
 
 
+def _check_new_source_spdx(path: str, data: bytes) -> str | None:
+    """Require SPDX-License-Identifier in the header of newly added source files."""
+    if path.startswith("board/opd2515/patches/"):
+        return None
+    ext = Path(path).suffix.lower()
+    if ext not in SPDX_REQUIRED_EXTS:
+        return None
+    head_text = "\n".join(data.decode("utf-8", errors="replace").splitlines()[:12])
+    if ALLOW_MARKER in head_text:
+        return None
+    if "SPDX-License-Identifier:" not in head_text:
+        return (
+            f"New source file missing `SPDX-License-Identifier:` in top 12 lines: `{path}` "
+            "(e.g. `SPDX-License-Identifier: BSD-2-Clause-Patent`)."
+        )
+    return None
+
+
+def _check_registered_host_test(
+    path: str,
+    test_data: bytes,
+    preflight_text: str,
+    other_tests_texts: dict[str, str],
+) -> str | None:
+    """Ensure newly added host tests under tests/ are wired into Gate C (preflight_audit.py)."""
+    if not RE_HOST_TEST_FILE.match(path):
+        return None
+    text = test_data.decode("utf-8", errors="replace")
+    if ALLOW_MARKER in "\n".join(text.splitlines()[:15]):
+        return None
+    fname = Path(path).name
+    if fname in preflight_text:
+        return None
+    # Allow helper test files directly #included by another test file under tests/
+    inc_re = re.compile(r'#\s*include\s*[<"]' + re.escape(fname) + r'[>"]')
+    for other_path, other_txt in other_tests_texts.items():
+        if other_path != path and inc_re.search(other_txt):
+            return None
+    return (
+        f"New host test `{path}` is not registered in `scripts/preflight_audit.py` "
+        "(and not `#include`d by another test in `tests/`); wire it into Gate C so CI executes it."
+    )
+
+
+def _detect_driver_subsystems(changed: list[tuple[str, str]]) -> list[str]:
+    """Identify distinct hardware driver subsystems touched under board/opd2515/package/."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for _, path in changed:
+        norm = path.replace("\\", "/")
+        if not norm.startswith("board/opd2515/package/"):
+            continue
+        rel = norm[len("board/opd2515/package/") :]
+        # Skip shared plumbing files that naturally coordinate across subsystems
+        if rel in ("Opd2515Stage6.cpp", "Opd2515HwMon.cpp", "Opd2515VfsFw.cpp", "Opd2515VfsFw.h", "Opd2515Rproc.cpp", "Opd2515Rproc.h"):
+            continue
+        for subsys, pat in DRIVER_SUBSYSTEM_RULES:
+            if pat.search(rel):
+                if subsys not in seen:
+                    seen.add(subsys)
+                    found.append(subsys)
+                break
+    return found
+
+
 def _check_board_toml_kernel_args(path: str, data: bytes) -> str | None:
     try:
         import tomllib  # Python 3.11+
@@ -423,6 +515,10 @@ def main() -> int:
     errors: list[str] = []
     warnings: list[str] = []
     high_risk_hits: list[str] = []
+
+    # Lazily loaded head blobs for orphan host-test registration check
+    preflight_text_cache: str | None = None
+    tests_texts_cache: dict[str, str] | None = None
 
     for status, path in changed:
         norm = path.replace("\\", "/")
@@ -492,6 +588,11 @@ def main() -> int:
                         f"`{norm}:{lineno}`: forbidden `__attribute__((weak))` in board/kernel code "
                         "(use `visibility(\"hidden\")` static resolution instead)."
                     )
+                if is_board_code and RE_CTL_HW_DYNAMIC_SYSCTL.search(line) and not _is_comment_line(norm, line):
+                    errors.append(
+                        f"`{norm}:{lineno}`: forbidden dynamic sysctl under read-only `CTL_HW` "
+                        "(attach dynamic sysctls under `sysctl__kern_children` / `kern.opd2515.*` — see docs/LESSONS_LEARNED.md L-12)."
+                    )
                 if is_script and not _is_comment_line(norm, line):
                     if RE_FASTBOOT_DESTRUCTIVE.search(line):
                         errors.append(
@@ -519,14 +620,43 @@ def main() -> int:
 
         # 5. Syntax & structural checks (read-only, never executes code)
         ext = Path(norm).suffix.lower()
+        head_blob: bytes | None = None
+        if status == "A" and (ext in SPDX_REQUIRED_EXTS or RE_HOST_TEST_FILE.match(norm)):
+            head_blob = _blob_bytes(repo, args.head, norm)
+            if head_blob is not None:
+                spdx_err = _check_new_source_spdx(norm, head_blob)
+                if spdx_err:
+                    errors.append(spdx_err)
+                if RE_HOST_TEST_FILE.match(norm):
+                    if preflight_text_cache is None:
+                        pf_bytes = _blob_bytes(repo, args.head, "scripts/preflight_audit.py")
+                        preflight_text_cache = pf_bytes.decode("utf-8", errors="replace") if pf_bytes else ""
+                    if tests_texts_cache is None:
+                        tests_texts_cache = {}
+                        try:
+                            ls_out = _git(repo, ["ls-tree", "-r", "--name-only", args.head, "tests/"])
+                            assert isinstance(ls_out, str)
+                            for tp in ls_out.splitlines():
+                                if Path(tp).suffix.lower() in C_LIKE_EXTS:
+                                    tb = _blob_bytes(repo, args.head, tp)
+                                    if tb is not None:
+                                        tests_texts_cache[tp] = tb.decode("utf-8", errors="replace")
+                        except RuntimeError:
+                            pass
+                    orphan_err = _check_registered_host_test(
+                        norm, head_blob, preflight_text_cache, tests_texts_cache
+                    )
+                    if orphan_err:
+                        errors.append(orphan_err)
+
         if ext == ".py":
-            data = _blob_bytes(repo, args.head, norm)
+            data = head_blob if head_blob is not None else _blob_bytes(repo, args.head, norm)
             if data is not None:
                 err = _check_python_syntax(norm, data)
                 if err:
                     errors.append(err)
         elif ext == ".sh":
-            data = _blob_bytes(repo, args.head, norm)
+            data = head_blob if head_blob is not None else _blob_bytes(repo, args.head, norm)
             if data is not None:
                 err = _check_shell_syntax(norm, data)
                 if err:
@@ -541,6 +671,14 @@ def main() -> int:
                 err = _check_board_toml_kernel_args(norm, data)
                 if err:
                     errors.append(err)
+
+    touched_subsystems = _detect_driver_subsystems(changed)
+    if len(touched_subsystems) >= 3:
+        warnings.append(
+            f"Single PR touches {len(touched_subsystems)} distinct hardware driver subsystems "
+            f"({', '.join(f'`{s}`' for s in touched_subsystems)}) — verify Single-PR Single-Responsibility "
+            "and ensure no unrelated edits were bundled."
+        )
 
     run_gate_c = _needs_gate_c(changed)
     run_gate_c_macos = _needs_gate_c_macos(changed)

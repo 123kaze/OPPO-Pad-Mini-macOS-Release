@@ -123,11 +123,13 @@ python3 scripts/preflight_audit.py --public --gate-c-only --no-cache
 
 ## 六、PR 审阅与 CI 流程说明
 
-1. **L0 模板与工作流核验**：填写完整的 PR 模板，保持小而聚焦的 diff，确认遵守本指南与 `AGENTS.md`。
-2. **L1 公开云端 CI（GitHub Actions）**：
-   - `hygiene`（`ubuntu-latest`）：自动运行 `scripts/check_pr_hygiene.py`（禁止文件、安全红线、`boot-args` 长度、敏感路径/IP、`.steps`/Python/Shell 语法）。
-   - `gate-c`（标准 `macos-latest`，改动代码/测试/脚本时触发）：自动运行 `scripts/preflight_audit.py --public --gate-c-only --no-cache`。
-   - 首次贡献者的工作流需等待维护者审批后触发，以防止资源滥用。
+1. **L0 模板与规范自动门禁（`PR Policy Check`，`.github/workflows/pr-policy.yml`）**：
+   - 在 PR 创建、编辑正文或推送后数秒内自动运行（无需等待首次贡献者审批，且严格不检出或执行 PR 代码），由 `scripts/check_pr_policy.py` 核验官方 PR 模板必填项（验证级别、基线 Commit SHA、AI 辅助披露与具体模型名、`Fixes #` vs `Refs #` 一致性，以及按改动文件动态触发的专项门禁 A/B/C 与 ColorOS 版本/A-B 槽位申报）。
+   - 未通过时会自动更新单条机器人清单评论并标记 `needs-compliance`；作者编辑 PR 描述补齐后数秒内自动复检置绿。该检查与 `PR Gate Summary` 同为 `main` 分支合入必填状态检查。
+2. **L1 公开云端 CI（`PR Gate Summary`，`.github/workflows/pr-ci.yml`）**：
+   - `hygiene`（`ubuntu-latest`）：自动运行 `scripts/check_pr_hygiene.py`（禁止文件、安全红线含 `S2CR[0]=0x10000`/`__attribute__((weak))`/`CTL_HW` 动态 `sysctl`、`boot-args` 长度、新增文件 SPDX 头、新增主机单测 Gate C 注册校验、敏感路径/IP、`.steps`/Python/Shell 语法及跨子系统改动提示）。
+   - `gate-c-linux` / `gate-c-macos`：自动运行 `scripts/preflight_audit.py --public --gate-c-only`（便携 C++/C/Python 单测走 `ubuntu-latest` 秒级快车道，仅在改动 Swift/ObjC/OTA 时按需触发 `macos-latest`）。
+   - 首次贡献者的 `pr-ci.yml` 工作流需等待维护者审批后触发，以防止资源滥用。
 3. **L2/L3 维护者全量审计与实机回归**：出于安全原因，公开 PR **不会**自动在连接真机或含专有固件的机器上执行。维护者审阅 diff 后，会在受控环境结合本地留存的 `.310` / `.500` 离线固件真值进行交叉核对，并以 **`16.0.8.310(CN01)` 实机为主**执行完整 Gate A–D 审计与 0 按键内存启动回归测试（必要时辅以故障注入/镜像分支验证，并请 `.500` 等目标版本报告人基于最新 `main` 复测），在 PR 评论区贴出带 Commit SHA 与镜像 SHA-256 的验证报告。
 
 ---

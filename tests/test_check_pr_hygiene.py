@@ -97,6 +97,47 @@ sleep:1
         self.assertTrue(cph._needs_gate_c(ci_workflow))
         self.assertTrue(cph._needs_gate_c_macos(ci_workflow))
 
+    def test_ctl_hw_dynamic_sysctl_regex(self) -> None:
+        self.assertIsNotNone(cph.RE_CTL_HW_DYNAMIC_SYSCTL.search("gOid.oid_parent = &sysctl__hw_children;"))
+        self.assertIsNotNone(cph.RE_CTL_HW_DYNAMIC_SYSCTL.search("SYSCTL_INT(_hw, OID_AUTO, foo, CTLFLAG_RW, &v, 0, \"\");"))
+        self.assertIsNone(cph.RE_CTL_HW_DYNAMIC_SYSCTL.search("gOid.oid_parent = &sysctl__kern_children;"))
+        self.assertIsNone(cph.RE_CTL_HW_DYNAMIC_SYSCTL.search("const bool r = name[0] == CTL_HW && name[1] == HW_PAGESIZE;"))
+
+    def test_new_source_spdx_check(self) -> None:
+        ok = b"// SPDX-License-Identifier: BSD-2-Clause-Patent\nint main() { return 0; }\n"
+        bad = b"// No license header\nint main() { return 0; }\n"
+        self.assertIsNone(cph._check_new_source_spdx("board/opd2515/package/Opd2515Foo.cpp", ok))
+        self.assertIsNotNone(cph._check_new_source_spdx("board/opd2515/package/Opd2515Foo.cpp", bad))
+        # Patches under board/opd2515/patches/ are exempt
+        self.assertIsNone(cph._check_new_source_spdx("board/opd2515/patches/xnu/0010-foo.patch", bad))
+
+    def test_orphan_host_test_detection(self) -> None:
+        preflight = 'tests/bt_host_test.cpp\ntests/display_host_test.cpp\n'
+        others = {
+            "tests/display_host_test.cpp": '#include "idle_cases_test.cpp"\n',
+        }
+        test_body = b"// SPDX-License-Identifier: BSD-2-Clause-Patent\nint main() { return 0; }\n"
+        self.assertIsNone(cph._check_registered_host_test("tests/bt_host_test.cpp", test_body, preflight, others))
+        self.assertIsNone(cph._check_registered_host_test("tests/idle_cases_test.cpp", test_body, preflight, others))
+        err = cph._check_registered_host_test("tests/orphan_host_test.cpp", test_body, preflight, others)
+        self.assertIsNotNone(err)
+        self.assertIn("preflight_audit.py", err or "")
+
+    def test_cross_subsystem_detection(self) -> None:
+        single = [
+            ("M", "board/opd2515/package/Opd2515Wifi.cpp"),
+            ("M", "board/opd2515/package/Opd2515Stage6.cpp"),
+            ("M", "board/opd2515/package/Opd2515Rproc.cpp"),
+        ]
+        self.assertEqual(cph._detect_driver_subsystems(single), ["wifi"])
+
+        multi = [
+            ("M", "board/opd2515/package/Opd2515DpuProbe.cpp"),
+            ("M", "board/opd2515/package/Opd2515Camera.cpp"),
+            ("M", "board/opd2515/package/Opd2515Rtc.cpp"),
+        ]
+        self.assertEqual(cph._detect_driver_subsystems(multi), ["display", "camera", "power"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1002,6 +1002,20 @@ def gate_c_host_unit_test(
             )
         )
 
+    policy_test = ROOT / "tests/test_check_pr_policy.py"
+    if run_portable and policy_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_check_pr_policy",
+                policy_test,
+                [
+                    ROOT / "scripts/check_pr_policy.py",
+                    ROOT / ".github/workflows/pr-policy.yml",
+                    ROOT / ".github/PULL_REQUEST_TEMPLATE.md",
+                ],
+            )
+        )
+
     lease_test = ROOT / "tests/test_device_lease.py"
     if run_portable and lease_test.is_file():
         jobs.append(

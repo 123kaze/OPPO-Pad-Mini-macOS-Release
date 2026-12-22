@@ -68,6 +68,35 @@ sleep:1
         self.assertIsNone(cph.RE_PERSONAL_HOST_PATH.search("/Users/Shared/cache"))
         self.assertIsNone(cph.RE_PERSONAL_HOST_PATH.search("/Users/runner/work/repo"))
 
+    def test_gate_c_platform_routing(self) -> None:
+        docs_only = [("M", "README.md"), ("M", "docs/BUILD_FROM_SOURCE.md")]
+        self.assertFalse(cph._needs_gate_c(docs_only))
+        self.assertFalse(cph._needs_gate_c_macos(docs_only))
+
+        portable_cpp = [
+            ("M", "board/opd2515/package/Opd2515Bluetooth.c"),
+            ("M", "board/opd2515/package/Opd2515BtProto.h"),
+            ("M", "tests/bt_host_test.cpp"),
+        ]
+        self.assertTrue(cph._needs_gate_c(portable_cpp))
+        self.assertFalse(cph._needs_gate_c_macos(portable_cpp))
+
+        portable_py = [("M", "scripts/build_shngroot.py"), ("M", "tests/test_build_shngroot.py")]
+        self.assertTrue(cph._needs_gate_c(portable_py))
+        self.assertFalse(cph._needs_gate_c_macos(portable_py))
+
+        swift_app = [("M", "tools/tablet/OPDTouchControl/Keyboard/OPDKeyboardEngine.swift")]
+        self.assertTrue(cph._needs_gate_c(swift_app))
+        self.assertTrue(cph._needs_gate_c_macos(swift_app))
+
+        ota_script = [("M", "scripts/ota_local_build.py")]
+        self.assertTrue(cph._needs_gate_c(ota_script))
+        self.assertTrue(cph._needs_gate_c_macos(ota_script))
+
+        ci_workflow = [("M", ".github/workflows/pr-ci.yml")]
+        self.assertTrue(cph._needs_gate_c(ci_workflow))
+        self.assertTrue(cph._needs_gate_c_macos(ci_workflow))
+
 
 if __name__ == "__main__":
     unittest.main()

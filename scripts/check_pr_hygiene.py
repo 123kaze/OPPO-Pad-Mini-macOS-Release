@@ -107,6 +107,27 @@ GATE_C_EXACT = {
     ".github/workflows/pr-ci.yml",
 }
 
+GATE_C_MACOS_PREFIXES = (
+    "tools/tablet/",
+)
+GATE_C_MACOS_EXTS = {
+    ".swift",
+    ".m",
+    ".mm",
+}
+GATE_C_MACOS_EXACT = {
+    ".github/workflows/pr-ci.yml",
+    "scripts/preflight_audit.py",
+    "scripts/check_pr_hygiene.py",
+    "scripts/build_ota_manifest.py",
+    "scripts/ota_local_build.py",
+    "scripts/prepare_esp_upgrade.py",
+    "scripts/firmware_pins.py",
+    "tests/test_ota_pipeline.py",
+    "tests/test_opd_linkd.py",
+    "board/opd2515/configs/unixnu.toml.template",
+}
+
 RE_SMMU_BYPASS = re.compile(r"\bS2CR\s*\[\s*0\s*\]\s*=\s*0x0*10000\b", re.IGNORECASE)
 RE_WEAK_ATTR = re.compile(r"__attribute__\s*\(\s*\(\s*[^)]*\bweak\b[^)]*\)\s*\)")
 RE_FASTBOOT_DESTRUCTIVE = re.compile(r"\bfastboot\s+(flash|erase|format)\b")
@@ -269,6 +290,19 @@ def _needs_gate_c(changed: list[tuple[str, str]]) -> bool:
         if path in GATE_C_EXACT:
             return True
         if path.startswith(GATE_C_PREFIXES) and not path.endswith(".md"):
+            return True
+    return False
+
+
+def _needs_gate_c_macos(changed: list[tuple[str, str]]) -> bool:
+    for _, path in changed:
+        if path in GATE_C_MACOS_EXACT:
+            return True
+        if path.endswith(".md"):
+            continue
+        if path.startswith(GATE_C_MACOS_PREFIXES):
+            return True
+        if Path(path).suffix.lower() in GATE_C_MACOS_EXTS:
             return True
     return False
 
@@ -509,11 +543,13 @@ def main() -> int:
                     errors.append(err)
 
     run_gate_c = _needs_gate_c(changed)
+    run_gate_c_macos = _needs_gate_c_macos(changed)
     probes = _suggest_probes(changed)
 
     if args.github_output is not None:
         with args.github_output.open("a", encoding="utf-8") as fh:
             fh.write(f"run_gate_c={'true' if run_gate_c else 'false'}\n")
+            fh.write(f"run_gate_c_macos={'true' if run_gate_c_macos else 'false'}\n")
             fh.write(f"changed_count={len(changed)}\n")
             fh.write(f"warning_count={len(warnings)}\n")
             fh.write(f"high_risk={'true' if high_risk_hits else 'false'}\n")
@@ -526,6 +562,7 @@ def main() -> int:
                     "head": args.head,
                     "changed_files": [{"status": s, "path": p} for s, p in changed],
                     "run_gate_c": run_gate_c,
+                    "run_gate_c_macos": run_gate_c_macos,
                     "high_risk_hits": high_risk_hits,
                     "suggested_probes": probes,
                     "warnings": warnings,
@@ -541,7 +578,11 @@ def main() -> int:
         print(f"### PR Hygiene & Redline Check: **{status_badge}**")
         print()
         print(f"- Changed files: `{len(changed)}`")
-        print(f"- Gate C required: `{'yes' if run_gate_c else 'no (docs/non-code only)'}`")
+        if run_gate_c:
+            gate_scope = "Linux + macOS (Swift/OTA touched)" if run_gate_c_macos else "Linux fast-path only (no Swift/macOS files touched)"
+        else:
+            gate_scope = "no (docs/non-code only)"
+        print(f"- Gate C required: `{gate_scope}`")
         if probes:
             print(f"- Suggested local HIL probes: {', '.join(f'`{p}`' for p in probes)}")
         if high_risk_hits:

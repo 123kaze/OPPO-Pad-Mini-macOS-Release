@@ -550,8 +550,13 @@ def _find_rime_prefix() -> Path | None:
 def gate_c_host_unit_test(
     use_cache: bool = True,
     include_workspace_tests: bool = True,
+    suite_filter: str = "all",
 ):
-    print("[Gate C] Real-source Mac host unit tests (parallel, cached, ASan+UBSan against production sources)...")
+    print(f"[Gate C] Real-source host unit tests (filter={suite_filter}, platform={sys.platform}, parallel, cached, ASan+UBSan)...")
+    run_portable = suite_filter in ("all", "portable")
+    run_macos = suite_filter in ("all", "macos-only") and sys.platform == "darwin"
+    if suite_filter == "macos-only" and sys.platform != "darwin":
+        return ["Gate C: --suite-filter macos-only requires macOS (darwin)"]
     cpp_suites = [
         ("wifi_host_test", HOST_TEST_CPP),
         ("bt_host_test", BT_HOST_TEST_CPP),
@@ -767,30 +772,31 @@ def gate_c_host_unit_test(
         return label, "PASS", out, False
 
     jobs = []
-    for label, src_path in cpp_suites:
-        jobs.append(lambda l=label, p=src_path: _run_cpp(l, p))
-    if IRIS_SESSION_HOST_TEST_C.is_file():
-        jobs.append(_run_iris)
+    if run_portable:
+        for label, src_path in cpp_suites:
+            jobs.append(lambda l=label, p=src_path: _run_cpp(l, p))
+        if IRIS_SESSION_HOST_TEST_C.is_file():
+            jobs.append(_run_iris)
 
     kbd_dir = ROOT / "tools/tablet/OPDTouchControl/Keyboard"
     swift_engine = kbd_dir / "OPDKeyboardEngine.swift"
     swift_test = ROOT / "tests/kbd_engine_swift_test.swift"
-    if swift_engine.is_file() and swift_test.is_file():
+    if run_macos and swift_engine.is_file() and swift_test.is_file():
         jobs.append(lambda: _run_swift("kbd_engine_swift_test", [swift_engine, swift_test]))
 
     swift_interact = ROOT / "tools/tablet/OPDTouchControl/OPDInteractionCore.swift"
     swift_interact_test = ROOT / "tests/interaction_core_swift_test.swift"
-    if swift_interact.is_file() and swift_interact_test.is_file():
+    if run_macos and swift_interact.is_file() and swift_interact_test.is_file():
         jobs.append(lambda: _run_swift("interaction_core_swift_test", [swift_interact, swift_interact_test]))
 
     swift_onboard = ROOT / "tools/tablet/OPDTouchControl/Onboarding/OPDOnboardingCore.swift"
     swift_onboard_test = ROOT / "tests/onboarding_core_swift_test.swift"
-    if swift_onboard.is_file() and swift_onboard_test.is_file():
+    if run_macos and swift_onboard.is_file() and swift_onboard_test.is_file():
         jobs.append(lambda: _run_swift("onboarding_core_swift_test", [swift_onboard, swift_onboard_test]))
 
     swift_sanitizer = ROOT / "tools/tablet/OPDTouchControl/OPDLogSanitizer.swift"
     swift_sanitizer_test = ROOT / "tests/log_sanitizer_swift_test.swift"
-    if swift_sanitizer.is_file() and swift_sanitizer_test.is_file():
+    if run_macos and swift_sanitizer.is_file() and swift_sanitizer_test.is_file():
         jobs.append(
             lambda: _run_swift(
                 "log_sanitizer_swift_test",
@@ -801,7 +807,7 @@ def gate_c_host_unit_test(
 
     swift_diag = ROOT / "tools/tablet/OPDTouchControl/OPDDiagCore.swift"
     swift_diag_test = ROOT / "tests/diag_core_swift_test.swift"
-    if swift_sanitizer.is_file() and swift_diag.is_file() and swift_diag_test.is_file():
+    if run_macos and swift_sanitizer.is_file() and swift_diag.is_file() and swift_diag_test.is_file():
         jobs.append(
             lambda: _run_swift(
                 "diag_core_swift_test",
@@ -812,7 +818,7 @@ def gate_c_host_unit_test(
 
     swift_ota = ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift"
     swift_ota_test = ROOT / "tests/ota_updater_swift_test.swift"
-    if swift_ota.is_file() and swift_ota_test.is_file():
+    if run_macos and swift_ota.is_file() and swift_ota_test.is_file():
         jobs.append(
             lambda: _run_swift(
                 "ota_updater_swift_test",
@@ -823,7 +829,7 @@ def gate_c_host_unit_test(
 
     swift_update_ui = ROOT / "tools/tablet/OPDTouchControl/OPDUpdateStateCore.swift"
     swift_update_ui_test = ROOT / "tests/update_ui_state_swift_test.swift"
-    if swift_ota.is_file() and swift_update_ui.is_file() and swift_update_ui_test.is_file():
+    if run_macos and swift_ota.is_file() and swift_update_ui.is_file() and swift_update_ui_test.is_file():
         jobs.append(
             lambda: _run_swift(
                 "update_ui_state_swift_test",
@@ -833,15 +839,17 @@ def gate_c_host_unit_test(
         )
 
     ota_local_test = ROOT / "tests/test_ota_local_build.py"
-    if ota_local_test.is_file():
+    if run_portable and ota_local_test.is_file():
         jobs.append(
             lambda: _run_workspace_unittest(
-                "test_ota_local_build", ota_local_test, [ROOT / "scripts/ota_local_build.py"],
+                "test_ota_local_build",
+                ota_local_test,
+                [ROOT / "scripts/ota_local_build.py", ROOT / "scripts/firmware_pins.py"],
             )
         )
 
     ota_pipeline_test = ROOT / "tests/test_ota_pipeline.py"
-    if sys.platform == "darwin" and ota_pipeline_test.is_file():
+    if run_macos and ota_pipeline_test.is_file():
         ota_watched = [
             ROOT / "scripts/build_ota_manifest.py",
             ROOT / "scripts/ota_local_build.py",
@@ -869,7 +877,7 @@ def gate_c_host_unit_test(
         kbd_dir / "OPDMultiTouchKeyView.swift",
         ROOT / "tests/kbd_ui_render_test.swift",
     ]
-    if sys.platform == "darwin" and all(s.is_file() for s in swift_ui_srcs):
+    if run_macos and all(s.is_file() for s in swift_ui_srcs):
         jobs.append(
             lambda: _run_swift(
                 "kbd_ui_render_test",
@@ -879,14 +887,14 @@ def gate_c_host_unit_test(
             )
         )
 
-    if sys.platform == "darwin" and (ROOT / "tests/kbd_rime_host_test.mm").is_file() and (ROOT / "tools/tablet/OPDInputMethod/OPDRimeBridge.mm").is_file():
+    if run_macos and (ROOT / "tests/kbd_rime_host_test.mm").is_file() and (ROOT / "tools/tablet/OPDInputMethod/OPDRimeBridge.mm").is_file():
         jobs.append(_run_rime)
 
-    if (ROOT / "scripts/extract_ipados27_golden.py").is_file():
+    if run_portable and (ROOT / "scripts/extract_ipados27_golden.py").is_file():
         jobs.append(_run_golden)
 
     collect_logs_test = ROOT / "tests/test_collect_logs.py"
-    if collect_logs_test.is_file():
+    if run_portable and collect_logs_test.is_file():
         jobs.append(
             lambda: _run_workspace_unittest(
                 "test_collect_logs", collect_logs_test, [ROOT / "scripts/collect_logs.py", ROOT / "scripts/firmware_pins.py"],
@@ -894,7 +902,7 @@ def gate_c_host_unit_test(
         )
 
     report_issue_test = ROOT / "tests/test_report_issue.py"
-    if report_issue_test.is_file():
+    if run_portable and report_issue_test.is_file():
         jobs.append(
             lambda: _run_workspace_unittest(
                 "test_report_issue",
@@ -904,7 +912,7 @@ def gate_c_host_unit_test(
         )
 
     kpatch_test = ROOT / "tests/test_unixnu_kernel_patches.py"
-    if kpatch_test.is_file():
+    if run_portable and kpatch_test.is_file():
         kpatch_watched = [
             ROOT / "board/opd2515/patches/xnu/series",
             ROOT / "scripts/setup_build.sh",
@@ -927,7 +935,7 @@ def gate_c_host_unit_test(
         )
 
     lic_test = ROOT / "tests/test_license_compliance.py"
-    if lic_test.is_file():
+    if run_portable and lic_test.is_file():
         lic_watched = [
             ROOT / "LICENSE",
             ROOT / "NOTICE",
@@ -949,7 +957,7 @@ def gate_c_host_unit_test(
         )
 
     rt_test = ROOT / "tests/test_runtime_inputs_helper.py"
-    if rt_test.is_file():
+    if run_portable and rt_test.is_file():
         jobs.append(
             lambda: _run_workspace_unittest(
                 "test_runtime_inputs_helper",
@@ -959,7 +967,7 @@ def gate_c_host_unit_test(
         )
 
     firmware_test = ROOT / "tests/test_firmware_pins.py"
-    if firmware_test.is_file():
+    if run_portable and firmware_test.is_file():
         jobs.append(
             lambda: _run_workspace_unittest(
                 "test_firmware_pins", firmware_test,
@@ -971,7 +979,7 @@ def gate_c_host_unit_test(
         )
 
     shng_test = ROOT / "tests/test_build_shngroot.py"
-    if shng_test.is_file():
+    if run_portable and shng_test.is_file():
         jobs.append(
             lambda: _run_workspace_unittest(
                 "test_build_shngroot",
@@ -981,7 +989,7 @@ def gate_c_host_unit_test(
         )
 
     hygiene_test = ROOT / "tests/test_check_pr_hygiene.py"
-    if hygiene_test.is_file():
+    if run_portable and hygiene_test.is_file():
         jobs.append(
             lambda: _run_workspace_unittest(
                 "test_check_pr_hygiene",
@@ -995,7 +1003,7 @@ def gate_c_host_unit_test(
         )
 
     lease_test = ROOT / "tests/test_device_lease.py"
-    if lease_test.is_file():
+    if run_portable and lease_test.is_file():
         jobs.append(
             lambda: _run_workspace_unittest(
                 "test_device_lease",
@@ -1005,7 +1013,7 @@ def gate_c_host_unit_test(
         )
 
     pad_ui_test = ROOT / "tests/test_pad_ui.py"
-    if pad_ui_test.is_file():
+    if run_portable and pad_ui_test.is_file():
         jobs.append(
             lambda: _run_workspace_unittest(
                 "test_pad_ui",
@@ -1019,7 +1027,7 @@ def gate_c_host_unit_test(
         )
 
     dw_test = ROOT / "tests/test_daily_workload.py"
-    if dw_test.is_file():
+    if run_portable and dw_test.is_file():
         jobs.append(
             lambda: _run_workspace_unittest(
                 "test_daily_workload",
@@ -1033,7 +1041,7 @@ def gate_c_host_unit_test(
             )
         )
 
-    if include_workspace_tests and WORKSPACE_ROOT != ROOT:
+    if run_portable and include_workspace_tests and WORKSPACE_ROOT != ROOT:
         if not lease_test.is_file():
             ws_lease = WORKSPACE_ROOT / "tests/test_device_lease.py"
             if ws_lease.is_file():
@@ -1113,6 +1121,12 @@ def main():
     ap.add_argument("--skip-gate-c", action="store_true", help="Skip Gate C (used when Gate C already passed in fast-fail stage)")
     ap.add_argument("--allow-skip-ko", action="store_true", help="Allow skipping stock .ko disassembly cross-check even when capture/ exists")
     ap.add_argument("--no-cache", action="store_true", help="Disable Gate C content-hash result cache")
+    ap.add_argument(
+        "--suite-filter",
+        choices=("all", "portable", "macos-only"),
+        default="all",
+        help="Select Gate C test subset (default: all; Linux runs portable C++/C/Python suites)",
+    )
     ap.add_argument("--no-workspace-tests", action="store_true", help="Skip parent workspace harness tests (test_device_lease/test_pad_ui)")
     ap.add_argument("--boot-img", type=Path, default=None, help="Override boot image path for Gate D")
     args = ap.parse_args()
@@ -1126,12 +1140,24 @@ def main():
     if args.gate_a_only:
         all_errs.extend(gate_a_binary_audit())
     elif args.gate_c_only:
-        all_errs.extend(gate_c_host_unit_test(use_cache=use_cache, include_workspace_tests=include_ws))
+        all_errs.extend(
+            gate_c_host_unit_test(
+                use_cache=use_cache,
+                include_workspace_tests=include_ws,
+                suite_filter=args.suite_filter,
+            )
+        )
     else:
         all_errs.extend(gate_a_binary_audit())
         all_errs.extend(gate_b_stock_ko_crosscheck(public_mode=args.public, allow_skip_ko=args.allow_skip_ko))
         if not args.skip_gate_c:
-            all_errs.extend(gate_c_host_unit_test(use_cache=use_cache, include_workspace_tests=include_ws))
+            all_errs.extend(
+                gate_c_host_unit_test(
+                    use_cache=use_cache,
+                    include_workspace_tests=include_ws,
+                    suite_filter=args.suite_filter,
+                )
+            )
         all_errs.extend(gate_d_image_check())
     if all_errs:
         sys.stdout.flush()

@@ -113,6 +113,54 @@ class TestBuildShngroot(unittest.TestCase):
             with self.assertRaises(self.mod.BuildError):
                 self.mod.verify_shngroot(tampered, check_pins=False)
 
+    def test_verify_rejects_invalid_manifest_layout_with_valid_hashes(self) -> None:
+        # Both windows contain the same bytes, so aliasing their offsets does not
+        # cause a payload digest mismatch. The verifier must validate the layout.
+        data = bytes(self.mod.BLOCK_4K)
+        specs = [{"name": name, "actual_bytes": len(data), "data": data}
+                 for name in ("OS", "SystemOS")]
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "valid.img"
+            self.mod.build_shngroot_from_streams(specs, lambda w: [w["data"]], img,
+                                                check_pins=False)
+            original = img.read_bytes()
+            self.mod.verify_shngroot(img, check_pins=False)
+            row0, row1, table0 = 24, 24 + 128, 24 + 256
+
+            def invalid(label, mutate):
+                with self.subTest(label=label):
+                    broken = bytearray(original)
+                    mutate(broken)
+                    broken[4064:4096] = hashlib.sha256(broken[:4064]).digest()
+                    path = Path(td) / "invalid.img"
+                    path.write_bytes(broken)
+                    with self.assertRaises(self.mod.BuildError):
+                        self.mod.verify_shngroot(path, check_pins=False)
+
+            invalid("declared size", lambda b: struct.pack_into("<Q", b, 16, len(b) + 4096))
+            invalid("truncated padding", lambda b: b.__delitem__(slice(-4096, None)))
+            invalid("wrong window flags", lambda b: struct.pack_into("<I", b, row0 + 52, 3))
+            invalid("wrong window block size", lambda b: struct.pack_into("<I", b, row0 + 48, 4096))
+            invalid("wrong table flags", lambda b: struct.pack_into("<I", b, table0 + 52, 1))
+            invalid("duplicate entry name", lambda b: b.__setitem__(slice(row1, row1 + 32), b[row0:row0 + 32]))
+            invalid("overlapping windows", lambda b: b.__setitem__(slice(row1 + 32, row1 + 40), b[row0 + 32:row0 + 40]))
+            invalid("unaligned window", lambda b: struct.pack_into("<Q", b, row0 + 32, self.mod.MIB + 1))
+
+            def empty_table(b):
+                struct.pack_into("<Q", b, table0 + 40, 0)
+                b[table0 + 56:table0 + 88] = hashlib.sha256(b"").digest()
+
+            invalid("zero-length vroot table", empty_table)
+
+            def oversized_table(b):
+                offset = struct.unpack_from("<Q", b, table0 + 32)[0]
+                struct.pack_into("<Q", b, table0 + 40, 64)
+                b[table0 + 56:table0 + 88] = hashlib.sha256(b[offset:offset + 64]).digest()
+
+            invalid("wrong hash table length", oversized_table)
+            invalid("unpaired vroot table", lambda b: b.__setitem__(
+                slice(table0, table0 + 32), b"Orphan.vroot".ljust(32, b"\x00")))
+
     def test_udif_reader_raw_and_compressed_chunks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)

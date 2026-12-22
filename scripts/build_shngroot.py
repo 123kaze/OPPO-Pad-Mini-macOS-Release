@@ -703,7 +703,7 @@ def build_shngroot_from_streams(window_specs: list[dict], stream_fn, out_img: Pa
 
 
 def verify_shngroot(img_path: Path, check_pins: bool = True) -> dict:
-    """Verify an existing SHNGROOT v2 image (header SHA-256 + every entry SHA-256 + pins)."""
+    """Verify a SHNGROOT v2 image: layout, header and payload hashes, and pins."""
     if not img_path.is_file():
         raise BuildError(f"File not found: {img_path}")
     with img_path.open("rb") as f:
@@ -717,11 +717,47 @@ def verify_shngroot(img_path: Path, check_pins: bool = True) -> dict:
         if hdr[4064:4096] != expect_hdr_sha:
             raise BuildError(f"{img_path}: SHNGROOT manifest header SHA-256 mismatch")
 
+        actual_bytes = os.fstat(f.fileno()).st_size
+        if total_bytes != actual_bytes or total_bytes % BLOCK_4K:
+            raise BuildError(f"{img_path}: invalid SHNGROOT size {total_bytes} (file size {actual_bytes})")
+
         entries = {}
         for i in range(count):
             raw_name, off, sz, blk, flags, sha_b, _ = struct.unpack_from("<32sQQII32s40s", hdr, 24 + 128 * i)
-            name = raw_name.split(b"\x00", 1)[0].decode("ascii")
+            try:
+                name = raw_name.split(b"\x00", 1)[0].decode("ascii")
+            except UnicodeDecodeError as err:
+                raise BuildError(f"{img_path}: invalid entry name at row {i}") from err
+            if not name or name in entries:
+                raise BuildError(f"{img_path}: empty or duplicate entry name {name!r}")
+            if off < BLOCK_4K or off % BLOCK_4K or sz == 0 or off + sz > total_bytes:
+                raise BuildError(f"{img_path}: invalid bounds for {name} (offset={off}, size={sz})")
+            # Opd2515RootWindows.cpp publishes windows only with flags=1/block=512,
+            # and locates the associated .vroot object using flags=3/block=4096.
+            if name.endswith(".vroot"):
+                if (flags, blk) != (3, BLOCK_4K) or sz % 32:
+                    raise BuildError(f"{img_path}: invalid vroot object metadata for {name}")
+            elif (flags, blk) != (1, 512) or sz % BLOCK_4K:
+                raise BuildError(f"{img_path}: invalid root window metadata for {name}")
             entries[name] = {"offset": off, "size": sz, "block": blk, "flags": flags, "sha256": sha_b.hex()}
+
+        prev_end = BLOCK_4K
+        for name, ent in sorted(entries.items(), key=lambda row: row[1]["offset"]):
+            if ent["offset"] < prev_end:
+                raise BuildError(f"{img_path}: overlapping SHNGROOT entry {name}")
+            prev_end = ent["offset"] + ent["size"]
+
+        windows = {name for name in entries if not name.endswith(".vroot")}
+        tables = {name for name in entries if name.endswith(".vroot")}
+        if not windows or tables != {f"{name}.vroot" for name in windows}:
+            raise BuildError(f"{img_path}: root windows and vroot objects do not match")
+        for name in windows:
+            expected_table_size = entries[name]["size"] // BLOCK_4K * 32
+            if entries[f"{name}.vroot"]["size"] != expected_table_size:
+                raise BuildError(f"{img_path}: invalid hash table size for {name}.vroot")
+
+        if check_pins and windows != {w["name"] for w in PINNED_WINDOWS}:
+            raise BuildError(f"{img_path}: unexpected set of OPD2515 root windows")
 
         for name, ent in entries.items():
             f.seek(ent["offset"])

@@ -375,18 +375,18 @@ inline uint32_t fbFpsTenths(uint32_t count, uint64_t winMs) {
 // ============================================================================
 // 5. Stage 7A.3 Thermal Safety, Predictive Ceiling & 8.8" Shell Gears
 // ============================================================================
-constexpr uint32_t kThermalCeilTicks      = 5u;    // 5 x 20 ms = 100 ms look-ahead window
+constexpr uint32_t kThermalCeilTicks      = 8u;    // 8 x 12 ms = 96 ms (~100 ms) look-ahead window
 constexpr int32_t  kThermalSoftDeciC      = 750;   // 75.0 C predictive ceiling starts
 constexpr int32_t  kThermalCoolDeciC      = 850;   // 85.0 C cap recovery threshold
 constexpr int32_t  kThermalHotDeciC       = 900;   // 90.0 C active step-down threshold
 constexpr int32_t  kThermalAlertDeciC     = 1050;  // 105.0 C Linux CPU passive alert0
 constexpr int32_t  kThermalHeavyTripDeciC = 1120;  // 112.0 C state-14 trip
 constexpr int32_t  kThermalFloorTripDeciC = 1140;  // 114.0 C lowest-clock trip
-constexpr int32_t  kThermalShutdownDie    = 1200;  // 120.0 C die hard shutdown (5 consecutive ticks = 100 ms)
+constexpr int32_t  kThermalShutdownDie    = 1200;  // 120.0 C die hard shutdown (8 consecutive 12 ms ticks = 96 ms)
 constexpr int32_t  kThermalShutdownBatC   = 7000;  // 70.00 C battery hard shutdown (2 consecutive readings, OPPO 25928.xml)
-constexpr int32_t  kThermalRiseGuardDeciC = 800;   // 80.0 C slew-rate cap (+2 levels / 20 ms tick)
+constexpr int32_t  kThermalRiseGuardDeciC = 800;   // 80.0 C slew-rate cap (+2 levels / 12 ms tick)
 constexpr uint32_t kThermalRiseMaxStep    = 2u;
-constexpr uint32_t kThermalShutdownTicks  = 5u;
+constexpr uint32_t kThermalShutdownTicks  = 8u;
 constexpr uint32_t kThermalShutdownBatN   = 2u;
 constexpr uint32_t kThermalCeilFloorKhz   = 1996800u;
 
@@ -536,7 +536,7 @@ inline uint32_t scmiLevelAtMostKhz(const ScmiPerfLevel *levels, uint32_t count, 
 struct ThermalShutdownTracker {
     uint8_t  dieHotTicks;
     uint8_t  batHotReads;
-    uint8_t  latchedReason; // 0=none, 1=die>=120C x5, 2=bat>=70C x2
+    uint8_t  latchedReason; // 0=none, 1=die>=120C x8 (96 ms), 2=bat>=70C x2
     int32_t  dieThresholdDeciC;
     int32_t  batThresholdCentiC;
 
@@ -594,7 +594,7 @@ struct ThermalDomainCap {
         for (uint32_t i = 0u; i < kThermalCeilTicks; ++i) hist[i] = kTsensInvalidDeciC;
     }
 
-    // Called every 20 ms tick; isBase100ms is true every 5th tick (100 ms)
+    // Called every 12 ms governor tick; isBase100ms is true every 8th tick (96 ms)
     void step20ms(int32_t tempDeciC, bool isBase100ms, uint64_t nowMs,
                   int32_t softDeciC = kThermalSoftDeciC,
                   int32_t coolDeciC = kThermalCoolDeciC,
@@ -660,8 +660,9 @@ struct ThermalDomainCap {
 };
 
 // ============================================================================
-// 6. Stage 7B.2 CPU Dynamic Governor (20 ms tick + UI Floor + 3.80 GHz Boost)
+// 6. Stage 7B.2 CPU Dynamic Governor (12 ms tick + UI Floor + 3.80 GHz Boost)
 // ============================================================================
+constexpr uint32_t kCpuGovQuietTicks = 7u; // 7 x 12 ms = 84 ms (>= 80 ms quiet hold before downshift)
 struct CpuGovConfig {
     uint32_t headroomPct;         // default 125 (%) [active/touch 145%]
     uint32_t uiFloorIdx;          // UI touch/swap floor level index
@@ -759,15 +760,15 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
         next = curIdx + cfg.nonTouchMaxUpStep;
     }
 
-    // Slew-rate guard above 80 C: never jump more than +2 levels in a single 20 ms tick
+    // Slew-rate guard above 80 C: never jump more than +2 levels in a single 12 ms tick
     if (domTempDeciC > kThermalRiseGuardDeciC && next > curIdx + kThermalRiseMaxStep) {
         next = curIdx + kThermalRiseMaxStep;
     }
 
-    // Immediate drop if ceiling fell below current level; otherwise require 4 quiet ticks (80 ms)
+    // Immediate drop if ceiling fell below current level; otherwise require 7 quiet ticks (84 ms >= 80 ms)
     if (next < curIdx && curIdx > lim) {
         st.quietTicks = 0u;
-    } else if (next < curIdx && ++st.quietTicks < 4u) {
+    } else if (next < curIdx && ++st.quietTicks < kCpuGovQuietTicks) {
         next = curIdx;
     } else if (next >= curIdx) {
         st.quietTicks = 0u;

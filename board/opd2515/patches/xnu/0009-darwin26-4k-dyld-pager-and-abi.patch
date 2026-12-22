@@ -296,7 +296,7 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
  
  			/* ensure seg->size fits in link_info_size */
  			if ((uintptr_t)seg + seg->size > (uintptr_t)link_info + link_info_size) {
-@@ -954,6 +957,72 @@ fixup_page(
+@@ -954,6 +957,88 @@ fixup_page(
  	return KERN_SUCCESS;
  }
  
@@ -315,17 +315,19 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
 +	vm_prot_t prot;
 +	kern_return_t error_code;
 +	vm_fault_return_t vmfr;
-+	struct vm_object_fault_info local_fault = *fault_info;
-+	local_fault.lo_offset = backing_offset;
-+	local_fault.hi_offset = backing_offset + PAGE_SIZE;
++	struct vm_object_fault_info local_fault;
 +
 +retry:
++	local_fault = *fault_info;
++	local_fault.lo_offset = backing_offset;
++	local_fault.hi_offset = backing_offset + PAGE_SIZE;
 +	vm_page_grab_prime();
 +	vm_object_lock(object);
 +	vm_object_paging_begin(object);
 +	error_code = 0;
 +	prot = VM_PROT_READ;
 +	page = VM_PAGE_NULL;
++	top_page = VM_PAGE_NULL;
 +	vmfr = vm_fault_page(object, backing_offset, VM_PROT_READ, FALSE, FALSE, &prot, &page, &top_page, NULL,
 +	    &error_code, FALSE, &local_fault, NULL);
 +	switch (vmfr) {
@@ -337,11 +339,18 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
 +		if (vm_page_wait(local_fault.interruptible)) {
 +			goto retry;
 +		}
-+		return KERN_RESOURCE_SHORTAGE;
++		ktriage_record(thread_tid(current_thread()), KDBG_TRIAGE_EVENTID(KDBG_TRIAGE_SUBSYS_DYLD_PAGER, KDBG_TRIAGE_RESERVED, KDBG_TRIAGE_DYLD_PAGER_MEMORY_SHORTAGE), 0 /* arg */);
++		OS_FALLTHROUGH;
++	case VM_FAULT_INTERRUPTED:
++		return MACH_SEND_INTERRUPTED;
 +	case VM_FAULT_SUCCESS_NO_VM_PAGE:
 +		vm_object_paging_end(object);
 +		vm_object_unlock(object);
-+		return KERN_MEMORY_ERROR;
++		OS_FALLTHROUGH;
++	case VM_FAULT_MEMORY_ERROR:
++		return error_code ? error_code : KERN_MEMORY_ERROR;
++	case VM_FAULT_BUSY:
++		return KERN_ALREADY_WAITING;
 +	default:
 +		return KERN_MEMORY_ERROR;
 +	}
@@ -351,6 +360,13 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
 +		vm_page_validate_cs_mapped(page, PAGE_SIZE, 0, source);
 +	}
 +	const bool tainted = page->vmp_cs_tainted;
++	if (page->vmp_q_state != VM_PAGE_ON_SPECULATIVE_Q) {
++		vm_page_lockspin_queues();
++		if (page->vmp_q_state != VM_PAGE_ON_SPECULATIVE_Q) {
++			vm_page_speculate(page, FALSE);
++		}
++		vm_page_unlock_queues();
++	}
 +	if (!tainted) {
 +		bcopy(source, buffer, PAGE_SIZE);
 +	}
@@ -369,7 +385,7 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
  /*
   * dyld_pager_data_request()
   *
-@@ -991,6 +1062,10 @@ dyld_pager_data_request(
+@@ -991,6 +1078,10 @@ dyld_pager_data_request(
  	struct mwl_info_hdr     *hdr;
  	uint32_t                r;
  	uint64_t                userVA;
@@ -380,7 +396,7 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
  
  	fault_info.stealth = TRUE;
  	fault_info.io_sync = FALSE;
-@@ -1003,6 +1078,7 @@ dyld_pager_data_request(
+@@ -1003,6 +1094,7 @@ dyld_pager_data_request(
  	assert(os_ref_get_count_raw(&pager->dyld_ref_count) > 1); /* pager is alive */
  	assert(pager->dyld_is_mapped); /* pager is mapped */
  	hdr = (struct mwl_info_hdr *)pager->dyld_link_info;
@@ -388,7 +404,7 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
  
  	/*
  	 * Gather in a UPL all the VM pages requested by VM.
-@@ -1041,6 +1117,19 @@ dyld_pager_data_request(
+@@ -1041,6 +1133,19 @@ dyld_pager_data_request(
  	assert(src_top_object != VM_OBJECT_NULL);
  	vm_object_reference(src_top_object); /* keep the source object alive */
  
@@ -408,7 +424,7 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
  	/*
  	 * Fill in the contents of the pages requested by VM.
  	 */
-@@ -1187,6 +1277,49 @@ retry_src_fault:
+@@ -1187,6 +1293,52 @@ retry_src_fault:
  				panic("%s(): Range not found for offset 0x%llx", __func__, (long long)cur_offset);
  			}
  			retval = KERN_FAILURE;
@@ -445,6 +461,9 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
 +				    (char *)fixup_buffer + (vm_offset_t)i * PAGE_SIZE, &fault_info);
 +				if (kr != KERN_SUCCESS) {
 +					retval = kr;
++					if (kr == MACH_SEND_INTERRUPTED || kr == KERN_ALREADY_WAITING) {
++						goto done;
++					}
 +					break;
 +				}
 +			}
@@ -458,7 +477,7 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
  		} else if (fixup_page(dst_vaddr, userVA, pager) != KERN_SUCCESS) {
  			/* KDBG / printf was done under fixup_page() */
  			retval = KERN_FAILURE;
-@@ -1198,6 +1332,10 @@ retry_src_fault:
+@@ -1198,6 +1351,10 @@ retry_src_fault:
  			}
  		}
  
@@ -469,7 +488,7 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
  		assert(VM_PAGE_OBJECT(src_page) == src_page_object);
  		assert(src_page->vmp_busy);
  		assert(src_page_object->paging_in_progress > 0);
-@@ -1253,6 +1391,9 @@ done:
+@@ -1253,6 +1410,9 @@ done:
  	if (src_top_object != VM_OBJECT_NULL) {
  		vm_object_deallocate(src_top_object);
  	}

@@ -606,6 +606,49 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             self.assertEqual(mod.compare_build_identity(p_new, meta, expect_boot="esp")["status"], "mismatch")
             self.assertEqual(mod.compare_build_identity({}, meta)["status"], "offline")
 
+    def test_dyld_pager_peek_propagates_interrupted_and_busy(self) -> None:
+        """Regression guard: 4K dyld_pager_peek must propagate VM_FAULT_INTERRUPTED /
+        VM_FAULT_BUSY to vm_fault (MACH_SEND_INTERRUPTED / KERN_ALREADY_WAITING)
+        instead of turning async signals (e.g. Go SIGURG) into fatal SIGBUS,
+        and must put peeked backing pages on the speculative queue so they are reclaimable.
+        """
+        patch = (XNU_DIR / "0009-darwin26-4k-dyld-pager-and-abi.patch").read_text(encoding="utf-8")
+
+        peek_m = re.search(
+            r"^\+dyld_pager_peek\((.*?)\n\+\}\n",
+            patch,
+            re.S | re.M,
+        )
+        self.assertIsNotNone(peek_m, "dyld_pager_peek() block missing in 0009 patch")
+        assert peek_m is not None
+        peek_body = peek_m.group(1)
+
+        # Must re-init local_fault and top_page inside retry: so shadow offsets don't accumulate
+        self.assertRegex(
+            peek_body,
+            r"\+retry:\s*\n\+\tlocal_fault = \*fault_info;\s*\n\+\tlocal_fault\.lo_offset = backing_offset;\s*\n\+\tlocal_fault\.hi_offset = backing_offset \+ PAGE_SIZE;",
+        )
+        self.assertIn("+\ttop_page = VM_PAGE_NULL;", peek_body)
+
+        # Must mirror dyld_pager_data_request()'s vm_fault_page() return-code mapping
+        for needle in (
+            "+\tcase VM_FAULT_INTERRUPTED:\n+\t\treturn MACH_SEND_INTERRUPTED;",
+            "+\tcase VM_FAULT_MEMORY_ERROR:\n+\t\treturn error_code ? error_code : KERN_MEMORY_ERROR;",
+            "+\tcase VM_FAULT_BUSY:\n+\t\treturn KERN_ALREADY_WAITING;",
+            "+\t\t\tvm_page_speculate(page, FALSE);",
+        ):
+            self.assertIn(needle, peek_body, f"Missing {needle!r} in dyld_pager_peek()")
+        self.assertNotIn("return KERN_RESOURCE_SHORTAGE;", peek_body)
+
+        # dyld_pager_data_request() must bypass SLIDE_ERROR / panic_on_dyld_issue on transient retry codes
+        req_idx = patch.find("dyld_pager_data_request(")
+        self.assertGreater(req_idx, 0)
+        req_body = patch[req_idx:]
+        self.assertIn(
+            "+\t\t\t\t\tif (kr == MACH_SEND_INTERRUPTED || kr == KERN_ALREADY_WAITING) {\n+\t\t\t\t\t\tgoto done;\n+\t\t\t\t\t}",
+            req_body,
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

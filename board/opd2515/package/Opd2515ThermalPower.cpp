@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // OPPO Pad Mini (OPD2515 / SM8845P):
-//   - Stage 7A.1/7A.3: TSENS-v2 49-sensor telemetry, 20 ms predictive thermal ceiling,
+//   - Stage 7A.1/7A.3: TSENS-v2 49-sensor telemetry, 12 ms predictive thermal ceiling,
 //     8.8" OPD2515 shell-temperature gears, IOPMrootDomain thermal pressure warning,
-//     and hard emergency overtemp shutdown (Die >= 120 C x 5 ticks or Battery >= 70 C x 2).
+//     and hard emergency overtemp shutdown (Die >= 120 C x 8 ticks / 96 ms or Battery >= 70 C x 2).
 //   - Stage 7B.1/7B.2: SCMI 0x13 Perf/Prime discovery, FastChannel writes (pdp0/pdp1 TX),
-//     20 ms dynamic CPU governor with UI Floor Boost & 3.80 GHz Prime Boost (DEFAULT OFF at boot).
+//     12 ms dynamic CPU governor with UI Floor Boost & 3.80 GHz Prime Boost (DEFAULT OFF at boot).
 //   - Unified `sys snap` atomic telemetry line.
 //
 // Safety invariants:
@@ -953,7 +953,7 @@ static void govTickOnce() {
     __atomic_store_n(&gGov.lastBusyPm[0], busiest[0], __ATOMIC_RELEASE);
     __atomic_store_n(&gGov.lastBusyPm[1], busiest[1], __ATOMIC_RELEASE);
 
-    // 2. Read TSENS-v2 (49 sensors) every 20 ms
+    // 2. Read TSENS-v2 (49 sensors) every 12 ms
     tsensReadAll();
     const TsensSummary &ts = gTsens.last;
     if (ts.overallMaxDeciC > gGov.peakDieDeciC) {
@@ -1042,7 +1042,7 @@ static void govTickOnce() {
             notifyIopmThermal(p);
         }
 
-        // Check hard die shutdown every 20 ms (5 consecutive ticks >= 120.0 C)
+        // Check hard die shutdown every 12 ms (8 consecutive ticks = 96 ms >= 120.0 C)
         const uint8_t dieSd = gGov.shutdown.stepDie(ts.overallMaxDeciC);
         if (dieSd != 0u) {
             govHandleEmergencyShutdown(dieSd, ts.overallMaxDeciC, 0);
@@ -1205,17 +1205,19 @@ __attribute__((noinline))
 static uint32_t measureClockHereMhz(uint32_t sampleMs) {
     uint64_t span = 0;
     nanoseconds_to_absolutetime(static_cast<uint64_t>(sampleMs) * NSEC_PER_MSEC, &span);
-    uint64_t x = 1ULL, rounds = 0ULL;
+    uint64_t x = 1ULL, mask = 0x55aa55aaULL, rounds = 0ULL;
     const uint64_t start = mach_absolute_time();
     uint64_t now = start;
     do {
+        // Alternate register EOR/ADD (16 dependent 1-cycle ALU ops): consecutive
+        // `add %0, %0, #1` is fused by Oryon (+33% vs register ALU on Perf, +14% on Prime).
         for (int i = 0; i < 1000; ++i) {
             __asm__ volatile(
-                "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
-                "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
-                "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
-                "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
-                : "+r"(x));
+                "eor %0, %0, %1\n add %0, %0, %1\n eor %0, %0, %1\n add %0, %0, %1\n"
+                "eor %0, %0, %1\n add %0, %0, %1\n eor %0, %0, %1\n add %0, %0, %1\n"
+                "eor %0, %0, %1\n add %0, %0, %1\n eor %0, %0, %1\n add %0, %0, %1\n"
+                "eor %0, %0, %1\n add %0, %0, %1\n eor %0, %0, %1\n add %0, %0, %1\n"
+                : "+&r"(x) : "r"(mask));
         }
         rounds += 1000ULL;
         now = mach_absolute_time();

@@ -162,35 +162,35 @@ static void testThermalProtectionAndShellGears() {
     dp = diePressureStep(990, dp); assert(dp == 3u);
     dp = diePressureStep(940, dp); assert(dp == 3u); // still >= 93.0 C
 
-    // 3. 20 ms predictive thermal ceiling + step trips
+    // 3. 12 ms predictive thermal ceiling + step trips (8 x 12 ms = 96 ms look-ahead window)
     ThermalDomainCap tc = {};
     tc.init(20u, 11u); // topSustained=20, ceilFloor=11 (~1996 MHz)
     // Cool at 60 C: ceiling stays at topSustained=20
-    for (int i = 0; i < 6; ++i) tc.step20ms(600, (i % 5) == 0, static_cast<uint64_t>(i) * 20ULL);
+    for (int i = 0; i < 8; ++i) tc.step20ms(600, (i % 8) == 0, static_cast<uint64_t>(i) * 12ULL);
     assert(tc.effectiveCeiling() == 20u);
-    // Fast rise from 60 C -> 82 C over 100 ms: pred = 82 + 22 = 104 C >= 90 C -> pceil drops immediately to 11!
-    tc.step20ms(820, false, 120ULL);
+    // Fast rise from 60 C -> 82 C over ~100 ms: pred = 82 + 22 = 104 C >= 90 C -> pceil drops immediately to 11!
+    tc.step20ms(820, false, 96ULL);
     assert(tc.pceilIdx == 11u && tc.effectiveCeiling() == 11u);
     // Cool back to 70 C: pceil recovers smoothly +1 level per 100 ms (NOT instant jump!)
     tc.step20ms(700, false, 200ULL);
     assert(tc.pceilIdx == 12u);
-    tc.step20ms(700, false, 220ULL); // only 20 ms elapsed -> no climb yet
+    tc.step20ms(700, false, 212ULL); // only 12 ms elapsed -> no climb yet
     assert(tc.pceilIdx == 12u);
     tc.step20ms(700, false, 300ULL); // +100 ms -> +1 level
     assert(tc.pceilIdx == 13u);
     // Hard step trips: 112 C -> <= top-14 = 6; 114 C -> 0
-    tc.step20ms(1120, false, 320ULL);
+    tc.step20ms(1120, false, 312ULL);
     assert(tc.capIdx <= 6u);
-    tc.step20ms(1140, false, 340ULL);
+    tc.step20ms(1140, false, 324ULL);
     assert(tc.capIdx == 0u && tc.effectiveCeiling() == 0u);
 
     // 4. Hard emergency shutdown guard: transient spikes MUST NOT trigger, sustained MUST trigger
     ThermalShutdownTracker sd = {};
     sd.init();
-    for (int i = 0; i < 4; ++i) assert(sd.stepDie(1210) == 0u); // 4 ticks = 80 ms -> not yet
+    for (int i = 0; i < 7; ++i) assert(sd.stepDie(1210) == 0u); // 7 ticks = 84 ms -> not yet
     assert(sd.stepDie(1180) == 0u);                             // dropped -> resets counter!
-    for (int i = 0; i < 4; ++i) assert(sd.stepDie(1200) == 0u);
-    assert(sd.stepDie(1200) == 1u);                             // 5th consecutive tick -> latched die shutdown!
+    for (int i = 0; i < 7; ++i) assert(sd.stepDie(1200) == 0u);
+    assert(sd.stepDie(1200) == 1u);                             // 8th consecutive tick (96 ms) -> latched die shutdown!
 
     ThermalShutdownTracker sdBat = {};
     sdBat.init();
@@ -222,8 +222,8 @@ static void testCpuGovernorAndBoost() {
     CpuGovDomainState st = {};
     st.curIdx = 7u; // UEFI initial 1651.2 MHz
 
-    // 1. Idle drops to 384 MHz (idx 0) after 4 consecutive quiet ticks (80 ms)
-    for (int t = 0; t < 3; ++t) {
+    // 1. Idle drops to 384 MHz (idx 0) after 7 consecutive quiet 12 ms ticks (84 ms >= 80 ms)
+    for (int t = 0; t < 6; ++t) {
         assert(cpuGovStep(lvls, 25u, cfg, st, 20u, 450, 20u, 20u, 0u, false, false) == 7u);
     }
     assert(cpuGovStep(lvls, 25u, cfg, st, 20u, 450, 20u, 20u, 0u, false, false) == 0u);
@@ -484,10 +484,10 @@ static void testWave1ThermalProfiles() {
     ThermalDomainCap tcBal = {}, tcLeg = {};
     tcBal.init(20u, 11u);
     tcLeg.init(20u, 11u);
-    for (int i = 0; i < 6; ++i) {
-        tcBal.step20ms(790, (i % 5) == 0, static_cast<uint64_t>(i) * 20ULL,
+    for (int i = 0; i < 8; ++i) {
+        tcBal.step20ms(790, (i % 8) == 0, static_cast<uint64_t>(i) * 12ULL,
                        bal.dieSoftDeciC, bal.dieCoolDeciC, bal.dieHotDeciC);
-        tcLeg.step20ms(790, (i % 5) == 0, static_cast<uint64_t>(i) * 20ULL,
+        tcLeg.step20ms(790, (i % 8) == 0, static_cast<uint64_t>(i) * 12ULL,
                        leg.dieSoftDeciC, leg.dieCoolDeciC, leg.dieHotDeciC);
     }
     assert(tcBal.effectiveCeiling() == 20u);
@@ -898,6 +898,68 @@ static void testWave4BBgCapPolicy() {
     assert(bgCapStep(cfg, st, kQosMaskBg, false, false) == 0u && !st.active);
 }
 
+static void testGov12msTickTimingContracts() {
+    // Independent wall-time contracts for the 12 ms governor tick (`govThreadMain` 12 ms sleep,
+    // aligned with `isBase100ms` every 8 ticks = 96 ms and shell refresh every 400 ticks = 4.8 s):
+    //   1. CPU governor downshift quiet hold >= 80 ms (7 x 12 ms = 84 ms, must NOT drop at 48 ms).
+    //   2. Predictive thermal ceiling look-ahead window ~100 ms (8 x 12 ms = 96 ms, must NOT evict at 60 ms).
+    //   3. Die overtemp hard-shutdown debounce ~100 ms (8 x 12 ms = 96 ms, must NOT latch at 60 ms).
+    static constexpr uint64_t kTickMs = 12ULL;
+
+    // 1. CPU governor quiet hold >= 80 ms at 12 ms tick
+    static constexpr uint32_t kPerfKhz[8] = {
+        384000, 556800, 768000, 960000, 1152000, 1324800, 1497600, 1651200
+    };
+    ScmiPerfLevel lvls[8] = {};
+    for (uint32_t i = 0; i < 8u; ++i) { lvls[i].level = i; lvls[i].khz = kPerfKhz[i]; }
+    CpuGovConfig cfg = {};
+    cfg.headroomPct       = 145u;
+    cfg.uiFloorIdx        = 7u;
+    cfg.yieldFloorIdx     = 5u;
+    cfg.topSustainedIdx   = 7u;
+    cfg.maxBoostIdx       = 7u;
+    cfg.allowBoost        = false;
+    cfg.boostMaxTempDeciC = 860;
+    CpuGovDomainState st = {};
+    st.curIdx = 7u;
+
+    // Quiet ticks 1..6 (12..72 ms < 80 ms): MUST hold current OPP
+    for (uint32_t tick = 1u; tick <= 6u; ++tick) {
+        const uint32_t idx = cpuGovStep(lvls, 8u, cfg, st, 20u, 450, 7u, 7u, 0u, false, false);
+        assert(idx == 7u && (tick * kTickMs) < 80ULL);
+    }
+    // Tick 7 (84 ms >= 80 ms): MUST drop to 384 MHz (idx 0)
+    assert(cpuGovStep(lvls, 8u, cfg, st, 20u, 450, 7u, 7u, 0u, false, false) == 0u);
+
+    // 2. Predictive thermal ceiling ~100 ms look-ahead window at 12 ms tick
+    ThermalDomainCap tc = {};
+    tc.init(20u, 11u);
+    uint64_t nowMs = 0ULL;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        tc.step20ms(600, (i % 8u) == 0u, nowMs);
+        nowMs += kTickMs;
+    }
+    assert(tc.effectiveCeiling() == 20u);
+    // Step +16 C (60 -> 76 C) and hold 76 C across the 96 ms (8-tick) look-ahead window:
+    // 60 C MUST remain in history for ticks 1..8 (pred = 76 + 16 = 92 C -> pceil stays 11),
+    // and once the 8-tick window expires on tick 9 (96 ms later), pceil MUST begin recovering (+1 -> 12).
+    for (uint32_t i = 1u; i <= 8u; ++i) {
+        tc.step20ms(760, false, nowMs);
+        assert(tc.pceilIdx == 11u);
+        nowMs += kTickMs;
+    }
+    tc.step20ms(760, false, nowMs);
+    assert(tc.pceilIdx == 12u);
+
+    // 3. Hard die shutdown ~100 ms debounce at 12 ms tick
+    ThermalShutdownTracker sd = {};
+    sd.init();
+    for (uint32_t tick = 1u; tick <= 7u; ++tick) {
+        assert(sd.stepDie(1200) == 0u && (tick * kTickMs) < 96ULL);
+    }
+    assert(sd.stepDie(1200) == 1u); // 8th consecutive 12 ms tick (96 ms) -> latched
+}
+
 int main() {
     ScmiPerfLevel opp[4] = {};
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;
@@ -908,6 +970,7 @@ int main() {
     testBatteryAndFbPerf();
     testThermalProtectionAndShellGears();
     testCpuGovernorAndBoost();
+    testGov12msTickTimingContracts();
     testGpuDcvs();
     testDdrBcmVoting();
     testChgSuspendGuardrails();

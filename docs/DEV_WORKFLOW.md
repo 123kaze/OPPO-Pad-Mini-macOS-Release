@@ -78,7 +78,8 @@ python3 scripts/pad_connect.py ssh "uname -v"
 python3 scripts/pad_connect.py scp local.tar.gz pad:/tmp/
 python3 scripts/pad_connect.py recover [--host macos@<pad-ip>]
 
-# 多代理 / 多 Worktree 共享单台实机时使用跨 worktree FIFO 租约锁（编译期间严禁持锁）
+# 多代理 / 多 Worktree 共享单台实机与构建树时：
+bash scripts/setup_worktree.sh                     # 为新建 Git worktree 补齐 work/inputs/capture/out 软链（build_and_audit/dev_cycle 亦会自动调用）
 python3 scripts/device_lease.py status
 python3 scripts/device_lease.py run --mode exclusive-ui --owner "my-test" --wait 180 -- <cmd>
 ```

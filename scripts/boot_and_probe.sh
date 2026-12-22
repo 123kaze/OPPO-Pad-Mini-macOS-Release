@@ -176,6 +176,10 @@ if [[ -z "${OPD_LEASE_BOOT_WRAPPED:-}" && "${OPD_LEASE_BYPASS:-0}" != "1" && -f 
     -- bash "$0" "${ORIG_ARGS[@]}"
 fi
 
+if [[ ! -f "$ROOT/work/toolchain/env.sh" && -f "$ROOT/scripts/setup_worktree.sh" ]]; then
+  bash "$ROOT/scripts/setup_worktree.sh" --quiet || true
+fi
+
 # shellcheck disable=SC1091
 source "$ROOT/work/toolchain/env.sh"
 

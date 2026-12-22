@@ -13,7 +13,7 @@
 #   bash scripts/build_and_audit.sh --output out/foo.img
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT"
 
 ORIG_ARGS=("$@")
@@ -24,6 +24,7 @@ RUN_AUDIT=1
 FAST_GATE_C=1
 SKIP_GATE_C=0
 OUTPUT_IMG="out/opd2515-stage6b.img"
+OUTPUT_IMG_EXPLICIT=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -33,7 +34,7 @@ while [[ $# -gt 0 ]]; do
     --no-audit)            RUN_AUDIT=0; FAST_GATE_C=0; shift ;;
     --no-fast-gate-c)      FAST_GATE_C=0; shift ;;
     --skip-gate-c)         SKIP_GATE_C=1; shift ;;
-    --output)              OUTPUT_IMG="$2"; shift 2 ;;
+    --output)              OUTPUT_IMG="$2"; OUTPUT_IMG_EXPLICIT=1; shift 2 ;;
     -h|--help)
       sed -n '2,12p' "$0"
       exit 0
@@ -49,6 +50,15 @@ MODE_COUNT=$((AUDIT_ONLY + BUILD_ONLY + PACK_AND_AUDIT_ONLY))
 if [[ "$MODE_COUNT" -gt 1 ]]; then
   echo "ERROR: --audit-only, --build-only, and --pack-and-audit-only are mutually exclusive" >&2
   exit 2
+fi
+
+if [[ -f "$ROOT/scripts/setup_worktree.sh" ]]; then
+  if [[ ! -e "$ROOT/work" || ! -e "$ROOT/out" || ! -e "$ROOT/inputs" || ! -e "$ROOT/capture" ]]; then
+    bash "$ROOT/scripts/setup_worktree.sh" --quiet || true
+  fi
+  if [[ "$OUTPUT_IMG_EXPLICIT" -eq 0 ]]; then
+    OUTPUT_IMG="$(bash "$ROOT/scripts/setup_worktree.sh" --default-output-img)"
+  fi
 fi
 
 # Serialize concurrent builds targeting the same work/UniXNU tree WITHOUT holding the tablet device lease.
@@ -110,9 +120,14 @@ if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 && "$RUN_AUDIT" -eq 1 
 fi
 
 if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 ]]; then
-  echo "==> [1/3] Building kernel & payload (./unixnu kernel && ./unixnu payload)..."
+  echo "==> [1/3] Building kernel & payload (UNIXNU_DEVICE=$ROOT/board/opd2515)..."
   T1=$SECONDS
-  (cd "$ROOT/work/UniXNU" && unset SDKROOT && ./unixnu kernel && ./unixnu payload)
+  (
+    cd "$ROOT/work/UniXNU"
+    unset SDKROOT
+    UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu kernel
+    UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu payload
+  )
   echo "    done in $((SECONDS - T1))s"
 fi
 

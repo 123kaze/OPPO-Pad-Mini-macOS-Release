@@ -17,13 +17,14 @@
 #   bash scripts/dev_cycle.sh --probe stage7_power --post-decode power --dry-run
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT"
 
 PROBE_NAME=""
 POST_DECODE=""
 LOG_PATH=""
 OUTPUT_IMG="out/opd2515-stage6b.img"
+OUTPUT_IMG_EXPLICIT=0
 SUMMARY_OUT=""
 NO_REBOOT=0
 NO_OVERLAP=0
@@ -47,7 +48,7 @@ while [[ $# -gt 0 ]]; do
       LOG_PATH="$2"; shift 2 ;;
     --output)
       [[ $# -ge 2 ]] || { echo "ERROR: --output requires an argument" >&2; exit 2; }
-      OUTPUT_IMG="$2"; shift 2 ;;
+      OUTPUT_IMG="$2"; OUTPUT_IMG_EXPLICIT=1; shift 2 ;;
     --summary-out)
       [[ $# -ge 2 ]] || { echo "ERROR: --summary-out requires an argument" >&2; exit 2; }
       SUMMARY_OUT="$2"; shift 2 ;;
@@ -120,6 +121,15 @@ case "$POST_DECODE" in
     exit 2
     ;;
 esac
+
+if [[ -f "$ROOT/scripts/setup_worktree.sh" ]]; then
+  if [[ ! -e "$ROOT/work" || ! -e "$ROOT/out" || ! -e "$ROOT/inputs" || ! -e "$ROOT/capture" ]]; then
+    bash "$ROOT/scripts/setup_worktree.sh" --quiet || true
+  fi
+  if [[ "$OUTPUT_IMG_EXPLICIT" -eq 0 ]]; then
+    OUTPUT_IMG="$(bash "$ROOT/scripts/setup_worktree.sh" --default-output-img)"
+  fi
+fi
 
 if [[ -z "$LOG_PATH" ]]; then
   LOG_PATH="out/dev-cycle-$(date +%Y%m%d-%H%M%S).log"

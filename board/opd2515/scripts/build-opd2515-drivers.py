@@ -238,7 +238,9 @@ def compile_record(record, src, dst, extra=(), werror=True):
     dep_path = Path(str(dst) + '.d')
     sig_path = Path(str(dst) + '.cmd.sha')
     cwd = Path(record['directory'])
-    sig = hashlib.sha256('\0'.join(str(x) for x in cmd).encode()).hexdigest()
+    # Include the resolved KITS target so switching UNIXNU_DEVICE between main
+    # and a linked Git worktree never reuses stale objects from another tree.
+    sig = hashlib.sha256('\0'.join([str(KITS.resolve()), *(str(x) for x in cmd)]).encode()).hexdigest()
     if _object_is_fresh(dst, dep_path, sig_path, sig, cwd):
         with _COMPILE_LOCK:
             _COMPILE_STATS['cached'] += 1

@@ -11,6 +11,7 @@
 // and AddressSanitizer + UndefinedBehaviorSanitizer.
 
 #include "Opd2515WifiDiagProto.h"
+#include "Opd2515Wifi.h"
 #include "Opd2515WifiDpProto.h"
 #include "Opd2515WifiProto.h"
 #include "Opd2515WifiScan.h"
@@ -679,6 +680,21 @@ static void testWpa2And80211Loopback() {
 }
 
 static void testApple80211Abi() {
+    // _Apple80211Associate2 (26C5035r): absolute wire offsets, independent of the C++ layouts.
+    const uint8_t bssid[] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    uint8_t raw27[656] = {1}, rawLegacy[592] = {1};
+    memcpy(raw27 + 0x34, bssid, sizeof(bssid));
+    memcpy(rawLegacy + 0x30, bssid, sizeof(bssid));
+    AssocReq27 modern;
+    AssocReqLegacy legacy;
+    memcpy(&modern, raw27, sizeof(modern));
+    memcpy(&legacy, rawLegacy, sizeof(legacy));
+    assert(memcmp(modern.network.bssid, bssid, 6) == 0);
+    assert(memcmp(legacy.network.bssid, bssid, 6) == 0);
+    assert(hasJoinBssid(modern.network.bssid) && !hasJoinBssid(nullptr));
+    const uint8_t zero[6] = {};
+    assert(!hasJoinBssid(zero));
+
     assert(kCapsBytes == 23u);
     uint8_t caps[kCapsBytes] = {};
     fillCardCaps(caps);
@@ -1503,6 +1519,70 @@ static void testWifiDiagAndVrmAgg() {
     }
 }
 
+static void testJoinBssSelection() {
+    constexpr uint64_t now = 400000;
+    assert(bssIsFresh(now, now - 60000));
+    assert(!bssIsFresh(now, now - 60001));
+    assert(!bssIsFresh(100, 0));
+    assert(!bssIsFresh(now, now + 1, UINT64_MAX));
+
+    const uint8_t ssid[] = {'a', 0, 'p'};
+    const uint8_t target[] = {0x02, 1, 2, 3, 4, 5};
+    Opd2515WifiBss aps[2] = {};
+    auto &b = aps[0];
+    auto &a = aps[1];
+    memcpy(a.ssid, ssid, sizeof(ssid));
+    a.ssidLen = sizeof(ssid);
+    memcpy(a.bssid, target, sizeof(target));
+    a.freqMhz = 2417;
+    a.rssiDbm = -87;
+    a.lastSeenMs = now - 100;
+    b = a;
+    b.bssid[5]++;
+    b.freqMhz = 5240;
+    b.rssiDbm = -82;
+    b.lastSeenMs = now - 358000;
+
+    // 26C5035r JOIN trace: the 358 s old 5 GHz BSS must lose to a fresh, weaker AP.
+    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now) == 1);
+    b.lastSeenMs = now;
+    b.rssiDbm = -55;
+    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), target, now) == 1);
+    assert(selectJoinBss(aps, 1, ssid, sizeof(ssid), target, now) == -1);
+    a.lastSeenMs = now - 60001;
+    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), target, now) == -1);
+    b.lastSeenMs = now - 60001;
+    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now) == -1);
+
+    // A directed scan refreshes the target with a hidden beacon. Only a pinned JOIN can use it.
+    a.lastSeenMs = now;
+    a.ssidLen = 0;
+    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), target, now) == 1);
+    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now) == -1);
+    a.ssidLen = 1;
+    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), target, now) == -1);
+    a.ssidLen = sizeof(ssid);
+    a.ssid[2] = 'x'; // Mismatch after an embedded NUL.
+    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), target, now) == -1);
+    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now) == -1);
+
+    // Equal scores (-72 + 25 vs -47) favor the newer BSS regardless of cache order.
+    a.ssid[2] = 'p';
+    a.rssiDbm = -47;
+    b.freqMhz = 5000;
+    b.rssiDbm = -72;
+    b.lastSeenMs = now - 1;
+    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now) == 1);
+    a.lastSeenMs = now - 60000;
+    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now) == 0);
+    b.freqMhz = 4999;
+    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now) == 1);
+    b.freqMhz = 5240;
+    b.rssiDbm = -73;
+    a.rssiDbm = -50;
+    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now) == 1);
+}
+
 static void testScanCacheRefresh() {
     static_assert(kEvScanDone == 10 && kEvScanCacheUpdated == 15, "26C5035r event codes");
     ScanCacheRefresh r = {};
@@ -1722,6 +1802,7 @@ static void testBssPrimaryChannelAndBleed() {
 }
 
 int main() {
+    testJoinBssSelection();
     testScanCacheRefresh();
     testScanCoverage();
     testBssPrimaryChannelAndBleed();

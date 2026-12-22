@@ -458,9 +458,8 @@ uint32_t mapAppleState(uint32_t s) {
     }
 }
 
-uint32_t computeBssAgeMs(const Opd2515WifiBss &b, const Opd2515WifiStatus &st, uint64_t nowMsVal) {
-    if (st.state == OPD_STA_UP && memcmp(b.bssid, st.bssid, 6u) == 0) return 0u;
-    return (nowMsVal > b.lastSeenMs) ? static_cast<uint32_t>(nowMsVal - b.lastSeenMs) : 0u;
+bool isCurrentBss(const Opd2515WifiBss &b, const Opd2515WifiStatus &st) {
+    return st.state == OPD_STA_UP && memcmp(b.bssid, st.bssid, 6u) == 0;
 }
 
 void fillScanResult(ScanResult &r, const Opd2515WifiBss &b, const Opd2515WifiStatus &st, uint32_t reqBytes) {
@@ -477,9 +476,10 @@ void fillScanResult(ScanResult &r, const Opd2515WifiBss &b, const Opd2515WifiSta
     r.ssid_length = b.ssidLen;
     memcpy(r.ssid, b.ssid, 32u);
     uint64_t now = nowNs();
-    uint32_t ageMs = computeBssAgeMs(b, st, now / 1000000ULL);
-    if (ageMs > 60000u) ageMs = 60000u;
-    stampScanResult(r, b.ie, b.ieLen, ageMs, now, reqBytes);
+    const uint64_t ms = now / 1000000ULL;
+    uint64_t ageMs = isCurrentBss(b, st) || ms < b.lastSeenMs ? 0 : ms - b.lastSeenMs;
+    if (ageMs > kBssCacheMaxAgeMs) ageMs = kBssCacheMaxAgeMs;
+    stampScanResult(r, b.ie, b.ieLen, static_cast<uint32_t>(ageMs), now, reqBytes);
 }
 
 uint32_t collectSupportedMhz(uint32_t outMhz[400]) {
@@ -762,9 +762,8 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             __atomic_store_n(&gNet.manualJoinActive, false, __ATOMIC_RELEASE);
             __atomic_store_n(&gNet.joinPending, true, __ATOMIC_RELEASE);
             const bool isRawPmk = (ap->key_cipher == 6u && ap->key_length == 32u);
-            sm8845_usbcon_printf("[wifi-net] airportd JOIN '%.*s' cipher=%u keyLen=%u\r\n",
-                                 ap->ssid_length, reinterpret_cast<const char *>(ap->ssid),
-                                 ap->key_cipher, ap->key_length);
+            sm8845_usbcon_printf("[wifi-net] airportd JOIN hasBssid=%u cipher=%u\r\n",
+                                 hasJoinBssid(ap->bssid) ? 1u : 0u, ap->key_cipher);
             rc = opd2515_wifi_req_connect_ex(ap->ssid, static_cast<uint8_t>(ap->ssid_length),
                                              ap->bssid, passLen ? pass : nullptr, passLen, isRawPmk);
             if (rc == 0) {
@@ -957,7 +956,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
                 bool ok = opd2515_wifi_bss_get(static_cast<int>(gNet.scanCursor), &gNet.bssTmp);
                 gNet.scanCursor++;
                 if (!ok) break;
-                if (computeBssAgeMs(gNet.bssTmp, st, nowMsVal) <= 60000u) {
+                if (isCurrentBss(gNet.bssTmp, st) || bssIsFresh(nowMsVal, gNet.bssTmp.lastSeenMs)) {
                     found = true;
                     break;
                 }

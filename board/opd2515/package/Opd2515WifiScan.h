@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Pure C++ (zero XNU dependency) macOS 27.3 (26C5035r) Apple80211 wire ABI structs,
 // static_asserts, capability bitmap, and scan request/result codecs.
-// Shared identically between kernel (Opd2515WifiNet.cpp) and Mac host unit tests.
+// Shared by the Wi-Fi driver, network bridge and host unit tests.
 #pragma once
 
+#include "Opd2515Wifi.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -66,6 +67,41 @@ enum EvCode : uint32_t {
     kEvScanCacheUpdated = 15, // APPLE80211_M_SCAN_CACHE_UPDATED on 26C5035r
     kEvDriverAvailable = 55,
 };
+
+constexpr uint64_t kBssCacheMaxAgeMs = 60000ULL;
+
+inline bool bssIsFresh(uint64_t nowMs, uint64_t lastSeenMs, uint64_t maxAgeMs = kBssCacheMaxAgeMs) {
+    return lastSeenMs != 0 && nowMs >= lastSeenMs && nowMs - lastSeenMs <= maxAgeMs;
+}
+
+inline bool hasJoinBssid(const uint8_t *bssid) {
+    return bssid && (bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5]) != 0u;
+}
+
+// A non-null target pins the BSSID, including when a directed scan is needed.
+inline int selectJoinBss(const Opd2515WifiBss *aps, uint32_t count, const uint8_t *ssid,
+                         uint8_t ssidLen, const uint8_t *target, uint64_t nowMs) {
+    if (!aps || !ssid || !ssidLen || ssidLen > sizeof(aps[0].ssid)) return -1;
+    int best = -1;
+    int bestScore = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &ap = aps[i];
+        if (!bssIsFresh(nowMs, ap.lastSeenMs)) continue;
+        const bool sameSsid = ap.ssidLen == ssidLen && memcmp(ap.ssid, ssid, ssidLen) == 0;
+        if (target) {
+            if ((!ap.ssidLen || sameSsid) && memcmp(ap.bssid, target, 6u) == 0)
+                return static_cast<int>(i);
+            continue;
+        }
+        if (!sameSsid) continue;
+        const int score = ap.rssiDbm + ((ap.freqMhz >= 5000u && ap.rssiDbm >= -72) ? 25 : 0);
+        if (best < 0 || score > bestScore || (score == bestScore && ap.lastSeenMs > aps[best].lastSeenMs)) {
+            best = static_cast<int>(i);
+            bestScore = score;
+        }
+    }
+    return best;
+}
 
 // A completion alone does not say whether any BSS was refreshed. Access
 // under the Wi-Fi lock. Cached replies never begin a firmware scan.
@@ -219,7 +255,8 @@ struct AssocReqLegacy {
     AssocParams network;
     uint8_t     rest[0x250 - 0x88];
 };
-static_assert(sizeof(AssocReqLegacy) == 592 && __builtin_offsetof(AssocReqLegacy, network) == 0x0c,
+static_assert(sizeof(AssocReqLegacy) == 592 && __builtin_offsetof(AssocReqLegacy, network) == 0x0c &&
+              __builtin_offsetof(AssocReqLegacy, network.bssid) == 0x30,
               "AssocReqLegacy ABI layout");
 
 struct AssocReq27 {
@@ -231,7 +268,8 @@ struct AssocReq27 {
     AssocParams network;
     uint8_t     rest[0x290 - 0x8c];
 };
-static_assert(sizeof(AssocReq27) == 656 && __builtin_offsetof(AssocReq27, network) == 0x10,
+static_assert(sizeof(AssocReq27) == 656 && __builtin_offsetof(AssocReq27, network) == 0x10 &&
+              __builtin_offsetof(AssocReq27, network.bssid) == 0x34,
               "AssocReq27 ABI layout");
 
 struct AssocEvent27 {

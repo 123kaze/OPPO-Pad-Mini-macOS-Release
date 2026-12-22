@@ -4882,36 +4882,19 @@ void wifiDoConnect(const PendingConnectReq &req) {
     if (gWifi.vdevUp || gWifi.peerCreated || gWifi.vdevStarted) wifiDoDisconnect();
     else __atomic_store_n(&gWifi.pendDisconnect, false, __ATOMIC_RELEASE);
 
+    uint64_t ageMs = 0;
     auto findMatchingAp = [&]() -> int {
-        int found = -1;
-        int16_t bestRssi = -127;
         if (gWifi.lock) IOLockLock(gWifi.lock);
-        for (uint32_t i = 0; i < gWifi.numAps; ++i) {
-            const Opd2515WifiBss &ap = gWifi.aps[i];
-            if (req.hasBssid && memcmp(ap.bssid, req.bssid, 6u) == 0) {
-                found = static_cast<int>(i);
-                break;
-            }
-            if (ap.ssidLen == req.ssidLen && memcmp(ap.ssid, req.ssid, req.ssidLen) == 0) {
-                // Prefer 5 GHz (+25 dB band-steering bonus when signal >= -72 dBm) over congested 2.4 GHz HT20
-                int16_t score = static_cast<int16_t>(ap.rssiDbm + ((ap.freqMhz >= 4900u && ap.rssiDbm >= -72) ? 25 : 0));
-                if (score > bestRssi) {
-                    bestRssi = score;
-                    found = static_cast<int>(i);
-                }
-            }
-        }
+        const uint64_t nowMs = wifiNowMs();
+        const int found = opd2515_a80211::selectJoinBss(gWifi.aps, gWifi.numAps, req.ssid, req.ssidLen,
+                                                       req.hasBssid ? req.bssid : nullptr, nowMs);
         if (found >= 0) {
             const Opd2515WifiBss &ap = gWifi.aps[found];
+            ageMs = nowMs - ap.lastSeenMs;
             memcpy(gWifi.connBssid, ap.bssid, 6u);
-            if (ap.ssidLen > 0u) {
-                memcpy(gWifi.connSsid, ap.ssid, ap.ssidLen);
-                gWifi.connSsidLen = ap.ssidLen;
-            } else {
-                // Hidden AP matched by BSSID: preserve requested SSID for AssocReq & PMK derivation
-                memcpy(gWifi.connSsid, req.ssid, req.ssidLen);
-                gWifi.connSsidLen = req.ssidLen;
-            }
+            // The SSID matches or the pinned AP is hidden. Use the request for association and PMK derivation.
+            memcpy(gWifi.connSsid, req.ssid, req.ssidLen);
+            gWifi.connSsidLen = req.ssidLen;
             gWifi.connFreqMhz = ap.freqMhz ? ap.freqMhz : 2412u;
             gWifi.connRssiDbm = ap.rssiDbm;
             gWifi.connCaps    = ap.caps ? ap.caps : 0x0431u;
@@ -4952,9 +4935,10 @@ void wifiDoConnect(const PendingConnectReq &req) {
         return found;
     };
 
-    // Lookup matching AP in cache; if missing (empty cache, un-scanned band, or hidden SSID), run 1 targeted scan!
     int bestIdx = findMatchingAp();
     if (bestIdx < 0) {
+        sm8845_usbcon_printf("[wifi] JOIN: no fresh match hasBssid=%u, trying directed scan\r\n",
+                             req.hasBssid ? 1u : 0u);
         if (wifiStartScanHw(req.ssid, req.ssidLen, nullptr, 0u)) {
             for (uint32_t ms = 0; ms < 4500u && gWifi.scanActive; ms += 5u) {
                 wmiDrainEvents(16u, false);
@@ -4966,8 +4950,8 @@ void wifiDoConnect(const PendingConnectReq &req) {
     }
 
     if (bestIdx < 0) {
-        sm8845_usbcon_printf("[wifi] JOIN: AP '%.*s' not found in %u cached BSSes\r\n",
-                             req.ssidLen, reinterpret_cast<const char *>(req.ssid), gWifi.numAps);
+        sm8845_usbcon_printf("[wifi] JOIN: NOT_FOUND hasBssid=%u cached=%u\r\n",
+                             req.hasBssid ? 1u : 0u, gWifi.numAps);
         opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_NOT_FOUND, static_cast<uint16_t>(gWifi.numAps),
                            0u, 0u, 0u, 0u, req.ssid, req.ssidLen);
         gWifi.lastConnResult = OPD_WIFI_RES_TIMEOUT;
@@ -4979,11 +4963,10 @@ void wifiDoConnect(const PendingConnectReq &req) {
     }
 
     const bool is5g = gWifi.connFreqMhz >= 4900u;
-    sm8845_usbcon_printf("[wifi] JOIN: '%.*s' BSSID=%02x:%02x:%02x:%02x:%02x:%02x freq=%u MHz bw=%u he=%u heOps=0x%08x(col=%u) hePhy=0x%08x/0x%08x akm=%u pmf=%u h2e=%u grp=%u psk=%u apple=%u rsnCap=0x%04x\r\n",
-                         gWifi.connSsidLen, reinterpret_cast<const char *>(gWifi.connSsid),
-                         gWifi.connBssid[0], gWifi.connBssid[1], gWifi.connBssid[2],
-                         gWifi.connBssid[3], gWifi.connBssid[4], gWifi.connBssid[5],
-                         gWifi.connFreqMhz, gWifi.connBwMhz, gWifi.connHe ? 1u : 0u,
+    sm8845_usbcon_printf("[wifi] JOIN: fresh match hasBssid=%u ageMs=%llu freq=%u rssi=%d "
+                         "bw=%u he=%u heOps=0x%08x(col=%u) hePhy=0x%08x/0x%08x akm=%u pmf=%u h2e=%u grp=%u psk=%u apple=%u rsnCap=0x%04x\r\n",
+                         req.hasBssid ? 1u : 0u, static_cast<unsigned long long>(ageMs),
+                         gWifi.connFreqMhz, gWifi.connRssiDbm, gWifi.connBwMhz, gWifi.connHe ? 1u : 0u,
                          gWifi.connHeOps, (gWifi.connHeOps >> 24) & 0x3fu,
                          gWifi.connHasHeCap ? gWifi.connHeCap.phyCap[0] : 0u,
                          gWifi.connHasHeCap ? gWifi.connHeCap.phyCap[1] : 0u,
@@ -5716,7 +5699,7 @@ extern "C" int opd2515_wifi_req_connect_ex(const uint8_t *ssid, uint8_t ssidLen,
     gWifi.pendConn.gen = gen;
     memcpy(gWifi.pendConn.ssid, ssid, ssidLen);
     gWifi.pendConn.ssidLen = ssidLen;
-    if (bssid && (bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5]) != 0u) {
+    if (opd2515_a80211::hasJoinBssid(bssid)) {
         memcpy(gWifi.pendConn.bssid, bssid, 6u);
         gWifi.pendConn.hasBssid = true;
     }

@@ -32,14 +32,14 @@
 > **不是远程桌面、VNC 或模拟器。**  
 > 这是直接裸金属运行在高通 **骁龙 8 Gen 5（SM8845P / 8 核 Oryon）+ Adreno 829 Metal GPU + 306 GiB UFS 4.0** 上的**原生 ARM64e macOS 27.3（Golden Gate `26C5035r`）**——支持 **60/90/120/144Hz OLED 真高刷与原生亮度滑块**、**原生 AirDrop**、**AV1 10-bit 硬解**、**SuperVOOC 67W + 第三方 USB-PD PPS 快充**、**OPPO Pencil 3 主动笔**、**类 iPadOS 触控/软键盘/自动旋屏/锁屏套件**，以及**脱线无损 Android ↔ macOS 双系统**。
 
-[更新日志 (v0.5.1)](CHANGELOG.md) · [AI 一句话引导](#ai-agent-一句话自动引导启动) · [降级解锁与 Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [新增用户从零装机 (0→1)](docs/FIRST_TIME_INSTALL.md) · [存量用户安全升级 (→v0.5.1)](docs/UPGRADE_GUIDE.md) · [从源码构建](docs/BUILD_FROM_SOURCE.md) · [日常启动](docs/BOOT_GUIDE.md) · [无损双系统](docs/DUALBOOT_GUIDE.md) · [风险说明](#风险说明与免责声明) · [校验清单](releases/SHA256SUMS.txt)
+[更新日志 (v0.5.2)](CHANGELOG.md) · [AI 一句话引导](#ai-agent-一句话自动引导启动) · [降级解锁与 Root](docs/UNLOCK_AND_ROOT_GUIDE.md) · [新增用户从零装机 (0→1)](docs/FIRST_TIME_INSTALL.md) · [存量用户安全升级 (→v0.5.2)](docs/UPGRADE_GUIDE.md) · [从源码构建](docs/BUILD_FROM_SOURCE.md) · [日常启动](docs/BOOT_GUIDE.md) · [无损双系统](docs/DUALBOOT_GUIDE.md) · [风险说明](#风险说明与免责声明) · [校验清单](releases/SHA256SUMS.txt)
 
 </div>
 
 ---
 
-> **最新版本 [`v0.5.1`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.5.1)**：合入 **`AdrenoMetal` PRs #3–#6 + `MTLArgumentEncoder`（`UniXNU@d040838`）与 `AGXBoView` `pmap_assert_free` Panic 根治**、**原生 AirDrop 全栈发现与 NECP 独立 `SIGNING_IDENTIFIER` 修复（Closes #25）**、**`OPDPenBridge` Pencil 3 Pro >4095 压感与 `OPDLogSanitizer` 脱敏修复（#29/#30/#31/#36/#39）**、**T0→T1 复现录制与 AI 一键报障**，以及跨平台 `SHNGROOT` 构建器与私有个人 CI 工作流。  
-> 完整版本历史见 **[CHANGELOG.md](CHANGELOG.md)** · 全新用户请看 **[docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md)** · 存量用户（`v0.1.0`–`v0.5.0`）100% 无损升级请看 **[docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)**。
+> **最新版本 [`v0.5.2`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.5.2)**：修复 Go 程序偶发闪退与飞连等软件安装拦截（#51/#66）、改善 Flutter/网页图形加速与截屏画面并将内置存储正确识别为内置硬盘（`AdrenoMetal` #7/#8/#9、`RamBlock` #1）；修复锁屏设置（#46）、锁屏后台耗电与解锁清晰度异常（#48/#69）及室内自动亮度飙高（#49）；增强 Wi-Fi 选网与 iPhone 5 GHz 个人热点，原生适配 **ColorOS `16.0.10.500` 及 A/B 双槽位**（#42/#47），并修复自编译用户在线 OTA 升级校验（Closes #64，更新 `OPDTouchControl` v2.0.1 与新版 `OPDUnlock`）。  
+> 完整版本历史见 **[CHANGELOG.md](CHANGELOG.md)** · 全新用户请看 **[docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md)** · 存量用户（`v0.1.0`–`v0.5.1`）100% 无损升级请看 **[docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)**。
 
 ---
 

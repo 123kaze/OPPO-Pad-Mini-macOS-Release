@@ -55,6 +55,7 @@ ORIENT_HOST_TEST_CPP = ROOT / "tests/orient_host_test.cpp"
 AWDL_HOST_TEST_CPP = ROOT / "tests/awdl_host_test.cpp"
 UFS_QUEUE_HOST_TEST_CPP = ROOT / "tests/ufs_queue_host_test.cpp"
 KEYSTORE_STATE_HOST_TEST_CPP = ROOT / "tests/keystore_state_host_test.cpp"
+KEYSTORE_CONFIG_HOST_TEST_CPP = ROOT / "tests/keystore_config_host_test.cpp"
 AUX_HOST_TEST_CPP = ROOT / "tests/aux_host_test.cpp"
 DISPLAY_HOST_TEST_CPP = ROOT / "tests/display_host_test.cpp"
 FASTCHG_HOST_TEST_CPP = ROOT / "tests/fastchg_host_test.cpp"
@@ -167,6 +168,7 @@ def _host_cc(cxx: bool = False) -> str:
 def gate_a_binary_audit():
     print("[Gate A] Binary object audit (stack frames / chkstk / weak / all-driver Gunyah ISV=1)...")
     objs = sorted(BUILD_DIR.glob("opd2515-drivers/*.o"))
+    objs.append(BUILD_DIR / "native-legacy-display/KeyStoreProbe.o")
     objs += sorted(BUILD_DIR.glob("opd2515-drivers/ethernet/*.late.o"))
     objs += sorted(BUILD_DIR.glob("opd2515-drivers/ufs-storage/*.late.o"))
     objs += sorted(BUILD_DIR.glob("opd2515-drivers/ufs-storage/verified_root.o"))
@@ -184,7 +186,10 @@ def gate_a_binary_audit():
         llvm_objdump=_find_llvm_tool("llvm-objdump"),
     )
 
-    for req_obj in ("Opd2515Wifi.o", "Opd2515WifiNet.o", "Opd2515Ethernet.late.o", "Opd2515UsbNet.late.o", "Opd2515Bluetooth.o", "Opd2515ThermalPower.o"):
+    for req_obj in (
+        "Opd2515Wifi.o", "Opd2515WifiNet.o", "Opd2515Ethernet.late.o", "Opd2515UsbNet.late.o",
+        "Opd2515Bluetooth.o", "Opd2515ThermalPower.o", "NativeKeyStoreEvents.late.o", "KeyStoreProbe.o",
+    ):
         if req_obj not in max_by_name:
             errs.append(f"Gate A: required built object missing: {req_obj}")
 
@@ -194,7 +199,8 @@ def gate_a_binary_audit():
             f"Wifi={max_by_name['Opd2515Wifi.o']}B, "
             f"WifiNet={max_by_name['Opd2515WifiNet.o']}B, Eth={max_by_name['Opd2515Ethernet.late.o']}B, "
             f"UsbNet={max_by_name['Opd2515UsbNet.late.o']}B, BT={max_by_name['Opd2515Bluetooth.o']}B, "
-            f"Power={max_by_name['Opd2515ThermalPower.o']}B "
+            f"Power={max_by_name['Opd2515ThermalPower.o']}B, "
+            f"AKS={max_by_name['NativeKeyStoreEvents.late.o']}B, KeyStoreProbe={max_by_name['KeyStoreProbe.o']}B "
             f"(all <= 512B, 0 weak, 0 new chkstk)"
         )
     return errs
@@ -598,6 +604,7 @@ def gate_c_host_unit_test(
         ("awdl_host_test", AWDL_HOST_TEST_CPP),
         ("ufs_queue_host_test", UFS_QUEUE_HOST_TEST_CPP),
         ("keystore_state_host_test", KEYSTORE_STATE_HOST_TEST_CPP),
+        ("keystore_config_host_test", KEYSTORE_CONFIG_HOST_TEST_CPP),
         ("aux_host_test", AUX_HOST_TEST_CPP),
         ("display_host_test", DISPLAY_HOST_TEST_CPP),
         ("fastchg_host_test", FASTCHG_HOST_TEST_CPP),
@@ -618,12 +625,12 @@ def gate_c_host_unit_test(
 
     # Each task returns (label, status, line_or_err, cached)
     # status in {"PASS", "SKIP", "FAIL"}
-    def _run_cpp(label: str, src_path: Path):
+    def _run_cpp(label: str, src_path: Path, extra_flags: tuple[str, ...] = ()):
         if not src_path.is_file():
             return label, "FAIL", f"Gate C: missing real-source host test {src_path}", False
         deps = _collect_local_includes([src_path], [PKG_DIR, UNLOCK_DIR, ROOT / "tools/tablet/OPDCamera"])
         cxx = _host_cc(cxx=True)
-        flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined"]
+        flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined", *extra_flags]
         key = _compute_cache_key(label, deps, [cxx, *flags])
         if use_cache:
             cached = _read_gate_c_cache(label, key)
@@ -804,6 +811,8 @@ def gate_c_host_unit_test(
     if run_portable:
         for label, src_path in cpp_suites:
             jobs.append(lambda l=label, p=src_path: _run_cpp(l, p))
+            if src_path in (KEYSTORE_STATE_HOST_TEST_CPP, KEYSTORE_CONFIG_HOST_TEST_CPP):
+                jobs.append(lambda l=label, p=src_path: _run_cpp(l + "_non_macos", p, ("-DXNU_TARGET_OS_OSX=0",)))
         if IRIS_SESSION_HOST_TEST_C.is_file():
             jobs.append(_run_iris)
 

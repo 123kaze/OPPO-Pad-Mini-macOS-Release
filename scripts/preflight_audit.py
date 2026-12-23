@@ -1110,6 +1110,18 @@ def gate_c_host_unit_test(
             )
         )
 
+    tg_test = ROOT / "tests/test_notify_telegram_release.py"
+    if run_portable and tg_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_notify_telegram_release",
+                tg_test,
+                [
+                    ROOT / "scripts/notify_telegram_release.py",
+                ],
+            )
+        )
+
     if run_portable and include_workspace_tests and WORKSPACE_ROOT != ROOT:
         if not lease_test.is_file():
             ws_lease = WORKSPACE_ROOT / "tests/test_device_lease.py"

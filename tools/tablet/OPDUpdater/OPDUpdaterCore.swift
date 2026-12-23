@@ -27,6 +27,9 @@ public enum OPDUpdaterConstants {
     public static let defaultPublicKeyHex = "04b9d0d688a26abfcf2045794579697050623766800efe10643abd02779ecf1c"
     // Canonical VROOTC01 content digest for pinned macOS 27.3 (26C5035r) OS/SystemOS/App root windows
     public static let pinned26C5035rRootContentSha256 = "01a067531ff2fc3c200718373aabdefb1c64642859e50afa8cb9661c74a3dfd1"
+    // Known maintainer-signed VROOTB01 bundle SHA-256 published in legacy v0.5.0/v0.5.1 manifests,
+    // cryptographically proven to carry pinned26C5035rRootContentSha256
+    public static let pinnedOfficial26C5035rVrootSha256 = "51a95d311f3d4174cb2aed739a45c3eb466b995d8d89a98d4fe26f65f3f1d620"
 }
 
 public enum OPDOtaChannel: String, Codable, CaseIterable, Sendable {
@@ -954,8 +957,14 @@ public enum OPDBreakingGate {
             return (t.isEmpty || t == "none") ? "" : t
         }
 
-        let reqContent = normalizedDigest(manifest.requiredRootContentSha256)
+        let explicitReqContent = normalizedDigest(manifest.requiredRootContentSha256)
         let reqVroot = normalizedDigest(manifest.requiredRootVrootSha256)
+        // Legacy v0.5.0/v0.5.1 manifests omitted required_root_content_sha256; map ONLY the known
+        // maintainer-signed 26C5035r VROOTB01 bundle hash to its proven VROOTC01 content digest.
+        let mappedLegacyReqContent = (explicitReqContent.isEmpty && reqVroot == OPDUpdaterConstants.pinnedOfficial26C5035rVrootSha256)
+            ? OPDUpdaterConstants.pinned26C5035rRootContentSha256
+            : ""
+        let reqContent = !explicitReqContent.isEmpty ? explicitReqContent : mappedLegacyReqContent
         if !ossOnly && (!reqContent.isEmpty || !reqVroot.isEmpty) {
             let curVroot = normalizedDigest(buildInfo.vroot)
             var liveContent = normalizedDigest(buildInfo.vrootContent)
@@ -968,21 +977,30 @@ public enum OPDBreakingGate {
                 let contentMatches = !liveContent.isEmpty && liveContent == reqContent
                 let legacyExactMatches = liveContent.isEmpty && !reqVroot.isEmpty && !curVroot.isEmpty && curVroot == reqVroot
                 if !contentMatches && !legacyExactMatches {
-                    let detail: String
-                    if liveContent.isEmpty {
-                        detail = "此更新要求 p16 根盘内容摘要 (vroot_content) 为 \(String(reqContent.prefix(16)))…，但当前内核未提供 vroot_content 且未能从 p17 校验当前槽位 .vroot。"
+                    if liveContent.isEmpty && !curVroot.isEmpty {
+                        blockers.append(OPDGateBlocker(
+                            code: .rootVrootMismatch,
+                            title: "未能读取本机 p16 根盘内容摘要 (vroot_content)",
+                            detail: "此更新要求 p16 根盘内容摘要 (vroot_content) 为 \(String(reqContent.prefix(16)))…，但当前旧版内核未上报 vroot_content，且本次只读检查未能挂载 p17 校验当前槽位 .vroot（本机签名指纹为 \(String(curVroot.prefix(16)))…）。",
+                            remediation: "无需重刷 p16 根盘！请先点击上方「一键升级守护进程」升级/连接 root 后台服务 opd-updaterd（或在终端运行 sudo opd-updater check）后再重试。"
+                        ))
                     } else {
-                        detail = "此更新要求 p16 根盘内容摘要 (vroot_content) 为 \(String(reqContent.prefix(16)))…，当前设备为 \(String(liveContent.prefix(16)))…（与本机 RSA-3072 签名密钥无关，说明 p16 根盘镜像内容不同）。"
+                        let detail: String
+                        if liveContent.isEmpty {
+                            detail = "此更新要求 p16 根盘内容摘要 (vroot_content) 为 \(String(reqContent.prefix(16)))…，但当前内核未提供 vroot_content 且未能从 p17 校验当前槽位 .vroot。"
+                        } else {
+                            detail = "此更新要求 p16 根盘内容摘要 (vroot_content) 为 \(String(reqContent.prefix(16)))…，当前设备为 \(String(liveContent.prefix(16)))…（与本机 RSA-3072 签名密钥无关，说明 p16 根盘镜像内容不同）。"
+                        }
+                        blockers.append(OPDGateBlocker(
+                            code: .rootVrootMismatch,
+                            title: "p16 根盘 (VerifiedRoot) 内容版本不匹配",
+                            detail: detail,
+                            remediation: "涉及 p16 前 20 GiB 根盘镜像变更，OTA 严禁写 p16；请使用电脑端按安装指南刷入新版根盘。"
+                        ))
                     }
-                    blockers.append(OPDGateBlocker(
-                        code: .rootVrootMismatch,
-                        title: "p16 根盘 (VerifiedRoot) 内容版本不匹配",
-                        detail: detail,
-                        remediation: "涉及 p16 前 20 GiB 根盘镜像变更，OTA 严禁写 p16；请使用电脑端按安装指南刷入新版根盘。"
-                    ))
                 }
             } else {
-                // Legacy manifest without required_root_content_sha256: keep strict check, but clearly
+                // Unknown legacy manifest without required_root_content_sha256: keep strict check, but clearly
                 // distinguish local owner-key signature identity mismatch from an actual p16 content mismatch.
                 if curVroot.isEmpty || curVroot != reqVroot {
                     if !liveContent.isEmpty && liveContent == OPDUpdaterConstants.pinned26C5035rRootContentSha256 {

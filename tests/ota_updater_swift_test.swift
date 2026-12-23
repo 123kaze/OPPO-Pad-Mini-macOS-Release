@@ -476,7 +476,7 @@ private func testVrootContentDigestAndLocalOwnerKeyCompatibility() {
     )
     expect(blockedMutated.contains(where: { $0.code == .rootVrootMismatch }), "1-bit content mutation MUST be blocked")
 
-    // 4. Legacy v0.5.1 manifest WITHOUT required_root_content_sha256: still safely blocks mismatched vroot,
+    // 4. Unknown legacy manifest WITHOUT required_root_content_sha256: still safely blocks mismatched vroot,
     //    but clearly explains owner-key mismatch instead of instructing user to reflash p16!
     let legacyManifest = OPDOtaManifest(
         schemaVersion: 2,
@@ -495,8 +495,64 @@ private func testVrootContentDigestAndLocalOwnerKeyCompatibility() {
         efiVersion: "0x3d,0x3e-74ed59f",
         firmwareVerifier: { _ in (true, true) }
     )
-    expect(legacyBlocked.count == 1 && legacyBlocked[0].code == .rootVrootMismatch, "legacy manifest must still block mismatched vroot")
+    expect(legacyBlocked.count == 1 && legacyBlocked[0].code == .rootVrootMismatch, "unknown legacy manifest must still block mismatched vroot")
     expect(legacyBlocked[0].remediation.contains("无需重刷 p16"), "legacy owner-key mismatch must not instruct p16 reflash")
+
+    // 5. Known official legacy v0.5.0/v0.5.1 manifest (51a95d31... without required_root_content_sha256)
+    //    maps cryptographically to pinned26C5035rRootContentSha256: matching self-signed device PASSES,
+    //    while 1-bit mutated content MUST STILL BLOCK!
+    let officialLegacyVrootLiteral = "51a95d311f3d4174cb2aed739a45c3eb466b995d8d89a98d4fe26f65f3f1d620"
+    expect(OPDUpdaterConstants.pinnedOfficial26C5035rVrootSha256 == officialLegacyVrootLiteral, "pinned official legacy vroot must match published v0.5.0/v0.5.1 manifest")
+    let officialLegacyManifest = OPDOtaManifest(
+        schemaVersion: 2,
+        otaMode: "source_build",
+        release: "v0.5.1",
+        gitSha: "8b534e70",
+        abiEpoch: 1,
+        minUpdaterVersion: "2.0.0",
+        minEfiVersion: "0x3d,0x3e-74ed59f",
+        requiredRootVrootSha256: officialLegacyVrootLiteral,
+        requiredRootContentSha256: nil
+    )
+    let officialLegacyPass = OPDBreakingGate.evaluate(
+        manifest: officialLegacyManifest,
+        buildInfo: selfBuiltNewKernel,
+        efiVersion: "0x3d,0x3e-74ed59f",
+        firmwareVerifier: { _ in (true, true) }
+    )
+    expect(officialLegacyPass.isEmpty, "known official 26C5035r legacy manifest must PASS when VROOTC01 matches, got \(officialLegacyPass)")
+
+    let officialLegacyPassFallback = OPDBreakingGate.evaluate(
+        manifest: officialLegacyManifest,
+        buildInfo: selfBuiltOldKernel,
+        efiVersion: "0x3d,0x3e-74ed59f",
+        firmwareVerifier: { _ in (true, true) },
+        rootContentDigestProvider: { contentSelfBuilt }
+    )
+    expect(officialLegacyPassFallback.isEmpty, "known official legacy manifest must PASS via ESP fallback, got \(officialLegacyPassFallback)")
+
+    let officialLegacyMutated = OPDBreakingGate.evaluate(
+        manifest: officialLegacyManifest,
+        buildInfo: badContentBuild,
+        efiVersion: "0x3d,0x3e-74ed59f",
+        firmwareVerifier: { _ in (true, true) }
+    )
+    expect(officialLegacyMutated.contains(where: { $0.code == .rootVrootMismatch }), "known official legacy manifest MUST still block mutated p16 content")
+
+    // 6. Older kernel without vroot_content AND unavailable ESP fallback (e.g. non-root GUI check before daemon upgrade):
+    //    must fail closed, yet clearly guide user to upgrade/connect opd-updaterd instead of reflashing p16.
+    for (label, m) in [("modern", newManifest), ("official-legacy", officialLegacyManifest)] {
+        let unreadable = OPDBreakingGate.evaluate(
+            manifest: m,
+            buildInfo: selfBuiltOldKernel,
+            efiVersion: "0x3d,0x3e-74ed59f",
+            firmwareVerifier: { _ in (true, true) },
+            rootContentDigestProvider: { nil }
+        )
+        expect(unreadable.count == 1 && unreadable[0].code == .rootVrootMismatch, "\(label): unavailable vroot_content must still fail closed")
+        expect(unreadable[0].title.contains("未能读取"), "\(label): unavailable vroot_content must report unreadable digest, got \(unreadable[0].title)")
+        expect(unreadable[0].remediation.contains("opd-updaterd") && unreadable[0].remediation.contains("无需重刷 p16"), "\(label): remediation must guide opd-updaterd upgrade instead of p16 reflash")
+    }
 }
 
 @main

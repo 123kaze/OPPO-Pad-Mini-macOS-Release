@@ -8,19 +8,19 @@
 ## [`v0.5.2`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.5.2)（当前最新）
 
 - **系统稳定性与应用兼容性提升**：
-  - **修复 Go 类程序偶发闪退与部分软件无法安装**：解决 Go 语言程序在内存紧张时偶发崩溃的问题（[#51](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/51)），并修复飞连等安装包因系统 CPU 频率信息返回 0 而拒绝安装的问题（[#66](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/66)）；
-  - **图形显示与内置硬盘识别改善**：修复部分 Flutter 应用显示异常、提升网页/跨平台应用图形加速兼容性并解决截屏或录屏时偶发残帧花屏的问题（`AdrenoMetal` #7/#8/#9），同时让平板内置存储被正确识别为内置硬盘而非外接磁盘（`RamBlock` #1）；
-  - **锁屏系统设置修复**：修复「系统设置 → 锁屏」无法正常读取密码宽限期配置的问题（[#46](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/46)）。
+  - **修复 Go 类程序偶发闪退与部分软件无法安装**：解决 Go 语言程序在内存紧张时偶发崩溃的问题（[#51](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/51) & [`UniXNU#1`](https://github.com/GuangYiDing/UniXNU/pull/1) by [@NEORUAA](https://github.com/NEORUAA)），并修复飞连等安装包因系统 CPU 频率信息返回 0 而拒绝安装的问题（[#66](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/66) by [@deepcoldy](https://github.com/deepcoldy)）；
+  - **图形显示与内置硬盘识别改善**：修复部分 Flutter 应用显示异常（[`AdrenoMetal#7`](https://github.com/GuangYiDing/AdrenoMetal/pull/7) by [@kogekiplay](https://github.com/kogekiplay)）、提升网页/跨平台应用图形加速兼容性并解决截屏或录屏时偶发残帧花屏的问题（[`AdrenoMetal#8`](https://github.com/GuangYiDing/AdrenoMetal/pull/8) / [`AdrenoMetal#9`](https://github.com/GuangYiDing/AdrenoMetal/pull/9) by [@NEORUAA](https://github.com/NEORUAA)），同时让平板内置存储被正确识别为内置硬盘而非外接磁盘（[`RamBlock#1`](https://github.com/GuangYiDing/RamBlock/pull/1) by [@kogekiplay](https://github.com/kogekiplay)）；
+  - **锁屏系统设置修复**：修复「系统设置 → 锁屏」无法正常读取密码宽限期配置的问题（[#46](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/46) by [@kogekiplay](https://github.com/kogekiplay)）。
 - **锁屏省电、自动亮度与温控调频优化**：
-  - **修复锁屏后台异常耗电与解锁卡死**（[#48](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/48) / [#69](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/69)）：解决锁屏后后台音频服务异常占用 CPU 引发的发热掉电，并在锁屏/解锁期间保持原有 HiDPI 清晰度、防止解锁卡死（请同步更新新版 `OPDUnlock` 随行包）；
-  - **修复室内自动亮度异常飙高**（[#49](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/49)）：修正光线传感器误读色温导致的亮度飙升，开启自动亮度后室内观感恢复自然；
-  - **校准调频与温控采样**（[#43](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/43)）：修正功耗、温控响应周期与核心频率检测，日常使用更平顺。
+  - **修复锁屏后台异常耗电与解锁卡死**（[#69](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/69)，Fixes [#48](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/48)）：解决锁屏后后台音频服务异常占用 CPU 引发的发热掉电，并在锁屏/解锁期间保持原有 HiDPI 清晰度、防止解锁卡死（请同步更新新版 `OPDUnlock` 随行包）；
+  - **修复室内自动亮度异常飙高**（[#49](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/49) by [@459217974](https://github.com/459217974)）：修正光线传感器误读色温导致的亮度飙升，开启自动亮度后室内观感恢复自然；
+  - **校准调频与温控采样**（[#43](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/43) by [@longdaydream40](https://github.com/longdaydream40)）：修正功耗、温控响应周期与核心频率检测，日常使用更平顺。
 - **Wi-Fi、苹果个人热点与 ColorOS 16.0.10.500 全面适配**：
-  - **更稳的 Wi-Fi 选网与 iPhone 5 GHz 个人热点支持**：减少多路由器环境下的误连和邻道干扰（[#65](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/65) / [#70](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/70)），修复连接 iPhone 5 GHz 个人热点（Instant Hotspot）并完善苹果生态接力基础支持；
-  - **原生适配 ColorOS `16.0.10.500` 及 A/B 双槽位**：开机自动识别安卓当前活动槽位并加载匹配的无线/音频固件，蓝牙加载失败时自动尝试备用固件格式（[#47](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/47)），并兼容多版本原厂固件校验（[#42](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/42)），升级或降级 ColorOS 后开箱即用。
+  - **更稳的 Wi-Fi 选网与 iPhone 5 GHz 个人热点支持**：减少多路由器环境下的误连和邻道干扰（[#65](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/65) by [@kogekiplay](https://github.com/kogekiplay)、[#70](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/70) / [#53](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/53)），修复连接 iPhone 5 GHz 个人热点（Instant Hotspot）并完善苹果生态接力基础支持；
+  - **原生适配 ColorOS `16.0.10.500` 及 A/B 双槽位**：开机自动识别安卓当前活动槽位并加载匹配的无线/音频固件，蓝牙加载失败时自动尝试备用固件格式（[#47](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/47) by [@459217974](https://github.com/459217974)），并兼容多版本原厂固件校验（[#42](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/42) by [@Aminark](https://github.com/Aminark)），升级或降级 ColorOS 后开箱即用。
 - **系统更新（OTA）与一键报障体验完善**：
-  - **修复自编译 / GitHub Actions 用户无法在线 OTA 升级的问题**（Closes [#64](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/64)，[#71](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/71) / [#76](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/76)）：系统更新改按系统盘实际内容校验，不再因本机独立签名不同而拦截升级，并修复平板本机编译升级缓存失效问题（[#45](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/45)），同步发布新版 `OPDTouchControl.app`（内置更新服务 `v2.0.1`）；
-  - **隐私脱敏与工具体验加固**（[#41](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/41) / [#44](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/44)）：增强一键报障导出日志时的自动脱敏检查，改进系统根盘构建前的格式校验提示。
+  - **修复自编译 / GitHub Actions 用户无法在线 OTA 升级的问题**（[#71](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/71)，Fixes [#64](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/64) & [#76](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/76)）：系统更新改按系统盘实际内容校验，不再因本机独立签名不同而拦截升级，并修复平板本机编译升级缓存失效问题（[#45](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/45) by [@Aminark](https://github.com/Aminark)），同步发布新版 `OPDTouchControl.app`（内置更新服务 `v2.0.1`）；
+  - **隐私脱敏与工具体验加固**（[#41](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/41) / [#44](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/44) by [@Aminark](https://github.com/Aminark)）：增强一键报障导出日志时的自动脱敏检查，改进系统根盘构建前的格式校验提示。
 
 ---
 

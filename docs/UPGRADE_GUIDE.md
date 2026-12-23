@@ -24,9 +24,9 @@
 
 ### 1.1 `v0.5.1` → `v0.5.2` 核心更新
 
-- **应用兼容性、图形与存储改善**：修复 Go 程序偶发闪退（#51）与飞连等软件安装拦截（#66）；修复部分 Flutter 应用、网页图形加速与截屏画面异常（`AdrenoMetal` #7/#8/#9）；内置存储正确识别为内置硬盘（`RamBlock` #1）；修复「系统设置 → 锁屏」配置读取（#46）。
-- **锁屏省电、自动亮度与无线适配**：修复锁屏后台音频服务异常耗电与解锁清晰度/卡死问题（#48/#69，需同步更新 `OPDUnlock` 随行包）；修复室内自动亮度异常飙高（#49）与调频温控周期（#43）；增强 Wi-Fi 选网与 5 GHz 苹果个人热点，并全面支持 **ColorOS `16.0.10.500` 与 Android A/B 双槽位**（#42/#47）。
-- **OTA 升级修复**：修复自编译 / GitHub Actions 用户的在线系统更新校验（Closes #64，#71/#76），更新 `OPDTouchControl.app`（内置 `opd-updaterd v2.0.1`）。
+- **应用兼容性、图形与存储改善**：修复 Go 程序偶发闪退（[#51](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/51) & [`UniXNU#1`](https://github.com/GuangYiDing/UniXNU/pull/1)）与飞连等软件安装拦截（[#66](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/66)）；修复部分 Flutter 应用、网页图形加速与截屏画面异常（[`AdrenoMetal#7`](https://github.com/GuangYiDing/AdrenoMetal/pull/7)/[`#8`](https://github.com/GuangYiDing/AdrenoMetal/pull/8)/[`#9`](https://github.com/GuangYiDing/AdrenoMetal/pull/9)）；内置存储正确识别为内置硬盘（[`RamBlock#1`](https://github.com/GuangYiDing/RamBlock/pull/1)）；修复「系统设置 → 锁屏」配置读取（[#46](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/46)）。
+- **锁屏省电、自动亮度与无线适配**：修复锁屏后台音频服务异常耗电与解锁清晰度/卡死问题（[#69](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/69) / [#48](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/48)，需同步更新 `OPDUnlock` 随行包）；修复室内自动亮度异常飙高（[#49](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/49)）与调频温控周期（[#43](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/43)）；增强 Wi-Fi 选网与 5 GHz 苹果个人热点，并全面支持 **ColorOS `16.0.10.500` 与 Android A/B 双槽位**（[#42](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/42)/[#47](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/47)）。
+- **OTA 升级修复**：修复自编译 / GitHub Actions 用户的在线系统更新校验（[#71](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/71)，Fixes [#64](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/64) & [#76](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/76)），更新 `OPDTouchControl.app`（内置 `opd-updaterd v2.0.1`）。
 
 ### 1.2 `v0.5.0` → `v0.5.1` 核心更新
 
